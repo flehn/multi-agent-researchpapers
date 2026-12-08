@@ -137,7 +137,11 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
         ),
     )
 
-    sample_pdf = _build_minimal_pdf("FlashAttention uses SRAM tiling to reduce HBM accesses.")
+    # Include standard PDF binary header comment (non-UTF8 bytes) to catch JSON serialization bugs
+    sample_pdf = (
+        b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n"
+        + _build_minimal_pdf("FlashAttention uses SRAM tiling to reduce HBM accesses.")[9:]
+    )
 
     def link_handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -189,7 +193,7 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     assert "paywall" in locked.json()["detail"].lower()
     assert store.list_papers() == []
 
-    # 3. Valid paper link -> single agent receives raw PDF bytes directly and calls save_paper
+    # 3. Valid paper link -> single agent receives raw binary PDF bytes directly and calls save_paper
     valid = client.post("/papers/link", json={"url": "https://venue.example/paper/flash"})
     assert valid.status_code == 200
     meta = valid.json()
@@ -208,10 +212,14 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     assert upload.json()["title"] == "Uploaded Attention Note"
     assert len(store.list_papers()) == 2
 
-    # 5. Ask question via the same single agent (raw PDF bytes + Strands auto-summary)
+    # 5. Ask question via the same single agent (raw binary PDF bytes + Strands auto-summary)
     res = client.post(
         "/invocations",
-        json={"prompt": "How does FlashAttention reduce HBM?", "paper_ids": [paper_id]},
+        json={
+            "prompt": "How does FlashAttention reduce HBM?",
+            "session_id": "sess-binary-pdf",
+            "paper_ids": [paper_id],
+        },
     )
     assert res.status_code == 200
     body = res.json()
@@ -219,12 +227,29 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     assert "raw PDF" in body["response"]
     assert body["sources"] == []
     assert len(body["loop_trace"]) > 0
+    assert "traces" not in body["metrics"]
+    assert body["metrics"].get("total_cycles", 0) >= 1
 
-    # 6. Observability /traces captures all 5 runs
+    # 5b. Follow-up turn in same session reloads snapshot containing binary PDF bytes cleanly
+    res2 = client.post(
+        "/invocations",
+        json={
+            "prompt": "Follow up on SRAM tiling.",
+            "session_id": "sess-binary-pdf",
+            "paper_ids": [paper_id],
+        },
+    )
+    assert res2.status_code == 200
+    assert "[Answer]" in res2.json()["response"]
+
+    # 6. Observability /traces captures all 6 runs including ask traces with compact metrics
     traces_res = client.get("/traces")
     assert traces_res.status_code == 200
     traces = traces_res.json()
-    assert len(traces) == 5
+    assert len(traces) == 6
     assert {"ok", "rejected", "paywalled"}.issubset({t["status"] for t in traces})
+    ask_traces = [t for t in traces if t["action"] == "ask"]
+    assert len(ask_traces) == 2
+    assert all(t["status"] == "ok" and "traces" not in t["metrics"] for t in ask_traces)
 
     assert client.delete(f"/papers/{paper_id}").status_code == 200

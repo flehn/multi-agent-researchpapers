@@ -64,6 +64,33 @@ def create_session_storage(settings: Settings) -> Storage[Any, Any]:
     return InMemoryStorage()
 
 
+def _sanitize_json_safe(value: Any) -> Any:
+    """Recursively convert nested structures to JSON-safe primitives, replacing raw bytes."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes:{len(value)}>"
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_safe(item) for item in value]
+    return str(value)
+
+
+def _extract_compact_metrics(result: Any) -> dict[str, Any]:
+    """Extract JSON-safe execution metrics without raw Strands message/binary traces."""
+    metrics = getattr(result, "metrics", None)
+    if metrics is None or not hasattr(metrics, "get_summary"):
+        return {}
+    raw_summary = metrics.get_summary()
+    if not isinstance(raw_summary, dict):
+        return {}
+    # Strands `traces` embeds full raw message payloads (including multi-MB binary PDF bytes),
+    # which breaks JSON UTF-8 serialization and exceeds DynamoDB's 400 KB item limit.
+    compact = {k: v for k, v in raw_summary.items() if k != "traces"}
+    return _sanitize_json_safe(compact)
+
+
 def _classify_uncommitted_outcome(agent_message: str) -> Literal["rejected", "paywalled", "failed"]:
     lower = agent_message.lower()
     if "paywall" in lower or "subscribe" in lower or "access" in lower:
@@ -210,6 +237,7 @@ class AgentSystemFactory:
                 timeout=self.settings.request_timeout_seconds,
             )
             message = str(result).strip()
+            metrics_summary = _extract_compact_metrics(result)
 
             saved_id = wm.get("saved_paper_id")
             if saved_id:
@@ -224,7 +252,8 @@ class AgentSystemFactory:
                             duration_ms=int(time.time() * 1000) - started_ms,
                             input_summary=cleaned_url,
                             output_summary=f"Saved paper '{doc.metadata.title}' ({doc.metadata.paper_id})",
-                            events=[e.to_dict() for e in wm.get_trace()],
+                            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                            metrics=metrics_summary,
                         )
                     )
                     return IngestionResult(
@@ -251,7 +280,8 @@ class AgentSystemFactory:
                     input_summary=cleaned_url,
                     output_summary=message,
                     error=message or "Paper was not saved.",
-                    events=[e.to_dict() for e in wm.get_trace()],
+                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                    metrics=metrics_summary,
                 )
             )
             return IngestionResult(
@@ -377,6 +407,7 @@ class AgentSystemFactory:
                 timeout=self.settings.request_timeout_seconds,
             )
             message = str(result).strip()
+            metrics_summary = _extract_compact_metrics(result)
 
             saved_id = wm.get("saved_paper_id")
             if saved_id:
@@ -391,7 +422,8 @@ class AgentSystemFactory:
                             duration_ms=int(time.time() * 1000) - started_ms,
                             input_summary=filename,
                             output_summary=f"Saved paper '{saved_doc.metadata.title}' ({saved_doc.metadata.paper_id})",
-                            events=[e.to_dict() for e in wm.get_trace()],
+                            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                            metrics=metrics_summary,
                         )
                     )
                     return IngestionResult(
@@ -413,7 +445,8 @@ class AgentSystemFactory:
                     input_summary=filename,
                     output_summary=message,
                     error=message or "Uploaded file was not saved.",
-                    events=[e.to_dict() for e in wm.get_trace()],
+                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                    metrics=metrics_summary,
                 )
             )
             return IngestionResult(
@@ -496,9 +529,7 @@ class AgentSystemFactory:
                 signal.set()
                 raise
 
-            metrics_summary: dict[str, Any] = {}
-            if getattr(result, "metrics", None) is not None and hasattr(result.metrics, "get_summary"):
-                metrics_summary = result.metrics.get_summary()
+            metrics_summary = _extract_compact_metrics(result)
 
             answer = str(result).strip()
             self._save_trace(
@@ -512,7 +543,7 @@ class AgentSystemFactory:
                     user_id=user_id,
                     input_summary=prompt,
                     output_summary=answer,
-                    events=[e.to_dict() for e in wm.get_trace()],
+                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                     metrics=metrics_summary,
                 )
             )
