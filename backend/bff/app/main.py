@@ -1,15 +1,17 @@
-"""Edge BFF service: handles auth, paper upload/link ingestion, and AgentCore Runtime invocation."""
+"""Edge BFF service: handles auth, S3 presigned uploads, and Bedrock AgentCore Runtime invocation."""
 
 from __future__ import annotations
 
 import base64
 import json
 import os
+import re
 import time
 import uuid
 from typing import Annotated, Any, Protocol
 
 import boto3
+from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from paper_core.models import PaperMetadata
 from paper_core.store import AwsPaperStore, LocalPaperStore, PaperStore
@@ -36,6 +38,35 @@ class BffInvocationRequest(BaseModel):
 class BffPaperLinkRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
     title: str | None = Field(default=None, max_length=300)
+
+
+class PresignedUploadRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = Field(default="application/pdf", max_length=120)
+
+
+class PresignedUploadResponse(BaseModel):
+    upload_url: str
+    s3_key: str
+    content_type: str
+
+
+class IngestStagedRequest(BaseModel):
+    s3_key: str = Field(..., min_length=3, max_length=512)
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str | None = Field(default=None, max_length=120)
+    title: str | None = Field(default=None, max_length=300)
+
+
+def _normalize_runtime_session_id(session_id: str | None) -> str:
+    """Bedrock AgentCore requires runtimeSessionId length between 33 and 256 characters."""
+    sid = (session_id or "").strip()
+    if len(sid) >= 33:
+        return sid[:256]
+    if sid:
+        padded = f"{sid}-{uuid.uuid4()}"
+        return padded[:256]
+    return str(uuid.uuid4())  # 36 chars
 
 
 def _decode_runtime_response(raw_response: Any) -> dict[str, Any]:
@@ -76,7 +107,9 @@ def create_app(
         raise ValueError("AGENT_RUNTIME_ARN must be configured for the Edge BFF service.")
 
     client: AgentCoreClient = agentcore_client or boto3.client(
-        "bedrock-agentcore", region_name=region
+        "bedrock-agentcore",
+        region_name=region,
+        config=BotoConfig(read_timeout=180, connect_timeout=10),
     )
 
     if paper_store is not None:
@@ -110,11 +143,14 @@ def create_app(
         if enforce_auth and (not authorization or not authorization.startswith("Bearer ")):
             raise HTTPException(status_code=401, detail="Missing Bearer access token.")
 
-    def _invoke_runtime(payload_dict: dict[str, Any], session_id: str) -> dict[str, Any]:
+    def _invoke_runtime(payload_dict: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
+        runtime_session_id = _normalize_runtime_session_id(session_id)
         try:
             result = client.invoke_agent_runtime(
                 agentRuntimeArn=runtime_arn,
-                runtimeSessionId=session_id,
+                runtimeSessionId=runtime_session_id,
+                contentType="application/json",
+                accept="application/json",
                 payload=json.dumps(payload_dict).encode("utf-8"),
             )
         except Exception as exc:
@@ -134,7 +170,7 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(authorization)
-        session_id = payload.session_id or str(uuid.uuid4())
+        session_id = _normalize_runtime_session_id(payload.session_id)
         return _invoke_runtime(
             {
                 "action": "ask",
@@ -145,6 +181,55 @@ def create_app(
             },
             session_id=session_id,
         )
+
+    @app.post("/api/papers/upload-url", response_model=PresignedUploadResponse)
+    @app.post("/papers/upload-url", response_model=PresignedUploadResponse)
+    def create_upload_url(
+        payload: PresignedUploadRequest,
+        authorization: str | None = Header(default=None),
+    ) -> PresignedUploadResponse:
+        """Issue a presigned S3 PUT URL so large PDFs upload directly to S3 bypassing WAF/ALB."""
+        _check_auth(authorization)
+        if not isinstance(store, AwsPaperStore):
+            raise HTTPException(
+                status_code=501,
+                detail="Direct S3 presigned upload is only enabled on AWS storage.",
+            )
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", payload.filename.rsplit("/", 1)[-1]) or "paper.pdf"
+        s3_key = f"staging/{uuid.uuid4().hex}/{safe_name}"
+        content_type = payload.content_type or "application/pdf"
+        upload_url = store.create_presigned_upload_url(s3_key=s3_key, content_type=content_type)
+        return PresignedUploadResponse(
+            upload_url=upload_url,
+            s3_key=s3_key,
+            content_type=content_type,
+        )
+
+    @app.post("/api/papers/ingest-staged", response_model=PaperMetadata)
+    @app.post("/papers/ingest-staged", response_model=PaperMetadata)
+    def ingest_staged_paper(
+        payload: IngestStagedRequest,
+        authorization: str | None = Header(default=None),
+    ) -> PaperMetadata:
+        """Tell AgentCore Runtime to read a staged S3 upload, verify via VLM agent, and save."""
+        _check_auth(authorization)
+        if not payload.s3_key.startswith("staging/"):
+            raise HTTPException(status_code=400, detail="Invalid staged S3 key.")
+        resp = _invoke_runtime(
+            {
+                "action": "ingest_s3",
+                "s3_key": payload.s3_key,
+                "filename": payload.filename,
+                "content_type": payload.content_type,
+                "title": payload.title,
+            },
+            session_id=f"ingest-{uuid.uuid4()}",
+        )
+        ingestion = resp.get("ingestion") or {}
+        if ingestion.get("status") != "ingested" or not resp.get("paper"):
+            detail = ingestion.get("message") or resp.get("response") or "Upload ingestion failed."
+            raise HTTPException(status_code=422, detail=detail)
+        return PaperMetadata.model_validate(resp["paper"])
 
     @app.post("/api/papers/upload", response_model=PaperMetadata)
     @app.post("/papers/upload", response_model=PaperMetadata)
@@ -165,7 +250,7 @@ def create_app(
                 "title": title,
                 "file_b64": base64.b64encode(raw_bytes).decode("ascii"),
             },
-            session_id=f"upload-{uuid.uuid4().hex[:10]}",
+            session_id=f"upload-{uuid.uuid4()}",
         )
         ingestion = resp.get("ingestion") or {}
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
@@ -186,7 +271,7 @@ def create_app(
                 "url": payload.url,
                 "title": payload.title,
             },
-            session_id=f"link-{uuid.uuid4().hex[:10]}",
+            session_id=f"link-{uuid.uuid4()}",
         )
         ingestion = resp.get("ingestion") or {}
         if ingestion.get("status") != "ingested" or not resp.get("paper"):

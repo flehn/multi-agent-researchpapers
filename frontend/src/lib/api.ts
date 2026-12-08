@@ -194,6 +194,122 @@ export async function uploadPaper(
   token: string | null,
   title?: string
 ): Promise<PaperMetadata> {
+  const contentType = file.type || "application/pdf";
+
+  // 1. Try direct S3 presigned upload (handles large 25MB+ PDFs cleanly on AWS)
+  const presignStarted = performance.now();
+  const presignRes = await fetch(`${API_BASE}/papers/upload-url`, {
+    method: "POST",
+    headers: authHeaders(token, { "Content-Type": "application/json" }),
+    body: JSON.stringify({ filename: file.name, content_type: contentType }),
+  });
+
+  if (presignRes.ok) {
+    const presignData = (await presignRes.json()) as {
+      upload_url: string;
+      s3_key: string;
+      content_type: string;
+    };
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs: Date.now(),
+      method: "POST",
+      path: "/papers/upload-url",
+      status: presignRes.status,
+      ok: true,
+      durationMs: Math.round(performance.now() - presignStarted),
+      requestPreview: `filename=${file.name} (${file.size} bytes)`,
+      responsePreview: `s3_key=${presignData.s3_key}`,
+    });
+
+    // 2. PUT raw PDF bytes directly to S3 PapersBucket
+    const putStarted = performance.now();
+    try {
+      const s3Res = await fetch(presignData.upload_url, {
+        method: "PUT",
+        headers: { "Content-Type": presignData.content_type },
+        body: file,
+      });
+      const putDuration = Math.round(performance.now() - putStarted);
+      if (!s3Res.ok) {
+        const errText = await s3Res.text();
+        recordApiLog({
+          id: crypto.randomUUID(),
+          timestampMs: Date.now(),
+          method: "PUT",
+          path: `s3://${presignData.s3_key}`,
+          status: s3Res.status,
+          ok: false,
+          durationMs: putDuration,
+          requestPreview: `${file.name} (${file.size} bytes)`,
+          responsePreview: errText.slice(0, 1000),
+          error: `S3 upload failed (${s3Res.status})`,
+        });
+        throw new Error(`Direct S3 upload failed (${s3Res.status}).`);
+      }
+      recordApiLog({
+        id: crypto.randomUUID(),
+        timestampMs: Date.now(),
+        method: "PUT",
+        path: `s3://${presignData.s3_key}`,
+        status: s3Res.status,
+        ok: true,
+        durationMs: putDuration,
+        requestPreview: `${file.name} (${file.size} bytes)`,
+      });
+    } catch (err) {
+      if (err instanceof TypeError) {
+        recordApiLog({
+          id: crypto.randomUUID(),
+          timestampMs: Date.now(),
+          method: "PUT",
+          path: `s3://${presignData.s3_key}`,
+          status: "NETWORK_ERROR",
+          ok: false,
+          durationMs: Math.round(performance.now() - putStarted),
+          requestPreview: `${file.name} (${file.size} bytes)`,
+          error: err.message,
+        });
+      }
+      throw err;
+    }
+
+    // 3. Invoke AgentCore Runtime to verify, analyze, and persist paper from S3 staging
+    const ingestBody = JSON.stringify({
+      s3_key: presignData.s3_key,
+      filename: file.name,
+      content_type: presignData.content_type,
+      title: title?.trim() || undefined,
+    });
+    return tracedFetch<PaperMetadata>(
+      "/papers/ingest-staged",
+      {
+        method: "POST",
+        headers: authHeaders(token, { "Content-Type": "application/json" }),
+        body: ingestBody,
+      },
+      ingestBody
+    );
+  }
+
+  // Fallback for local dev without S3 (501/404)
+  if (presignRes.status !== 501 && presignRes.status !== 404) {
+    const rawText = await presignRes.text();
+    const errMsg = extractErrorMessage(rawText, presignRes.status);
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs: Date.now(),
+      method: "POST",
+      path: "/papers/upload-url",
+      status: presignRes.status,
+      ok: false,
+      durationMs: Math.round(performance.now() - presignStarted),
+      responsePreview: rawText.slice(0, 1500),
+      error: errMsg,
+    });
+    throw new Error(errMsg);
+  }
+
   const form = new FormData();
   form.append("file", file);
   if (title?.trim()) form.append("title", title.trim());

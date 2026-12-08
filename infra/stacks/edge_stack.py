@@ -74,6 +74,7 @@ class EdgeStack(Stack):
             internet_facing=True,
             security_group=alb_sg,
             drop_invalid_header_fields=True,
+            idle_timeout=Duration.seconds(300),
         )
 
         cluster = ecs.Cluster(
@@ -195,6 +196,14 @@ class EdgeStack(Stack):
                             managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
                                 vendor_name="AWS",
                                 name="AWSManagedRulesCommonRuleSet",
+                                rule_action_overrides=[
+                                    wafv2.CfnWebACL.RuleActionOverrideProperty(
+                                        name="SizeRestrictions_BODY",
+                                        action_to_use=wafv2.CfnWebACL.RuleActionProperty(
+                                            count={}
+                                        ),
+                                    )
+                                ],
                             )
                         ),
                         visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
@@ -262,6 +271,7 @@ class EdgeStack(Stack):
                 origin=origins.LoadBalancerV2Origin(
                     self.alb,
                     protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+                    read_timeout=Duration.seconds(60),
                 ),
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,

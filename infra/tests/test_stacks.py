@@ -68,10 +68,11 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
         {
             "ProtocolConfiguration": "HTTP",
             "NetworkConfiguration": Match.object_like({"NetworkMode": "VPC"}),
+            "AuthorizerConfiguration": Match.absent(),
             "EnvironmentVariables": Match.object_like(
                 {
                     "PAPER_STORE_BACKEND": "aws",
-                    "SESSION_STORAGE_BACKEND": "dynamodb",
+                    "SESSION_STORAGE_BACKEND": "s3",
                 }
             ),
         },
@@ -100,6 +101,15 @@ def test_headless_mode_omits_edge_stack() -> None:
         env=TEST_ENV,
     )
 
-    stack_names = {stack.stack_name for stack in app.node.children}
-    assert "paper-qa-dev-edge" not in stack_names
-    assert "paper-qa-dev-agentcore" in stack_names
+    stacks = {stack.stack_name: stack for stack in app.node.children}
+    assert "paper-qa-dev-edge" not in stacks
+    assert "paper-qa-dev-agentcore" in stacks
+    ac_tpl = Template.from_stack(stacks["paper-qa-dev-agentcore"])
+    ac_tpl.has_resource_properties(
+        "AWS::BedrockAgentCore::Runtime",
+        {
+            "AuthorizerConfiguration": Match.object_like(
+                {"CustomJWTAuthorizer": Match.object_like({})}
+            )
+        },
+    )

@@ -118,10 +118,17 @@ class AgentCoreStack(Stack):
                 network_mode="PUBLIC",
             )
 
-        authorizer_config = bedrockagentcore.CfnRuntime.AuthorizerConfigurationProperty(
-            custom_jwt_authorizer=bedrockagentcore.CfnRuntime.CustomJWTAuthorizerConfigurationProperty(
-                discovery_url=oidc_discovery_url,
-                allowed_clients=allowed_client_ids,
+        # AgentCore Runtime accepts EITHER IAM SigV4 OR CustomJWT (never both):
+        # - Behind Edge BFF (enable_alb=True): omit authorizer_configuration so BFF invokes via IAM SigV4.
+        # - Headless mode (enable_alb=False): attach Cognito CustomJWTAuthorizer for direct JWT calls.
+        authorizer_config = (
+            None
+            if config.enable_alb
+            else bedrockagentcore.CfnRuntime.AuthorizerConfigurationProperty(
+                custom_jwt_authorizer=bedrockagentcore.CfnRuntime.CustomJWTAuthorizerConfigurationProperty(
+                    discovery_url=oidc_discovery_url,
+                    allowed_clients=allowed_client_ids,
+                )
             )
         )
 
@@ -144,7 +151,7 @@ class AgentCoreStack(Stack):
                 "BEDROCK_MODEL_ID": config.bedrock_model_id,
                 "SUBAGENT_MODEL_ID": config.bedrock_model_id,
                 "PAPER_STORE_BACKEND": "aws",
-                "SESSION_STORAGE_BACKEND": "dynamodb",
+                "SESSION_STORAGE_BACKEND": "s3",
                 "DYNAMODB_TABLE_NAME": sessions_table.table_name,
                 "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
                 "ENVIRONMENT": config.environment,

@@ -25,13 +25,14 @@ from app.config import Settings
 
 
 class InvocationRequest(BaseModel):
-    action: Literal["ask", "ingest_link", "ingest_upload"] = "ask"
+    action: Literal["ask", "ingest_link", "ingest_upload", "ingest_s3"] = "ask"
     prompt: str | None = Field(default=None, max_length=32000)
     url: str | None = None
     title: str | None = None
     filename: str | None = None
     content_type: str | None = None
     file_b64: str | None = None
+    s3_key: str | None = None
     session_id: str | None = None
     user_id: str | None = None
     paper_ids: list[str] | None = None
@@ -96,8 +97,8 @@ def create_app(
         title="Paper Q&A AgentCore Runtime",
         version="1.0.0",
         description=(
-            "Amazon Bedrock AgentCore Runtime + Strands Multi-Agent system for unified agentic "
-            "paper ingestion and paper Q&A."
+            "Amazon Bedrock AgentCore Runtime + single Strands VLM agent for paper ingestion "
+            "and direct paper Q&A."
         ),
     )
 
@@ -145,7 +146,31 @@ def create_app(
             return InvocationResponse(
                 response=outcome.message,
                 session_id=session_id,
-                model_id=cfg.subagent_model_id,
+                model_id=cfg.bedrock_model_id,
+                paper=outcome.paper,
+                ingestion=outcome,
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "ingest_s3":
+            if not payload.s3_key:
+                raise HTTPException(status_code=400, detail="s3_key is required for ingest_s3.")
+            try:
+                outcome = await system.ingest_s3(
+                    s3_key=payload.s3_key,
+                    filename=payload.filename or "paper.pdf",
+                    content_type=payload.content_type,
+                    title=payload.title,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"S3 upload ingestion failed: {exc}") from exc
+
+            return InvocationResponse(
+                response=outcome.message,
+                session_id=session_id,
+                model_id=cfg.bedrock_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
                 timestamp_ms=int(time.time() * 1000),
@@ -170,7 +195,7 @@ def create_app(
             return InvocationResponse(
                 response=outcome.message,
                 session_id=session_id,
-                model_id=cfg.subagent_model_id,
+                model_id=cfg.bedrock_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
                 timestamp_ms=int(time.time() * 1000),
@@ -189,6 +214,7 @@ def create_app(
                 session_id=session_id,
                 paper_ids=paper_ids,
                 request_id=str(uuid.uuid4()),
+                http_client=http_client,
             )
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail="Agent invocation timed out.") from exc

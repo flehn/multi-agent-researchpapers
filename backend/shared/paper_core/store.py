@@ -260,3 +260,34 @@ class AwsPaperStore(PaperStore):
             with contextlib.suppress(Exception):
                 self._s3.delete_object(Bucket=self._bucket_name, Key=raw_key)
         return True
+
+    def create_presigned_upload_url(
+        self,
+        *,
+        s3_key: str,
+        content_type: str = "application/pdf",
+        expires_in: int = 900,
+    ) -> str:
+        """Generate a short-lived S3 presigned PUT URL for direct browser uploads."""
+        return str(
+            self._s3.generate_presigned_url(
+                ClientMethod="put_object",
+                Params={
+                    "Bucket": self._bucket_name,
+                    "Key": s3_key,
+                    "ContentType": content_type,
+                },
+                ExpiresIn=expires_in,
+            )
+        )
+
+    def get_object_bytes(self, s3_key: str) -> bytes:
+        """Read arbitrary staged upload bytes from the Papers S3 bucket."""
+        obj = self._s3.get_object(Bucket=self._bucket_name, Key=s3_key)
+        data = obj["Body"].read()
+        return data if isinstance(data, bytes) else bytes(data)
+
+    def delete_object(self, s3_key: str) -> None:
+        """Delete a staged object from the Papers S3 bucket."""
+        with contextlib.suppress(Exception):
+            self._s3.delete_object(Bucket=self._bucket_name, Key=s3_key)

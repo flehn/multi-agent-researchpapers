@@ -29,6 +29,7 @@ class FakeAgentCoreClient:
         self.calls: list[dict[str, Any]] = []
 
     def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+        assert len(kwargs["runtimeSessionId"]) >= 33
         self.calls.append(kwargs)
         payload = json.loads(kwargs["payload"].decode("utf-8"))
         if payload.get("action") == "ingest_upload":
