@@ -30,24 +30,42 @@ class ModelProviderFactory:
             self._cached_gemini_key = env_key
             return env_key
 
-        secret_arn = self.settings.gemini_api_key_secret_arn.strip()
-        if secret_arn:
+        secret_id = self.settings.gemini_api_key_secret_arn.strip()
+        if secret_id:
             sm = boto3.client("secretsmanager", region_name=self.settings.aws_region)
-            resp = sm.get_secret_value(SecretId=secret_arn)
+            resp = sm.get_secret_value(SecretId=secret_id)
             raw_secret = (resp.get("SecretString") or "").strip()
+            found_keys: list[str] = []
             if raw_secret.startswith("{"):
                 parsed = json.loads(raw_secret)
-                raw_secret = str(
-                    parsed.get("api_key") or parsed.get("GEMINI_API_KEY") or ""
-                ).strip()
+                if isinstance(parsed, dict):
+                    found_keys = [str(k) for k in parsed]
+                    normalized = {
+                        str(k).strip().lower(): str(v).strip()
+                        for k, v in parsed.items()
+                        if v is not None and str(v).strip()
+                    }
+                    candidate = (
+                        normalized.get("gemini_api_key")
+                        or normalized.get("api_key")
+                        or normalized.get("google_api_key")
+                        or normalized.get("key")
+                    )
+                    if not candidate and len(normalized) == 1:
+                        candidate = next(iter(normalized.values()))
+                    raw_secret = (candidate or "").strip()
             if raw_secret and raw_secret != PLACEHOLDER_KEY:
                 self._cached_gemini_key = raw_secret
                 return raw_secret
+            raise RuntimeError(
+                f"AWS Secrets Manager secret '{secret_id}' was read successfully "
+                f"(JSON keys: {found_keys}), but no non-empty API key value was found. "
+                "Open Secrets Manager -> Retrieve secret value -> Edit and save your Gemini API key."
+            )
 
         raise RuntimeError(
             "GEMINI_API_KEY is not configured yet for Gemini 4 Neon. "
-            "Set GEMINI_API_KEY in GitHub Environment Secrets (prod) and re-run deploy, "
-            "or update the AWS Secrets Manager secret 'paper-qa-prod/gemini-api-key'."
+            "Set GEMINI_API_KEY or configure AWS Secrets Manager secret 'prod_gemini_api_key_research_papers'."
         )
 
     def build(self, role: Literal["orchestrator", "specialist"] = "orchestrator") -> Model:
