@@ -10,6 +10,7 @@ from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_secretsmanager as secretsmanager
 from config import PlatformConfig
 from constructs import Construct
 
@@ -18,7 +19,7 @@ BACKEND_DOCKER_CONTEXT = REPO_ROOT / "backend"
 
 
 class AgentCoreStack(Stack):
-    """Amazon Bedrock AgentCore Runtime hosting the Strands Multi-Agent Paper Q&A system."""
+    """Amazon Bedrock AgentCore Runtime hosting the Strands Paper Q&A agent."""
 
     def __init__(
         self,
@@ -106,6 +107,22 @@ class AgentCoreStack(Stack):
         sessions_table.grant_read_write_data(self.execution_role)
         papers_bucket.grant_read_write(self.execution_role)
 
+        # Managed secret for Google Gemini API key (populated out-of-band via CI/CD or AWS Console).
+        # Using generate_secret_string ensures CloudFormation only initializes on CREATE and never
+        # overwrites a real API key during subsequent stack updates.
+        self.gemini_api_key_secret = secretsmanager.Secret(
+            self,
+            "GeminiApiKeySecret",
+            secret_name=f"{config.prefix}/gemini-api-key",
+            description=f"Google Gemini API key for {config.prefix} (Gemini 4 Neon)",
+            generate_secret_string=secretsmanager.SecretStringGenerator(
+                secret_string_template='{"api_key":"PLACEHOLDER_SET_IN_SECRETS_MANAGER"}',
+                generate_string_key="init",
+            ),
+            removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+        )
+        self.gemini_api_key_secret.grant_read(self.execution_role)
+
         self.log_group = logs.LogGroup(
             self,
             "AgentCoreLogGroup",
@@ -160,6 +177,10 @@ class AgentCoreStack(Stack):
             network_configuration=network_config,
             environment_variables={
                 "AWS_REGION": self.region,
+                "MODEL_PROVIDER": config.model_provider,
+                "GEMINI_MODEL_ID": config.gemini_model_id,
+                "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
+                "GEMINI_API_KEY_SECRET_ARN": self.gemini_api_key_secret.secret_arn,
                 "BEDROCK_MODEL_ID": config.bedrock_model_id,
                 "SUBAGENT_MODEL_ID": config.bedrock_model_id,
                 "PAPER_STORE_BACKEND": "aws",
@@ -172,6 +193,8 @@ class AgentCoreStack(Stack):
 
         CfnOutput(self, "AgentRuntimeArn", value=self.runtime.attr_agent_runtime_arn)
         CfnOutput(self, "AgentRuntimeId", value=self.runtime.attr_agent_runtime_id)
+        CfnOutput(self, "GeminiApiKeySecretName", value=self.gemini_api_key_secret.secret_name)
+        CfnOutput(self, "GeminiApiKeySecretArn", value=self.gemini_api_key_secret.secret_arn)
 
         self.memory: bedrockagentcore.CfnMemory | None = None
         if config.enable_agentcore_memory:

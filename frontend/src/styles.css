@@ -714,3 +714,95 @@ body {
   gap: 0.65rem;
   font-size: 0.78rem;
 }
+
+.infra-config-panel {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 0.6rem 0.9rem;
+}
+
+.infra-config-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  cursor: pointer;
+  font-size: 0.84rem;
+  font-weight: 600;
+  list-style: none;
+}
+
+.infra-config-summary::-webkit-details-marker {
+  display: none;
+}
+
+.infra-config-title::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+
+.infra-config-panel[open] .infra-config-title::before {
+  content: "▾ ";
+}
+
+.infra-config-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.infra-config-grid {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 0.85rem;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.infra-config-group {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  background: var(--bg);
+}
+
+.infra-config-group h4 {
+  margin: 0 0 0.45rem;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.infra-kv-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.infra-kv-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 42%) 1fr;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+  line-height: 1.35;
+}
+
+.infra-kv-row dt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.infra-kv-row dd {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text);
+  word-break: break-all;
+}

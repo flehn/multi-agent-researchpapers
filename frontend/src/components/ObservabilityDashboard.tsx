@@ -2,11 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ApiCallLog,
   ExecutionTraceRecord,
+  RuntimeConfigMap,
   clearApiCallLogs,
   getApiCallLogs,
+  getRuntimeConfig,
   listTraces,
   subscribeApiCallLogs,
 } from "../lib/api";
+import { getAuthConfig, isCognitoConfigured } from "../lib/auth";
 
 interface Props {
   accessToken: string | null;
@@ -21,9 +24,17 @@ function formatTime(ms: number): string {
   });
 }
 
+function formatSectionLabel(key: string): string {
+  return key
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
+
 export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const [subTab, setSubTab] = useState<"traces" | "api">("traces");
   const [traces, setTraces] = useState<ExecutionTraceRecord[]>([]);
+  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap | null>(null);
   const [apiLogs, setApiLogs] = useState<ApiCallLog[]>(() => getApiCallLogs());
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
 
@@ -42,8 +53,12 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     setLoading(true);
     setFetchError(null);
     try {
-      const items = await listTraces(accessToken, 50);
+      const [items, cfg] = await Promise.all([
+        listTraces(accessToken, 50),
+        getRuntimeConfig(accessToken).catch(() => null),
+      ]);
       setTraces(items);
+      if (cfg) setRuntimeConfig(cfg);
       setSelectedTraceId((prev) => prev ?? items[0]?.trace_id ?? null);
     } catch (err) {
       setFetchError(err instanceof Error ? err.message : "Failed to load traces");
@@ -55,6 +70,37 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   useEffect(() => {
     void refreshTraces();
   }, [refreshTraces]);
+
+  const combinedInfraConfig = useMemo<RuntimeConfigMap>(() => {
+    const authCfg = getAuthConfig();
+    const frontendSection: Record<string, unknown> = {
+      frontend_origin: window.location.origin,
+      api_base_url: import.meta.env.VITE_API_BASE_URL ?? "/api",
+      cognito_configured: isCognitoConfigured(),
+      cognito_region: authCfg.region,
+      cognito_user_pool_id: authCfg.userPoolId || "(not set)",
+      cognito_client_id: authCfg.clientId || "(not set)",
+      cognito_domain: authCfg.domain || "(not set)",
+    };
+    return {
+      ...(runtimeConfig ?? {}),
+      frontend_and_cognito: frontendSection,
+    };
+  }, [runtimeConfig]);
+
+  const summaryRegion = String(
+    runtimeConfig?.aws_infrastructure?.aws_region ?? getAuthConfig().region ?? "unknown"
+  );
+  const summaryModel = String(
+    runtimeConfig?.model_and_agent?.active_model_id ?? "loading..."
+  );
+  const summaryProvider = String(
+    runtimeConfig?.model_and_agent?.model_provider ?? "—"
+  );
+  const totalVarCount = Object.values(combinedInfraConfig).reduce(
+    (acc, group) => acc + Object.keys(group).length,
+    0
+  );
 
   const filteredTraces = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -119,6 +165,34 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           </strong>
         </div>
       </div>
+
+      <details className="infra-config-panel">
+        <summary className="infra-config-summary">
+          <span className="infra-config-title">
+            Infrastructure &amp; Runtime Variables ({totalVarCount})
+          </span>
+          <span className="infra-config-pills">
+            <span className="layer-pill">Region: {summaryRegion}</span>
+            <span className="layer-pill tool">Provider: {summaryProvider}</span>
+            <span className="layer-pill middleware">Model: {summaryModel}</span>
+          </span>
+        </summary>
+        <div className="infra-config-grid">
+          {Object.entries(combinedInfraConfig).map(([sectionKey, entries]) => (
+            <div key={sectionKey} className="infra-config-group">
+              <h4>{formatSectionLabel(sectionKey)}</h4>
+              <dl className="infra-kv-list">
+                {Object.entries(entries).map(([k, v]) => (
+                  <div key={k} className="infra-kv-row">
+                    <dt>{k}</dt>
+                    <dd>{typeof v === "object" ? JSON.stringify(v) : String(v)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          ))}
+        </div>
+      </details>
 
       <div className="obs-toolbar">
         <div className="seg-group">

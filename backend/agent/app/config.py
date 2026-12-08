@@ -18,6 +18,12 @@ class Settings(BaseSettings):
     )
 
     aws_region: str = "us-east-1"
+    environment: str = "dev"
+    model_provider: Literal["gemini", "bedrock"] = "gemini"
+    gemini_model_id: str = "gemini-4-neon"
+    gemini_thinking_level: str = "low"
+    gemini_api_key: str = ""
+    gemini_api_key_secret_arn: str = ""
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
     subagent_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
@@ -42,5 +48,44 @@ class Settings(BaseSettings):
     cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
     @property
+    def active_model_id(self) -> str:
+        return self.gemini_model_id if self.model_provider == "gemini" else self.bedrock_model_id
+
+    @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
+
+    def public_config(self) -> dict[str, dict[str, object]]:
+        """Non-secret runtime & infrastructure variables for the Observability Dashboard."""
+        return {
+            "model_and_agent": {
+                "model_provider": self.model_provider,
+                "active_model_id": self.active_model_id,
+                "gemini_model_id": self.gemini_model_id,
+                "gemini_thinking_level": self.gemini_thinking_level,
+                "gemini_api_key_source": (
+                    "env:GEMINI_API_KEY"
+                    if self.gemini_api_key
+                    else (
+                        f"secretsmanager:{self.gemini_api_key_secret_arn}"
+                        if self.gemini_api_key_secret_arn
+                        else "not_configured"
+                    )
+                ),
+                "bedrock_model_id": self.bedrock_model_id,
+                "agent_architecture": "single-agent (paper_agent)",
+                "orchestrator_max_turns": self.orchestrator_max_turns,
+                "max_total_tokens": self.max_total_tokens,
+                "max_tool_calls_per_invocation": self.max_tool_calls_per_invocation,
+                "request_timeout_seconds": self.request_timeout_seconds,
+            },
+            "aws_infrastructure": {
+                "environment": self.environment,
+                "aws_region": self.aws_region,
+                "paper_store_backend": self.paper_store_backend,
+                "papers_s3_bucket": self.papers_s3_bucket or "(local)",
+                "dynamodb_table_name": self.dynamodb_table_name,
+                "session_storage_backend": self.session_storage_backend,
+                "s3_session_prefix": self.s3_session_prefix,
+            },
+        }

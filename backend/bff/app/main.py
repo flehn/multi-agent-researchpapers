@@ -320,4 +320,55 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return record
 
+    @app.get("/api/config")
+    @app.get("/config")
+    def get_runtime_config(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, dict[str, Any]]:
+        """Return all non-secret infrastructure and runtime variables for observability."""
+        _check_auth(authorization)
+        provider = os.getenv("MODEL_PROVIDER", "gemini")
+        gemini_model = os.getenv("GEMINI_MODEL_ID", "gemini-4-neon")
+        bedrock_model = os.getenv("BEDROCK_MODEL_ID", "eu.anthropic.claude-sonnet-4-6")
+        active_model = gemini_model if provider == "gemini" else bedrock_model
+        return {
+            "model_and_agent": {
+                "model_provider": provider,
+                "active_model_id": active_model,
+                "gemini_model_id": gemini_model,
+                "gemini_thinking_level": os.getenv("GEMINI_THINKING_LEVEL", "low"),
+                "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
+                "bedrock_model_id": bedrock_model,
+                "agent_architecture": "single-agent (paper_agent)",
+                "agent_runtime_arn": runtime_arn,
+            },
+            "aws_infrastructure": {
+                "environment": os.getenv("ENVIRONMENT", "dev"),
+                "aws_region": region,
+                "agentcore_network_mode": os.getenv("AGENTCORE_NETWORK_MODE", "VPC"),
+                "enable_waf": os.getenv("ENABLE_WAF", "true"),
+                "enable_frontend": os.getenv("ENABLE_FRONTEND", "true"),
+                "enable_agentcore_memory": os.getenv("ENABLE_AGENTCORE_MEMORY", "true"),
+                "bff_read_timeout_s": 180,
+                "alb_idle_timeout_s": 300,
+                "cloudfront_read_timeout_s": 60,
+            },
+            "storage_and_sessions": {
+                "paper_store_backend": os.getenv(
+                    "PAPER_STORE_BACKEND",
+                    "aws" if isinstance(store, AwsPaperStore) else "local",
+                ),
+                "papers_s3_bucket": os.getenv("PAPERS_S3_BUCKET", "(local)"),
+                "dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),
+                "session_storage_backend": os.getenv("SESSION_STORAGE_BACKEND", "s3"),
+                "s3_session_prefix": os.getenv("S3_SESSION_PREFIX", "sessions/"),
+            },
+            "auth_and_edge": {
+                "require_auth_header": enforce_auth,
+                "cognito_user_pool_id": os.getenv("COGNITO_USER_POOL_ID", "(frontend-configured)"),
+                "cognito_client_id": os.getenv("COGNITO_CLIENT_ID", "(frontend-configured)"),
+                "cognito_domain": os.getenv("COGNITO_DOMAIN", "(frontend-configured)"),
+            },
+        }
+
     return app

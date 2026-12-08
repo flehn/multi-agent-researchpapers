@@ -394,11 +394,19 @@ export async function askPapers(params: {
   );
 }
 
+export type RuntimeConfigMap = Record<string, Record<string, unknown>>;
+
 export async function listTraces(
   token: string | null,
   limit = 50
 ): Promise<ExecutionTraceRecord[]> {
   return tracedFetch<ExecutionTraceRecord[]>(`/traces?limit=${limit}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function getRuntimeConfig(token: string | null): Promise<RuntimeConfigMap> {
+  return tracedFetch<RuntimeConfigMap>("/config", {
     headers: authHeaders(token),
   });
 }

@@ -116,10 +116,29 @@ jobs:
             --require-approval never \
             -c project_name=paper-qa \
             -c environment="${DEPLOY_ENV}" \
+            -c model_provider=gemini \
+            -c gemini_model_id=gemini-4-neon \
+            -c gemini_thinking_level=low \
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \
             -c enable_alb="${ENABLE_ALB}" \
             --outputs-file cdk-outputs.json
+
+      - name: Sync GEMINI_API_KEY to AWS Secrets Manager (if provided)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -n "${GEMINI_API_KEY}" ]; then
+            SECRET_ARN=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].GeminiApiKeySecretArn // empty" infra/cdk-outputs.json)
+            if [ -n "${SECRET_ARN}" ]; then
+              aws secretsmanager put-secret-value \
+                --secret-id "${SECRET_ARN}" \
+                --secret-string "${GEMINI_API_KEY}" >/dev/null
+              echo "Synced GEMINI_API_KEY into AWS Secrets Manager."
+            fi
+          else
+            echo "GEMINI_API_KEY GitHub secret not set; skipping Secrets Manager sync."
+          fi
 
       - name: Build & Sync Frontend to S3 (when enabled)
         if: env.ENABLE_FRONTEND == 'true'

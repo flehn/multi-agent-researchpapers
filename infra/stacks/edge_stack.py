@@ -135,6 +135,18 @@ class EdgeStack(Stack):
                 "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
                 "REQUIRE_AUTH_HEADER": "true",
                 "ENVIRONMENT": config.environment,
+                "MODEL_PROVIDER": config.model_provider,
+                "GEMINI_MODEL_ID": config.gemini_model_id,
+                "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
+                "GEMINI_API_KEY_SECRET_NAME": f"{config.prefix}/gemini-api-key",
+                "BEDROCK_MODEL_ID": config.bedrock_model_id,
+                "AGENTCORE_NETWORK_MODE": config.agentcore_network_mode,
+                "PAPER_STORE_BACKEND": "aws",
+                "SESSION_STORAGE_BACKEND": "s3",
+                "S3_SESSION_PREFIX": "sessions/",
+                "ENABLE_WAF": str(config.enable_waf).lower(),
+                "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
+                "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
             },
         )
         container.add_port_mappings(ecs.PortMapping(container_port=8080))

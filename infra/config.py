@@ -41,6 +41,9 @@ class PlatformConfig:
     max_azs: int = 2
     nat_gateways: int = 1
     agentcore_network_mode: str = "VPC"
+    model_provider: str = "gemini"
+    gemini_model_id: str = "gemini-4-neon"
+    gemini_thinking_level: str = "low"
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
@@ -89,6 +92,15 @@ class PlatformConfig:
             agentcore_network_mode=str(
                 scope.node.try_get_context("agentcore_network_mode") or "VPC"
             ).upper(),
+            model_provider=str(
+                scope.node.try_get_context("model_provider") or "gemini"
+            ).lower(),
+            gemini_model_id=str(
+                scope.node.try_get_context("gemini_model_id") or "gemini-4-neon"
+            ),
+            gemini_thinking_level=str(
+                scope.node.try_get_context("gemini_thinking_level") or "low"
+            ).lower(),
             bedrock_model_id=str(
                 scope.node.try_get_context("bedrock_model_id")
                 or "us.anthropic.claude-sonnet-4-6"

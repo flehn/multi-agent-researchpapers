@@ -160,7 +160,7 @@ def create_app(
             return InvocationResponse(
                 response=outcome.message,
                 session_id=session_id,
-                model_id=cfg.bedrock_model_id,
+                model_id=cfg.active_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
@@ -198,7 +198,7 @@ def create_app(
             return InvocationResponse(
                 response=outcome.message,
                 session_id=session_id,
-                model_id=cfg.bedrock_model_id,
+                model_id=cfg.active_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
@@ -237,7 +237,7 @@ def create_app(
             return InvocationResponse(
                 response=outcome.message,
                 session_id=session_id,
-                model_id=cfg.bedrock_model_id,
+                model_id=cfg.active_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
@@ -263,7 +263,7 @@ def create_app(
             return InvocationResponse(
                 response="",
                 session_id=session_id,
-                model_id=cfg.bedrock_model_id,
+                model_id=cfg.active_model_id,
                 error="Agent invocation timed out.",
                 timestamp_ms=int(time.time() * 1000),
             )
@@ -271,7 +271,7 @@ def create_app(
             return InvocationResponse(
                 response="",
                 session_id=session_id,
-                model_id=cfg.bedrock_model_id,
+                model_id=cfg.active_model_id,
                 error=f"Agent invocation failed ({type(exc).__name__}): {exc}",
                 timestamp_ms=int(time.time() * 1000),
             )
@@ -279,12 +279,17 @@ def create_app(
         return InvocationResponse(
             response=output.answer,
             session_id=output.session_id,
-            model_id=cfg.bedrock_model_id,
+            model_id=cfg.active_model_id,
             sources=output.sources,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             timestamp_ms=int(time.time() * 1000),
         )
+
+    @app.get("/config")
+    async def get_config() -> dict[str, dict[str, Any]]:
+        """Return non-secret runtime and infrastructure variables."""
+        return cfg.public_config()
 
     @app.post("/papers/upload", response_model=PaperMetadata)
     async def upload_paper(
