@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import threading
+import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -12,6 +15,7 @@ import httpx
 from paper_core.models import IngestionResult
 from paper_core.parser import parse_paper_bytes, validate_http_url
 from paper_core.store import PaperStore
+from paper_core.traces import ExecutionTraceRecord, TraceStore
 from strands import Agent
 from strands.plugins import Plugin
 from strands.session import SnapshotSessionManager
@@ -90,15 +94,22 @@ class AgentSystemFactory:
         settings: Settings,
         *,
         paper_store: PaperStore,
+        trace_store: TraceStore | None = None,
         session_storage: Storage[Any, Any] | None = None,
         registry: SubagentRegistry | None = None,
         model_factory: ModelProviderFactory | None = None,
     ) -> None:
         self.settings = settings
         self.paper_store = paper_store
+        self.trace_store = trace_store
         self.session_storage = session_storage or create_session_storage(settings)
         self.registry = registry or create_default_registry()
         self.model_factory = model_factory or ModelProviderFactory(settings)
+
+    def _save_trace(self, record: ExecutionTraceRecord) -> None:
+        if self.trace_store is not None:
+            with contextlib.suppress(Exception):
+                self.trace_store.save(record)
 
     def _build_ingestion_agent(
         self,
@@ -156,52 +167,100 @@ class AgentSystemFactory:
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
         """Send a user-provided link directly to the unified ingestion agent to reason & save."""
-        cleaned_url = validate_http_url(url)
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
-        tools = build_ingestion_tools(
-            self.paper_store,
-            original_url=cleaned_url,
-            http_client=http_client,
-        )
-        agent = self._build_ingestion_agent(tools=tools, working_memory=wm)
+        try:
+            cleaned_url = validate_http_url(url)
+            tools = build_ingestion_tools(
+                self.paper_store,
+                original_url=cleaned_url,
+                http_client=http_client,
+            )
+            agent = self._build_ingestion_agent(tools=tools, working_memory=wm)
 
-        prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
-        if title:
-            prompt += f"\nOptional title hint: {title}"
+            prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
+            if title:
+                prompt += f"\nOptional title hint: {title}"
 
-        limits: Limits = {
-            "turns": self.settings.subagent_max_turns,
-            "total_tokens": self.settings.max_total_tokens,
-        }
-        result = await asyncio.wait_for(
-            agent.invoke_async(
-                prompt,
-                invocation_state={WORKING_MEMORY_STATE_KEY: wm, "url": cleaned_url},
-                limits=limits,
-            ),
-            timeout=self.settings.request_timeout_seconds,
-        )
-        message = str(result).strip()
+            limits: Limits = {
+                "turns": self.settings.subagent_max_turns,
+                "total_tokens": self.settings.max_total_tokens,
+            }
+            result = await asyncio.wait_for(
+                agent.invoke_async(
+                    prompt,
+                    invocation_state={WORKING_MEMORY_STATE_KEY: wm, "url": cleaned_url},
+                    limits=limits,
+                ),
+                timeout=self.settings.request_timeout_seconds,
+            )
+            message = str(result).strip()
 
-        saved_id = wm.get("saved_paper_id")
-        if saved_id:
-            doc = self.paper_store.get(str(saved_id))
-            if doc is not None:
-                return IngestionResult(
-                    status="ingested",
-                    paper=doc.metadata,
-                    resolved_url=wm.get("resolved_url") or cleaned_url,
-                    method=str(wm.get("ingest_method") or "pdf"),
-                    message=message or "Paper verified and saved to S3.",
+            saved_id = wm.get("saved_paper_id")
+            if saved_id:
+                doc = self.paper_store.get(str(saved_id))
+                if doc is not None:
+                    self._save_trace(
+                        ExecutionTraceRecord(
+                            trace_id=trace_id,
+                            action="ingest_link",
+                            status="ok",
+                            started_at_ms=started_ms,
+                            duration_ms=int(time.time() * 1000) - started_ms,
+                            input_summary=cleaned_url,
+                            output_summary=f"Saved paper '{doc.metadata.title}' ({doc.metadata.paper_id})",
+                            events=[e.to_dict() for e in wm.get_trace()],
+                        )
+                    )
+                    return IngestionResult(
+                        status="ingested",
+                        paper=doc.metadata,
+                        resolved_url=wm.get("resolved_url") or cleaned_url,
+                        method=str(wm.get("ingest_method") or "pdf"),
+                        message=message or "Paper verified and saved to S3.",
+                    )
+
+            outcome_status = _classify_uncommitted_outcome(message)
+            trace_status: Literal["rejected", "paywalled", "error"] = (
+                "paywalled"
+                if outcome_status == "paywalled"
+                else ("rejected" if outcome_status == "rejected" else "error")
+            )
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ingest_link",
+                    status=trace_status,
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    input_summary=cleaned_url,
+                    output_summary=message,
+                    error=message or "Paper was not saved.",
+                    events=[e.to_dict() for e in wm.get_trace()],
                 )
-
-        return IngestionResult(
-            status=_classify_uncommitted_outcome(message),
-            paper=None,
-            resolved_url=cleaned_url,
-            method="none",
-            message=message or "Paper was not saved.",
-        )
+            )
+            return IngestionResult(
+                status=outcome_status,
+                paper=None,
+                resolved_url=cleaned_url,
+                method="none",
+                message=message or "Paper was not saved.",
+            )
+        except Exception as exc:
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ingest_link",
+                    status="error",
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    input_summary=url,
+                    error=f"{type(exc).__name__}: {exc}",
+                    events=[e.to_dict() for e in wm.get_trace()],
+                )
+            )
+            raise
 
     async def ingest_upload(
         self,
@@ -212,85 +271,128 @@ class AgentSystemFactory:
         title: str | None = None,
     ) -> IngestionResult:
         """Send an uploaded file to the unified VLM ingestion agent to verify, analyze & save."""
-        doc = parse_paper_bytes(
-            raw_bytes,
-            filename=filename,
-            source_type="upload",
-            source_ref=filename,
-            content_type=content_type,
-            title_override=title,
-        )
-
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
-        tools = build_ingestion_tools(
-            self.paper_store,
-            staged_doc=doc,
-            staged_raw=raw_bytes,
-            staged_filename=filename,
-        )
-        agent = self._build_ingestion_agent(tools=tools, working_memory=wm)
-
-        excerpt = doc.full_text[:24000]
-        prompt_input: Any
-        if doc.metadata.has_raw_pdf and len(excerpt.strip()) < 200 and len(raw_bytes) <= MAX_VLM_PDF_BYTES:
-            safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48] or doc.metadata.paper_id
-            prompt_input = [
-                {
-                    "text": (
-                        f"Evaluate this uploaded PDF (filename: {filename}, {doc.metadata.page_count} "
-                        "pages) directly with your vision/document understanding. If it is a valid "
-                        "research/technical paper, call `save_paper` with its metadata and summary; "
-                        "otherwise explain why it was rejected."
-                    )
-                },
-                {
-                    "document": {
-                        "format": "pdf",
-                        "name": safe_name,
-                        "source": {"bytes": raw_bytes},
-                    }
-                },
-            ]
-        else:
-            prompt_input = (
-                f"Evaluate this uploaded file (filename: {filename}, {doc.metadata.page_count} "
-                "pages). If it is a valid research/technical paper, call `save_paper` with its "
-                f"metadata and summary; otherwise explain why it was rejected.\n\n{excerpt}"
+        try:
+            doc = parse_paper_bytes(
+                raw_bytes,
+                filename=filename,
+                source_type="upload",
+                source_ref=filename,
+                content_type=content_type,
+                title_override=title,
             )
 
-        limits: Limits = {
-            "turns": 4,
-            "total_tokens": self.settings.max_total_tokens,
-        }
-        result = await asyncio.wait_for(
-            agent.invoke_async(
-                prompt_input,
-                invocation_state={WORKING_MEMORY_STATE_KEY: wm, "filename": filename},
-                limits=limits,
-            ),
-            timeout=self.settings.request_timeout_seconds,
-        )
-        message = str(result).strip()
+            tools = build_ingestion_tools(
+                self.paper_store,
+                staged_doc=doc,
+                staged_raw=raw_bytes,
+                staged_filename=filename,
+            )
+            agent = self._build_ingestion_agent(tools=tools, working_memory=wm)
 
-        saved_id = wm.get("saved_paper_id")
-        if saved_id:
-            saved_doc = self.paper_store.get(str(saved_id))
-            if saved_doc is not None:
-                return IngestionResult(
-                    status="ingested",
-                    paper=saved_doc.metadata,
-                    resolved_url=None,
-                    method="upload",
-                    message=message or "Uploaded paper verified and saved to S3.",
+            excerpt = doc.full_text[:24000]
+            prompt_input: Any
+            if doc.metadata.has_raw_pdf and len(excerpt.strip()) < 200 and len(raw_bytes) <= MAX_VLM_PDF_BYTES:
+                safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48] or doc.metadata.paper_id
+                prompt_input = [
+                    {
+                        "text": (
+                            f"Evaluate this uploaded PDF (filename: {filename}, {doc.metadata.page_count} "
+                            "pages) directly with your vision/document understanding. If it is a valid "
+                            "research/technical paper, call `save_paper` with its metadata and summary; "
+                            "otherwise explain why it was rejected."
+                        )
+                    },
+                    {
+                        "document": {
+                            "format": "pdf",
+                            "name": safe_name,
+                            "source": {"bytes": raw_bytes},
+                        }
+                    },
+                ]
+            else:
+                prompt_input = (
+                    f"Evaluate this uploaded file (filename: {filename}, {doc.metadata.page_count} "
+                    "pages). If it is a valid research/technical paper, call `save_paper` with its "
+                    f"metadata and summary; otherwise explain why it was rejected.\n\n{excerpt}"
                 )
 
-        return IngestionResult(
-            status=_classify_uncommitted_outcome(message),
-            paper=None,
-            resolved_url=None,
-            method="none",
-            message=message or "Uploaded file was not saved.",
-        )
+            limits: Limits = {
+                "turns": 4,
+                "total_tokens": self.settings.max_total_tokens,
+            }
+            result = await asyncio.wait_for(
+                agent.invoke_async(
+                    prompt_input,
+                    invocation_state={WORKING_MEMORY_STATE_KEY: wm, "filename": filename},
+                    limits=limits,
+                ),
+                timeout=self.settings.request_timeout_seconds,
+            )
+            message = str(result).strip()
+
+            saved_id = wm.get("saved_paper_id")
+            if saved_id:
+                saved_doc = self.paper_store.get(str(saved_id))
+                if saved_doc is not None:
+                    self._save_trace(
+                        ExecutionTraceRecord(
+                            trace_id=trace_id,
+                            action="ingest_upload",
+                            status="ok",
+                            started_at_ms=started_ms,
+                            duration_ms=int(time.time() * 1000) - started_ms,
+                            input_summary=filename,
+                            output_summary=f"Saved paper '{saved_doc.metadata.title}' ({saved_doc.metadata.paper_id})",
+                            events=[e.to_dict() for e in wm.get_trace()],
+                        )
+                    )
+                    return IngestionResult(
+                        status="ingested",
+                        paper=saved_doc.metadata,
+                        resolved_url=None,
+                        method="upload",
+                        message=message or "Uploaded paper verified and saved to S3.",
+                    )
+
+            outcome_status = _classify_uncommitted_outcome(message)
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ingest_upload",
+                    status="rejected" if outcome_status == "rejected" else "error",
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    input_summary=filename,
+                    output_summary=message,
+                    error=message or "Uploaded file was not saved.",
+                    events=[e.to_dict() for e in wm.get_trace()],
+                )
+            )
+            return IngestionResult(
+                status=outcome_status,
+                paper=None,
+                resolved_url=None,
+                method="none",
+                message=message or "Uploaded file was not saved.",
+            )
+        except Exception as exc:
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ingest_upload",
+                    status="error",
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    input_summary=filename,
+                    error=f"{type(exc).__name__}: {exc}",
+                    events=[e.to_dict() for e in wm.get_trace()],
+                )
+            )
+            raise
 
     def build_orchestrator(
         self,
@@ -362,50 +464,87 @@ class AgentSystemFactory:
         cancel_signal: threading.Event | None = None,
     ) -> InvocationOutput:
         """Execute an isolated multi-agent paper Q&A invocation."""
+        started_ms = int(time.time() * 1000)
+        trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
-        orchestrator = self.build_orchestrator(
-            user_id=user_id,
-            session_id=session_id,
-            paper_ids=paper_ids,
-            working_memory=wm,
-        )
-
-        invocation_state: dict[str, Any] = {
-            WORKING_MEMORY_STATE_KEY: wm,
-            "user_id": user_id,
-            "session_id": session_id,
-            "paper_ids": paper_ids,
-            "request_id": request_id or "req-local",
-        }
-        limits: Limits = {
-            "turns": self.settings.orchestrator_max_turns,
-            "total_tokens": self.settings.max_total_tokens,
-        }
-
-        coro = orchestrator.invoke_async(
-            prompt,
-            invocation_state=invocation_state,
-            idempotency_token=request_id,
-            cancel_signal=signal,
-            limits=limits,
-        )
         try:
-            result = await asyncio.wait_for(coro, timeout=self.settings.request_timeout_seconds)
-        except TimeoutError:
-            signal.set()
+            orchestrator = self.build_orchestrator(
+                user_id=user_id,
+                session_id=session_id,
+                paper_ids=paper_ids,
+                working_memory=wm,
+            )
+
+            invocation_state: dict[str, Any] = {
+                WORKING_MEMORY_STATE_KEY: wm,
+                "user_id": user_id,
+                "session_id": session_id,
+                "paper_ids": paper_ids,
+                "request_id": trace_id,
+            }
+            limits: Limits = {
+                "turns": self.settings.orchestrator_max_turns,
+                "total_tokens": self.settings.max_total_tokens,
+            }
+
+            coro = orchestrator.invoke_async(
+                prompt,
+                invocation_state=invocation_state,
+                idempotency_token=request_id,
+                cancel_signal=signal,
+                limits=limits,
+            )
+            try:
+                result = await asyncio.wait_for(coro, timeout=self.settings.request_timeout_seconds)
+            except TimeoutError:
+                signal.set()
+                raise
+
+            metrics_summary: dict[str, Any] = {}
+            if getattr(result, "metrics", None) is not None and hasattr(result.metrics, "get_summary"):
+                metrics_summary = result.metrics.get_summary()
+
+            answer = str(result).strip()
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ask",
+                    status="ok",
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    session_id=session_id,
+                    user_id=user_id,
+                    input_summary=prompt,
+                    output_summary=answer,
+                    sources=wm.get_sources(),
+                    events=[e.to_dict() for e in wm.get_trace()],
+                    metrics=metrics_summary,
+                )
+            )
+            return InvocationOutput(
+                answer=answer,
+                stop_reason=str(result.stop_reason),
+                session_id=session_id,
+                user_id=user_id,
+                sources=wm.get_sources(),
+                loop_trace=wm.get_trace(),
+                metrics=metrics_summary,
+            )
+        except Exception as exc:
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ask",
+                    status="error",
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    session_id=session_id,
+                    user_id=user_id,
+                    input_summary=prompt,
+                    error=f"{type(exc).__name__}: {exc}",
+                    sources=wm.get_sources(),
+                    events=[e.to_dict() for e in wm.get_trace()],
+                )
+            )
             raise
-
-        metrics_summary: dict[str, Any] = {}
-        if getattr(result, "metrics", None) is not None and hasattr(result.metrics, "get_summary"):
-            metrics_summary = result.metrics.get_summary()
-
-        return InvocationOutput(
-            answer=str(result).strip(),
-            stop_reason=str(result.stop_reason),
-            session_id=session_id,
-            user_id=user_id,
-            sources=wm.get_sources(),
-            loop_trace=wm.get_trace(),
-            metrics=metrics_summary,
-        )

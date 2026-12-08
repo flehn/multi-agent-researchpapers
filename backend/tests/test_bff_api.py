@@ -57,7 +57,19 @@ class FakeAgentCoreClient:
 
 
 def test_bff_auth_and_endpoints(tmp_path: Path) -> None:
+    from paper_core.traces import ExecutionTraceRecord, LocalTraceStore
+
     store = LocalPaperStore(tmp_path)
+    trace_store = LocalTraceStore(tmp_path)
+    trace_store.save(
+        ExecutionTraceRecord(
+            trace_id="t-1",
+            action="ask",
+            status="ok",
+            input_summary="test prompt",
+            output_summary="test answer",
+        )
+    )
     fake_runtime = FakeAgentCoreClient(store)
     app = create_bff_app(
         aws_region="us-east-1",
@@ -65,6 +77,7 @@ def test_bff_auth_and_endpoints(tmp_path: Path) -> None:
         require_auth=True,
         agentcore_client=fake_runtime,
         paper_store=store,
+        trace_store=trace_store,
     )
     client = TestClient(app)
 
@@ -89,3 +102,4 @@ def test_bff_auth_and_endpoints(tmp_path: Path) -> None:
     assert ask.status_code == 200
     assert ask.json()["response"] == "Answered: What is this paper about?"
     assert len(client.get("/api/papers", headers=headers).json()) == 1
+    assert len(client.get("/api/traces", headers=headers).json()) == 1

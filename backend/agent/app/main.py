@@ -12,6 +12,12 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from paper_core.models import IngestionResult, PaperMetadata
 from paper_core.store import AwsPaperStore, LocalPaperStore, PaperStore
+from paper_core.traces import (
+    DynamoDBTraceStore,
+    ExecutionTraceRecord,
+    LocalTraceStore,
+    TraceStore,
+)
 from pydantic import BaseModel, Field
 
 from app.agents.orchestrator import AgentSystemFactory
@@ -64,16 +70,27 @@ def _build_paper_store(cfg: Settings) -> PaperStore:
     return LocalPaperStore(cfg.data_dir)
 
 
+def _build_trace_store(cfg: Settings) -> TraceStore:
+    if cfg.paper_store_backend == "aws":
+        return DynamoDBTraceStore(
+            table_name=cfg.dynamodb_table_name,
+            region_name=cfg.aws_region,
+        )
+    return LocalTraceStore(cfg.data_dir)
+
+
 def create_app(
     *,
     settings: Settings | None = None,
     paper_store: PaperStore | None = None,
+    trace_store: TraceStore | None = None,
     agent_system: AgentSystemFactory | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     store = paper_store or _build_paper_store(cfg)
-    system = agent_system or AgentSystemFactory(cfg, paper_store=store)
+    traces = trace_store or _build_trace_store(cfg)
+    system = agent_system or AgentSystemFactory(cfg, paper_store=store, trace_store=traces)
 
     app = FastAPI(
         title="Paper Q&A AgentCore Runtime",
@@ -253,5 +270,18 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {"deleted": True, "paper_id": paper_id}
+
+    @app.get("/traces", response_model=list[ExecutionTraceRecord])
+    async def list_traces(limit: int = 50) -> list[ExecutionTraceRecord]:
+        """List recent agent execution traces, loop events, and errors."""
+        return traces.list_traces(limit=max(1, min(limit, 100)))
+
+    @app.get("/traces/{trace_id}", response_model=ExecutionTraceRecord)
+    async def get_trace(trace_id: str) -> ExecutionTraceRecord:
+        """Return a single persisted agent execution trace."""
+        record = traces.get(trace_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
+        return record
 
     return app

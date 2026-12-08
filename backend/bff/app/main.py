@@ -13,6 +13,12 @@ import boto3
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from paper_core.models import PaperMetadata
 from paper_core.store import AwsPaperStore, LocalPaperStore, PaperStore
+from paper_core.traces import (
+    DynamoDBTraceStore,
+    ExecutionTraceRecord,
+    LocalTraceStore,
+    TraceStore,
+)
 from pydantic import BaseModel, Field
 
 
@@ -53,6 +59,7 @@ def create_app(
     require_auth: bool | None = None,
     agentcore_client: AgentCoreClient | None = None,
     paper_store: PaperStore | None = None,
+    trace_store: TraceStore | None = None,
 ) -> FastAPI:
     region = aws_region or os.getenv("AWS_REGION", "us-east-1")
     runtime_arn = (
@@ -82,6 +89,16 @@ def create_app(
         )
     else:
         store = LocalPaperStore(os.getenv("DATA_DIR", "./data"))
+
+    if trace_store is not None:
+        traces = trace_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        traces = DynamoDBTraceStore(
+            table_name=os.environ["DYNAMODB_TABLE_NAME"],
+            region_name=region,
+        )
+    else:
+        traces = LocalTraceStore(os.getenv("DATA_DIR", "./data"))
 
     app = FastAPI(
         title="Paper Q&A Edge BFF",
@@ -193,5 +210,26 @@ def create_app(
         if not store.delete(paper_id):
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {"deleted": True, "paper_id": paper_id}
+
+    @app.get("/api/traces", response_model=list[ExecutionTraceRecord])
+    @app.get("/traces", response_model=list[ExecutionTraceRecord])
+    def list_traces(
+        limit: int = 50,
+        authorization: str | None = Header(default=None),
+    ) -> list[ExecutionTraceRecord]:
+        _check_auth(authorization)
+        return traces.list_traces(limit=max(1, min(limit, 100)))
+
+    @app.get("/api/traces/{trace_id}", response_model=ExecutionTraceRecord)
+    @app.get("/traces/{trace_id}", response_model=ExecutionTraceRecord)
+    def get_trace(
+        trace_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> ExecutionTraceRecord:
+        _check_auth(authorization)
+        record = traces.get(trace_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
+        return record
 
     return app

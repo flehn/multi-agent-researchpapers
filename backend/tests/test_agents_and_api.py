@@ -123,12 +123,16 @@ def _make_responders() -> tuple[Any, Any]:
 
 
 def test_unified_ingestion_agent_and_paper_qa(tmp_path: Path) -> None:
+    from paper_core.traces import LocalTraceStore
+
     cfg = Settings(data_dir=str(tmp_path))
     store = LocalPaperStore(tmp_path)
+    trace_store = LocalTraceStore(tmp_path)
     orch_resp, spec_resp = _make_responders()
     system = AgentSystemFactory(
         cfg,
         paper_store=store,
+        trace_store=trace_store,
         model_factory=StubModelFactory(
             cfg,
             orchestrator_responder=orch_resp,
@@ -170,6 +174,7 @@ def test_unified_ingestion_agent_and_paper_qa(tmp_path: Path) -> None:
     app = create_app(
         settings=cfg,
         paper_store=store,
+        trace_store=trace_store,
         agent_system=system,
         http_client=http_client,
     )
@@ -216,5 +221,13 @@ def test_unified_ingestion_agent_and_paper_qa(tmp_path: Path) -> None:
     assert "SRAM tiling" in body["response"]
     assert len(body["sources"]) >= 1
     assert len(body["loop_trace"]) > 0
+
+    # 6. Observability /traces captures all 5 runs (including rejected & paywalled with error reasons)
+    traces_res = client.get("/traces")
+    assert traces_res.status_code == 200
+    traces = traces_res.json()
+    assert len(traces) == 5
+    statuses = {t["status"] for t in traces}
+    assert {"ok", "rejected", "paywalled"}.issubset(statuses)
 
     assert client.delete(f"/papers/{paper_id}").status_code == 200

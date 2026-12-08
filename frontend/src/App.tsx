@@ -1,11 +1,14 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import {
   PaperMetadata,
   SourceEvidence,
   addPaperLink,
   askPapers,
   deletePaper,
+  getApiCallLogs,
   listPapers,
+  subscribeApiCallLogs,
   uploadPaper,
 } from "./lib/api";
 import {
@@ -25,6 +28,11 @@ interface ChatMessage {
 }
 
 export function App() {
+  const [view, setView] = useState<"workspace" | "observability">("workspace");
+  const [apiErrorCount, setApiErrorCount] = useState<number>(
+    () => getApiCallLogs().filter((l) => !l.ok).length
+  );
+
   const [papers, setPapers] = useState<PaperMetadata[]>([]);
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
   const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
@@ -41,6 +49,12 @@ export function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cognitoReady = isCognitoConfigured();
+
+  useEffect(() => {
+    return subscribeApiCallLogs(() => {
+      setApiErrorCount(getApiCallLogs().filter((l) => !l.ok).length);
+    });
+  }, []);
 
   const refreshPapers = useCallback(async (token: string | null) => {
     try {
@@ -160,6 +174,24 @@ export function App() {
           </p>
         </div>
         <div className="topbar-actions">
+          <div className="seg-group" role="tablist" aria-label="View">
+            <button
+              type="button"
+              className={view === "workspace" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("workspace")}
+            >
+              Workspace
+            </button>
+            <button
+              type="button"
+              className={view === "observability" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("observability")}
+            >
+              Observability
+              {apiErrorCount > 0 && <span className="err-badge">{apiErrorCount}</span>}
+            </button>
+          </div>
+
           {cognitoReady &&
             (accessToken ? (
               <button type="button" className="btn secondary" onClick={startCognitoLogout}>
@@ -184,23 +216,28 @@ export function App() {
               </>
             ))}
 
-          <button
-            type="button"
-            className="btn secondary"
-            onClick={() => {
-              setMessages([]);
-              setSessionId(crypto.randomUUID());
-              setError(null);
-            }}
-          >
-            New Chat
-          </button>
+          {view === "workspace" && (
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => {
+                setMessages([]);
+                setSessionId(crypto.randomUUID());
+                setError(null);
+              }}
+            >
+              New Chat
+            </button>
+          )}
         </div>
       </header>
 
-      {error && <div className="banner-error">{error}</div>}
+      {error && view === "workspace" && <div className="banner-error">{error}</div>}
 
-      <div className="workspace">
+      {view === "observability" ? (
+        <ObservabilityDashboard accessToken={accessToken} cognitoReady={cognitoReady} />
+      ) : (
+        <div className="workspace">
         <aside className="sidebar">
           <h2>Papers ({papers.length})</h2>
 
@@ -356,7 +393,8 @@ export function App() {
             </button>
           </form>
         </section>
-      </div>
+        </div>
+      )}
     </div>
   );
 }
