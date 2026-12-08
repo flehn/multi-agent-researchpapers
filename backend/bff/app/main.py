@@ -171,7 +171,7 @@ def create_app(
     ) -> dict[str, Any]:
         _check_auth(authorization)
         session_id = _normalize_runtime_session_id(payload.session_id)
-        return _invoke_runtime(
+        resp = _invoke_runtime(
             {
                 "action": "ask",
                 "prompt": payload.prompt,
@@ -181,6 +181,9 @@ def create_app(
             },
             session_id=session_id,
         )
+        if resp.get("error"):
+            raise HTTPException(status_code=502, detail=str(resp["error"]))
+        return resp
 
     @app.post("/api/papers/upload-url", response_model=PresignedUploadResponse)
     @app.post("/papers/upload-url", response_model=PresignedUploadResponse)

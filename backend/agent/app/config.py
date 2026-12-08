@@ -18,8 +18,8 @@ class Settings(BaseSettings):
     )
 
     aws_region: str = "us-east-1"
-    bedrock_model_id: str = "us.anthropic.claude-sonnet-4-20250514-v1:0"
-    subagent_model_id: str = "us.anthropic.claude-sonnet-4-20250514-v1:0"
+    bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
+    subagent_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
     # Paper storage backend
     paper_store_backend: Literal["local", "aws"] = "local"

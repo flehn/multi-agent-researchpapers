@@ -11,6 +11,7 @@ from typing import Any
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.config import Config as BotoConfig
 
 from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata
 
@@ -150,7 +151,12 @@ class AwsPaperStore(PaperStore):
         self._bucket_name = bucket_name
         self._ddb = dynamodb_resource or boto3.resource("dynamodb", region_name=region_name)
         self._table = self._ddb.Table(table_name)
-        self._s3 = s3_client or boto3.client("s3", region_name=region_name)
+        self._s3 = s3_client or boto3.client(
+            "s3",
+            region_name=region_name,
+            endpoint_url=f"https://s3.{region_name}.amazonaws.com",
+            config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        )
 
     @staticmethod
     def _doc_key(paper_id: str) -> str:

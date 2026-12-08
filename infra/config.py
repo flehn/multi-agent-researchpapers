@@ -41,7 +41,7 @@ class PlatformConfig:
     max_azs: int = 2
     nat_gateways: int = 1
     agentcore_network_mode: str = "VPC"
-    bedrock_model_id: str = "us.anthropic.claude-sonnet-4-20250514-v1:0"
+    bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
@@ -91,7 +91,7 @@ class PlatformConfig:
             ).upper(),
             bedrock_model_id=str(
                 scope.node.try_get_context("bedrock_model_id")
-                or "us.anthropic.claude-sonnet-4-20250514-v1:0"
+                or "us.anthropic.claude-sonnet-4-6"
             ),
             auth_callback_urls=_as_str_tuple(
                 scope.node.try_get_context("auth_callback_urls"),

@@ -153,6 +153,28 @@ async function tracedFetch<T>(
       throw new Error(errMsg);
     }
 
+    let parsed: T | undefined;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText) as T;
+      } catch {
+        const errMsg = `Expected JSON from ${path} (HTTP ${res.status}), got: ${rawText.slice(0, 120)}`;
+        recordApiLog({
+          id,
+          timestampMs,
+          method,
+          path,
+          status: res.status,
+          ok: false,
+          durationMs,
+          requestPreview,
+          responsePreview: rawText.slice(0, 1500),
+          error: errMsg,
+        });
+        throw new Error(errMsg);
+      }
+    }
+
     recordApiLog({
       id,
       timestampMs,
@@ -165,7 +187,7 @@ async function tracedFetch<T>(
       responsePreview: rawText.slice(0, 1500),
     });
 
-    return (rawText ? JSON.parse(rawText) : undefined) as T;
+    return parsed as T;
   } catch (err) {
     if (err instanceof TypeError) {
       const durationMs = Math.round(performance.now() - started);
@@ -204,7 +226,8 @@ export async function uploadPaper(
     body: JSON.stringify({ filename: file.name, content_type: contentType }),
   });
 
-  if (presignRes.ok) {
+  const presignContentType = presignRes.headers.get("content-type") ?? "";
+  if (presignRes.ok && presignContentType.includes("application/json")) {
     const presignData = (await presignRes.json()) as {
       upload_url: string;
       s3_key: string;

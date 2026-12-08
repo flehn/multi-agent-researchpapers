@@ -65,11 +65,23 @@ class AgentCoreStack(Stack):
                 actions=[
                     "bedrock:InvokeModel",
                     "bedrock:InvokeModelWithResponseStream",
+                    "bedrock:GetInferenceProfile",
                 ],
                 resources=[
                     f"arn:{self.partition}:bedrock:*::foundation-model/*",
                     f"arn:{self.partition}:bedrock:*:{self.account}:inference-profile/*",
                 ],
+            )
+        )
+
+        self.execution_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="BedrockMarketplaceModelAccess",
+                actions=[
+                    "aws-marketplace:ViewSubscriptions",
+                    "aws-marketplace:Subscribe",
+                ],
+                resources=["*"],
             )
         )
 

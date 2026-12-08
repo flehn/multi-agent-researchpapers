@@ -48,6 +48,7 @@ class InvocationResponse(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     paper: PaperMetadata | None = None
     ingestion: IngestionResult | None = None
+    error: str | None = None
     timestamp_ms: int
 
 
@@ -139,9 +140,22 @@ def create_app(
                     http_client=http_client,
                 )
             except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                outcome = IngestionResult(
+                    status="rejected",
+                    paper=None,
+                    resolved_url=payload.url,
+                    method="none",
+                    message=str(exc),
+                )
             except Exception as exc:
-                raise HTTPException(status_code=502, detail=f"Link ingestion failed: {exc}") from exc
+                err_msg = f"Link ingestion failed ({type(exc).__name__}): {exc}"
+                outcome = IngestionResult(
+                    status="failed",
+                    paper=None,
+                    resolved_url=payload.url,
+                    method="none",
+                    message=err_msg,
+                )
 
             return InvocationResponse(
                 response=outcome.message,
@@ -149,6 +163,7 @@ def create_app(
                 model_id=cfg.bedrock_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
+                error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
             )
 
@@ -163,9 +178,22 @@ def create_app(
                     title=payload.title,
                 )
             except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                outcome = IngestionResult(
+                    status="rejected",
+                    paper=None,
+                    resolved_url=None,
+                    method="none",
+                    message=str(exc),
+                )
             except Exception as exc:
-                raise HTTPException(status_code=502, detail=f"S3 upload ingestion failed: {exc}") from exc
+                err_msg = f"S3 upload ingestion failed ({type(exc).__name__}): {exc}"
+                outcome = IngestionResult(
+                    status="failed",
+                    paper=None,
+                    resolved_url=None,
+                    method="none",
+                    message=err_msg,
+                )
 
             return InvocationResponse(
                 response=outcome.message,
@@ -173,6 +201,7 @@ def create_app(
                 model_id=cfg.bedrock_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
+                error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
             )
 
@@ -188,9 +217,22 @@ def create_app(
                     title=payload.title,
                 )
             except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                outcome = IngestionResult(
+                    status="rejected",
+                    paper=None,
+                    resolved_url=None,
+                    method="none",
+                    message=str(exc),
+                )
             except Exception as exc:
-                raise HTTPException(status_code=502, detail=f"Upload ingestion failed: {exc}") from exc
+                err_msg = f"Upload ingestion failed ({type(exc).__name__}): {exc}"
+                outcome = IngestionResult(
+                    status="failed",
+                    paper=None,
+                    resolved_url=None,
+                    method="none",
+                    message=err_msg,
+                )
 
             return InvocationResponse(
                 response=outcome.message,
@@ -198,6 +240,7 @@ def create_app(
                 model_id=cfg.bedrock_model_id,
                 paper=outcome.paper,
                 ingestion=outcome,
+                error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
             )
 
@@ -216,10 +259,22 @@ def create_app(
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
-        except TimeoutError as exc:
-            raise HTTPException(status_code=504, detail="Agent invocation timed out.") from exc
+        except TimeoutError:
+            return InvocationResponse(
+                response="",
+                session_id=session_id,
+                model_id=cfg.bedrock_model_id,
+                error="Agent invocation timed out.",
+                timestamp_ms=int(time.time() * 1000),
+            )
         except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Agent invocation failed: {exc}") from exc
+            return InvocationResponse(
+                response="",
+                session_id=session_id,
+                model_id=cfg.bedrock_model_id,
+                error=f"Agent invocation failed ({type(exc).__name__}): {exc}",
+                timestamp_ms=int(time.time() * 1000),
+            )
 
         return InvocationResponse(
             response=output.answer,

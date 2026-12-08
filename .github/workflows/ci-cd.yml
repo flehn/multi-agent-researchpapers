@@ -107,9 +107,9 @@ jobs:
         run: |
           export PATH="${GITHUB_WORKSPACE}/.venv/bin:${PATH}"
           if [[ "${AWS_REGION}" == eu-* ]]; then
-            MODEL_ID="eu.anthropic.claude-sonnet-4-20250514-v1:0"
+            MODEL_ID="eu.anthropic.claude-sonnet-4-6"
           else
-            MODEL_ID="us.anthropic.claude-sonnet-4-20250514-v1:0"
+            MODEL_ID="us.anthropic.claude-sonnet-4-6"
           fi
           npx --yes aws-cdk bootstrap
           npx --yes aws-cdk deploy --all \
