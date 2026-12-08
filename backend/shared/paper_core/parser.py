@@ -1,0 +1,394 @@
+"""PDF, HTML, and plain-text/Markdown parser, webpage inspector, and open-access PDF lookup."""
+
+from __future__ import annotations
+
+import io
+import re
+import uuid
+import xml.etree.ElementTree as ET
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+from pypdf import PdfReader
+
+from paper_core.models import PaperDocument, PaperMetadata, PaperPage
+
+MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+LOGICAL_PAGE_CHARS = 3500
+PAYWALL_KEYWORDS = (
+    "subscribe to read",
+    "purchase pdf",
+    "buy this article",
+    "institutional access",
+    "sign in to access",
+    "get access",
+    "rent or buy",
+    "paywall",
+)
+
+
+def validate_http_url(url: str) -> str:
+    """Validate that a URL uses http:// or https:// and has a network host."""
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Paper URL must be a valid http:// or https:// URL.")
+    return cleaned
+
+
+def _normalize_whitespace(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _split_into_logical_pages(text: str, page_chars: int = LOGICAL_PAGE_CHARS) -> list[PaperPage]:
+    cleaned = _normalize_whitespace(text)
+    if not cleaned:
+        return []
+    pages: list[PaperPage] = []
+    start = 0
+    page_num = 1
+    while start < len(cleaned):
+        end = min(start + page_chars, len(cleaned))
+        if end < len(cleaned):
+            split_at = cleaned.rfind("\n\n", start, end)
+            if split_at <= start + page_chars // 3:
+                split_at = cleaned.rfind(" ", start, end)
+            if split_at > start:
+                end = split_at
+        segment = cleaned[start:end].strip()
+        if segment:
+            pages.append(PaperPage(page_number=page_num, text=segment))
+            page_num += 1
+        start = end
+    return pages
+
+
+def _extract_pdf(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    pdf_title: str | None = None
+    if reader.metadata and reader.metadata.title:
+        candidate = str(reader.metadata.title).strip()
+        if candidate and candidate.lower() not in {"untitled", "unknown"}:
+            pdf_title = candidate
+
+    pages: list[PaperPage] = []
+    for idx, page in enumerate(reader.pages, start=1):
+        extracted = _normalize_whitespace(page.extract_text() or "")
+        # Keep every page even when text is empty/image-only so VLMs can read raw PDF pages
+        pages.append(PaperPage(page_number=idx, text=extracted))
+    return pdf_title, pages
+
+
+def _extract_html(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
+    html_text = raw_bytes.decode("utf-8", errors="replace")
+    soup = BeautifulSoup(html_text, "html.parser")
+    for tag in soup(["script", "style", "noscript", "nav", "footer", "aside"]):
+        tag.decompose()
+
+    title: str | None = None
+    if soup.title and soup.title.string:
+        title = soup.title.string.strip()
+    elif soup.find("h1"):
+        title = soup.find("h1").get_text(strip=True)
+
+    main_container = soup.find("article") or soup.find("main") or soup.body or soup
+    text = main_container.get_text(separator="\n")
+    return title, _split_into_logical_pages(text)
+
+
+def _extract_plain_text(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
+    text = raw_bytes.decode("utf-8", errors="replace")
+    title: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            title = stripped.lstrip("#").strip()[:180]
+            break
+    return title, _split_into_logical_pages(text)
+
+
+def _infer_content_type(filename: str, content_type: str | None, raw_bytes: bytes) -> str:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    lower_name = filename.lower()
+    if raw_bytes.startswith(b"%PDF") or ct == "application/pdf" or lower_name.endswith(".pdf"):
+        return "application/pdf"
+    if ct in {"text/html", "application/xhtml+xml"} or lower_name.endswith((".html", ".htm")):
+        return "text/html"
+    if lower_name.endswith(".md"):
+        return "text/markdown"
+    return ct or "text/plain"
+
+
+def parse_paper_bytes(
+    raw_bytes: bytes,
+    *,
+    filename: str,
+    source_type: str = "upload",
+    source_ref: str | None = None,
+    content_type: str | None = None,
+    title_override: str | None = None,
+    paper_id: str | None = None,
+) -> PaperDocument:
+    """Parse raw PDF, HTML, Markdown, or plain-text bytes into a PaperDocument.
+
+    For PDFs, pages with sparse or empty embedded text (e.g., figure-heavy or scanned PDFs)
+    are preserved with `has_raw_pdf=True` so multimodal VLMs can inspect them without OCR.
+    """
+    if not raw_bytes:
+        raise ValueError("Paper content is empty.")
+
+    resolved_ct = _infer_content_type(filename, content_type, raw_bytes)
+    is_pdf = resolved_ct == "application/pdf"
+    if is_pdf:
+        detected_title, pages = _extract_pdf(raw_bytes)
+    elif resolved_ct == "text/html":
+        detected_title, pages = _extract_html(raw_bytes)
+    else:
+        detected_title, pages = _extract_plain_text(raw_bytes)
+
+    if not pages:
+        raise ValueError("No readable pages or text could be extracted from the paper.")
+
+    pid = paper_id or uuid.uuid4().hex[:12]
+    fallback_title = filename.rsplit("/", 1)[-1].rsplit(".", 1)[0] or f"Paper {pid}"
+    title = (title_override or "").strip() or detected_title or fallback_title
+    char_count = sum(len(p.text) for p in pages)
+
+    metadata = PaperMetadata(
+        paper_id=pid,
+        title=title,
+        source_type="link" if source_type == "link" else "upload",
+        source_ref=source_ref or filename,
+        content_type=resolved_ct,
+        page_count=len(pages),
+        char_count=char_count,
+        has_raw_pdf=is_pdf,
+        status="parsed",
+    )
+    return PaperDocument(metadata=metadata, pages=pages)
+
+
+async def inspect_url_metadata(
+    url: str,
+    *,
+    timeout: float = 25.0,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Fetch a URL and extract structured clues for the Link Ingestion Agent."""
+    target_url = validate_http_url(url)
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=timeout,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; paper-qa-agent/1.0)"},
+    )
+    try:
+        response = await client.get(target_url)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    final_url = str(response.url)
+    content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+    raw = response.content
+
+    if response.status_code in (401, 402, 403):
+        return {
+            "url": final_url,
+            "status_code": response.status_code,
+            "content_type": content_type,
+            "is_pdf": False,
+            "paywall_detected": True,
+            "reason": f"HTTP {response.status_code} access restricted / paywall.",
+        }
+
+    if raw.startswith(b"%PDF") or content_type == "application/pdf":
+        return {
+            "url": final_url,
+            "status_code": response.status_code,
+            "content_type": "application/pdf",
+            "is_pdf": True,
+            "paywall_detected": False,
+            "size_bytes": len(raw),
+        }
+
+    html_text = raw.decode("utf-8", errors="replace")
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    def _meta(name: str) -> str | None:
+        tag = soup.find("meta", attrs={"name": name}) or soup.find("meta", attrs={"property": name})
+        if tag and tag.get("content"):
+            return str(tag["content"]).strip()
+        return None
+
+    title = (
+        _meta("citation_title")
+        or (soup.title.string.strip() if soup.title and soup.title.string else None)
+        or (soup.find("h1").get_text(strip=True) if soup.find("h1") else None)
+    )
+    citation_pdf_url = _meta("citation_pdf_url")
+    if citation_pdf_url:
+        citation_pdf_url = urljoin(final_url, citation_pdf_url)
+    doi = _meta("citation_doi") or _meta("dc.identifier")
+
+    pdf_candidates: list[str] = []
+    if citation_pdf_url:
+        pdf_candidates.append(citation_pdf_url)
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"]).strip()
+        label = anchor.get_text(" ", strip=True).lower()
+        abs_href = urljoin(final_url, href)
+        if (
+            ".pdf" in href.lower()
+            or "/pdf/" in href.lower()
+            or "download pdf" in label
+            or label == "pdf"
+        ) and abs_href not in pdf_candidates:
+            pdf_candidates.append(abs_href)
+
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    body_text = _normalize_whitespace(soup.get_text(separator="\n"))
+    lower_body = body_text.lower()
+    paywall_hits = [kw for kw in PAYWALL_KEYWORDS if kw in lower_body]
+
+    return {
+        "url": final_url,
+        "status_code": response.status_code,
+        "content_type": content_type or "text/html",
+        "is_pdf": False,
+        "title": title,
+        "doi": doi,
+        "citation_pdf_url": citation_pdf_url,
+        "pdf_candidates": pdf_candidates[:10],
+        "paywall_detected": bool(paywall_hits) and not pdf_candidates,
+        "paywall_signals": paywall_hits,
+        "text_length": len(body_text),
+        "text_preview": body_text[:2500],
+    }
+
+
+async def search_open_access_pdf(
+    *,
+    query: str | None = None,
+    doi: str | None = None,
+    timeout: float = 20.0,
+    http_client: httpx.AsyncClient | None = None,
+) -> list[dict[str, str]]:
+    """Search legitimate open-access repositories (OpenAlex & arXiv) for a PDF URL."""
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=timeout,
+        headers={"User-Agent": "paper-qa-agent/1.0"},
+    )
+    candidates: list[dict[str, str]] = []
+    try:
+        # 1. OpenAlex lookup by DOI or title (free, no API key required)
+        if doi or query:
+            oa_url = (
+                f"https://api.openalex.org/works/https://doi.org/{doi.strip()}"
+                if doi
+                else "https://api.openalex.org/works"
+            )
+            params = None if doi else {"search": query, "per-page": 3}
+            try:
+                resp = await client.get(oa_url, params=params)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    works = [data] if doi else data.get("results", [])
+                    for work in works:
+                        oa = work.get("open_access") or {}
+                        best = work.get("best_oa_location") or {}
+                        pdf_url = best.get("pdf_url") or oa.get("oa_url")
+                        if pdf_url:
+                            candidates.append(
+                                {
+                                    "source": "openalex",
+                                    "title": str(work.get("title") or ""),
+                                    "pdf_url": str(pdf_url),
+                                }
+                            )
+            except Exception:
+                pass
+
+        # 2. arXiv Atom API lookup by title/query (free, no API key required)
+        if query:
+            try:
+                resp = await client.get(
+                    "https://export.arxiv.org/api/query",
+                    params={"search_query": f"all:{query}", "max_results": 3},
+                )
+                if resp.status_code == 200:
+                    root = ET.fromstring(resp.text)
+                    ns = {"atom": "http://www.w3.org/2005/Atom"}
+                    for entry in root.findall("atom:entry", ns):
+                        entry_title = (entry.findtext("atom:title", "", ns) or "").strip()
+                        entry_id = (entry.findtext("atom:id", "", ns) or "").strip()
+                        pdf_link = None
+                        for link in entry.findall("atom:link", ns):
+                            if link.attrib.get("title") == "pdf":
+                                pdf_link = link.attrib.get("href")
+                                break
+                        if not pdf_link and "/abs/" in entry_id:
+                            pdf_link = entry_id.replace("/abs/", "/pdf/") + ".pdf"
+                        if pdf_link:
+                            candidates.append(
+                                {
+                                    "source": "arxiv",
+                                    "title": re.sub(r"\s+", " ", entry_title),
+                                    "pdf_url": pdf_link,
+                                }
+                            )
+            except Exception:
+                pass
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    return candidates
+
+
+async def fetch_and_parse_url(
+    url: str,
+    *,
+    source_ref: str | None = None,
+    title_override: str | None = None,
+    timeout: float = 30.0,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[PaperDocument, bytes, str]:
+    """Download raw bytes from a resolved URL and parse into a PaperDocument."""
+    target_url = validate_http_url(url)
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=timeout,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; paper-qa-agent/1.0)"},
+    )
+    try:
+        response = await client.get(target_url)
+        response.raise_for_status()
+        raw_bytes = response.content
+        if len(raw_bytes) > MAX_DOWNLOAD_BYTES:
+            raise ValueError(f"Paper exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes).")
+        content_type = response.headers.get("content-type")
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    parsed_url = urlparse(target_url)
+    filename = parsed_url.path.rstrip("/").rsplit("/", 1)[-1] or "paper"
+    doc = parse_paper_bytes(
+        raw_bytes,
+        filename=filename,
+        source_type="link",
+        source_ref=source_ref or url.strip(),
+        content_type=content_type,
+        title_override=title_override,
+    )
+    return doc, raw_bytes, filename

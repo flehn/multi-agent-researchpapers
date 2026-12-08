@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from constructs import Construct
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _as_str_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+    if value is None:
+        return default
+    if isinstance(value, (list, tuple)):
+        parsed = tuple(str(v).strip() for v in value if str(v).strip())
+        return parsed or default
+    parsed = tuple(v.strip() for v in str(value).split(",") if v.strip())
+    return parsed or default
+
+
+@dataclass(frozen=True)
+class PlatformConfig:
+    """Centralized, toggleable configuration for all AWS CDK stacks."""
+
+    project_name: str = "paper-qa"
+    environment: str = "dev"
+
+    enable_frontend: bool = True
+    enable_alb: bool = True
+    enable_waf: bool = True
+    enable_agentcore_memory: bool = True
+    enable_agentcore_gateway: bool = False
+    enable_vpc_endpoints: bool = False
+
+    max_azs: int = 2
+    nat_gateways: int = 1
+    agentcore_network_mode: str = "VPC"
+    bedrock_model_id: str = "us.anthropic.claude-sonnet-4-20250514-v1:0"
+
+    auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
+    auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
+
+    agent_image_uri: str = ""
+    bff_image_uri: str = ""
+
+    @property
+    def is_prod(self) -> bool:
+        return self.environment.lower() == "prod"
+
+    @property
+    def prefix(self) -> str:
+        return f"{self.project_name}-{self.environment}"
+
+    @property
+    def safe_underscore_prefix(self) -> str:
+        sanitized = "".join(ch if ch.isalnum() else "_" for ch in self.prefix)
+        if not sanitized or not sanitized[0].isalpha():
+            sanitized = f"ac_{sanitized}"
+        return sanitized[:40]
+
+    @classmethod
+    def from_context(cls, scope: Construct) -> PlatformConfig:
+        env_name = str(scope.node.try_get_context("environment") or "dev")
+        is_prod = env_name.lower() == "prod"
+
+        return cls(
+            project_name=str(scope.node.try_get_context("project_name") or "paper-qa"),
+            environment=env_name,
+            enable_frontend=_as_bool(scope.node.try_get_context("enable_frontend"), True),
+            enable_alb=_as_bool(scope.node.try_get_context("enable_alb"), True),
+            enable_waf=_as_bool(scope.node.try_get_context("enable_waf"), True),
+            enable_agentcore_memory=_as_bool(
+                scope.node.try_get_context("enable_agentcore_memory"), True
+            ),
+            enable_agentcore_gateway=_as_bool(
+                scope.node.try_get_context("enable_agentcore_gateway"), False
+            ),
+            enable_vpc_endpoints=_as_bool(
+                scope.node.try_get_context("enable_vpc_endpoints"), is_prod
+            ),
+            max_azs=int(scope.node.try_get_context("max_azs") or (3 if is_prod else 2)),
+            nat_gateways=int(scope.node.try_get_context("nat_gateways") or (2 if is_prod else 1)),
+            agentcore_network_mode=str(
+                scope.node.try_get_context("agentcore_network_mode") or "VPC"
+            ).upper(),
+            bedrock_model_id=str(
+                scope.node.try_get_context("bedrock_model_id")
+                or "us.anthropic.claude-sonnet-4-20250514-v1:0"
+            ),
+            auth_callback_urls=_as_str_tuple(
+                scope.node.try_get_context("auth_callback_urls"),
+                ("https://localhost:5173",),
+            ),
+            auth_logout_urls=_as_str_tuple(
+                scope.node.try_get_context("auth_logout_urls"),
+                ("https://localhost:5173",),
+            ),
+            agent_image_uri=str(scope.node.try_get_context("agent_image_uri") or ""),
+            bff_image_uri=str(scope.node.try_get_context("bff_image_uri") or ""),
+        )

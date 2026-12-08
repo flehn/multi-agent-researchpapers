@@ -1,0 +1,17 @@
+{
+  "app": "python3 app.py",
+  "context": {
+    "project_name": "paper-qa",
+    "environment": "dev",
+    "enable_frontend": true,
+    "enable_alb": true,
+    "enable_waf": true,
+    "enable_agentcore_memory": true,
+    "enable_agentcore_gateway": false,
+    "enable_vpc_endpoints": false,
+    "agentcore_network_mode": "VPC",
+    "bedrock_model_id": "us.anthropic.claude-sonnet-4-20250514-v1:0",
+    "auth_callback_urls": ["https://localhost:5173"],
+    "auth_logout_urls": ["https://localhost:5173"]
+  }
+}

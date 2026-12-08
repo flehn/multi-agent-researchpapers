@@ -1,0 +1,75 @@
+"""Non-mutating Strands Middleware telemetry on InvokeModelStage and ExecuteToolStage."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import AsyncGenerator, Callable
+
+from strands import Agent
+from strands.middleware import ExecuteToolStage, InvokeModelStage
+from strands.middleware.stages import ExecuteToolContext, InvokeModelContext
+from strands.types._events import TypedEvent
+
+from app.loop.working_memory import SharedWorkingMemory, get_or_create_working_memory
+
+
+def register_loop_middlewares(
+    agent: Agent,
+    agent_name: str,
+    working_memory: SharedWorkingMemory | None = None,
+) -> None:
+    """Attach non-mutating Wrap telemetry middlewares on InvokeModelStage and ExecuteToolStage."""
+
+    async def measure_model_invocation(
+        context: InvokeModelContext,
+        next_fn: Callable[[InvokeModelContext], AsyncGenerator[TypedEvent, None]],
+    ) -> AsyncGenerator[TypedEvent, None]:
+        wm = working_memory or get_or_create_working_memory(context.invocation_state)
+        wm.record_trace(
+            agent_name,
+            "middleware",
+            "InvokeModelStage.Start",
+            message_count=len(context.messages),
+            tool_count=len(context.tool_specs),
+        )
+        started = time.perf_counter()
+        try:
+            async for event in next_fn(context):
+                yield event
+        finally:
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            wm.record_trace(
+                agent_name,
+                "middleware",
+                "InvokeModelStage.End",
+                duration_ms=round(duration_ms, 3),
+            )
+
+    async def measure_tool_execution(
+        context: ExecuteToolContext,
+        next_fn: Callable[[ExecuteToolContext], AsyncGenerator[TypedEvent, None]],
+    ) -> AsyncGenerator[TypedEvent, None]:
+        wm = working_memory or get_or_create_working_memory(context.invocation_state)
+        tool_name = context.tool_use.get("name", "unknown")
+        wm.record_trace(
+            agent_name,
+            "middleware",
+            "ExecuteToolStage.Start",
+            tool_name=tool_name,
+        )
+        started = time.perf_counter()
+        try:
+            async for event in next_fn(context):
+                yield event
+        finally:
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            wm.record_trace(
+                agent_name,
+                "middleware",
+                "ExecuteToolStage.End",
+                tool_name=tool_name,
+                duration_ms=round(duration_ms, 3),
+            )
+
+    agent.add_middleware(InvokeModelStage, measure_model_invocation)
+    agent.add_middleware(ExecuteToolStage, measure_tool_execution)

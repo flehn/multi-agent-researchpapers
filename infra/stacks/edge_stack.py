@@ -1,0 +1,303 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import aws_cloudfront as cloudfront
+from aws_cdk import aws_cloudfront_origins as origins
+from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_ec2 as ec2
+from aws_cdk import aws_ecs as ecs
+from aws_cdk import aws_elasticloadbalancingv2 as elbv2
+from aws_cdk import aws_iam as iam
+from aws_cdk import aws_logs as logs
+from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_wafv2 as wafv2
+from config import PlatformConfig
+from constructs import Construct
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BACKEND_DOCKER_CONTEXT = REPO_ROOT / "backend"
+
+
+class EdgeStack(Stack):
+    """Toggleable edge layer: ALB + ECS Fargate BFF, AWS WAFv2, and CloudFront + S3 frontend."""
+
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        config: PlatformConfig,
+        vpc: ec2.IVpc,
+        alb_sg: ec2.ISecurityGroup,
+        sessions_table: dynamodb.ITable,
+        papers_bucket: s3.IBucket,
+        agent_runtime_arn: str,
+        **kwargs,
+    ) -> None:
+        super().__init__(scope, construct_id, **kwargs)
+
+        self.alb: elbv2.ApplicationLoadBalancer | None = None
+        self.web_acl: wafv2.CfnWebACL | None = None
+        self.site_bucket: s3.Bucket | None = None
+        self.distribution: cloudfront.Distribution | None = None
+
+        if config.enable_alb:
+            self._build_alb_layer(
+                config=config,
+                vpc=vpc,
+                alb_sg=alb_sg,
+                sessions_table=sessions_table,
+                papers_bucket=papers_bucket,
+                agent_runtime_arn=agent_runtime_arn,
+            )
+
+        if config.enable_frontend:
+            self._build_frontend_layer(config=config)
+
+    def _build_alb_layer(
+        self,
+        *,
+        config: PlatformConfig,
+        vpc: ec2.IVpc,
+        alb_sg: ec2.ISecurityGroup,
+        sessions_table: dynamodb.ITable,
+        papers_bucket: s3.IBucket,
+        agent_runtime_arn: str,
+    ) -> None:
+        self.alb = elbv2.ApplicationLoadBalancer(
+            self,
+            "EdgeAlb",
+            load_balancer_name=f"{config.prefix}-alb"[:32],
+            vpc=vpc,
+            internet_facing=True,
+            security_group=alb_sg,
+            drop_invalid_header_fields=True,
+        )
+
+        cluster = ecs.Cluster(
+            self,
+            "EdgeCluster",
+            cluster_name=f"{config.prefix}-edge-cluster",
+            vpc=vpc,
+            container_insights_v2=ecs.ContainerInsights.ENHANCED
+            if config.is_prod
+            else ecs.ContainerInsights.ENABLED,
+        )
+
+        task_def = ecs.FargateTaskDefinition(
+            self,
+            "BffTaskDef",
+            cpu=512,
+            memory_limit_mib=1024,
+            runtime_platform=ecs.RuntimePlatform(
+                cpu_architecture=ecs.CpuArchitecture.ARM64,
+                operating_system_family=ecs.OperatingSystemFamily.LINUX,
+            ),
+        )
+
+        sessions_table.grant_read_write_data(task_def.task_role)
+        papers_bucket.grant_read_write(task_def.task_role)
+        task_def.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="InvokeAgentCoreRuntime",
+                actions=["bedrock-agentcore:InvokeAgentRuntime"],
+                resources=[agent_runtime_arn, f"{agent_runtime_arn}/*"],
+            )
+        )
+
+        if config.bff_image_uri:
+            container_image = ecs.ContainerImage.from_registry(config.bff_image_uri)
+        else:
+            container_image = ecs.ContainerImage.from_asset(
+                str(BACKEND_DOCKER_CONTEXT),
+                file="bff/Dockerfile",
+            )
+
+        log_group = logs.LogGroup(
+            self,
+            "BffLogGroup",
+            log_group_name=f"/aws/ecs/{config.prefix}-bff",
+            retention=logs.RetentionDays.ONE_MONTH,
+            removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+        )
+
+        container = task_def.add_container(
+            "BffContainer",
+            image=container_image,
+            logging=ecs.LogDrivers.aws_logs(stream_prefix="bff", log_group=log_group),
+            environment={
+                "AWS_REGION": self.region,
+                "AGENT_RUNTIME_ARN": agent_runtime_arn,
+                "DYNAMODB_TABLE_NAME": sessions_table.table_name,
+                "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
+                "REQUIRE_AUTH_HEADER": "true",
+                "ENVIRONMENT": config.environment,
+            },
+        )
+        container.add_port_mappings(ecs.PortMapping(container_port=8080))
+
+        service = ecs.FargateService(
+            self,
+            "BffService",
+            cluster=cluster,
+            task_definition=task_def,
+            desired_count=2 if config.is_prod else 1,
+            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+        )
+
+        scaling = service.auto_scale_task_count(
+            min_capacity=2 if config.is_prod else 1,
+            max_capacity=10 if config.is_prod else 4,
+        )
+        scaling.scale_on_cpu_utilization(
+            "CpuScaling",
+            target_utilization_percent=70,
+            scale_in_cooldown=Duration.seconds(60),
+            scale_out_cooldown=Duration.seconds(30),
+        )
+
+        listener = self.alb.add_listener("HttpListener", port=80, open=False)
+        listener.add_targets(
+            "BffTargetGroup",
+            port=8080,
+            protocol=elbv2.ApplicationProtocol.HTTP,
+            targets=[service],
+            health_check=elbv2.HealthCheck(
+                path="/ping",
+                healthy_http_codes="200",
+                interval=Duration.seconds(30),
+                timeout=Duration.seconds(5),
+            ),
+        )
+
+        CfnOutput(self, "AlbDnsName", value=self.alb.load_balancer_dns_name)
+
+        if config.enable_waf:
+            self.web_acl = wafv2.CfnWebACL(
+                self,
+                "EdgeWebAcl",
+                name=f"{config.prefix}-waf",
+                scope="REGIONAL",
+                default_action=wafv2.CfnWebACL.DefaultActionProperty(allow={}),
+                visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                    cloud_watch_metrics_enabled=True,
+                    metric_name=f"{config.safe_underscore_prefix}_waf",
+                    sampled_requests_enabled=True,
+                ),
+                rules=[
+                    wafv2.CfnWebACL.RuleProperty(
+                        name="AWSManagedRulesCommonRuleSet",
+                        priority=1,
+                        override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
+                        statement=wafv2.CfnWebACL.StatementProperty(
+                            managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                                vendor_name="AWS",
+                                name="AWSManagedRulesCommonRuleSet",
+                            )
+                        ),
+                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                            cloud_watch_metrics_enabled=True,
+                            metric_name="CommonRuleSet",
+                            sampled_requests_enabled=True,
+                        ),
+                    ),
+                    wafv2.CfnWebACL.RuleProperty(
+                        name="AWSManagedRulesKnownBadInputsRuleSet",
+                        priority=2,
+                        override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
+                        statement=wafv2.CfnWebACL.StatementProperty(
+                            managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                                vendor_name="AWS",
+                                name="AWSManagedRulesKnownBadInputsRuleSet",
+                            )
+                        ),
+                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                            cloud_watch_metrics_enabled=True,
+                            metric_name="KnownBadInputs",
+                            sampled_requests_enabled=True,
+                        ),
+                    ),
+                    wafv2.CfnWebACL.RuleProperty(
+                        name="RateLimitPerIp",
+                        priority=3,
+                        action=wafv2.CfnWebACL.RuleActionProperty(block={}),
+                        statement=wafv2.CfnWebACL.StatementProperty(
+                            rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(
+                                limit=2000,
+                                aggregate_key_type="IP",
+                            )
+                        ),
+                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                            cloud_watch_metrics_enabled=True,
+                            metric_name="RateLimitPerIp",
+                            sampled_requests_enabled=True,
+                        ),
+                    ),
+                ],
+            )
+            wafv2.CfnWebACLAssociation(
+                self,
+                "AlbWafAssociation",
+                resource_arn=self.alb.load_balancer_arn,
+                web_acl_arn=self.web_acl.attr_arn,
+            )
+
+    def _build_frontend_layer(self, *, config: PlatformConfig) -> None:
+        self.site_bucket = s3.Bucket(
+            self,
+            "FrontendBucket",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            versioned=config.is_prod,
+            removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+            auto_delete_objects=not config.is_prod,
+        )
+
+        additional_behaviors: dict[str, cloudfront.BehaviorOptions] = {}
+        if self.alb is not None:
+            additional_behaviors["/api/*"] = cloudfront.BehaviorOptions(
+                origin=origins.LoadBalancerV2Origin(
+                    self.alb,
+                    protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+                ),
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
+                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
+            )
+
+        self.distribution = cloudfront.Distribution(
+            self,
+            "FrontendDistribution",
+            comment=f"{config.prefix} SPA and API edge distribution",
+            default_root_object="index.html",
+            default_behavior=cloudfront.BehaviorOptions(
+                origin=origins.S3BucketOrigin.with_origin_access_control(self.site_bucket),
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                response_headers_policy=cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+                cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
+            ),
+            additional_behaviors=additional_behaviors,
+            error_responses=[
+                cloudfront.ErrorResponse(
+                    http_status=403,
+                    response_http_status=200,
+                    response_page_path="/index.html",
+                    ttl=Duration.minutes(5),
+                ),
+                cloudfront.ErrorResponse(
+                    http_status=404,
+                    response_http_status=200,
+                    response_page_path="/index.html",
+                    ttl=Duration.minutes(5),
+                ),
+            ],
+        )
+
+        CfnOutput(self, "FrontendBucketName", value=self.site_bucket.bucket_name)
+        CfnOutput(
+            self, "CloudFrontUrl", value=f"https://{self.distribution.distribution_domain_name}"
+        )

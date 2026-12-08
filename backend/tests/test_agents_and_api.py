@@ -1,0 +1,220 @@
+"""End-to-end tests for unified Paper Ingestion Agent (accept valid, reject non-paper/paywall) and Paper Q&A."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+from app.agents.orchestrator import AgentSystemFactory
+from app.config import Settings
+from app.main import create_app
+from conftest import StubModelFactory, latest_turn_prompt_and_results
+from fastapi.testclient import TestClient
+from paper_core.store import LocalPaperStore
+from test_parser_and_store import _build_minimal_pdf
+
+
+def _make_responders() -> tuple[Any, Any]:
+    def orchestrator_responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
+        prompt, results = latest_turn_prompt_and_results(messages)
+        tool_names = [spec["name"] for spec in tool_specs]
+
+        if "paper_reader_agent" in results:
+            return {"text": f"[Answer] {results['paper_reader_agent'][-1]}"}
+        if "paper_reader_agent" in tool_names:
+            return {"tool_calls": [{"name": "paper_reader_agent", "input": {"query": prompt}}]}
+        return {"text": "No specialist available."}
+
+    def specialist_responder(messages: Any, tool_specs: list[Any], sys_prompt: str) -> dict[str, Any]:
+        prompt, results = latest_turn_prompt_and_results(messages)
+        tool_names = {spec["name"] for spec in tool_specs}
+
+        # Unified Paper Ingestion Agent
+        if "Paper Ingestion Agent" in sys_prompt:
+            if "inspect_webpage" in tool_names:
+                if "inspect_webpage" not in results:
+                    url = prompt.split("paper: ", 1)[1].splitlines()[0].strip()
+                    return {"tool_calls": [{"name": "inspect_webpage", "input": {"url": url}}]}
+
+                info = json.loads(results["inspect_webpage"][-1])
+                if "sneakers" in (info.get("text_preview") or "").lower():
+                    return {"text": "Rejected: this URL is a shopping page, not a research paper."}
+
+                if info.get("paywall_detected"):
+                    if "lookup_open_access_pdf" not in results:
+                        return {
+                            "tool_calls": [
+                                {
+                                    "name": "lookup_open_access_pdf",
+                                    "input": {"query": info.get("title") or "", "doi": info.get("doi") or ""},
+                                }
+                            ]
+                        }
+                    return {"text": "Paper is behind a paywall and no open-access PDF was found."}
+
+                if "download_and_preview_paper" not in results and info.get("pdf_candidates"):
+                    return {
+                        "tool_calls": [
+                            {
+                                "name": "download_and_preview_paper",
+                                "input": {"url": info["pdf_candidates"][0]},
+                            }
+                        ]
+                    }
+
+                if "download_and_preview_paper" in results and "save_paper" not in results:
+                    return {
+                        "tool_calls": [
+                            {
+                                "name": "save_paper",
+                                "input": {
+                                    "title": "FlashAttention Paper",
+                                    "authors": ["Tri Dao"],
+                                    "summary": "IO-aware exact attention using SRAM tiling.",
+                                    "key_findings": ["Avoids materializing N x N matrix in HBM."],
+                                    "topics": ["attention", "GPU", "SRAM"],
+                                    "sections": ["Introduction", "Algorithm"],
+                                },
+                            }
+                        ]
+                    }
+                return {"text": "Verified research paper and saved to S3."}
+
+            if "save_paper" in tool_names:
+                if "save_paper" not in results:
+                    return {
+                        "tool_calls": [
+                            {
+                                "name": "save_paper",
+                                "input": {
+                                    "title": "Uploaded Attention Note",
+                                    "summary": "Notes on attention scaling.",
+                                    "topics": ["attention"],
+                                },
+                            }
+                        ]
+                    }
+                return {"text": "Uploaded paper verified and saved."}
+
+        # Paper Reader Specialist path
+        if "read_paper_pages" in tool_names:
+            if "list_papers" not in results:
+                return {"tool_calls": [{"name": "list_papers", "input": {}}]}
+            papers = json.loads(results["list_papers"][-1])["papers"]
+            pid = papers[0]["paper_id"]
+            if "read_paper_pages" not in results:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "read_paper_pages",
+                            "input": {"paper_id": pid, "start_page": 1, "end_page": 2},
+                        }
+                    ]
+                }
+            pages_payload = json.loads(results["read_paper_pages"][-1])
+            page_text = pages_payload["pages"][0]["text"]
+            return {"text": f"Read from {pages_payload['title']} (p. 1): {page_text}"}
+
+        return {"text": "fallback"}
+
+    return orchestrator_responder, specialist_responder
+
+
+def test_unified_ingestion_agent_and_paper_qa(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=str(tmp_path))
+    store = LocalPaperStore(tmp_path)
+    orch_resp, spec_resp = _make_responders()
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        model_factory=StubModelFactory(
+            cfg,
+            orchestrator_responder=orch_resp,
+            specialist_responder=spec_resp,
+        ),
+    )
+
+    sample_pdf = _build_minimal_pdf("FlashAttention uses SRAM tiling to reduce HBM accesses.")
+
+    def link_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://venue.example/paper/flash":
+            return httpx.Response(
+                200,
+                content=(
+                    b"<html><head><title>FlashAttention</title>"
+                    b'<meta name="citation_pdf_url" content="/pdfs/flash.pdf" /></head>'
+                    b"<body>Research paper landing page</body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if url == "https://venue.example/pdfs/flash.pdf":
+            return httpx.Response(200, content=sample_pdf, headers={"content-type": "application/pdf"})
+        if url == "https://shop.example/shoes":
+            return httpx.Response(
+                200,
+                content=b"<html><head><title>Buy Sneakers</title></head><body>Best sneakers on sale!</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        if url == "https://publisher.example/locked":
+            return httpx.Response(
+                200,
+                content=b"<html><head><title>Locked Paper</title></head><body>Subscribe to read.</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(link_handler))
+    app = create_app(
+        settings=cfg,
+        paper_store=store,
+        agent_system=system,
+        http_client=http_client,
+    )
+    client = TestClient(app)
+
+    # 1. Non-paper link is rejected by the agent and NOT saved
+    non_paper = client.post("/papers/link", json={"url": "https://shop.example/shoes"})
+    assert non_paper.status_code == 422
+    assert "not a research paper" in non_paper.json()["detail"].lower()
+    assert store.list_papers() == []
+
+    # 2. Paywalled link with no OA copy is rejected and NOT saved
+    locked = client.post("/papers/link", json={"url": "https://publisher.example/locked"})
+    assert locked.status_code == 422
+    assert "paywall" in locked.json()["detail"].lower()
+    assert store.list_papers() == []
+
+    # 3. Valid paper link -> agent inspects, previews PDF, verifies, and calls save_paper
+    valid = client.post("/papers/link", json={"url": "https://venue.example/paper/flash"})
+    assert valid.status_code == 200
+    meta = valid.json()
+    assert meta["status"] == "processed"
+    assert meta["has_raw_pdf"] is True
+    assert meta["title"] == "FlashAttention Paper"
+    paper_id = meta["paper_id"]
+
+    # 4. Upload goes through the same unified ingestion agent
+    upload = client.post(
+        "/papers/upload",
+        files={"file": ("note.md", b"# Attention\n\nScaling laws for attention.", "text/markdown")},
+    )
+    assert upload.status_code == 200
+    assert upload.json()["title"] == "Uploaded Attention Note"
+    assert len(store.list_papers()) == 2
+
+    # 5. Ask question about the ingested paper
+    res = client.post(
+        "/invocations",
+        json={"prompt": "How does FlashAttention reduce HBM?", "paper_ids": [paper_id]},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert "[Answer]" in body["response"]
+    assert "SRAM tiling" in body["response"]
+    assert len(body["sources"]) >= 1
+    assert len(body["loop_trace"]) > 0
+
+    assert client.delete(f"/papers/{paper_id}").status_code == 200

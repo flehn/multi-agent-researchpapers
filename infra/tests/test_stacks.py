@@ -1,0 +1,105 @@
+"""AWS CDK stack synthesis assertion tests."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import aws_cdk as cdk
+from aws_cdk.assertions import Match, Template
+
+INFRA_DIR = Path(__file__).resolve().parents[1]
+if str(INFRA_DIR) not in sys.path:
+    sys.path.insert(0, str(INFRA_DIR))
+
+from platform_app import build_app  # noqa: E402
+
+TEST_ENV = cdk.Environment(account="123456789012", region="us-east-1")
+TEST_AGENT_IMAGE = "123456789012.dkr.ecr.us-east-1.amazonaws.com/paper-qa-agent:v1"
+TEST_BFF_IMAGE = "123456789012.dkr.ecr.us-east-1.amazonaws.com/paper-qa-bff:v1"
+
+
+def test_full_stack_synthesis_with_papers_bucket() -> None:
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "prod",
+            "enable_frontend": True,
+            "enable_alb": True,
+            "enable_waf": True,
+            "enable_agentcore_memory": True,
+            "enable_agentcore_gateway": False,
+            "enable_vpc_endpoints": True,
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+            "auth_callback_urls": ["https://papers.example.com"],
+            "auth_logout_urls": ["https://papers.example.com"],
+        },
+        env=TEST_ENV,
+    )
+
+    stacks = {stack.stack_name: stack for stack in app.node.children}
+    assert set(stacks.keys()) == {
+        "paper-qa-prod-network",
+        "paper-qa-prod-auth",
+        "paper-qa-prod-data",
+        "paper-qa-prod-agentcore",
+        "paper-qa-prod-edge",
+    }
+
+    data_tpl = Template.from_stack(stacks["paper-qa-prod-data"])
+    data_tpl.resource_count_is("AWS::DynamoDB::Table", 1)
+    data_tpl.resource_count_is("AWS::S3::Bucket", 1)
+    data_tpl.has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "PublicAccessBlockConfiguration": {
+                "BlockPublicAcls": True,
+                "BlockPublicPolicy": True,
+                "IgnorePublicAcls": True,
+                "RestrictPublicBuckets": True,
+            }
+        },
+    )
+
+    ac_tpl = Template.from_stack(stacks["paper-qa-prod-agentcore"])
+    ac_tpl.has_resource_properties(
+        "AWS::BedrockAgentCore::Runtime",
+        {
+            "ProtocolConfiguration": "HTTP",
+            "NetworkConfiguration": Match.object_like({"NetworkMode": "VPC"}),
+            "EnvironmentVariables": Match.object_like(
+                {
+                    "PAPER_STORE_BACKEND": "aws",
+                    "SESSION_STORAGE_BACKEND": "dynamodb",
+                }
+            ),
+        },
+    )
+    ac_tpl.resource_count_is("AWS::BedrockAgentCore::Memory", 1)
+
+    edge_tpl = Template.from_stack(stacks["paper-qa-prod-edge"])
+    edge_tpl.resource_count_is("AWS::ElasticLoadBalancingV2::LoadBalancer", 1)
+    edge_tpl.resource_count_is("AWS::ECS::Service", 1)
+    edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 1)
+    edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
+
+
+def test_headless_mode_omits_edge_stack() -> None:
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "dev",
+            "enable_frontend": False,
+            "enable_alb": False,
+            "enable_waf": False,
+            "enable_agentcore_memory": False,
+            "agentcore_network_mode": "PUBLIC",
+            "agent_image_uri": TEST_AGENT_IMAGE,
+        },
+        env=TEST_ENV,
+    )
+
+    stack_names = {stack.stack_name for stack in app.node.children}
+    assert "paper-qa-dev-edge" not in stack_names
+    assert "paper-qa-dev-agentcore" in stack_names
