@@ -119,6 +119,7 @@ jobs:
             -c model_provider=gemini \
             -c gemini_model_id=gemini-4-neon \
             -c gemini_thinking_level=low \
+            -c gemini_secret_name=prod_gemini_api_key_research_papers \
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \
             -c enable_alb="${ENABLE_ALB}" \
@@ -129,15 +130,15 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -n "${GEMINI_API_KEY}" ]; then
-            SECRET_ARN=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].GeminiApiKeySecretArn // empty" infra/cdk-outputs.json)
-            if [ -n "${SECRET_ARN}" ]; then
+            SECRET_ID=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].GeminiApiKeySecretName // empty" infra/cdk-outputs.json)
+            if [ -n "${SECRET_ID}" ]; then
               aws secretsmanager put-secret-value \
-                --secret-id "${SECRET_ARN}" \
+                --secret-id "${SECRET_ID}" \
                 --secret-string "${GEMINI_API_KEY}" >/dev/null
               echo "Synced GEMINI_API_KEY into AWS Secrets Manager."
             fi
           else
-            echo "GEMINI_API_KEY GitHub secret not set; skipping Secrets Manager sync."
+            echo "GEMINI_API_KEY GitHub secret not set; using existing AWS Secrets Manager value."
           fi
 
       - name: Build & Sync Frontend to S3 (when enabled)

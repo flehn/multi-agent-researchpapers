@@ -44,6 +44,7 @@ class PlatformConfig:
     model_provider: str = "gemini"
     gemini_model_id: str = "gemini-4-neon"
     gemini_thinking_level: str = "low"
+    gemini_secret_name: str = "prod_gemini_api_key_research_papers"
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
@@ -101,6 +102,10 @@ class PlatformConfig:
             gemini_thinking_level=str(
                 scope.node.try_get_context("gemini_thinking_level") or "low"
             ).lower(),
+            gemini_secret_name=str(
+                scope.node.try_get_context("gemini_secret_name")
+                or "prod_gemini_api_key_research_papers"
+            ),
             bedrock_model_id=str(
                 scope.node.try_get_context("bedrock_model_id")
                 or "us.anthropic.claude-sonnet-4-6"

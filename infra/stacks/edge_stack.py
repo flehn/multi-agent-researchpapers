@@ -138,7 +138,7 @@ class EdgeStack(Stack):
                 "MODEL_PROVIDER": config.model_provider,
                 "GEMINI_MODEL_ID": config.gemini_model_id,
                 "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
-                "GEMINI_API_KEY_SECRET_NAME": f"{config.prefix}/gemini-api-key",
+                "GEMINI_API_KEY_SECRET_NAME": config.gemini_secret_name,
                 "BEDROCK_MODEL_ID": config.bedrock_model_id,
                 "AGENTCORE_NETWORK_MODE": config.agentcore_network_mode,
                 "PAPER_STORE_BACKEND": "aws",
