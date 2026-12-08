@@ -81,27 +81,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify OIDC claims & Role ARN format
-        env:
-          ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-        run: |
-          if [ -z "${ROLE_ARN}" ]; then
-            echo "::error::AWS_DEPLOY_ROLE_ARN secret is empty."
-            exit 1
-          fi
-          case "${ROLE_ARN}" in
-            arn:aws:iam::*:role/*)
-              echo "Role ARN format OK (contains :role/)"
-              ;;
-            *)
-              echo "::error::AWS_DEPLOY_ROLE_ARN does not look like an IAM Role ARN (expected arn:aws:iam::<account>:role/<name>). Did you paste the OIDC provider ARN by mistake?"
-              exit 1
-              ;;
-          esac
-          TOKEN=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r '.value')
-          echo "OIDC JWT claims (iss/aud/sub):"
-          echo "${TOKEN}" | cut -d. -f2 | tr '_-' '/+' | awk '{l=length($0)%4; if(l==2) $0=$0"=="; else if(l==3) $0=$0"="; print}' | base64 -d | jq '{iss, aud, sub}'
-
       - name: Configure AWS credentials via OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -125,9 +104,8 @@ jobs:
 
       - name: CDK Bootstrap & Deploy
         working-directory: infra
-        env:
-          PATH: "${{ github.workspace }}/.venv/bin:${{ env.PATH }}"
         run: |
+          export PATH="${GITHUB_WORKSPACE}/.venv/bin:${PATH}"
           if [[ "${AWS_REGION}" == eu-* ]]; then
             MODEL_ID="eu.anthropic.claude-sonnet-4-20250514-v1:0"
           else
