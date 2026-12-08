@@ -77,6 +77,12 @@ class AuthStack(Stack):
             f"{self.user_pool.user_pool_id}/.well-known/openid-configuration"
         )
 
+        # Keep cross-stack exports stable regardless of whether AgentCoreStack uses
+        # CustomJWT (headless mode) or IAM SigV4 (behind the Edge BFF), preventing
+        # CloudFormation "Cannot delete export ... as it is in use" rollbacks.
+        self.export_value(self.user_pool.user_pool_id)
+        self.export_value(self.web_client.user_pool_client_id)
+
         CfnOutput(self, "UserPoolId", value=self.user_pool.user_pool_id)
         CfnOutput(self, "WebClientId", value=self.web_client.user_pool_client_id)
         CfnOutput(self, "OidcDiscoveryUrl", value=self.oidc_discovery_url)
