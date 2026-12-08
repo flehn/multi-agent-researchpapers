@@ -37,12 +37,14 @@ class Settings(BaseSettings):
     session_storage_backend: Literal["memory", "dynamodb", "s3"] = "memory"
     s3_session_prefix: str = "sessions/"
 
-    # Agent loop limits
+    # Agent loop limits & Strands auto-summary context compaction
     orchestrator_max_turns: int = Field(default=8, ge=1, le=30)
     subagent_max_turns: int = Field(default=6, ge=1, le=30)
-    max_total_tokens: int = Field(default=64000, ge=256)
+    max_total_tokens: int = Field(default=128000, ge=256)
     max_tool_calls_per_invocation: int = Field(default=16, ge=1, le=100)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
+    context_compression_threshold: float = Field(default=0.15, gt=0.0, le=1.0)
+    summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
 
     # CORS origins for local frontend development
     cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
@@ -74,6 +76,12 @@ class Settings(BaseSettings):
                 ),
                 "bedrock_model_id": self.bedrock_model_id,
                 "agent_architecture": "single-agent (paper_agent)",
+                "pdf_ingestion_mode": "raw-bytes-direct-vlm (no pypdf)",
+                "conversation_manager": (
+                    f"SummarizingConversationManager("
+                    f"proactive_threshold={self.context_compression_threshold}, "
+                    f"preserve_recent={self.summary_preserve_recent_messages})"
+                ),
                 "orchestrator_max_turns": self.orchestrator_max_turns,
                 "max_total_tokens": self.max_total_tokens,
                 "max_tool_calls_per_invocation": self.max_tool_calls_per_invocation,

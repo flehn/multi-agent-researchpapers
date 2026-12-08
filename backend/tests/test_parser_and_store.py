@@ -63,15 +63,17 @@ def test_parse_real_pdf_and_image_only_pdf_without_ocr() -> None:
     doc = parse_paper_bytes(pdf_bytes, filename="attention.pdf")
     assert doc.metadata.content_type == "application/pdf"
     assert doc.metadata.has_raw_pdf is True
+    assert doc.metadata.raw_size_bytes == len(pdf_bytes)
     assert doc.metadata.page_count == 1
-    assert "multi-head self-attention" in doc.pages[0].text
+    assert doc.pages == []  # No pypdf extraction; raw PDF bytes go directly to Gemini 4 Neon
 
-    # Image-only / sparse PDF succeeds without OCR so VLM can read raw PDF natively
+    # Image-only / scanned PDF also passes straight through without OCR or pypdf
     image_only_pdf = _build_minimal_pdf("")
     img_doc = parse_paper_bytes(image_only_pdf, filename="scanned.pdf")
     assert img_doc.metadata.has_raw_pdf is True
+    assert img_doc.metadata.raw_size_bytes == len(image_only_pdf)
     assert img_doc.metadata.page_count == 1
-    assert img_doc.metadata.char_count == 0
+    assert img_doc.pages == []
 
 
 async def test_inspect_webpage_finds_citation_pdf_and_paywall() -> None:

@@ -340,6 +340,8 @@ def create_app(
                 "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
                 "bedrock_model_id": bedrock_model,
                 "agent_architecture": "single-agent (paper_agent)",
+                "pdf_ingestion_mode": "raw-bytes-direct-vlm (no pypdf)",
+                "conversation_manager": "SummarizingConversationManager (proactive_threshold=0.15, preserve_recent=6)",
                 "agent_runtime_arn": runtime_arn,
             },
             "aws_infrastructure": {

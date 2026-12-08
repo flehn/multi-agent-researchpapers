@@ -2,7 +2,6 @@ import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import {
   PaperMetadata,
-  SourceEvidence,
   addPaperLink,
   askPapers,
   deletePaper,
@@ -23,7 +22,6 @@ import {
 interface ChatMessage {
   role: "user" | "assistant";
   content: string;
-  sources?: SourceEvidence[];
   traceCount?: number;
 }
 
@@ -153,7 +151,6 @@ export function App() {
         {
           role: "assistant",
           content: data.response,
-          sources: data.sources,
           traceCount: data.loop_trace.length,
         },
       ]);
@@ -362,18 +359,6 @@ export function App() {
                     )}
                   </div>
                   <p className="bubble-text">{msg.content}</p>
-                  {msg.sources && msg.sources.length > 0 && (
-                    <details className="sources">
-                      <summary>Sources ({msg.sources.length})</summary>
-                      <ul>
-                        {msg.sources.map((src, sIdx) => (
-                          <li key={sIdx}>
-                            <strong>{src.paper_title}</strong> (p. {src.page_number}): {src.excerpt}
-                          </li>
-                        ))}
-                      </ul>
-                    </details>
-                  )}
                 </div>
               ))
             )}

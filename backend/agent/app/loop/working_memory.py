@@ -35,13 +35,12 @@ class TraceEntry:
 
 
 class SharedWorkingMemory:
-    """Request-scoped scratchpad, citation tracker, and trace board shared across agents."""
+    """Request-scoped scratchpad and chronological loop trace board."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._data: dict[str, Any] = {}
         self._authors: dict[str, str] = {}
-        self._sources: list[dict[str, Any]] = []
         self._trace: list[TraceEntry] = []
         self._start_perf = time.perf_counter()
 
@@ -62,14 +61,6 @@ class SharedWorkingMemory:
                 k: {"value": copy.deepcopy(v), "author": self._authors.get(k, "unknown")}
                 for k, v in self._data.items()
             }
-
-    def add_source(self, source: dict[str, Any]) -> None:
-        with self._lock:
-            self._sources.append(copy.deepcopy(source))
-
-    def get_sources(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return copy.deepcopy(self._sources)
 
     def record_trace(
         self,

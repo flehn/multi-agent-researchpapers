@@ -88,25 +88,39 @@ def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> 
             }
         return {"text": "Uploaded paper verified and saved."}
 
-    # Direct Q&A flow (single agent has both reading and ingestion tools)
-    assert "list_papers" in tool_names and "read_paper_pages" in tool_names
+    # Direct Q&A flow (single agent has raw-PDF read_paper + ingestion tools, no pypdf/grep)
+    assert "list_papers" in tool_names and "read_paper" in tool_names
+    assert "read_paper_pages" not in tool_names and "grep_paper" not in tool_names
     assert "inspect_webpage" in tool_names
     if "list_papers" not in results:
         return {"tool_calls": [{"name": "list_papers", "input": {}}]}
     papers = json.loads(results["list_papers"][-1])["papers"]
     pid = papers[0]["paper_id"]
-    if "read_paper_pages" not in results:
+    if "read_paper" not in results:
         return {
             "tool_calls": [
                 {
-                    "name": "read_paper_pages",
-                    "input": {"paper_id": pid, "start_page": 1, "end_page": 2},
+                    "name": "read_paper",
+                    "input": {"paper_id": pid},
                 }
             ]
         }
-    pages_payload = json.loads(results["read_paper_pages"][-1])
-    page_text = pages_payload["pages"][0]["text"]
-    return {"text": f"[Answer] Read from {pages_payload['title']} (p. 1): {page_text}"}
+    # Verify the raw PDF document block was actually attached in the toolResult
+    has_pdf_doc = any(
+        isinstance(item, dict)
+        and "document" in item
+        and item["document"].get("format") == "pdf"
+        and item["document"].get("source", {}).get("bytes", b"").startswith(b"%PDF")
+        for msg in messages
+        for block in msg.get("content", [])
+        if isinstance(block, dict) and "toolResult" in block
+        for item in block["toolResult"].get("content", [])
+    )
+    assert has_pdf_doc, "Expected raw PDF bytes document block in read_paper toolResult"
+    meta_payload = json.loads(results["read_paper"][-1])
+    return {
+        "text": f"[Answer] Read raw PDF '{meta_payload['title']}' ({meta_payload['bytes']} bytes) directly via VLM."
+    }
 
 
 def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
@@ -175,12 +189,13 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     assert "paywall" in locked.json()["detail"].lower()
     assert store.list_papers() == []
 
-    # 3. Valid paper link -> single agent inspects, downloads PDF, verifies, and calls save_paper
+    # 3. Valid paper link -> single agent receives raw PDF bytes directly and calls save_paper
     valid = client.post("/papers/link", json={"url": "https://venue.example/paper/flash"})
     assert valid.status_code == 200
     meta = valid.json()
     assert meta["status"] == "processed"
     assert meta["has_raw_pdf"] is True
+    assert meta["raw_size_bytes"] == len(sample_pdf)
     assert meta["title"] == "FlashAttention Paper"
     paper_id = meta["paper_id"]
 
@@ -193,7 +208,7 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     assert upload.json()["title"] == "Uploaded Attention Note"
     assert len(store.list_papers()) == 2
 
-    # 5. Ask question via the same single agent
+    # 5. Ask question via the same single agent (raw PDF bytes + Strands auto-summary)
     res = client.post(
         "/invocations",
         json={"prompt": "How does FlashAttention reduce HBM?", "paper_ids": [paper_id]},
@@ -201,8 +216,8 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     assert res.status_code == 200
     body = res.json()
     assert "[Answer]" in body["response"]
-    assert "SRAM tiling" in body["response"]
-    assert len(body["sources"]) >= 1
+    assert "raw PDF" in body["response"]
+    assert body["sources"] == []
     assert len(body["loop_trace"]) > 0
 
     # 6. Observability /traces captures all 5 runs

@@ -1,8 +1,7 @@
-"""PDF, HTML, and plain-text/Markdown parser, webpage inspector, and open-access PDF lookup."""
+"""Raw PDF validation, HTML/Markdown/text parsing, webpage inspection, and open-access PDF lookup."""
 
 from __future__ import annotations
 
-import io
 import re
 import uuid
 import xml.etree.ElementTree as ET
@@ -11,11 +10,10 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
-from pypdf import PdfReader
 
 from paper_core.models import PaperDocument, PaperMetadata, PaperPage
 
-MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB (Gemini API PDF limit)
 LOGICAL_PAGE_CHARS = 3500
 PAYWALL_KEYWORDS = (
     "subscribe to read",
@@ -68,20 +66,10 @@ def _split_into_logical_pages(text: str, page_chars: int = LOGICAL_PAGE_CHARS) -
     return pages
 
 
-def _extract_pdf(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
-    reader = PdfReader(io.BytesIO(raw_bytes))
-    pdf_title: str | None = None
-    if reader.metadata and reader.metadata.title:
-        candidate = str(reader.metadata.title).strip()
-        if candidate and candidate.lower() not in {"untitled", "unknown"}:
-            pdf_title = candidate
-
-    pages: list[PaperPage] = []
-    for idx, page in enumerate(reader.pages, start=1):
-        extracted = _normalize_whitespace(page.extract_text() or "")
-        # Keep every page even when text is empty/image-only so VLMs can read raw PDF pages
-        pages.append(PaperPage(page_number=idx, text=extracted))
-    return pdf_title, pages
+def _estimate_pdf_pages(raw_bytes: bytes) -> int:
+    """Estimate PDF page count without pypdf by scanning PDF page dictionary markers."""
+    matches = re.findall(rb"/Type\s*/Page(?![A-Za-z])", raw_bytes)
+    return len(matches)
 
 
 def _extract_html(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
@@ -134,25 +122,37 @@ def parse_paper_bytes(
     title_override: str | None = None,
     paper_id: str | None = None,
 ) -> PaperDocument:
-    """Parse raw PDF, HTML, Markdown, or plain-text bytes into a PaperDocument.
+    """Prepare raw PDF, HTML, Markdown, or plain-text bytes as a PaperDocument.
 
-    For PDFs, pages with sparse or empty embedded text (e.g., figure-heavy or scanned PDFs)
-    are preserved with `has_raw_pdf=True` so multimodal VLMs can inspect them without OCR.
+    PDFs are NOT text-extracted with pypdf: raw PDF bytes are passed directly to Gemini 4 Neon's
+    native multimodal document encoder (preserving figures, tables, equations, and layout).
     """
     if not raw_bytes:
         raise ValueError("Paper content is empty.")
 
     resolved_ct = _infer_content_type(filename, content_type, raw_bytes)
     is_pdf = resolved_ct == "application/pdf"
+    detected_title: str | None = None
+    pages: list[PaperPage] = []
+
     if is_pdf:
-        detected_title, pages = _extract_pdf(raw_bytes)
+        if not raw_bytes[:1024].lstrip().startswith(b"%PDF"):
+            raise ValueError("Uploaded PDF does not start with a valid %PDF header.")
+        if len(raw_bytes) > MAX_DOWNLOAD_BYTES:
+            raise ValueError(
+                f"PDF exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB inline Gemini limit."
+            )
+        page_count = _estimate_pdf_pages(raw_bytes)
     elif resolved_ct == "text/html":
         detected_title, pages = _extract_html(raw_bytes)
+        page_count = len(pages)
+        if not pages:
+            raise ValueError("No readable text could be extracted from HTML document.")
     else:
         detected_title, pages = _extract_plain_text(raw_bytes)
-
-    if not pages:
-        raise ValueError("No readable pages or text could be extracted from the paper.")
+        page_count = len(pages)
+        if not pages:
+            raise ValueError("No readable text could be extracted from the document.")
 
     pid = paper_id or uuid.uuid4().hex[:12]
     fallback_title = filename.rsplit("/", 1)[-1].rsplit(".", 1)[0] or f"Paper {pid}"
@@ -165,9 +165,10 @@ def parse_paper_bytes(
         source_type="link" if source_type == "link" else "upload",
         source_ref=source_ref or filename,
         content_type=resolved_ct,
-        page_count=len(pages),
+        page_count=page_count,
         char_count=char_count,
         has_raw_pdf=is_pdf,
+        raw_size_bytes=len(raw_bytes),
         status="parsed",
     )
     return PaperDocument(metadata=metadata, pages=pages)

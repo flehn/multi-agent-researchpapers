@@ -280,7 +280,6 @@ def create_app(
             response=output.answer,
             session_id=output.session_id,
             model_id=cfg.active_model_id,
-            sources=output.sources,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             timestamp_ms=int(time.time() * 1000),

@@ -48,12 +48,16 @@ def build_catalog_tools(
     return [list_papers]
 
 
+def _safe_doc_name(title: str, fallback: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", title)[:48] or fallback
+
+
 def build_paper_reader_tools(
     store: PaperStore,
     *,
     allowed_paper_ids: list[str] | None = None,
 ) -> list[Any]:
-    """Direct agentic paper reading tools (overview, page reader, exact grep)."""
+    """Direct multimodal paper reading tools (overview + raw PDF bytes / text reader)."""
     allowed_set = set(allowed_paper_ids) if allowed_paper_ids else None
 
     def _get_allowed_doc(paper_id: str):
@@ -63,121 +67,109 @@ def build_paper_reader_tools(
 
     @tool(context=True)
     def get_paper_overview(tool_context: ToolContext, paper_id: str) -> str:
-        """Return a paper's metadata, agent-generated summary, key findings, topics, and sections."""
+        """Return a paper's metadata and full-PDF analysis (summary, key findings, topics, sections)."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         doc = _get_allowed_doc(paper_id)
         if doc is None:
             return json.dumps({"error": f"Paper '{paper_id}' not found."})
-        wm.record_trace("paper_reader_agent", "tool", "get_paper_overview", paper_id=paper_id)
+        wm.record_trace("paper_agent", "tool", "get_paper_overview", paper_id=paper_id)
         return json.dumps(
             {
                 "paper_id": doc.metadata.paper_id,
                 "title": doc.metadata.title,
                 "page_count": doc.metadata.page_count,
-                "char_count": doc.metadata.char_count,
+                "has_raw_pdf": doc.metadata.has_raw_pdf,
+                "raw_size_bytes": doc.metadata.raw_size_bytes,
                 "analysis": doc.metadata.analysis.model_dump() if doc.metadata.analysis else None,
             }
         )
 
     @tool(context=True)
-    def read_paper_pages(
-        tool_context: ToolContext,
-        paper_id: str,
-        start_page: int = 1,
-        end_page: int = 3,
-    ) -> str:
-        """Read the full text of a contiguous page range directly from a paper.
+    def read_paper(tool_context: ToolContext, paper_id: str) -> dict[str, Any]:
+        """Load a stored paper from S3 and return its raw PDF bytes (or full text) directly to the VLM.
 
         Args:
             paper_id: Identifier of the paper to read.
-            start_page: 1-based starting page number.
-            end_page: 1-based inclusive ending page number (max 5 pages per call).
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
         doc = _get_allowed_doc(paper_id)
         if doc is None:
-            return json.dumps({"error": f"Paper '{paper_id}' not found."})
-
-        start = max(1, start_page)
-        end = min(max(start, end_page), start + 4)
-        selected = [p for p in doc.pages if start <= p.page_number <= end]
-
-        for page in selected:
-            wm.add_source(
-                {
-                    "paper_id": doc.metadata.paper_id,
-                    "paper_title": doc.metadata.title,
-                    "page_number": page.page_number,
-                    "excerpt": page.text[:240],
-                }
-            )
-        wm.record_trace(
-            "paper_reader_agent",
-            "tool",
-            "read_paper_pages",
-            paper_id=paper_id,
-            start_page=start,
-            end_page=end,
-            pages_read=len(selected),
-        )
-        return json.dumps(
-            {
-                "paper_id": doc.metadata.paper_id,
-                "title": doc.metadata.title,
-                "total_pages": doc.metadata.page_count,
-                "pages": [{"page_number": p.page_number, "text": p.text} for p in selected],
+            return {
+                "status": "error",
+                "content": [{"text": json.dumps({"error": f"Paper '{paper_id}' not found."})}],
             }
-        )
 
-    @tool(context=True)
-    def grep_paper(
-        tool_context: ToolContext,
-        paper_id: str,
-        pattern: str,
-        max_matches: int = 10,
-    ) -> str:
-        """Search exact text or regex matches directly across a paper's pages."""
-        wm = get_or_create_working_memory(tool_context.invocation_state)
-        doc = _get_allowed_doc(paper_id)
-        if doc is None:
-            return json.dumps({"error": f"Paper '{paper_id}' not found."})
-
-        try:
-            regex = re.compile(pattern, re.IGNORECASE)
-        except re.error:
-            regex = re.compile(re.escape(pattern), re.IGNORECASE)
-
-        matches: list[dict[str, Any]] = []
-        limit = max(1, min(max_matches, 25))
-        for page in doc.pages:
-            for line in page.text.splitlines():
-                if regex.search(line):
-                    matches.append({"page_number": page.page_number, "line": line.strip()[:400]})
-                    if len(matches) >= limit:
-                        break
-            if len(matches) >= limit:
-                break
-
-        for m in matches[:3]:
-            wm.add_source(
-                {
-                    "paper_id": doc.metadata.paper_id,
-                    "paper_title": doc.metadata.title,
-                    "page_number": m["page_number"],
-                    "excerpt": m["line"][:240],
+        if doc.metadata.has_raw_pdf:
+            raw_bytes = store.get_raw_bytes(paper_id)
+            if not raw_bytes:
+                return {
+                    "status": "error",
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {"error": f"Raw PDF bytes for '{paper_id}' are missing in storage."}
+                            )
+                        }
+                    ],
                 }
+            wm.record_trace(
+                "paper_agent",
+                "tool",
+                "read_paper",
+                paper_id=paper_id,
+                mode="raw_pdf_bytes",
+                bytes=len(raw_bytes),
             )
-        wm.record_trace(
-            "paper_reader_agent",
-            "tool",
-            "grep_paper",
-            paper_id=paper_id,
-            pattern=pattern,
-            matches=len(matches),
-        )
-        return json.dumps({"paper_id": paper_id, "pattern": pattern, "matches": matches})
+            return {
+                "status": "success",
+                "content": [
+                    {
+                        "text": json.dumps(
+                            {
+                                "paper_id": doc.metadata.paper_id,
+                                "title": doc.metadata.title,
+                                "page_count": doc.metadata.page_count,
+                                "mode": "raw_pdf_bytes",
+                                "bytes": len(raw_bytes),
+                            }
+                        )
+                    },
+                    {
+                        "document": {
+                            "format": "pdf",
+                            "name": _safe_doc_name(doc.metadata.title, doc.metadata.paper_id),
+                            "source": {"bytes": raw_bytes},
+                        }
+                    },
+                ],
+            }
 
-    return [get_paper_overview, read_paper_pages, grep_paper]
+        full_text = doc.full_text
+        wm.record_trace(
+            "paper_agent",
+            "tool",
+            "read_paper",
+            paper_id=paper_id,
+            mode="text",
+            chars=len(full_text),
+        )
+        return {
+            "status": "success",
+            "content": [
+                {
+                    "text": json.dumps(
+                        {
+                            "paper_id": doc.metadata.paper_id,
+                            "title": doc.metadata.title,
+                            "mode": "text",
+                            "text": full_text,
+                        }
+                    )
+                }
+            ],
+        }
+
+    return [get_paper_overview, read_paper]
 
 
 def build_ingestion_tools(
@@ -189,7 +181,7 @@ def build_ingestion_tools(
     staged_filename: str | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> list[Any]:
-    """Tools for the unified Paper Ingestion Agent (inspect, preview, validate, then save)."""
+    """Tools for the unified Paper Agent (inspect, download raw PDF directly to VLM, then save)."""
     pending: dict[str, Any] = {
         "doc": staged_doc,
         "raw_bytes": staged_raw,
@@ -205,10 +197,10 @@ def build_ingestion_tools(
         try:
             info = await inspect_url_metadata(url, http_client=http_client)
         except Exception as exc:
-            wm.record_trace("ingestion_agent", "tool", "inspect_webpage", url=url, error=str(exc))
+            wm.record_trace("paper_agent", "tool", "inspect_webpage", url=url, error=str(exc))
             return json.dumps({"error": str(exc), "url": url})
         wm.record_trace(
-            "ingestion_agent",
+            "paper_agent",
             "tool",
             "inspect_webpage",
             url=url,
@@ -232,7 +224,7 @@ def build_ingestion_tools(
             http_client=http_client,
         )
         wm.record_trace(
-            "ingestion_agent",
+            "paper_agent",
             "tool",
             "lookup_open_access_pdf",
             query=query,
@@ -246,8 +238,8 @@ def build_ingestion_tools(
         tool_context: ToolContext,
         url: str,
         title: str = "",
-    ) -> str:
-        """Download a PDF or HTML paper into memory and preview it WITHOUT saving to S3 yet."""
+    ) -> dict[str, Any]:
+        """Download a PDF or HTML paper into memory and pass raw PDF bytes directly to the VLM."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         try:
             doc, raw_bytes, filename = await fetch_and_parse_url(
@@ -262,27 +254,46 @@ def build_ingestion_tools(
             pending["resolved_url"] = url
             pending["method"] = "pdf" if doc.metadata.has_raw_pdf else "html"
             wm.record_trace(
-                "ingestion_agent",
+                "paper_agent",
                 "tool",
                 "download_and_preview_paper",
                 url=url,
                 method=pending["method"],
-                pages=doc.metadata.page_count,
+                bytes=len(raw_bytes),
+                estimated_pages=doc.metadata.page_count,
             )
-            return json.dumps(
-                {
-                    "downloaded": True,
-                    "method": pending["method"],
-                    "title": doc.metadata.title,
-                    "content_type": doc.metadata.content_type,
-                    "page_count": doc.metadata.page_count,
-                    "char_count": doc.metadata.char_count,
-                    "has_raw_pdf": doc.metadata.has_raw_pdf,
-                    "text_preview": doc.full_text[:8000],
+            meta_info = {
+                "downloaded": True,
+                "method": pending["method"],
+                "title": doc.metadata.title,
+                "content_type": doc.metadata.content_type,
+                "estimated_pages": doc.metadata.page_count,
+                "bytes": len(raw_bytes),
+                "has_raw_pdf": doc.metadata.has_raw_pdf,
+            }
+            if doc.metadata.has_raw_pdf:
+                return {
+                    "status": "success",
+                    "content": [
+                        {"text": json.dumps(meta_info)},
+                        {
+                            "document": {
+                                "format": "pdf",
+                                "name": _safe_doc_name(doc.metadata.title, doc.metadata.paper_id),
+                                "source": {"bytes": raw_bytes},
+                            }
+                        },
+                    ],
                 }
-            )
+            meta_info["text"] = doc.full_text[:48000]
+            return {"status": "success", "content": [{"text": json.dumps(meta_info)}]}
         except Exception as exc:
-            return json.dumps({"downloaded": False, "error": str(exc), "url": url})
+            return {
+                "status": "error",
+                "content": [
+                    {"text": json.dumps({"downloaded": False, "error": str(exc), "url": url})}
+                ],
+            }
 
     @tool(context=True)
     def save_paper(
@@ -293,13 +304,16 @@ def build_ingestion_tools(
         key_findings: list[str] | None = None,
         topics: list[str] | None = None,
         sections: list[str] | None = None,
+        page_count: int | None = None,
     ) -> str:
-        """Persist the verified paper (raw file + parsed document) to S3 and DynamoDB META."""
+        """Persist the verified paper (raw file + metadata) to S3 and DynamoDB."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         doc = pending.get("doc")
         if doc is None:
             return json.dumps(
-                {"error": "No paper has been downloaded or staged yet. Call download_and_preview_paper first."}
+                {
+                    "error": "No paper has been downloaded or staged yet. Call download_and_preview_paper first."
+                }
             )
 
         analysis = PaperAnalysis(
@@ -313,6 +327,8 @@ def build_ingestion_tools(
         doc.metadata.analysis = analysis
         if analysis.title:
             doc.metadata.title = analysis.title
+        if page_count is not None and page_count > 0:
+            doc.metadata.page_count = page_count
         doc.metadata.status = "processed"
 
         store.save(
@@ -321,11 +337,11 @@ def build_ingestion_tools(
             raw_filename=pending.get("filename"),
         )
 
-        wm.put("saved_paper_id", doc.metadata.paper_id, author="ingestion_agent")
-        wm.put("resolved_url", pending.get("resolved_url"), author="ingestion_agent")
-        wm.put("ingest_method", pending.get("method") or "upload", author="ingestion_agent")
+        wm.put("saved_paper_id", doc.metadata.paper_id, author="paper_agent")
+        wm.put("resolved_url", pending.get("resolved_url"), author="paper_agent")
+        wm.put("ingest_method", pending.get("method") or "upload", author="paper_agent")
         wm.record_trace(
-            "ingestion_agent",
+            "paper_agent",
             "tool",
             "save_paper",
             paper_id=doc.metadata.paper_id,
@@ -336,6 +352,7 @@ def build_ingestion_tools(
                 "saved": True,
                 "paper_id": doc.metadata.paper_id,
                 "title": doc.metadata.title,
+                "page_count": doc.metadata.page_count,
                 "raw_storage_key": doc.metadata.raw_storage_key,
                 "document_storage_key": doc.metadata.document_storage_key,
             }

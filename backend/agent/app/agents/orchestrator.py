@@ -17,6 +17,7 @@ from paper_core.parser import parse_paper_bytes, validate_http_url
 from paper_core.store import AwsPaperStore, PaperStore
 from paper_core.traces import ExecutionTraceRecord, TraceStore
 from strands import Agent
+from strands.agent.conversation_manager import SummarizingConversationManager
 from strands.session import SnapshotSessionManager
 from strands.storage import InMemoryStorage, S3Storage, Storage
 from strands.types.agent import Limits
@@ -36,7 +37,7 @@ from app.loop.working_memory import (
     TraceEntry,
 )
 
-MAX_VLM_PDF_BYTES = 4_500_000  # Bedrock Converse document block limit (~4.5 MB)
+MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
 
 
 @dataclass(slots=True)
@@ -47,7 +48,6 @@ class InvocationOutput:
     stop_reason: str
     session_id: str
     user_id: str
-    sources: list[dict[str, Any]] = field(default_factory=list)
     loop_trace: list[TraceEntry] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
 
@@ -104,7 +104,7 @@ class AgentSystemFactory:
         session_id: str | None = None,
         user_id: str = "anonymous",
     ) -> Agent:
-        """Build the single unified `paper_agent` with observability hooks & tool quotas."""
+        """Build the single unified `paper_agent` with Strands auto-summary context compaction."""
         system_prompt = (
             "You are the Paper Research Agent (multimodal VLM). You handle everything for this "
             "research paper library: evaluating & ingesting URLs/uploads and answering questions.\n\n"
@@ -113,23 +113,36 @@ class AgentSystemFactory:
             "research/technical paper (or landing page for one). If it is NOT a paper (shopping, "
             "news, login page, broken link), do NOT save it—explain clearly why it was rejected.\n"
             "2. Prefer downloading the paper as PDF via `download_and_preview_paper(url)` using "
-            "`citation_pdf_url` or PDF links. If paywalled or abstract-only, call "
+            "`citation_pdf_url` or PDF links. You will receive the full raw PDF directly (including "
+            "figures, tables, and equations). If paywalled or abstract-only, call "
             "`lookup_open_access_pdf(query, doi)` to check OpenAlex/arXiv. Never bypass paywalls.\n"
             "3. Only after verifying the document is a valid paper, call `save_paper` with "
-            "`title`, `authors`, `summary`, `key_findings`, `topics`, and `sections` to persist "
-            "it to S3 and DynamoDB.\n\n"
+            "`title`, `authors`, `summary`, `key_findings`, `topics`, `sections`, and `page_count` "
+            "covering the ENTIRE paper to persist it to S3 and DynamoDB.\n\n"
             "When answering questions about stored papers:\n"
             "1. Call `list_papers` to see available papers and summaries.\n"
-            "2. Use `get_paper_overview`, `grep_paper`, and `read_paper_pages` to read the exact "
-            "relevant pages directly.\n"
-            "3. Ground every claim in the papers, cite [Paper Title, p. X], and clearly state if "
-            "something is missing from the papers."
+            "2. Use `get_paper_overview` for quick metadata and `read_paper(paper_id)` to read "
+            "the full raw PDF directly (including figures, tables, and equations).\n"
+            "3. Base your answer strictly on the papers you read and clearly state if something is "
+            "not covered in the available papers."
         )
 
         session_manager = (
             SnapshotSessionManager(
                 session_id=f"{user_id}:{session_id}",
                 storage=self.session_storage,
+            )
+            if session_id
+            else None
+        )
+
+        conversation_manager = (
+            SummarizingConversationManager(
+                summary_ratio=0.4,
+                preserve_recent_messages=self.settings.summary_preserve_recent_messages,
+                proactive_compression={
+                    "compression_threshold": self.settings.context_compression_threshold
+                },
             )
             if session_id
             else None
@@ -142,6 +155,7 @@ class AgentSystemFactory:
             tools=tools,
             storage=self.session_storage if session_manager is not None else None,
             session_manager=session_manager,
+            conversation_manager=conversation_manager,
             plugins=[
                 AgentLoopTracerPlugin(
                     agent_name="paper_agent",
@@ -292,7 +306,7 @@ class AgentSystemFactory:
         content_type: str | None = None,
         title: str | None = None,
     ) -> IngestionResult:
-        """Send an uploaded file to `paper_agent` to verify, analyze & save."""
+        """Send an uploaded file (raw PDF bytes or text) directly to `paper_agent`."""
         started_ms = int(time.time() * 1000)
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
@@ -314,17 +328,24 @@ class AgentSystemFactory:
             )
             agent = self._build_paper_agent(tools=tools, working_memory=wm)
 
-            excerpt = doc.full_text[:24000]
             prompt_input: Any
-            if doc.metadata.has_raw_pdf and len(excerpt.strip()) < 200 and len(raw_bytes) <= MAX_VLM_PDF_BYTES:
-                safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48] or doc.metadata.paper_id
+            if doc.metadata.has_raw_pdf:
+                if len(raw_bytes) > MAX_VLM_PDF_BYTES:
+                    raise ValueError(
+                        f"PDF size ({len(raw_bytes)} bytes) exceeds the 50 MB inline Gemini limit."
+                    )
+                safe_name = (
+                    re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48] or doc.metadata.paper_id
+                )
                 prompt_input = [
                     {
                         "text": (
-                            f"Evaluate this uploaded PDF (filename: {filename}, {doc.metadata.page_count} "
-                            "pages) directly with your vision/document understanding. If it is a valid "
-                            "research/technical paper, call `save_paper` with its metadata and summary; "
-                            "otherwise explain why it was rejected."
+                            f"Evaluate this uploaded PDF (filename: {filename}, "
+                            f"size: {len(raw_bytes)} bytes) directly with your native document "
+                            "understanding. If it is a valid research/technical paper, call "
+                            "`save_paper` with its title, authors, summary, key_findings, topics, "
+                            "sections, and page_count covering the full paper; otherwise explain "
+                            "why it was rejected."
                         )
                     },
                     {
@@ -336,10 +357,11 @@ class AgentSystemFactory:
                     },
                 ]
             else:
+                excerpt = doc.full_text[:48000]
                 prompt_input = (
-                    f"Evaluate this uploaded file (filename: {filename}, {doc.metadata.page_count} "
-                    "pages). If it is a valid research/technical paper, call `save_paper` with its "
-                    f"metadata and summary; otherwise explain why it was rejected.\n\n{excerpt}"
+                    f"Evaluate this uploaded file (filename: {filename}). If it is a valid "
+                    "research/technical paper, call `save_paper` with its metadata and summary; "
+                    f"otherwise explain why it was rejected.\n\n{excerpt}"
                 )
 
             limits: Limits = {
@@ -427,7 +449,7 @@ class AgentSystemFactory:
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> InvocationOutput:
-        """Execute a single-agent invocation with both reading and link-ingestion tools."""
+        """Execute a single-agent invocation with multimodal raw-PDF reading and auto-summary."""
         started_ms = int(time.time() * 1000)
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
@@ -490,7 +512,6 @@ class AgentSystemFactory:
                     user_id=user_id,
                     input_summary=prompt,
                     output_summary=answer,
-                    sources=wm.get_sources(),
                     events=[e.to_dict() for e in wm.get_trace()],
                     metrics=metrics_summary,
                 )
@@ -500,7 +521,6 @@ class AgentSystemFactory:
                 stop_reason=str(result.stop_reason),
                 session_id=session_id,
                 user_id=user_id,
-                sources=wm.get_sources(),
                 loop_trace=wm.get_trace(),
                 metrics=metrics_summary,
             )
@@ -516,7 +536,6 @@ class AgentSystemFactory:
                     user_id=user_id,
                     input_summary=prompt,
                     error=f"{type(exc).__name__}: {exc}",
-                    sources=wm.get_sources(),
                     events=[e.to_dict() for e in wm.get_trace()],
                 )
             )
