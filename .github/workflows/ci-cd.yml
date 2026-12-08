@@ -127,6 +127,7 @@ jobs:
           AUTH_STACK="paper-qa-${DEPLOY_ENV}-auth"
           EDGE_STACK="paper-qa-${DEPLOY_ENV}-edge"
           BUCKET=$(jq -r ".[\"${EDGE_STACK}\"].FrontendBucketName // empty" infra/cdk-outputs.json)
+          DIST_ID=$(jq -r ".[\"${EDGE_STACK}\"].FrontendDistributionId // empty" infra/cdk-outputs.json)
           CF_URL=$(jq -r ".[\"${EDGE_STACK}\"].CloudFrontUrl // empty" infra/cdk-outputs.json)
           USER_POOL_ID=$(jq -r ".[\"${AUTH_STACK}\"].UserPoolId // empty" infra/cdk-outputs.json)
           CLIENT_ID=$(jq -r ".[\"${AUTH_STACK}\"].WebClientId // empty" infra/cdk-outputs.json)
@@ -142,5 +143,8 @@ jobs:
             VITE_COGNITO_DOMAIN="${COGNITO_DOMAIN}" \
             npm run build
             aws s3 sync dist "s3://${BUCKET}" --delete
+            if [ -n "${DIST_ID}" ]; then
+              aws cloudfront create-invalidation --distribution-id "${DIST_ID}" --paths "/*"
+            fi
             echo "Deployed frontend to ${CF_URL}"
           fi

@@ -11,7 +11,7 @@
     "enable_vpc_endpoints": false,
     "agentcore_network_mode": "VPC",
     "bedrock_model_id": "us.anthropic.claude-sonnet-4-20250514-v1:0",
-    "auth_callback_urls": ["https://localhost:5173"],
-    "auth_logout_urls": ["https://localhost:5173"]
+    "auth_callback_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"],
+    "auth_logout_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"]
   }
 }

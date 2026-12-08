@@ -298,6 +298,7 @@ class EdgeStack(Stack):
         )
 
         CfnOutput(self, "FrontendBucketName", value=self.site_bucket.bucket_name)
+        CfnOutput(self, "FrontendDistributionId", value=self.distribution.distribution_id)
         CfnOutput(
             self, "CloudFrontUrl", value=f"https://{self.distribution.distribution_domain_name}"
         )

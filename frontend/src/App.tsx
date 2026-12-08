@@ -14,6 +14,7 @@ import {
   isCognitoConfigured,
   startCognitoLogin,
   startCognitoLogout,
+  startCognitoSignup,
 } from "./lib/auth";
 
 interface ChatMessage {
@@ -53,13 +54,16 @@ export function App() {
   useEffect(() => {
     handleOAuthCallback()
       .then((token) => {
+        const activeToken = token ?? getStoredAccessToken();
         if (token) setAccessToken(token);
-        void refreshPapers(token ?? getStoredAccessToken());
+        if (!cognitoReady || activeToken) {
+          void refreshPapers(activeToken);
+        }
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : "Authentication callback failed");
       });
-  }, [refreshPapers]);
+  }, [cognitoReady, refreshPapers]);
 
   async function handleFileUpload(file: File | undefined) {
     if (!file || ingesting) return;
@@ -162,13 +166,22 @@ export function App() {
                 Sign out
               </button>
             ) : (
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => void startCognitoLogin()}
-              >
-                Sign in
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => void startCognitoSignup()}
+                >
+                  Sign up
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void startCognitoLogin()}
+                >
+                  Sign in
+                </button>
+              </>
             ))}
 
           <button

@@ -53,7 +53,7 @@ async function createPkcePair(): Promise<{ verifier: string; challenge: string }
   return { verifier, challenge };
 }
 
-export async function startCognitoLogin(): Promise<void> {
+async function startCognitoFlow(path: "oauth2/authorize" | "signup"): Promise<void> {
   const cfg = getAuthConfig();
   if (!isCognitoConfigured()) {
     throw new Error("Cognito environment variables are not configured.");
@@ -72,8 +72,16 @@ export async function startCognitoLogin(): Promise<void> {
   });
 
   window.location.assign(
-    `https://${cfg.domain}.auth.${cfg.region}.amazoncognito.com/oauth2/authorize?${params.toString()}`
+    `https://${cfg.domain}.auth.${cfg.region}.amazoncognito.com/${path}?${params.toString()}`
   );
+}
+
+export async function startCognitoLogin(): Promise<void> {
+  await startCognitoFlow("oauth2/authorize");
+}
+
+export async function startCognitoSignup(): Promise<void> {
+  await startCognitoFlow("signup");
 }
 
 export async function handleOAuthCallback(): Promise<string | null> {
