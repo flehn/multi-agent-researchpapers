@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ApiCallLog,
+  ClaimVerificationSummary,
   ExecutionTraceRecord,
+  LoopEvent,
+  QueryRoutingDecision,
   RuntimeConfigMap,
   clearApiCallLogs,
   getApiCallLogs,
@@ -16,12 +19,56 @@ interface Props {
   cognitoReady: boolean;
 }
 
+interface IngestionGatePayload {
+  verdict: string;
+  is_research_paper_prob: number;
+  is_research_paper_confidence: number;
+  is_paywalled_prob: number;
+  is_paywalled_confidence: number;
+  prompt_injection_prob: number;
+  prompt_injection_confidence: number;
+  primary_field: string;
+  reason: string;
+  latency_ms: number;
+  model_id: string;
+}
+
+interface TraceDecisionsPayload {
+  ingestion_gate?: IngestionGatePayload;
+  routing?: QueryRoutingDecision;
+  claim_verification?: ClaimVerificationSummary;
+}
+
+interface DecisionStepRecord {
+  id: string;
+  traceId: string;
+  traceAction: ExecutionTraceRecord["action"];
+  traceStatus: ExecutionTraceRecord["status"];
+  traceInput: string;
+  startedAtMs: number;
+  offsetMs: number;
+  stepName: string;
+  isFallback: boolean;
+  latencyMs: number | null;
+  details: Record<string, unknown>;
+  structured?: {
+    ingestionGate?: IngestionGatePayload;
+    routing?: QueryRoutingDecision;
+    claimVerification?: ClaimVerificationSummary;
+  };
+}
+
 function formatTime(ms: number): string {
   return new Date(ms).toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+function formatPct(prob: number | undefined): string {
+  if (typeof prob !== "number" || Number.isNaN(prob)) return "—";
+  return `${Math.round(prob * 100)}%`;
 }
 
 function formatSectionLabel(key: string): string {
@@ -31,8 +78,242 @@ function formatSectionLabel(key: string): string {
     .join(" ");
 }
 
+function getTraceDecisions(trace: ExecutionTraceRecord): TraceDecisionsPayload {
+  const raw = (trace.metrics as { decisions?: TraceDecisionsPayload } | undefined)?.decisions;
+  return raw && typeof raw === "object" ? raw : {};
+}
+
+function isDecisionEvent(ev: LoopEvent): boolean {
+  return (
+    ev.agent_name === "decision_model" ||
+    ev.event_name.startsWith("IngestionGate") ||
+    ev.event_name.startsWith("QueryRouter") ||
+    ev.event_name.startsWith("ClaimVerification")
+  );
+}
+
+function extractDecisionSteps(trace: ExecutionTraceRecord): DecisionStepRecord[] {
+  const decisions = getTraceDecisions(trace);
+  const events = trace.events.filter(isDecisionEvent);
+  const steps: DecisionStepRecord[] = [];
+
+  events.forEach((ev, idx) => {
+    const isFallback = ev.event_name.toLowerCase().includes("fallback");
+    const details = ev.details || {};
+    const latencyRaw = details.latency_ms;
+    const latencyMs = typeof latencyRaw === "number" ? latencyRaw : null;
+
+    const structured: DecisionStepRecord["structured"] = {};
+    if (ev.event_name === "IngestionGate" && decisions.ingestion_gate) {
+      structured.ingestionGate = decisions.ingestion_gate;
+    } else if (ev.event_name === "QueryRouter" && decisions.routing) {
+      structured.routing = decisions.routing;
+    } else if (ev.event_name === "ClaimVerification" && decisions.claim_verification) {
+      structured.claimVerification = decisions.claim_verification;
+    }
+
+    steps.push({
+      id: `${trace.trace_id}-${ev.event_name}-${idx}`,
+      traceId: trace.trace_id,
+      traceAction: trace.action,
+      traceStatus: trace.status,
+      traceInput: trace.input_summary,
+      startedAtMs: trace.started_at_ms + Math.round(ev.timestamp_ms),
+      offsetMs: Math.round(ev.timestamp_ms),
+      stepName: ev.event_name,
+      isFallback,
+      latencyMs,
+      details,
+      structured,
+    });
+  });
+
+  // Also surface structured decisions if metrics had them without a matching event
+  if (steps.length === 0) {
+    if (decisions.ingestion_gate) {
+      steps.push({
+        id: `${trace.trace_id}-gate-metric`,
+        traceId: trace.trace_id,
+        traceAction: trace.action,
+        traceStatus: trace.status,
+        traceInput: trace.input_summary,
+        startedAtMs: trace.started_at_ms,
+        offsetMs: 0,
+        stepName: "IngestionGate",
+        isFallback: false,
+        latencyMs: decisions.ingestion_gate.latency_ms,
+        details: decisions.ingestion_gate as unknown as Record<string, unknown>,
+        structured: { ingestionGate: decisions.ingestion_gate },
+      });
+    }
+    if (decisions.routing) {
+      steps.push({
+        id: `${trace.trace_id}-route-metric`,
+        traceId: trace.trace_id,
+        traceAction: trace.action,
+        traceStatus: trace.status,
+        traceInput: trace.input_summary,
+        startedAtMs: trace.started_at_ms,
+        offsetMs: 0,
+        stepName: "QueryRouter",
+        isFallback: false,
+        latencyMs: decisions.routing.latency_ms,
+        details: decisions.routing as unknown as Record<string, unknown>,
+        structured: { routing: decisions.routing },
+      });
+    }
+    if (decisions.claim_verification) {
+      steps.push({
+        id: `${trace.trace_id}-verify-metric`,
+        traceId: trace.trace_id,
+        traceAction: trace.action,
+        traceStatus: trace.status,
+        traceInput: trace.input_summary,
+        startedAtMs: trace.started_at_ms,
+        offsetMs: trace.duration_ms,
+        stepName: "ClaimVerification",
+        isFallback: false,
+        latencyMs: decisions.claim_verification.latency_ms,
+        details: decisions.claim_verification as unknown as Record<string, unknown>,
+        structured: { claimVerification: decisions.claim_verification },
+      });
+    }
+  }
+
+  return steps;
+}
+
+function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
+  const gate = step.structured?.ingestionGate;
+  const routing = step.structured?.routing;
+  const verify = step.structured?.claimVerification;
+
+  if (step.isFallback) {
+    return (
+      <div className="decision-fallback-box">
+        <strong>Fail-open fallback:</strong>{" "}
+        <code>{String(step.details.error ?? "Unknown error")}</code>
+      </div>
+    );
+  }
+
+  if (gate) {
+    const verdictTone =
+      gate.verdict === "allow" ? "ok" : gate.verdict === "escalate" ? "warn" : "bad";
+    return (
+      <div className="decision-card-body">
+        <div className="decision-metrics-row">
+          <span className={`verify-pill ${verdictTone}`}>verdict: {gate.verdict}</span>
+          <span className="decision-pill">
+            p(paper): {formatPct(gate.is_research_paper_prob)} (conf{" "}
+            {formatPct(gate.is_research_paper_confidence)})
+          </span>
+          <span className="decision-pill">p(paywall): {formatPct(gate.is_paywalled_prob)}</span>
+          <span className="decision-pill">
+            p(injection): {formatPct(gate.prompt_injection_prob)}
+          </span>
+          <span className="decision-pill">field: {gate.primary_field}</span>
+        </div>
+        {gate.reason && <p className="decision-reason">{gate.reason}</p>}
+      </div>
+    );
+  }
+
+  if (routing) {
+    const routeProbs = Object.entries(routing.route_probabilities || {}).sort(
+      (a, b) => b[1] - a[1]
+    );
+    const paperScores = Object.entries(routing.paper_scores || {}).sort((a, b) => b[1] - a[1]);
+    return (
+      <div className="decision-card-body">
+        <div className="decision-metrics-row">
+          <span className="verify-pill ok">
+            route: {routing.route.replace(/_/g, " ")} ({formatPct(routing.route_confidence)})
+          </span>
+          <span className="decision-pill">thinking_level: {routing.thinking_level}</span>
+          <span className="decision-pill">
+            pre-selected papers:{" "}
+            {routing.selected_paper_ids.length > 0
+              ? routing.selected_paper_ids.join(", ")
+              : "none"}
+          </span>
+        </div>
+        {routeProbs.length > 0 && (
+          <div className="decision-subgrid">
+            <div>
+              <span className="muted-sm">Route probabilities</span>
+              <div className="decision-prob-list">
+                {routeProbs.map(([name, prob]) => (
+                  <span key={name} className="topic-tag">
+                    {name}: {formatPct(prob)}
+                  </span>
+                ))}
+              </div>
+            </div>
+            {paperScores.length > 0 && (
+              <div>
+                <span className="muted-sm">Paper relevance scores</span>
+                <div className="decision-prob-list">
+                  {paperScores.map(([pid, prob]) => (
+                    <span
+                      key={pid}
+                      className={`topic-tag ${
+                        routing.selected_paper_ids.includes(pid) ? "selected-paper-score" : ""
+                      }`}
+                    >
+                      {pid}: {formatPct(prob)}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (verify) {
+    const verifyTone =
+      verify.unsupported_count > 0 ? "bad" : verify.uncertain_count > 0 ? "warn" : "ok";
+    return (
+      <div className="decision-card-body">
+        <div className="decision-metrics-row">
+          <span className={`verify-pill ${verifyTone}`}>
+            {verify.supported_count}/{verify.total_claims} supported (avg{" "}
+            {formatPct(verify.avg_support_probability)})
+          </span>
+          {verify.uncertain_count > 0 && (
+            <span className="verify-pill warn">{verify.uncertain_count} uncertain</span>
+          )}
+          {verify.unsupported_count > 0 && (
+            <span className="verify-pill bad">{verify.unsupported_count} unsupported</span>
+          )}
+          <span className="decision-pill">
+            verified PDFs: {verify.paper_ids.join(", ") || "—"}
+          </span>
+        </div>
+        {verify.claims.length > 0 && (
+          <ul className="verification-list">
+            {verify.claims.map((c, idx) => (
+              <li key={idx} className="verification-item">
+                <span className={`claim-score ${c.verdict}`}>
+                  {formatPct(c.supported_probability)} {c.verdict}
+                </span>
+                <span>{c.claim}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+  }
+
+  return <pre className="event-details">{JSON.stringify(step.details, null, 2)}</pre>;
+}
+
 export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
-  const [subTab, setSubTab] = useState<"traces" | "api">("traces");
+  const [subTab, setSubTab] = useState<"traces" | "decisions" | "api">("traces");
   const [traces, setTraces] = useState<ExecutionTraceRecord[]>([]);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap | null>(null);
   const [apiLogs, setApiLogs] = useState<ApiCallLog[]>(() => getApiCallLogs());
@@ -40,6 +321,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
 
   const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "issues">("all");
   const [actionFilter, setActionFilter] = useState<string>("all");
+  const [decisionStepFilter, setDecisionStepFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -94,13 +376,22 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const summaryModel = String(
     runtimeConfig?.model_and_agent?.active_model_id ?? "loading..."
   );
-  const summaryProvider = String(
-    runtimeConfig?.model_and_agent?.model_provider ?? "—"
+  const summaryDecisionModel = String(
+    runtimeConfig?.model_and_agent?.gemini_decision_model_id ?? "gemini-decision-1"
   );
+  const summaryProvider = String(runtimeConfig?.model_and_agent?.model_provider ?? "—");
   const totalVarCount = Object.values(combinedInfraConfig).reduce(
     (acc, group) => acc + Object.keys(group).length,
     0
   );
+
+  const allDecisionSteps = useMemo(() => {
+    const steps: DecisionStepRecord[] = [];
+    for (const trace of traces) {
+      steps.push(...extractDecisionSteps(trace));
+    }
+    return steps.sort((a, b) => b.startedAtMs - a.startedAtMs);
+  }, [traces]);
 
   const filteredTraces = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -115,6 +406,22 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
       return true;
     });
   }, [traces, statusFilter, actionFilter, search]);
+
+  const filteredDecisionSteps = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allDecisionSteps.filter((step) => {
+      if (statusFilter === "ok" && step.isFallback) return false;
+      if (statusFilter === "issues" && !step.isFallback && step.traceStatus === "ok") return false;
+      if (decisionStepFilter !== "all" && !step.stepName.startsWith(decisionStepFilter)) {
+        return false;
+      }
+      if (q) {
+        const hay = `${step.stepName} ${step.traceId} ${step.traceAction} ${step.traceInput} ${JSON.stringify(step.details)}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [allDecisionSteps, statusFilter, decisionStepFilter, search]);
 
   const filteredApiLogs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -134,11 +441,23 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     [filteredTraces, selectedTraceId]
   );
 
+  const selectedTraceDecisionSteps = useMemo(
+    () => (selectedTrace ? extractDecisionSteps(selectedTrace) : []),
+    [selectedTrace]
+  );
+
   const errorTraceCount = traces.filter((t) => t.status !== "ok").length;
   const failedApiCount = apiLogs.filter((l) => !l.ok).length;
   const avgDuration =
     traces.length > 0
       ? Math.round(traces.reduce((acc, t) => acc + t.duration_ms, 0) / traces.length)
+      : 0;
+  const decisionLatencies = allDecisionSteps
+    .map((s) => s.latencyMs)
+    .filter((v): v is number => typeof v === "number");
+  const avgDecisionLatency =
+    decisionLatencies.length > 0
+      ? Math.round(decisionLatencies.reduce((acc, v) => acc + v, 0) / decisionLatencies.length)
       : 0;
 
   return (
@@ -147,6 +466,15 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         <div className="kpi-card">
           <span className="kpi-label">Agent Traces</span>
           <strong className="kpi-value">{traces.length}</strong>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">Decision Model Steps</span>
+          <strong className="kpi-value">
+            {allDecisionSteps.length}
+            {avgDecisionLatency > 0 && (
+              <span className="kpi-sub"> · {avgDecisionLatency} ms avg</span>
+            )}
+          </strong>
         </div>
         <div className="kpi-card">
           <span className="kpi-label">Trace Errors / Rejected</span>
@@ -175,6 +503,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             <span className="layer-pill">Region: {summaryRegion}</span>
             <span className="layer-pill tool">Provider: {summaryProvider}</span>
             <span className="layer-pill middleware">Model: {summaryModel}</span>
+            <span className="layer-pill decision">Decision: {summaryDecisionModel}</span>
           </span>
         </summary>
         <div className="infra-config-grid">
@@ -205,6 +534,13 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           </button>
           <button
             type="button"
+            className={subTab === "decisions" ? "seg-btn active" : "seg-btn"}
+            onClick={() => setSubTab("decisions")}
+          >
+            Decision Model Steps ({filteredDecisionSteps.length})
+          </button>
+          <button
+            type="button"
             className={subTab === "api" ? "seg-btn active" : "seg-btn"}
             onClick={() => setSubTab("api")}
           >
@@ -219,7 +555,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           >
             <option value="all">All statuses</option>
             <option value="ok">OK only</option>
-            <option value="issues">Errors / Rejected</option>
+            <option value="issues">Errors / Rejected / Fallbacks</option>
           </select>
 
           {subTab === "traces" && (
@@ -231,14 +567,26 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             </select>
           )}
 
+          {subTab === "decisions" && (
+            <select
+              value={decisionStepFilter}
+              onChange={(e) => setDecisionStepFilter(e.target.value)}
+            >
+              <option value="all">All decision steps</option>
+              <option value="IngestionGate">IngestionGate</option>
+              <option value="QueryRouter">QueryRouter</option>
+              <option value="ClaimVerification">ClaimVerification</option>
+            </select>
+          )}
+
           <input
             type="search"
-            placeholder="Search traces, errors, paths..."
+            placeholder="Search traces, decisions, errors..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
 
-          {subTab === "traces" ? (
+          {subTab !== "api" ? (
             <button
               type="button"
               className="btn secondary"
@@ -265,29 +613,33 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 No traces recorded yet. Ingest a paper or ask a question, then click Refresh.
               </p>
             ) : (
-              filteredTraces.map((trace) => (
-                <button
-                  key={trace.trace_id}
-                  type="button"
-                  className={
-                    selectedTrace?.trace_id === trace.trace_id
-                      ? "trace-row active"
-                      : "trace-row"
-                  }
-                  onClick={() => setSelectedTraceId(trace.trace_id)}
-                >
-                  <div className="trace-row-top">
-                    <span className={`status-pill ${trace.status}`}>{trace.status}</span>
-                    <span className="action-tag">{trace.action}</span>
-                    <span className="muted-sm">{trace.duration_ms} ms</span>
-                  </div>
-                  <div className="trace-row-input">{trace.input_summary || "(empty input)"}</div>
-                  <div className="trace-row-meta">
-                    <span>{formatTime(trace.started_at_ms)}</span>
-                    <span>{trace.events.length} events</span>
-                  </div>
-                </button>
-              ))
+              filteredTraces.map((trace) => {
+                const dCount = extractDecisionSteps(trace).length;
+                return (
+                  <button
+                    key={trace.trace_id}
+                    type="button"
+                    className={
+                      selectedTrace?.trace_id === trace.trace_id
+                        ? "trace-row active"
+                        : "trace-row"
+                    }
+                    onClick={() => setSelectedTraceId(trace.trace_id)}
+                  >
+                    <div className="trace-row-top">
+                      <span className={`status-pill ${trace.status}`}>{trace.status}</span>
+                      <span className="action-tag">{trace.action}</span>
+                      {dCount > 0 && <span className="layer-pill decision">D1: {dCount}</span>}
+                      <span className="muted-sm">{trace.duration_ms} ms</span>
+                    </div>
+                    <div className="trace-row-input">{trace.input_summary || "(empty input)"}</div>
+                    <div className="trace-row-meta">
+                      <span>{formatTime(trace.started_at_ms)}</span>
+                      <span>{trace.events.length} events</span>
+                    </div>
+                  </button>
+                );
+              })
             )}
           </div>
 
@@ -330,9 +682,35 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   </div>
                 </div>
 
+                {selectedTraceDecisionSteps.length > 0 && (
+                  <div className="detail-section">
+                    <strong>
+                      Gemini Decision 1 Steps ({selectedTraceDecisionSteps.length})
+                    </strong>
+                    <div className="decision-steps-stack">
+                      {selectedTraceDecisionSteps.map((step) => (
+                        <div
+                          key={step.id}
+                          className={`decision-step-card ${step.isFallback ? "fallback" : ""}`}
+                        >
+                          <div className="decision-step-head">
+                            <span className="event-time">+{step.offsetMs} ms</span>
+                            <span className="layer-pill decision">gemini-decision-1</span>
+                            <code className="event-name">{step.stepName}</code>
+                            {step.latencyMs !== null && (
+                              <span className="muted-sm">{step.latencyMs} ms</span>
+                            )}
+                          </div>
+                          <DecisionStepBody step={step} />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 {Object.keys(selectedTrace.metrics).length > 0 && (
                   <details className="detail-section">
-                    <summary>Metrics</summary>
+                    <summary>Metrics (JSON)</summary>
                     <pre className="code-block">
                       {JSON.stringify(selectedTrace.metrics, null, 2)}
                     </pre>
@@ -355,26 +733,75 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 <div className="detail-section">
                   <strong>Agent Loop Events ({selectedTrace.events.length})</strong>
                   <div className="event-timeline">
-                    {selectedTrace.events.map((ev, idx) => (
-                      <div key={idx} className="event-item">
-                        <div className="event-head">
-                          <span className="event-time">+{Math.round(ev.timestamp_ms)} ms</span>
-                          <span className={`layer-pill ${ev.layer}`}>{ev.layer}</span>
-                          <strong className="event-agent">{ev.agent_name}</strong>
-                          <code className="event-name">{ev.event_name}</code>
+                    {selectedTrace.events.map((ev, idx) => {
+                      const decisionEv = isDecisionEvent(ev);
+                      return (
+                        <div
+                          key={idx}
+                          className={`event-item ${decisionEv ? "event-item-decision" : ""}`}
+                        >
+                          <div className="event-head">
+                            <span className="event-time">+{Math.round(ev.timestamp_ms)} ms</span>
+                            <span className={`layer-pill ${decisionEv ? "decision" : ev.layer}`}>
+                              {decisionEv ? "decision" : ev.layer}
+                            </span>
+                            <strong className="event-agent">{ev.agent_name}</strong>
+                            <code className="event-name">{ev.event_name}</code>
+                          </div>
+                          {Object.keys(ev.details || {}).length > 0 && (
+                            <pre className="event-details">
+                              {JSON.stringify(ev.details, null, 2)}
+                            </pre>
+                          )}
                         </div>
-                        {Object.keys(ev.details || {}).length > 0 && (
-                          <pre className="event-details">
-                            {JSON.stringify(ev.details, null, 2)}
-                          </pre>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               </>
             )}
           </div>
+        </div>
+      ) : subTab === "decisions" ? (
+        <div className="decision-feed">
+          {filteredDecisionSteps.length === 0 ? (
+            <p className="muted">
+              No Gemini Decision 1 steps recorded yet. Ask a question or ingest a paper/link, then
+              click Refresh.
+            </p>
+          ) : (
+            filteredDecisionSteps.map((step) => (
+              <div
+                key={step.id}
+                className={`decision-step-card ${step.isFallback ? "fallback" : ""}`}
+              >
+                <div className="decision-step-head">
+                  <span className="layer-pill decision">gemini-decision-1</span>
+                  <code className="event-name">{step.stepName}</code>
+                  <span className="action-tag">{step.traceAction}</span>
+                  <span className={`status-pill ${step.traceStatus}`}>{step.traceStatus}</span>
+                  {step.latencyMs !== null && (
+                    <span className="muted-sm">{step.latencyMs} ms</span>
+                  )}
+                  <span className="muted-sm">{formatTime(step.startedAtMs)}</span>
+                  <button
+                    type="button"
+                    className="link-inline-btn"
+                    onClick={() => {
+                      setSelectedTraceId(step.traceId);
+                      setSubTab("traces");
+                    }}
+                  >
+                    Open trace {step.traceId.slice(0, 8)} →
+                  </button>
+                </div>
+                <div className="decision-step-input">
+                  <strong>Input:</strong> {step.traceInput || "(empty)"}
+                </div>
+                <DecisionStepBody step={step} />
+              </div>
+            ))
+          )}
         </div>
       ) : (
         <div className="api-log-list">

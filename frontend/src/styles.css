@@ -895,3 +895,131 @@ body {
   color: var(--text);
   word-break: break-all;
 }
+
+.obs-kpis {
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+}
+
+.kpi-sub {
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.layer-pill.decision {
+  background: #ede9fe;
+  color: #5b21b6;
+  border-color: #c4b5fd;
+}
+
+.event-item-decision {
+  border-color: #c4b5fd;
+  background: #faf5ff;
+}
+
+.decision-steps-stack,
+.decision-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin-top: 0.45rem;
+}
+
+.decision-feed {
+  flex: 1;
+  overflow-y: auto;
+  margin-top: 0;
+  padding-right: 0.25rem;
+}
+
+.decision-step-card {
+  border: 1px solid #ddd6fe;
+  background: #faf5ff;
+  border-radius: 10px;
+  padding: 0.65rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.decision-step-card.fallback {
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+
+.decision-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.78rem;
+}
+
+.decision-step-input {
+  font-size: 0.8rem;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.decision-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.decision-metrics-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.decision-reason {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.decision-subgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.5rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid #ede9fe;
+}
+
+.decision-prob-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.25rem;
+}
+
+.selected-paper-score {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #065f46;
+  font-weight: 600;
+}
+
+.decision-fallback-box {
+  font-size: 0.78rem;
+  color: #92400e;
+}
+
+.link-inline-btn {
+  margin-left: auto;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.link-inline-btn:hover {
+  text-decoration: underline;
+}
