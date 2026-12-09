@@ -23,6 +23,15 @@ from pydantic import BaseModel, Field
 from app.agents.orchestrator import AgentSystemFactory
 from app.config import Settings
 
+MAX_CHAT_IMAGES = 4
+MAX_CHAT_IMAGE_BYTES = 6 * 1024 * 1024  # 6 MB decoded per inline chat image
+
+
+class ChatImageAttachment(BaseModel):
+    filename: str = Field(default="image.png", max_length=255)
+    content_type: Literal["image/png", "image/jpeg"] = "image/png"
+    data_b64: str = Field(..., min_length=4)
+
 
 class InvocationRequest(BaseModel):
     action: Literal["ask", "ingest_link", "ingest_upload", "ingest_s3"] = "ask"
@@ -36,6 +45,7 @@ class InvocationRequest(BaseModel):
     session_id: str | None = None
     user_id: str | None = None
     paper_ids: list[str] | None = None
+    images: list[ChatImageAttachment] = Field(default_factory=list, max_length=MAX_CHAT_IMAGES)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -48,6 +58,7 @@ class InvocationResponse(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     decisions: dict[str, Any] = Field(default_factory=dict)
     paper: PaperMetadata | None = None
+    ingested_papers: list[PaperMetadata] = Field(default_factory=list)
     ingestion: IngestionResult | None = None
     error: str | None = None
     timestamp_ms: int
@@ -177,6 +188,7 @@ def create_app(
                     filename=payload.filename or "paper.pdf",
                     content_type=payload.content_type,
                     title=payload.title,
+                    http_client=http_client,
                 )
             except ValueError as exc:
                 outcome = IngestionResult(
@@ -201,6 +213,7 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 paper=outcome.paper,
+                ingested_papers=outcome.papers,
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
@@ -216,6 +229,7 @@ def create_app(
                     filename=payload.filename or "paper.pdf",
                     content_type=payload.content_type,
                     title=payload.title,
+                    http_client=http_client,
                 )
             except ValueError as exc:
                 outcome = IngestionResult(
@@ -240,14 +254,43 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 paper=outcome.paper,
+                ingested_papers=outcome.papers,
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
             )
 
+        decoded_images: list[dict[str, Any]] = []
+        for idx, img in enumerate(payload.images[:MAX_CHAT_IMAGES]):
+            try:
+                img_bytes = base64.b64decode(img.data_b64)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid base64 image at index {idx}."
+                ) from exc
+            if not img_bytes:
+                raise HTTPException(status_code=400, detail=f"Image at index {idx} is empty.")
+            if len(img_bytes) > MAX_CHAT_IMAGE_BYTES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Image '{img.filename}' exceeds the 6 MB inline chat image limit.",
+                )
+            decoded_images.append(
+                {
+                    "filename": img.filename,
+                    "content_type": img.content_type,
+                    "bytes": img_bytes,
+                }
+            )
+
         prompt = (payload.prompt or "").strip()
+        if not prompt and decoded_images:
+            prompt = (
+                "Analyze the attached image(s). If they contain research paper URLs, arXiv IDs, "
+                "or references, list them clearly (and ingest them if appropriate)."
+            )
         if not prompt:
-            raise HTTPException(status_code=400, detail="prompt is required.")
+            raise HTTPException(status_code=400, detail="prompt or image attachment is required.")
 
         paper_ids = payload.paper_ids or payload.metadata.get("paper_ids")
 
@@ -257,6 +300,7 @@ def create_app(
                 user_id=user_id,
                 session_id=session_id,
                 paper_ids=paper_ids,
+                images=decoded_images or None,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -284,6 +328,7 @@ def create_app(
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             decisions=output.decisions,
+            ingested_papers=output.ingested_papers,
             timestamp_ms=int(time.time() * 1000),
         )
 
@@ -297,7 +342,7 @@ def create_app(
         file: Annotated[UploadFile, File(...)],
         title: Annotated[str | None, Form()] = None,
     ) -> PaperMetadata:
-        """Hand an uploaded file directly to the ingestion agent to verify, analyze, and save."""
+        """Hand an uploaded file (PDF, PNG/JPEG image, or text) directly to the ingestion agent."""
         raw_bytes = await file.read()
         filename = file.filename or "paper.txt"
         try:
@@ -306,6 +351,7 @@ def create_app(
                 filename=filename,
                 content_type=file.content_type,
                 title=title,
+                http_client=http_client,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

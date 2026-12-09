@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
-from paper_core.models import IngestionResult
+from paper_core.models import IngestionResult, PaperMetadata
 from paper_core.parser import (
     inspect_url_metadata,
     parse_paper_bytes,
@@ -63,6 +63,7 @@ class InvocationOutput:
     loop_trace: list[TraceEntry] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     decisions: dict[str, Any] = field(default_factory=dict)
+    ingested_papers: list[PaperMetadata] = field(default_factory=list)
 
 
 def create_session_storage(settings: Settings) -> Storage[Any, Any]:
@@ -236,6 +237,8 @@ class AgentSystemFactory:
         source_label: str,
         text_content: str = "",
         pdf_bytes: bytes | None = None,
+        image_bytes: bytes | None = None,
+        image_mime_type: str | None = None,
         has_pdf_candidates: bool = False,
     ) -> IngestionGateDecision | None:
         """Fail-open wrapper around Gemini Decision 1 ingestion screening."""
@@ -244,6 +247,8 @@ class AgentSystemFactory:
                 source_label=source_label,
                 text_content=text_content,
                 pdf_bytes=pdf_bytes,
+                image_bytes=image_bytes,
+                image_mime_type=image_mime_type,
                 has_pdf_candidates=has_pdf_candidates,
             )
         except Exception as exc:
@@ -464,6 +469,7 @@ class AgentSystemFactory:
         filename: str,
         content_type: str | None = None,
         title: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
         """Read a browser-uploaded file from S3 staging, evaluate via `paper_agent`, and clean up staging."""
         if not isinstance(self.paper_store, AwsPaperStore):
@@ -475,6 +481,7 @@ class AgentSystemFactory:
                 filename=filename,
                 content_type=content_type,
                 title=title,
+                http_client=http_client,
             )
         finally:
             self.paper_store.delete_object(s3_key)
@@ -486,8 +493,9 @@ class AgentSystemFactory:
         filename: str,
         content_type: str | None = None,
         title: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
-        """Screen uploaded file with Gemini Decision 1, then send raw bytes directly to `paper_agent`."""
+        """Screen uploaded PDF/image/text with Decision 1, then send raw bytes directly to `paper_agent`."""
         started_ms = int(time.time() * 1000)
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
@@ -501,11 +509,15 @@ class AgentSystemFactory:
                 title_override=title,
             )
 
+            is_pdf = doc.metadata.has_raw_pdf
+            is_image = doc.metadata.has_raw_image
             gate_decision = await self._run_ingestion_gate(
                 wm,
                 source_label=filename,
-                pdf_bytes=raw_bytes if doc.metadata.has_raw_pdf else None,
-                text_content="" if doc.metadata.has_raw_pdf else doc.full_text,
+                pdf_bytes=raw_bytes if is_pdf else None,
+                image_bytes=raw_bytes if is_image else None,
+                image_mime_type=doc.metadata.content_type if is_image else None,
+                text_content="" if (is_pdf or is_image) else doc.full_text,
             )
             if gate_decision is not None and gate_decision.verdict in {
                 "reject_not_paper",
@@ -538,15 +550,17 @@ class AgentSystemFactory:
                 staged_doc=doc,
                 staged_raw=raw_bytes,
                 staged_filename=filename,
+                allow_url_tools=is_image,
+                http_client=http_client,
             )
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
-                enable_web_search=False,
+                enable_web_search=self.settings.enable_web_search if is_image else False,
             )
 
             prompt_input: Any
-            if doc.metadata.has_raw_pdf:
+            if is_pdf:
                 if len(raw_bytes) > MAX_VLM_PDF_BYTES:
                     raise ValueError(
                         f"PDF size ({len(raw_bytes)} bytes) exceeds the 50 MB inline Gemini limit."
@@ -573,6 +587,37 @@ class AgentSystemFactory:
                         }
                     },
                 ]
+            elif is_image:
+                img_fmt = "png" if doc.metadata.content_type == "image/png" else "jpeg"
+                kind_hint = (
+                    f" (Gemini Decision 1 classification: {gate_decision.image_kind})"
+                    if gate_decision and gate_decision.image_kind
+                    else ""
+                )
+                prompt_input = [
+                    {
+                        "text": (
+                            f"Evaluate this uploaded image (filename: {filename}, format: {img_fmt}, "
+                            f"size: {len(raw_bytes)} bytes){kind_hint}.\n"
+                            "- If the image shows one or more research paper URLs, arXiv IDs, DOIs, "
+                            "or paper titles/reading lists: extract EACH distinct paper (up to 8), "
+                            "resolve/download its full PDF via `inspect_webpage` / "
+                            "`lookup_open_access_pdf` / `download_and_preview_paper`, and call "
+                            "`save_paper` for EACH valid research paper.\n"
+                            "- If the image itself is a single research paper page, scientific "
+                            "figure, table, or poster (not a list of external URLs): call "
+                            "`save_paper` directly with its title, summary, key_findings, and topics.\n"
+                            "- If the image is NOT a research paper or paper reference list: do NOT "
+                            "save it and explain why it was rejected."
+                        )
+                    },
+                    {
+                        "image": {
+                            "format": img_fmt,
+                            "source": {"bytes": raw_bytes},
+                        }
+                    },
+                ]
             else:
                 excerpt = doc.full_text[:48000]
                 prompt_input = (
@@ -582,7 +627,7 @@ class AgentSystemFactory:
                 )
 
             limits: Limits = {
-                "turns": 4,
+                "turns": self.settings.orchestrator_max_turns if is_image else 4,
                 "total_tokens": self.settings.max_total_tokens,
             }
             result = await asyncio.wait_for(
@@ -598,30 +643,45 @@ class AgentSystemFactory:
             if gate_decision is not None:
                 metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
 
-            saved_id = wm.get("saved_paper_id")
-            if saved_id:
-                saved_doc = self.paper_store.get(str(saved_id))
-                if saved_doc is not None:
-                    self._save_trace(
-                        ExecutionTraceRecord(
-                            trace_id=trace_id,
-                            action="ingest_upload",
-                            status="ok",
-                            started_at_ms=started_ms,
-                            duration_ms=int(time.time() * 1000) - started_ms,
-                            input_summary=filename,
-                            output_summary=f"Saved paper '{saved_doc.metadata.title}' ({saved_doc.metadata.paper_id})",
-                            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
-                            metrics=metrics_summary,
-                        )
+            saved_ids = list(wm.get("saved_paper_ids") or [])
+            last_saved_id = wm.get("saved_paper_id")
+            if last_saved_id and str(last_saved_id) not in saved_ids:
+                saved_ids.append(str(last_saved_id))
+
+            saved_papers = [
+                loaded.metadata
+                for sid in saved_ids
+                if (loaded := self.paper_store.get(str(sid))) is not None
+            ]
+            if saved_papers:
+                primary = saved_papers[0]
+                summary_text = (
+                    f"Saved {len(saved_papers)} papers: "
+                    + ", ".join(f"'{p.title}' ({p.paper_id})" for p in saved_papers)
+                    if len(saved_papers) > 1
+                    else f"Saved paper '{primary.title}' ({primary.paper_id})"
+                )
+                self._save_trace(
+                    ExecutionTraceRecord(
+                        trace_id=trace_id,
+                        action="ingest_upload",
+                        status="ok",
+                        started_at_ms=started_ms,
+                        duration_ms=int(time.time() * 1000) - started_ms,
+                        input_summary=filename,
+                        output_summary=summary_text,
+                        events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                        metrics=metrics_summary,
                     )
-                    return IngestionResult(
-                        status="ingested",
-                        paper=saved_doc.metadata,
-                        resolved_url=None,
-                        method="upload",
-                        message=message or "Uploaded paper verified and saved to S3.",
-                    )
+                )
+                return IngestionResult(
+                    status="ingested",
+                    paper=primary,
+                    papers=saved_papers,
+                    resolved_url=None,
+                    method="image" if is_image else "upload",
+                    message=message or summary_text,
+                )
 
             outcome_status = _classify_uncommitted_outcome(message)
             self._save_trace(
@@ -667,6 +727,7 @@ class AgentSystemFactory:
         prompt: str,
         papers: list[Any],
         explicit_paper_ids: list[str] | None,
+        images: list[dict[str, Any]] | None = None,
     ) -> QueryRoutingDecision | None:
         """Fail-open wrapper for Gemini Decision 1 dynamic query routing + instant paper selection."""
         try:
@@ -674,6 +735,7 @@ class AgentSystemFactory:
                 prompt=prompt,
                 papers=papers,
                 explicit_paper_ids=explicit_paper_ids,
+                images=images,
             )
         except Exception as exc:
             wm.record_trace(
@@ -692,6 +754,7 @@ class AgentSystemFactory:
                 route_confidence=round(routing.route_confidence, 4),
                 thinking_level=routing.thinking_level,
                 selected_paper_ids=routing.selected_paper_ids,
+                attached_images=len(images or []),
                 latency_ms=routing.latency_ms,
             )
         return routing
@@ -703,7 +766,7 @@ class AgentSystemFactory:
         answer: str,
         read_paper_ids: list[str],
     ) -> dict[str, Any] | None:
-        """Fail-open multimodal grounding verification of answer claims against the read PDFs."""
+        """Fail-open multimodal grounding verification of answer claims against the read PDFs/images."""
         if not answer or not read_paper_ids:
             return None
         evidence_docs: list[dict[str, Any]] = []
@@ -719,6 +782,18 @@ class AgentSystemFactory:
                             "paper_id": pid,
                             "title": doc.metadata.title,
                             "pdf_bytes": raw_bytes,
+                        }
+                    )
+                    continue
+            if doc.metadata.has_raw_image:
+                raw_bytes = self.paper_store.get_raw_bytes(pid)
+                if raw_bytes:
+                    evidence_docs.append(
+                        {
+                            "paper_id": pid,
+                            "title": doc.metadata.title,
+                            "image_bytes": raw_bytes,
+                            "image_mime_type": doc.metadata.content_type,
                         }
                     )
                     continue
@@ -769,11 +844,12 @@ class AgentSystemFactory:
         user_id: str,
         session_id: str,
         paper_ids: list[str] | None = None,
+        images: list[dict[str, Any]] | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> InvocationOutput:
-        """Execute a single-agent invocation with Decision 1 routing, raw PDF reading, and claim verification."""
+        """Execute a single-agent invocation with Decision 1 routing, multimodal inputs, and claim verification."""
         started_ms = int(time.time() * 1000)
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
@@ -793,6 +869,7 @@ class AgentSystemFactory:
                 prompt=prompt,
                 papers=scoped_papers,
                 explicit_paper_ids=paper_ids,
+                images=images,
             )
 
             thinking_override = routing.thinking_level if routing is not None else None
@@ -873,8 +950,21 @@ class AgentSystemFactory:
                 "total_tokens": self.settings.max_total_tokens,
             }
 
+            prompt_input: Any = effective_prompt
+            if images:
+                image_blocks: list[dict[str, Any]] = []
+                for img in images[:4]:
+                    raw = img.get("bytes")
+                    fmt = "png" if img.get("content_type") == "image/png" else "jpeg"
+                    if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+                        image_blocks.append(
+                            {"image": {"format": fmt, "source": {"bytes": bytes(raw)}}}
+                        )
+                if image_blocks:
+                    prompt_input = [{"text": effective_prompt}, *image_blocks]
+
             coro = agent.invoke_async(
-                effective_prompt,
+                prompt_input,
                 invocation_state=invocation_state,
                 idempotency_token=request_id,
                 cancel_signal=signal,
@@ -889,7 +979,7 @@ class AgentSystemFactory:
             metrics_summary = _extract_compact_metrics(result)
             answer = str(result).strip()
 
-            # Use Case #3: Real Multimodal Claim Verification over the exact read PDF(s)
+            # Use Case #3: Real Multimodal Claim Verification over the exact read PDF(s)/images
             read_paper_ids = list(wm.get("read_paper_ids") or [])
             claim_verification = await self._run_claim_verification(
                 wm,
@@ -905,6 +995,16 @@ class AgentSystemFactory:
             if decisions_payload:
                 metrics_summary["decisions"] = decisions_payload
 
+            saved_ids = list(wm.get("saved_paper_ids") or [])
+            ingested_papers = [
+                loaded.metadata
+                for sid in saved_ids
+                if (loaded := self.paper_store.get(str(sid))) is not None
+            ]
+
+            input_summary = (
+                f"{prompt} (+{len(images)} image(s))" if images else prompt
+            )
             self._save_trace(
                 ExecutionTraceRecord(
                     trace_id=trace_id,
@@ -914,7 +1014,7 @@ class AgentSystemFactory:
                     duration_ms=int(time.time() * 1000) - started_ms,
                     session_id=session_id,
                     user_id=user_id,
-                    input_summary=prompt,
+                    input_summary=input_summary,
                     output_summary=answer,
                     events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                     metrics=metrics_summary,
@@ -928,6 +1028,7 @@ class AgentSystemFactory:
                 loop_trace=wm.get_trace(),
                 metrics=metrics_summary,
                 decisions=decisions_payload,
+                ingested_papers=ingested_papers,
             )
         except Exception as exc:
             self._save_trace(

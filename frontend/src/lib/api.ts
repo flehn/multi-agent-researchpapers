@@ -75,6 +75,12 @@ export interface InvocationDecisions {
   claim_verification?: ClaimVerificationSummary;
 }
 
+export interface ChatImageAttachment {
+  filename: string;
+  content_type: "image/png" | "image/jpeg";
+  data_b64: string;
+}
+
 export interface InvocationResult {
   response: string;
   session_id: string;
@@ -83,6 +89,7 @@ export interface InvocationResult {
   loop_trace: LoopEvent[];
   metrics: Record<string, unknown>;
   decisions?: InvocationDecisions;
+  ingested_papers?: PaperMetadata[];
   timestamp_ms: number;
 }
 
@@ -251,12 +258,24 @@ export async function listPapers(token: string | null): Promise<PaperMetadata[]>
   return tracedFetch<PaperMetadata[]>("/papers", { headers: authHeaders(token) });
 }
 
+function inferUploadContentType(file: File): string {
+  const lower = file.name.toLowerCase();
+  if (file.type === "image/jpg") return "image/jpeg";
+  if (file.type) return file.type;
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".md")) return "text/markdown";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+  if (lower.endsWith(".txt")) return "text/plain";
+  return "application/pdf";
+}
+
 export async function uploadPaper(
   file: File,
   token: string | null,
   title?: string
 ): Promise<PaperMetadata> {
-  const contentType = file.type || "application/pdf";
+  const contentType = inferUploadContentType(file);
 
   // 1. Try direct S3 presigned upload (handles large 25MB+ PDFs cleanly on AWS)
   const presignStarted = performance.now();
@@ -416,12 +435,25 @@ export async function askPapers(params: {
   prompt: string;
   sessionId: string;
   paperIds?: string[];
+  images?: ChatImageAttachment[];
   token: string | null;
 }): Promise<InvocationResult> {
-  const body = JSON.stringify({
+  const payload = {
     prompt: params.prompt,
     session_id: params.sessionId,
     paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
+    images: params.images && params.images.length > 0 ? params.images : undefined,
+  };
+  const body = JSON.stringify(payload);
+  const logPreview = JSON.stringify({
+    prompt: params.prompt,
+    session_id: params.sessionId,
+    paper_ids: payload.paper_ids,
+    images: params.images?.map((i) => ({
+      filename: i.filename,
+      content_type: i.content_type,
+      b64_chars: i.data_b64.length,
+    })),
   });
   return tracedFetch<InvocationResult>(
     "/invocations",
@@ -430,7 +462,7 @@ export async function askPapers(params: {
       headers: authHeaders(params.token, { "Content-Type": "application/json" }),
       body,
     },
-    body
+    logPreview
   );
 }
 

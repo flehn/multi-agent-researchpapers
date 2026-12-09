@@ -100,11 +100,39 @@ def _extract_plain_text(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
     return title, _split_into_logical_pages(text)
 
 
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB inline image limit
+
+
+def detect_image_format(
+    raw_bytes: bytes,
+    *,
+    filename: str = "",
+    content_type: str | None = None,
+) -> str | None:
+    """Detect supported image format ('png' or 'jpeg') from magic bytes, MIME type, or extension."""
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    ct = (content_type or "").split(";")[0].strip().lower()
+    lower_name = filename.lower()
+    if ct == "image/png" or lower_name.endswith(".png"):
+        return "png"
+    if ct in {"image/jpeg", "image/jpg"} or lower_name.endswith((".jpg", ".jpeg")):
+        return "jpeg"
+    return None
+
+
 def _infer_content_type(filename: str, content_type: str | None, raw_bytes: bytes) -> str:
     ct = (content_type or "").split(";")[0].strip().lower()
     lower_name = filename.lower()
     if raw_bytes.startswith(b"%PDF") or ct == "application/pdf" or lower_name.endswith(".pdf"):
         return "application/pdf"
+    img_fmt = detect_image_format(raw_bytes, filename=filename, content_type=content_type)
+    if img_fmt == "png":
+        return "image/png"
+    if img_fmt == "jpeg":
+        return "image/jpeg"
     if ct in {"text/html", "application/xhtml+xml"} or lower_name.endswith((".html", ".htm")):
         return "text/html"
     if lower_name.endswith(".md"):
@@ -122,16 +150,17 @@ def parse_paper_bytes(
     title_override: str | None = None,
     paper_id: str | None = None,
 ) -> PaperDocument:
-    """Prepare raw PDF, HTML, Markdown, or plain-text bytes as a PaperDocument.
+    """Prepare raw PDF, PNG/JPEG image, HTML, Markdown, or plain-text bytes as a PaperDocument.
 
-    PDFs are NOT text-extracted with pypdf: raw PDF bytes are passed directly to Gemini 4 Neon's
-    native multimodal document encoder (preserving figures, tables, equations, and layout).
+    PDFs and images are passed as raw bytes directly to Gemini 4 Neon's native multimodal encoder
+    (preserving figures, tables, equations, screenshots, and paper URLs).
     """
     if not raw_bytes:
         raise ValueError("Paper content is empty.")
 
     resolved_ct = _infer_content_type(filename, content_type, raw_bytes)
     is_pdf = resolved_ct == "application/pdf"
+    is_image = resolved_ct in {"image/png", "image/jpeg"}
     detected_title: str | None = None
     pages: list[PaperPage] = []
 
@@ -143,6 +172,12 @@ def parse_paper_bytes(
                 f"PDF exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB inline Gemini limit."
             )
         page_count = _estimate_pdf_pages(raw_bytes)
+    elif is_image:
+        if len(raw_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError(
+                f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MB inline image limit."
+            )
+        page_count = 1
     elif resolved_ct == "text/html":
         detected_title, pages = _extract_html(raw_bytes)
         page_count = len(pages)
@@ -168,6 +203,7 @@ def parse_paper_bytes(
         page_count=page_count,
         char_count=char_count,
         has_raw_pdf=is_pdf,
+        has_raw_image=is_image,
         raw_size_bytes=len(raw_bytes),
         status="parsed",
     )

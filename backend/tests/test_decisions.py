@@ -45,12 +45,16 @@ class StubDecisionService:
         source_label: str,
         text_content: str = "",
         pdf_bytes: bytes | None = None,
+        image_bytes: bytes | None = None,
+        image_mime_type: str | None = None,
         has_pdf_candidates: bool = False,
     ) -> IngestionGateDecision | None:
         self.gate_calls.append(
             {
                 "source_label": source_label,
                 "has_pdf_bytes": pdf_bytes is not None,
+                "has_image_bytes": image_bytes is not None,
+                "image_mime_type": image_mime_type,
                 "has_pdf_candidates": has_pdf_candidates,
             }
         )
@@ -68,7 +72,7 @@ class StubDecisionService:
                 reason="Rejected by Gemini Decision 1 security gate: prompt injection detected (p=0.97).",
                 latency_ms=175,
             )
-        if "sneakers" in blob or "shop.example" in blob:
+        if "sneakers" in blob or "shop.example" in blob or "cat_meme" in blob:
             return IngestionGateDecision(
                 verdict="reject_not_paper",
                 is_research_paper_prob=0.03,
@@ -78,6 +82,7 @@ class StubDecisionService:
                 prompt_injection_prob=0.01,
                 prompt_injection_confidence=0.99,
                 primary_field="other",
+                image_kind="not_research_paper" if image_bytes is not None else None,
                 reason="Rejected by Gemini Decision 1 ingestion gate: not a research paper (p=0.03).",
                 latency_ms=160,
             )
@@ -103,6 +108,7 @@ class StubDecisionService:
             prompt_injection_prob=0.01,
             prompt_injection_confidence=0.99,
             primary_field="cs_ai",
+            image_kind="paper_links_or_reading_list" if image_bytes is not None else None,
             reason="Passed Gemini Decision 1 ingestion gate.",
             latency_ms=180,
         )
@@ -113,10 +119,13 @@ class StubDecisionService:
         prompt: str,
         papers: list[PaperMetadata],
         explicit_paper_ids: list[str] | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> QueryRoutingDecision | None:
-        self.route_calls.append({"prompt": prompt, "paper_count": len(papers)})
+        self.route_calls.append(
+            {"prompt": prompt, "paper_count": len(papers), "image_count": len(images or [])}
+        )
         lower = prompt.lower()
-        if "list" in lower or "how many papers" in lower:
+        if ("list" in lower or "how many papers" in lower) and not images:
             return QueryRoutingDecision(
                 route="metadata_only",
                 route_confidence=0.96,
@@ -130,7 +139,7 @@ class StubDecisionService:
                 paper_scores={},
                 latency_ms=155,
             )
-        is_deep = any(k in lower for k in ("figure", "chart", "ablation", "compare"))
+        is_deep = bool(images) or any(k in lower for k in ("figure", "chart", "ablation", "compare"))
         selected = list(explicit_paper_ids or [])
         scores: dict[str, float] = {}
         if not selected:
@@ -444,3 +453,155 @@ def test_native_strands_web_search_gemini_model_configuration() -> None:
 
     model_without_search = factory.build(role="orchestrator", enable_web_search=False)
     assert not model_without_search.config.get("gemini_tools")  # type: ignore[attr-defined]
+
+
+def test_image_upload_multi_paper_and_chat_image_attachments(tmp_path: Path) -> None:
+    """Verify PNG/JPEG uploads (multi-paper URL screenshot + rejection) and chat image attachments."""
+    import base64
+
+    cfg = Settings(data_dir=str(tmp_path))
+    store = LocalPaperStore(tmp_path)
+    traces = LocalTraceStore(tmp_path)
+    decision_stub = StubDecisionService()
+
+    fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xe2\xe3\xcf\xd3reading-list"
+    fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\xe2\xe3\xcf\xd3chart"
+    sample_pdf_1 = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n" + _build_minimal_pdf("Paper One")[9:]
+    sample_pdf_2 = b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n" + _build_minimal_pdf("Paper Two")[9:]
+
+    def responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
+        prompt, results = latest_turn_prompt_and_results(messages)
+        tool_names = {spec["name"] for spec in tool_specs}
+
+        # Verify Strands native image block arrived in the user message
+        has_image_block = any(
+            isinstance(block, dict)
+            and "image" in block
+            and block["image"].get("format") in {"png", "jpeg"}
+            and isinstance(block["image"].get("source", {}).get("bytes"), bytes)
+            for msg in messages
+            for block in msg.get("content", [])
+        )
+        assert has_image_block, "Expected native Strands image content block in messages"
+
+        # Upload screenshot of 2 paper URLs -> agent downloads and saves BOTH papers
+        if prompt.startswith("Evaluate this uploaded image"):
+            assert "download_and_preview_paper" in tool_names
+            assert "save_paper" in tool_names
+            saved_count = len(results.get("save_paper", []))
+            dl_count = len(results.get("download_and_preview_paper", []))
+            if dl_count == 0:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "download_and_preview_paper",
+                            "input": {"url": "https://papers.example/p1.pdf"},
+                        }
+                    ]
+                }
+            if saved_count == 0:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "save_paper",
+                            "input": {
+                                "title": "Screenshot Paper One",
+                                "summary": "First paper extracted from screenshot.",
+                                "topics": ["vision"],
+                            },
+                        }
+                    ]
+                }
+            if dl_count == 1:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "download_and_preview_paper",
+                            "input": {"url": "https://papers.example/p2.pdf"},
+                        }
+                    ]
+                }
+            if saved_count == 1:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "save_paper",
+                            "input": {
+                                "title": "Screenshot Paper Two",
+                                "summary": "Second paper extracted from screenshot.",
+                                "topics": ["agents"],
+                            },
+                        }
+                    ]
+                }
+            return {"text": "Extracted and saved both papers from the uploaded screenshot."}
+
+        # Chat image attachment turn
+        return {"text": "I analyzed your attached JPEG chart image and compared it to your papers."}
+
+    def link_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://papers.example/p1.pdf":
+            return httpx.Response(200, content=sample_pdf_1, headers={"content-type": "application/pdf"})
+        if url == "https://papers.example/p2.pdf":
+            return httpx.Response(200, content=sample_pdf_2, headers={"content-type": "application/pdf"})
+        return httpx.Response(404)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(link_handler))
+    model_factory = StubModelFactory(cfg, orchestrator_responder=responder)
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=traces,
+        model_factory=model_factory,
+        decision_service=decision_stub,
+    )
+    app = create_app(
+        settings=cfg,
+        paper_store=store,
+        trace_store=traces,
+        agent_system=system,
+        http_client=http_client,
+    )
+    client = TestClient(app)
+
+    # 1. Unrelated image upload is rejected by Decision 1 before waking VLM
+    bad_img = client.post(
+        "/papers/upload",
+        files={"file": ("cat_meme.png", fake_png, "image/png")},
+    )
+    assert bad_img.status_code == 422
+    assert decision_stub.gate_calls[-1]["has_image_bytes"] is True
+    assert store.list_papers() == []
+
+    # 2. Reading-list screenshot PNG extracts and saves BOTH papers
+    ok_img = client.post(
+        "/papers/upload",
+        files={"file": ("reading_list.png", fake_png, "image/png")},
+    )
+    assert ok_img.status_code == 200
+    assert ok_img.json()["title"] == "Screenshot Paper One"
+    stored_titles = {p.title for p in store.list_papers()}
+    assert stored_titles == {"Screenshot Paper One", "Screenshot Paper Two"}
+
+    # 3. Chat invocation with attached JPEG image (even with empty prompt!)
+    chat_res = client.post(
+        "/invocations",
+        json={
+            "prompt": "",
+            "session_id": "sess-chat-image",
+            "images": [
+                {
+                    "filename": "plot.jpg",
+                    "content_type": "image/jpeg",
+                    "data_b64": base64.b64encode(fake_jpg).decode("ascii"),
+                }
+            ],
+        },
+    )
+    assert chat_res.status_code == 200
+    chat_body = chat_res.json()
+    assert "JPEG chart image" in chat_body["response"]
+    assert decision_stub.route_calls[-1]["image_count"] == 1
+    assert chat_body["decisions"]["routing"]["thinking_level"] == "high"
+    assert "traces" not in chat_body["metrics"]

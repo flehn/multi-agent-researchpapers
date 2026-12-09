@@ -28,10 +28,17 @@ class AgentCoreClient(Protocol):
     def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]: ...
 
 
+class ChatImageAttachment(BaseModel):
+    filename: str = Field(default="image.png", max_length=255)
+    content_type: str = Field(default="image/png", max_length=64)
+    data_b64: str = Field(..., min_length=4)
+
+
 class BffInvocationRequest(BaseModel):
-    prompt: str = Field(..., min_length=1, max_length=32000)
+    prompt: str = Field(default="", max_length=32000)
     session_id: str | None = None
     paper_ids: list[str] | None = None
+    images: list[ChatImageAttachment] = Field(default_factory=list, max_length=4)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -170,6 +177,27 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _check_auth(authorization)
+        if not payload.prompt.strip() and not payload.images:
+            raise HTTPException(
+                status_code=400, detail="Either prompt or at least one image attachment is required."
+            )
+        normalized_images: list[dict[str, str]] = []
+        for img in payload.images:
+            ct = img.content_type.split(";")[0].strip().lower()
+            if ct == "image/jpg":
+                ct = "image/jpeg"
+            if ct not in {"image/png", "image/jpeg"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported image type '{img.content_type}'. Allowed: image/png, image/jpeg.",
+                )
+            normalized_images.append(
+                {
+                    "filename": img.filename,
+                    "content_type": ct,
+                    "data_b64": img.data_b64,
+                }
+            )
         session_id = _normalize_runtime_session_id(payload.session_id)
         resp = _invoke_runtime(
             {
@@ -177,6 +205,7 @@ def create_app(
                 "prompt": payload.prompt,
                 "session_id": session_id,
                 "paper_ids": payload.paper_ids,
+                "images": normalized_images,
                 "metadata": payload.metadata,
             },
             session_id=session_id,

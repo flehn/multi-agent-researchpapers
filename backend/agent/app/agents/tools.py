@@ -148,6 +148,56 @@ def build_paper_reader_tools(
                 ],
             }
 
+        if doc.metadata.has_raw_image:
+            raw_bytes = store.get_raw_bytes(paper_id)
+            if not raw_bytes:
+                return {
+                    "status": "error",
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {"error": f"Raw image bytes for '{paper_id}' are missing in storage."}
+                            )
+                        }
+                    ],
+                }
+            img_fmt = "png" if doc.metadata.content_type == "image/png" else "jpeg"
+            read_ids = list(wm.get("read_paper_ids") or [])
+            if paper_id not in read_ids:
+                read_ids.append(paper_id)
+                wm.put("read_paper_ids", read_ids, author="paper_agent")
+            wm.record_trace(
+                "paper_agent",
+                "tool",
+                "read_paper",
+                paper_id=paper_id,
+                mode="raw_image_bytes",
+                format=img_fmt,
+                bytes=len(raw_bytes),
+            )
+            return {
+                "status": "success",
+                "content": [
+                    {
+                        "text": json.dumps(
+                            {
+                                "paper_id": doc.metadata.paper_id,
+                                "title": doc.metadata.title,
+                                "mode": "raw_image_bytes",
+                                "format": img_fmt,
+                                "bytes": len(raw_bytes),
+                            }
+                        )
+                    },
+                    {
+                        "image": {
+                            "format": img_fmt,
+                            "source": {"bytes": raw_bytes},
+                        }
+                    },
+                ],
+            }
+
         full_text = doc.full_text
         read_ids = list(wm.get("read_paper_ids") or [])
         if paper_id not in read_ids:
@@ -187,6 +237,7 @@ def build_ingestion_tools(
     staged_doc: Any | None = None,
     staged_raw: bytes | None = None,
     staged_filename: str | None = None,
+    allow_url_tools: bool = False,
     http_client: httpx.AsyncClient | None = None,
 ) -> list[Any]:
     """Tools for the unified Paper Agent (inspect, download raw PDF directly to VLM, then save)."""
@@ -345,6 +396,10 @@ def build_ingestion_tools(
             raw_filename=pending.get("filename"),
         )
 
+        saved_ids = list(wm.get("saved_paper_ids") or [])
+        if doc.metadata.paper_id not in saved_ids:
+            saved_ids.append(doc.metadata.paper_id)
+            wm.put("saved_paper_ids", saved_ids, author="paper_agent")
         wm.put("saved_paper_id", doc.metadata.paper_id, author="paper_agent")
         wm.put("resolved_url", pending.get("resolved_url"), author="paper_agent")
         wm.put("ingest_method", pending.get("method") or "upload", author="paper_agent")
@@ -366,6 +421,6 @@ def build_ingestion_tools(
             }
         )
 
-    if original_url is not None:
+    if original_url is not None or allow_url_tools:
         return [inspect_webpage, lookup_open_access_pdf, download_and_preview_paper, save_paper]
     return [save_paper]

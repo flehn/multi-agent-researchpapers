@@ -37,6 +37,7 @@ class PaperMetadata(BaseModel):
     page_count: int = Field(..., ge=0)
     char_count: int = Field(..., ge=0)
     has_raw_pdf: bool = False
+    has_raw_image: bool = False
     raw_size_bytes: int = 0
     raw_storage_key: str | None = None
     document_storage_key: str | None = None
@@ -61,6 +62,7 @@ class IngestionResult(BaseModel):
 
     status: Literal["ingested", "rejected", "paywalled", "failed"]
     paper: PaperMetadata | None = None
+    papers: list[PaperMetadata] = Field(default_factory=list)
     resolved_url: str | None = None
     method: str = ""
     message: str = ""
