@@ -132,14 +132,17 @@ class StubModelFactory(ModelProviderFactory):
         self._orchestrator_responder = orchestrator_responder
         self._specialist_responder = specialist_responder
         self.requested_thinking_levels: list[str | None] = []
+        self.requested_web_search_flags: list[bool | None] = []
 
     def build(
         self,
         role: Literal["orchestrator", "specialist"] = "orchestrator",
         *,
         thinking_level_override: str | None = None,
+        enable_web_search: bool | None = None,
     ) -> Model:
         self.requested_thinking_levels.append(thinking_level_override)
+        self.requested_web_search_flags.append(enable_web_search)
         responder = (
             self._orchestrator_responder
             if role == "orchestrator"

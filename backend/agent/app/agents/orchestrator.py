@@ -26,6 +26,7 @@ from strands.agent.conversation_manager import SummarizingConversationManager
 from strands.session import SnapshotSessionManager
 from strands.storage import InMemoryStorage, S3Storage, Storage
 from strands.types.agent import Limits
+from strands.vended_tools.web_fetch import make_web_fetch
 
 from app.agents.decisions import (
     DecisionService,
@@ -147,11 +148,13 @@ class AgentSystemFactory:
         session_id: str | None = None,
         user_id: str = "anonymous",
         thinking_level_override: str | None = None,
+        enable_web_search: bool | None = None,
     ) -> Agent:
         """Build the single unified `paper_agent` with Strands auto-summary context compaction."""
         system_prompt = (
             "You are the Paper Research Agent (multimodal VLM). You handle everything for this "
-            "research paper library: evaluating & ingesting URLs/uploads and answering questions.\n\n"
+            "research paper library: evaluating & ingesting URLs/uploads, answering questions over "
+            "stored papers, and searching the web for related research.\n\n"
             "When evaluating a URL or uploaded document:\n"
             "1. For a URL: call `inspect_webpage(url)` first. Decide if it is genuinely a "
             "research/technical paper (or landing page for one). If it is NOT a paper (shopping, "
@@ -163,14 +166,17 @@ class AgentSystemFactory:
             "3. Only after verifying the document is a valid paper, call `save_paper` with "
             "`title`, `authors`, `summary`, `key_findings`, `topics`, `sections`, and `page_count` "
             "covering the ENTIRE paper to persist it to S3 and DynamoDB.\n\n"
-            "When answering questions about stored papers:\n"
-            "1. If pre-selected paper IDs or catalog metadata are already provided in the prompt "
-            "context, use them directly (skip `list_papers`) and call `read_paper(paper_id)` "
-            "directly when you need full raw PDF details. Otherwise call `list_papers` first.\n"
+            "When answering questions:\n"
+            "1. For stored papers: if pre-selected paper IDs or catalog metadata are already "
+            "provided in the prompt context, use them directly (skip `list_papers`) and call "
+            "`read_paper(paper_id)` directly when you need full raw PDF details. Otherwise call "
+            "`list_papers` first.\n"
             "2. Use `get_paper_overview` for quick metadata and `read_paper(paper_id)` to read "
             "the full raw PDF directly (including figures, tables, and equations).\n"
-            "3. Base your answer strictly on the papers you read and clearly state if something is "
-            "not covered in the available papers."
+            "3. For external facts, recent papers, benchmarks, or explicit web research requests: "
+            "use your built-in web search capability and `web_fetch(url)` to inspect webpages "
+            "and cite the source URLs clearly. Distinguish between findings from stored papers "
+            "and findings from the live web."
         )
 
         session_manager = (
@@ -199,6 +205,7 @@ class AgentSystemFactory:
             model=self.model_factory.build(
                 role="orchestrator",
                 thinking_level_override=thinking_level_override,
+                enable_web_search=enable_web_search,
             ),
             system_prompt=system_prompt,
             tools=tools,
@@ -532,7 +539,11 @@ class AgentSystemFactory:
                 staged_raw=raw_bytes,
                 staged_filename=filename,
             )
-            agent = self._build_paper_agent(tools=tools, working_memory=wm)
+            agent = self._build_paper_agent(
+                tools=tools,
+                working_memory=wm,
+                enable_web_search=False,
+            )
 
             prompt_input: Any
             if doc.metadata.has_raw_pdf:
@@ -786,35 +797,43 @@ class AgentSystemFactory:
 
             thinking_override = routing.thinking_level if routing is not None else None
             effective_prompt = prompt
-            if routing is not None and scoped_papers:
-                by_id = {p.paper_id: p for p in scoped_papers}
-                if routing.route == "metadata_only":
-                    catalog_brief = "\n".join(
-                        f"- {p.paper_id} | {p.title} ({p.page_count} pages, {p.source_type}): "
-                        f"{(p.analysis.summary if p.analysis else '')[:350]}"
-                        for p in scoped_papers[:30]
-                    )
+            if routing is not None:
+                if routing.route == "web_research":
                     effective_prompt = (
                         f"{prompt}\n\n"
-                        "[Context from Gemini Decision 1 Router (route=metadata_only): "
-                        "Answer directly from the catalog below without opening raw PDFs unless "
-                        f"full-text verification is genuinely needed.\n{catalog_brief}]"
+                        "[Context from Gemini Decision 1 Router (route=web_research): "
+                        "Use your built-in web search and `web_fetch(url)` to look up current "
+                        "information or external papers on the web, and cite the source URLs.]"
                     )
-                elif routing.selected_paper_ids:
-                    selected_lines = [
-                        f"- paper_id={pid} | title={by_id[pid].title}"
-                        for pid in routing.selected_paper_ids
-                        if pid in by_id
-                    ]
-                    if selected_lines:
+                elif scoped_papers:
+                    by_id = {p.paper_id: p for p in scoped_papers}
+                    if routing.route == "metadata_only":
+                        catalog_brief = "\n".join(
+                            f"- {p.paper_id} | {p.title} ({p.page_count} pages, {p.source_type}): "
+                            f"{(p.analysis.summary if p.analysis else '')[:350]}"
+                            for p in scoped_papers[:30]
+                        )
                         effective_prompt = (
                             f"{prompt}\n\n"
-                            f"[Context from Gemini Decision 1 Router (route={routing.route}, "
-                            f"thinking={routing.thinking_level}): Pre-selected relevant paper(s):\n"
-                            + "\n".join(selected_lines)
-                            + "\nYou may call `read_paper(paper_id)` directly without calling "
-                            "`list_papers` first unless you need other papers.]"
+                            "[Context from Gemini Decision 1 Router (route=metadata_only): "
+                            "Answer directly from the catalog below without opening raw PDFs unless "
+                            f"full-text verification is genuinely needed.\n{catalog_brief}]"
                         )
+                    elif routing.selected_paper_ids:
+                        selected_lines = [
+                            f"- paper_id={pid} | title={by_id[pid].title}"
+                            for pid in routing.selected_paper_ids
+                            if pid in by_id
+                        ]
+                        if selected_lines:
+                            effective_prompt = (
+                                f"{prompt}\n\n"
+                                f"[Context from Gemini Decision 1 Router (route={routing.route}, "
+                                f"thinking={routing.thinking_level}): Pre-selected relevant paper(s):\n"
+                                + "\n".join(selected_lines)
+                                + "\nYou may call `read_paper(paper_id)` directly without calling "
+                                "`list_papers` first unless you need other papers.]"
+                            )
 
             tools = [
                 *build_catalog_tools(self.paper_store, allowed_paper_ids=paper_ids),
@@ -825,12 +844,21 @@ class AgentSystemFactory:
                     http_client=http_client,
                 ),
             ]
+            if self.settings.enable_web_fetch:
+                tools.append(
+                    make_web_fetch(
+                        mode="markdown",
+                        client=http_client,
+                        max_content_chars=30_000,
+                    )
+                )
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
                 session_id=session_id,
                 user_id=user_id,
                 thinking_level_override=thinking_override,
+                enable_web_search=self.settings.enable_web_search,
             )
 
             invocation_state: dict[str, Any] = {

@@ -413,3 +413,34 @@ async def test_gemini_decision_service_builds_valid_sdk_payloads() -> None:
     assert verify.total_claims == 1
     assert verify.supported_count == 1
     assert verify.claims[0].supported_probability == 0.92
+
+
+def test_native_strands_web_search_gemini_model_configuration() -> None:
+    """Verify ModelProviderFactory wires Strands native GeminiModel GoogleSearch + tool combination."""
+    cfg = Settings(
+        model_provider="gemini",
+        gemini_api_key="test-key-for-unit-validation",
+        enable_web_search=True,
+    )
+    factory = ModelProviderFactory(cfg)
+
+    model_with_search = factory.build(role="orchestrator", enable_web_search=True)
+    req = model_with_search._format_request(  # type: ignore[attr-defined]
+        messages=[{"role": "user", "content": [{"text": "Search for FlashAttention-4"}]}],
+        tool_specs=[
+            {
+                "name": "web_fetch",
+                "description": "Fetch a URL",
+                "inputSchema": {"json": {"type": "object", "properties": {"url": {"type": "string"}}}},
+            }
+        ],
+        system_prompt="You are a research agent.",
+        params=model_with_search.config.get("params"),  # type: ignore[attr-defined]
+    )
+    tools_cfg = req["config"]["tools"]
+    assert any("google_search" in t for t in tools_cfg)
+    assert any("function_declarations" in t for t in tools_cfg)
+    assert req["config"]["tool_config"]["include_server_side_tool_invocations"] is True
+
+    model_without_search = factory.build(role="orchestrator", enable_web_search=False)
+    assert not model_without_search.config.get("gemini_tools")  # type: ignore[attr-defined]

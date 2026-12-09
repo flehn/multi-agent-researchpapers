@@ -37,7 +37,11 @@ export interface LoopEvent {
 }
 
 export interface QueryRoutingDecision {
-  route: "metadata_only" | "single_paper_low_thinking" | "deep_multimodal_high_thinking";
+  route:
+    | "metadata_only"
+    | "single_paper_low_thinking"
+    | "deep_multimodal_high_thinking"
+    | "web_research";
   route_confidence: number;
   thinking_level: "low" | "high";
   route_probabilities: Record<string, number>;

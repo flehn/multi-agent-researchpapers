@@ -340,6 +340,16 @@ def create_app(
                 "gemini_decision_model_id": os.getenv("GEMINI_DECISION_MODEL_ID", "gemini-decision-1"),
                 "decision_model_enabled": os.getenv("ENABLE_DECISION_MODEL", "true"),
                 "decision_capabilities": "ingestion_gatekeeper, query_router, paper_selector, multimodal_claim_verifier",
+                "web_search": (
+                    "native Strands GeminiModel GoogleSearch"
+                    if os.getenv("ENABLE_WEB_SEARCH", "true").lower() == "true"
+                    else "disabled"
+                ),
+                "web_fetch": (
+                    "native Strands vended_tools.web_fetch (markdown)"
+                    if os.getenv("ENABLE_WEB_FETCH", "true").lower() == "true"
+                    else "disabled"
+                ),
                 "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
                 "bedrock_model_id": bedrock_model,
                 "agent_architecture": "single-agent (paper_agent) + gemini-decision-1 control plane",

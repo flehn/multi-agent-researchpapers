@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     gemini_thinking_level: str = "low"
     gemini_decision_model_id: str = "gemini-decision-1"
     enable_decision_model: bool = True
+    enable_web_search: bool = True
+    enable_web_fetch: bool = True
     decision_timeout_seconds: float = Field(default=15.0, gt=0.1)
     gemini_api_key: str = ""
     gemini_api_key_secret_arn: str = ""
@@ -73,6 +75,16 @@ class Settings(BaseSettings):
                 "decision_capabilities": (
                     "ingestion_gatekeeper, query_router, paper_selector, multimodal_claim_verifier"
                     if self.enable_decision_model
+                    else "disabled"
+                ),
+                "web_search": (
+                    "native Strands GeminiModel GoogleSearch"
+                    if self.enable_web_search and self.model_provider == "gemini"
+                    else "disabled"
+                ),
+                "web_fetch": (
+                    "native Strands vended_tools.web_fetch (markdown)"
+                    if self.enable_web_fetch
                     else "disabled"
                 ),
                 "gemini_api_key_source": (

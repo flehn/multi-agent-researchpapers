@@ -29,6 +29,7 @@ QueryRoute = Literal[
     "metadata_only",
     "single_paper_low_thinking",
     "deep_multimodal_high_thinking",
+    "web_research",
 ]
 
 IngestionVerdict = Literal[
@@ -480,12 +481,17 @@ class GeminiDecisionService:
                     ),
                     "metadata_only": (
                         "Can be answered completely from the paper library catalog alone "
-                        "(e.g., listing papers, counting papers, high-level titles/authors/topics, "
-                        "or general chat) without opening raw PDF files."
+                        "(e.g., listing stored papers, counting papers, high-level titles/topics "
+                        "of stored papers) without opening raw PDFs or searching the web."
                     ),
                     "single_paper_low_thinking": (
-                        "Requires reading a single paper's text for a straightforward factual "
+                        "Requires reading a single stored paper's text for a straightforward factual "
                         "lookup, method explanation, or section summary."
+                    ),
+                    "web_research": (
+                        "Requires searching the live internet or fetching external webpages/papers "
+                        "(e.g., latest news, recent papers not in the library, external benchmarks, "
+                        "author backgrounds, or explicit web search requests)."
                     ),
                 },
             }
@@ -514,7 +520,12 @@ class GeminiDecisionService:
         route: QueryRoute = (
             route_raw
             if route_raw
-            in {"metadata_only", "single_paper_low_thinking", "deep_multimodal_high_thinking"}
+            in {
+                "metadata_only",
+                "single_paper_low_thinking",
+                "deep_multimodal_high_thinking",
+                "web_research",
+            }
             else "single_paper_low_thinking"
         )
         thinking_level: Literal["low", "high"] = (

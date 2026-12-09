@@ -5,7 +5,7 @@ description = "AWS Bedrock AgentCore + Strands Multi-Agent Paper Q&A system supp
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "strands-agents>=1.69.0",
+    "strands-agents[web-fetch]>=1.69.0",
     "google-genai>=3.2.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",

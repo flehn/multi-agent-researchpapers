@@ -88,8 +88,9 @@ def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> 
             }
         return {"text": "Uploaded paper verified and saved."}
 
-    # Direct Q&A flow (single agent has raw-PDF read_paper + ingestion tools, no pypdf/grep)
+    # Direct Q&A flow (single agent has raw-PDF read_paper + native Strands web_fetch + ingestion tools)
     assert "list_papers" in tool_names and "read_paper" in tool_names
+    assert "web_fetch" in tool_names
     assert "read_paper_pages" not in tool_names and "grep_paper" not in tool_names
     assert "inspect_webpage" in tool_names
     if "list_papers" not in results:

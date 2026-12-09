@@ -77,10 +77,12 @@ class ModelProviderFactory:
         role: Literal["orchestrator", "specialist"] = "orchestrator",
         *,
         thinking_level_override: str | None = None,
+        enable_web_search: bool | None = None,
     ) -> Model:
         temperature = 0.2 if role == "orchestrator" else 0.1
 
         if self.settings.model_provider == "gemini":
+            from google import genai
             from strands.models.gemini import GeminiModel
 
             api_key = self._resolve_gemini_api_key()
@@ -90,11 +92,24 @@ class ModelProviderFactory:
             )
             if thinking_level in {"low", "medium", "high", "xhigh"}:
                 params["thinking_config"] = {"thinking_level": thinking_level}
-            return GeminiModel(
-                client_args={"api_key": api_key},
-                model_id=self.settings.gemini_model_id,
-                params=params,
+
+            use_search = (
+                self.settings.enable_web_search
+                if enable_web_search is None
+                else enable_web_search
             )
+            kwargs: dict[str, Any] = {
+                "client_args": {"api_key": api_key},
+                "model_id": self.settings.gemini_model_id,
+                "params": params,
+            }
+            if use_search:
+                # Native Strands GeminiModel server-side Google Search (auto-enables
+                # tool_config.include_server_side_tool_invocations alongside custom tools).
+                kwargs["gemini_tools"] = [
+                    genai.types.Tool(google_search=genai.types.GoogleSearch())
+                ]
+            return GeminiModel(**kwargs)
 
         model_id = (
             self.settings.bedrock_model_id

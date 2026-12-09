@@ -1,4 +1,4 @@
-strands-agents>=1.69.0
+strands-agents[web-fetch]>=1.69.0
 google-genai>=3.2.0
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
