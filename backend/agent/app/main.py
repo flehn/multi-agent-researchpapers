@@ -46,6 +46,7 @@ class InvocationResponse(BaseModel):
     sources: list[dict[str, Any]] = Field(default_factory=list)
     loop_trace: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
+    decisions: dict[str, Any] = Field(default_factory=dict)
     paper: PaperMetadata | None = None
     ingestion: IngestionResult | None = None
     error: str | None = None
@@ -282,6 +283,7 @@ def create_app(
             model_id=cfg.active_model_id,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
+            decisions=output.decisions,
             timestamp_ms=int(time.time() * 1000),
         )
 

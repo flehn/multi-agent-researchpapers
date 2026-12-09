@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import {
+  InvocationDecisions,
   PaperMetadata,
   addPaperLink,
   askPapers,
@@ -23,6 +24,7 @@ interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   traceCount?: number;
+  decisions?: InvocationDecisions;
 }
 
 export function App() {
@@ -152,6 +154,7 @@ export function App() {
           role: "assistant",
           content: data.response,
           traceCount: data.loop_trace.length,
+          decisions: data.decisions,
         },
       ]);
     } catch (err) {
@@ -350,17 +353,62 @@ export function App() {
                 Upload a file or paste a paper link on the left, then ask questions here.
               </div>
             ) : (
-              messages.map((msg, idx) => (
-                <div key={idx} className={`bubble ${msg.role}`}>
-                  <div className="bubble-header">
-                    <span className="role">{msg.role}</span>
-                    {typeof msg.traceCount === "number" && (
-                      <span className="muted-sm">{msg.traceCount} loop events</span>
+              messages.map((msg, idx) => {
+                const routing = msg.decisions?.routing;
+                const verify = msg.decisions?.claim_verification;
+                const verifyTone =
+                  verify && verify.unsupported_count > 0
+                    ? "bad"
+                    : verify && verify.uncertain_count > 0
+                      ? "warn"
+                      : "ok";
+                return (
+                  <div key={idx} className={`bubble ${msg.role}`}>
+                    <div className="bubble-header">
+                      <span className="role">{msg.role}</span>
+                      {typeof msg.traceCount === "number" && (
+                        <span className="muted-sm">{msg.traceCount} loop events</span>
+                      )}
+                      {routing && (
+                        <span
+                          className="decision-pill"
+                          title={`Gemini Decision 1 route (${Math.round(routing.route_confidence * 100)}% conf, ${routing.latency_ms} ms)`}
+                        >
+                          {routing.route.replace(/_/g, " ")} · thinking: {routing.thinking_level}
+                        </span>
+                      )}
+                      {verify && verify.total_claims > 0 && (
+                        <span
+                          className={`verify-pill ${verifyTone}`}
+                          title={`Verified against ${verify.paper_ids.length} raw PDF(s) by ${verify.model_id} in ${verify.latency_ms} ms`}
+                        >
+                          {verify.supported_count}/{verify.total_claims} claims verified (
+                          {Math.round(verify.avg_support_probability * 100)}%)
+                        </span>
+                      )}
+                    </div>
+                    <p className="bubble-text">{msg.content}</p>
+                    {verify && verify.claims.length > 0 && (
+                      <details className="verification-panel">
+                        <summary>
+                          Multimodal PDF claim verification ({verify.supported_count}/
+                          {verify.total_claims} supported · {verify.latency_ms} ms)
+                        </summary>
+                        <ul className="verification-list">
+                          {verify.claims.map((item, cIdx) => (
+                            <li key={cIdx} className="verification-item">
+                              <span className={`claim-score ${item.verdict}`}>
+                                {Math.round(item.supported_probability * 100)}% {item.verdict}
+                              </span>
+                              <span>{item.claim}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
                     )}
                   </div>
-                  <p className="bubble-text">{msg.content}</p>
-                </div>
-              ))
+                );
+              })
             )}
             {loading && <div className="bubble assistant">Reading papers...</div>}
           </div>

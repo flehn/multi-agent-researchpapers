@@ -172,6 +172,8 @@ class AgentCoreStack(Stack):
                 "MODEL_PROVIDER": config.model_provider,
                 "GEMINI_MODEL_ID": config.gemini_model_id,
                 "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
+                "GEMINI_DECISION_MODEL_ID": "gemini-decision-1",
+                "ENABLE_DECISION_MODEL": "true",
                 "GEMINI_API_KEY_SECRET_ARN": config.gemini_secret_name,
                 "BEDROCK_MODEL_ID": config.bedrock_model_id,
                 "SUBAGENT_MODEL_ID": config.bedrock_model_id,

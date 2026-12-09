@@ -68,7 +68,16 @@ class ModelProviderFactory:
             "Set GEMINI_API_KEY or configure AWS Secrets Manager secret 'prod_gemini_api_key_research_papers'."
         )
 
-    def build(self, role: Literal["orchestrator", "specialist"] = "orchestrator") -> Model:
+    def resolve_gemini_api_key(self) -> str:
+        """Public accessor for the cached Gemini API key (shared by GeminiModel and Decisions API)."""
+        return self._resolve_gemini_api_key()
+
+    def build(
+        self,
+        role: Literal["orchestrator", "specialist"] = "orchestrator",
+        *,
+        thinking_level_override: str | None = None,
+    ) -> Model:
         temperature = 0.2 if role == "orchestrator" else 0.1
 
         if self.settings.model_provider == "gemini":
@@ -76,7 +85,9 @@ class ModelProviderFactory:
 
             api_key = self._resolve_gemini_api_key()
             params: dict[str, Any] = {"temperature": temperature}
-            thinking_level = self.settings.gemini_thinking_level.strip().lower()
+            thinking_level = (
+                (thinking_level_override or self.settings.gemini_thinking_level).strip().lower()
+            )
             if thinking_level in {"low", "medium", "high", "xhigh"}:
                 params["thinking_config"] = {"thinking_level": thinking_level}
             return GeminiModel(

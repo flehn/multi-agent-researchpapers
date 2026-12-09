@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     model_provider: Literal["gemini", "bedrock"] = "gemini"
     gemini_model_id: str = "gemini-4-neon"
     gemini_thinking_level: str = "low"
+    gemini_decision_model_id: str = "gemini-decision-1"
+    enable_decision_model: bool = True
+    decision_timeout_seconds: float = Field(default=15.0, gt=0.1)
     gemini_api_key: str = ""
     gemini_api_key_secret_arn: str = ""
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
@@ -65,6 +68,13 @@ class Settings(BaseSettings):
                 "active_model_id": self.active_model_id,
                 "gemini_model_id": self.gemini_model_id,
                 "gemini_thinking_level": self.gemini_thinking_level,
+                "decision_model_enabled": self.enable_decision_model,
+                "gemini_decision_model_id": self.gemini_decision_model_id,
+                "decision_capabilities": (
+                    "ingestion_gatekeeper, query_router, paper_selector, multimodal_claim_verifier"
+                    if self.enable_decision_model
+                    else "disabled"
+                ),
                 "gemini_api_key_source": (
                     "env:GEMINI_API_KEY"
                     if self.gemini_api_key
@@ -75,7 +85,7 @@ class Settings(BaseSettings):
                     )
                 ),
                 "bedrock_model_id": self.bedrock_model_id,
-                "agent_architecture": "single-agent (paper_agent)",
+                "agent_architecture": "single-agent (paper_agent) + gemini-decision-1 control plane",
                 "pdf_ingestion_mode": "raw-bytes-direct-vlm (no pypdf)",
                 "conversation_manager": (
                     f"SummarizingConversationManager("

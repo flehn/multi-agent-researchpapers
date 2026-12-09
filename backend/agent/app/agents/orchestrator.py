@@ -13,7 +13,12 @@ from typing import Any, Literal
 
 import httpx
 from paper_core.models import IngestionResult
-from paper_core.parser import parse_paper_bytes, validate_http_url
+from paper_core.parser import (
+    inspect_url_metadata,
+    parse_paper_bytes,
+    search_open_access_pdf,
+    validate_http_url,
+)
 from paper_core.store import AwsPaperStore, PaperStore
 from paper_core.traces import ExecutionTraceRecord, TraceStore
 from strands import Agent
@@ -22,6 +27,12 @@ from strands.session import SnapshotSessionManager
 from strands.storage import InMemoryStorage, S3Storage, Storage
 from strands.types.agent import Limits
 
+from app.agents.decisions import (
+    DecisionService,
+    GeminiDecisionService,
+    IngestionGateDecision,
+    QueryRoutingDecision,
+)
 from app.agents.models import ModelProviderFactory
 from app.agents.tools import (
     build_catalog_tools,
@@ -50,6 +61,7 @@ class InvocationOutput:
     user_id: str
     loop_trace: list[TraceEntry] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+    decisions: dict[str, Any] = field(default_factory=dict)
 
 
 def create_session_storage(settings: Settings) -> Storage[Any, Any]:
@@ -101,7 +113,7 @@ def _classify_uncommitted_outcome(agent_message: str) -> Literal["rejected", "pa
 
 
 class AgentSystemFactory:
-    """Single-agent factory: one unified Strands VLM agent (`paper_agent`) handles everything."""
+    """Single-agent factory: one unified Strands VLM agent (`paper_agent`) + Gemini Decision 1."""
 
     def __init__(
         self,
@@ -111,12 +123,16 @@ class AgentSystemFactory:
         trace_store: TraceStore | None = None,
         session_storage: Storage[Any, Any] | None = None,
         model_factory: ModelProviderFactory | None = None,
+        decision_service: DecisionService | None = None,
     ) -> None:
         self.settings = settings
         self.paper_store = paper_store
         self.trace_store = trace_store
         self.session_storage = session_storage or create_session_storage(settings)
         self.model_factory = model_factory or ModelProviderFactory(settings)
+        self.decision_service: DecisionService = decision_service or GeminiDecisionService(
+            settings, self.model_factory
+        )
 
     def _save_trace(self, record: ExecutionTraceRecord) -> None:
         if self.trace_store is not None:
@@ -130,6 +146,7 @@ class AgentSystemFactory:
         working_memory: SharedWorkingMemory,
         session_id: str | None = None,
         user_id: str = "anonymous",
+        thinking_level_override: str | None = None,
     ) -> Agent:
         """Build the single unified `paper_agent` with Strands auto-summary context compaction."""
         system_prompt = (
@@ -147,7 +164,9 @@ class AgentSystemFactory:
             "`title`, `authors`, `summary`, `key_findings`, `topics`, `sections`, and `page_count` "
             "covering the ENTIRE paper to persist it to S3 and DynamoDB.\n\n"
             "When answering questions about stored papers:\n"
-            "1. Call `list_papers` to see available papers and summaries.\n"
+            "1. If pre-selected paper IDs or catalog metadata are already provided in the prompt "
+            "context, use them directly (skip `list_papers`) and call `read_paper(paper_id)` "
+            "directly when you need full raw PDF details. Otherwise call `list_papers` first.\n"
             "2. Use `get_paper_overview` for quick metadata and `read_paper(paper_id)` to read "
             "the full raw PDF directly (including figures, tables, and equations).\n"
             "3. Base your answer strictly on the papers you read and clearly state if something is "
@@ -177,7 +196,10 @@ class AgentSystemFactory:
 
         agent = Agent(
             name="paper_agent",
-            model=self.model_factory.build(role="orchestrator"),
+            model=self.model_factory.build(
+                role="orchestrator",
+                thinking_level_override=thinking_level_override,
+            ),
             system_prompt=system_prompt,
             tools=tools,
             storage=self.session_storage if session_manager is not None else None,
@@ -200,6 +222,40 @@ class AgentSystemFactory:
         register_loop_middlewares(agent, agent_name="paper_agent", working_memory=working_memory)
         return agent
 
+    async def _run_ingestion_gate(
+        self,
+        wm: SharedWorkingMemory,
+        *,
+        source_label: str,
+        text_content: str = "",
+        pdf_bytes: bytes | None = None,
+        has_pdf_candidates: bool = False,
+    ) -> IngestionGateDecision | None:
+        """Fail-open wrapper around Gemini Decision 1 ingestion screening."""
+        try:
+            decision = await self.decision_service.gate_ingestion(
+                source_label=source_label,
+                text_content=text_content,
+                pdf_bytes=pdf_bytes,
+                has_pdf_candidates=has_pdf_candidates,
+            )
+        except Exception as exc:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "IngestionGateFallback",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        if decision is not None:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "IngestionGate",
+                **decision.to_dict(),
+            )
+        return decision
+
     async def ingest_link(
         self,
         url: str,
@@ -207,12 +263,96 @@ class AgentSystemFactory:
         title: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
-        """Send a user-provided link directly to `paper_agent` to reason, download, and save."""
+        """Screen link with Gemini Decision 1, then send valid papers to `paper_agent`."""
         started_ms = int(time.time() * 1000)
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         try:
             cleaned_url = validate_http_url(url)
+
+            # Fast pre-inspection + Gemini Decision 1 gatekeeper (rejects non-papers,
+            # paywalls without OA copies, and prompt injections in ~200 ms before VLM).
+            gate_decision: IngestionGateDecision | None = None
+            pre_info: dict[str, Any] | None = None
+            oa_hint_url: str | None = None
+            try:
+                pre_info = await inspect_url_metadata(cleaned_url, http_client=http_client)
+            except Exception:
+                pre_info = None
+
+            if pre_info is not None and not pre_info.get("is_pdf"):
+                preview_blob = (
+                    f"URL: {cleaned_url}\n"
+                    f"Title: {pre_info.get('title') or ''}\n"
+                    f"DOI: {pre_info.get('doi') or ''}\n"
+                    f"Paywall signals: {pre_info.get('paywall_detected')}\n"
+                    f"PDF candidates: {pre_info.get('pdf_candidates') or []}\n\n"
+                    f"{pre_info.get('text_preview') or ''}"
+                )
+                gate_decision = await self._run_ingestion_gate(
+                    wm,
+                    source_label=cleaned_url,
+                    text_content=preview_blob,
+                    has_pdf_candidates=bool(pre_info.get("pdf_candidates")),
+                )
+
+                if gate_decision is not None and gate_decision.verdict in {
+                    "reject_not_paper",
+                    "reject_prompt_injection",
+                }:
+                    self._save_trace(
+                        ExecutionTraceRecord(
+                            trace_id=trace_id,
+                            action="ingest_link",
+                            status="rejected",
+                            started_at_ms=started_ms,
+                            duration_ms=int(time.time() * 1000) - started_ms,
+                            input_summary=cleaned_url,
+                            output_summary=gate_decision.reason,
+                            error=gate_decision.reason,
+                            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                            metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
+                        )
+                    )
+                    return IngestionResult(
+                        status="rejected",
+                        paper=None,
+                        resolved_url=cleaned_url,
+                        method="none",
+                        message=gate_decision.reason,
+                    )
+
+                if gate_decision is not None and gate_decision.verdict == "reject_paywalled":
+                    oa_hits = await search_open_access_pdf(
+                        query=str(pre_info.get("title") or "").strip() or None,
+                        doi=str(pre_info.get("doi") or "").strip() or None,
+                        http_client=http_client,
+                    )
+                    if not oa_hits:
+                        msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/arXiv."
+                        self._save_trace(
+                            ExecutionTraceRecord(
+                                trace_id=trace_id,
+                                action="ingest_link",
+                                status="paywalled",
+                                started_at_ms=started_ms,
+                                duration_ms=int(time.time() * 1000) - started_ms,
+                                input_summary=cleaned_url,
+                                output_summary=msg,
+                                error=msg,
+                                events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                                metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
+                            )
+                        )
+                        return IngestionResult(
+                            status="paywalled",
+                            paper=None,
+                            resolved_url=cleaned_url,
+                            method="none",
+                            message=msg,
+                        )
+                    oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+
             tools = build_ingestion_tools(
                 self.paper_store,
                 original_url=cleaned_url,
@@ -223,6 +363,8 @@ class AgentSystemFactory:
             prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
             if title:
                 prompt += f"\nOptional title hint: {title}"
+            if oa_hint_url:
+                prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
 
             limits: Limits = {
                 "turns": self.settings.orchestrator_max_turns,
@@ -238,6 +380,8 @@ class AgentSystemFactory:
             )
             message = str(result).strip()
             metrics_summary = _extract_compact_metrics(result)
+            if gate_decision is not None:
+                metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
 
             saved_id = wm.get("saved_paper_id")
             if saved_id:
@@ -336,7 +480,7 @@ class AgentSystemFactory:
         content_type: str | None = None,
         title: str | None = None,
     ) -> IngestionResult:
-        """Send an uploaded file (raw PDF bytes or text) directly to `paper_agent`."""
+        """Screen uploaded file with Gemini Decision 1, then send raw bytes directly to `paper_agent`."""
         started_ms = int(time.time() * 1000)
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
@@ -349,6 +493,38 @@ class AgentSystemFactory:
                 content_type=content_type,
                 title_override=title,
             )
+
+            gate_decision = await self._run_ingestion_gate(
+                wm,
+                source_label=filename,
+                pdf_bytes=raw_bytes if doc.metadata.has_raw_pdf else None,
+                text_content="" if doc.metadata.has_raw_pdf else doc.full_text,
+            )
+            if gate_decision is not None and gate_decision.verdict in {
+                "reject_not_paper",
+                "reject_prompt_injection",
+            }:
+                self._save_trace(
+                    ExecutionTraceRecord(
+                        trace_id=trace_id,
+                        action="ingest_upload",
+                        status="rejected",
+                        started_at_ms=started_ms,
+                        duration_ms=int(time.time() * 1000) - started_ms,
+                        input_summary=filename,
+                        output_summary=gate_decision.reason,
+                        error=gate_decision.reason,
+                        events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                        metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
+                    )
+                )
+                return IngestionResult(
+                    status="rejected",
+                    paper=None,
+                    resolved_url=None,
+                    method="none",
+                    message=gate_decision.reason,
+                )
 
             tools = build_ingestion_tools(
                 self.paper_store,
@@ -408,6 +584,8 @@ class AgentSystemFactory:
             )
             message = str(result).strip()
             metrics_summary = _extract_compact_metrics(result)
+            if gate_decision is not None:
+                metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
 
             saved_id = wm.get("saved_paper_id")
             if saved_id:
@@ -471,6 +649,108 @@ class AgentSystemFactory:
             )
             raise
 
+    async def _run_query_router(
+        self,
+        wm: SharedWorkingMemory,
+        *,
+        prompt: str,
+        papers: list[Any],
+        explicit_paper_ids: list[str] | None,
+    ) -> QueryRoutingDecision | None:
+        """Fail-open wrapper for Gemini Decision 1 dynamic query routing + instant paper selection."""
+        try:
+            routing = await self.decision_service.route_and_select_papers(
+                prompt=prompt,
+                papers=papers,
+                explicit_paper_ids=explicit_paper_ids,
+            )
+        except Exception as exc:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "QueryRouterFallback",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        if routing is not None:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "QueryRouter",
+                route=routing.route,
+                route_confidence=round(routing.route_confidence, 4),
+                thinking_level=routing.thinking_level,
+                selected_paper_ids=routing.selected_paper_ids,
+                latency_ms=routing.latency_ms,
+            )
+        return routing
+
+    async def _run_claim_verification(
+        self,
+        wm: SharedWorkingMemory,
+        *,
+        answer: str,
+        read_paper_ids: list[str],
+    ) -> dict[str, Any] | None:
+        """Fail-open multimodal grounding verification of answer claims against the read PDFs."""
+        if not answer or not read_paper_ids:
+            return None
+        evidence_docs: list[dict[str, Any]] = []
+        for pid in read_paper_ids:
+            doc = self.paper_store.get(pid)
+            if doc is None:
+                continue
+            if doc.metadata.has_raw_pdf:
+                raw_bytes = self.paper_store.get_raw_bytes(pid)
+                if raw_bytes:
+                    evidence_docs.append(
+                        {
+                            "paper_id": pid,
+                            "title": doc.metadata.title,
+                            "pdf_bytes": raw_bytes,
+                        }
+                    )
+                    continue
+            if doc.full_text:
+                evidence_docs.append(
+                    {
+                        "paper_id": pid,
+                        "title": doc.metadata.title,
+                        "text": doc.full_text,
+                    }
+                )
+        if not evidence_docs:
+            return None
+        try:
+            summary = await self.decision_service.verify_answer_claims(
+                answer=answer,
+                evidence_docs=evidence_docs,
+            )
+        except Exception as exc:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "ClaimVerificationFallback",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return None
+        if summary is None:
+            return None
+        payload = summary.to_dict()
+        wm.record_trace(
+            "decision_model",
+            "middleware",
+            "ClaimVerification",
+            total_claims=payload["total_claims"],
+            supported_count=payload["supported_count"],
+            uncertain_count=payload["uncertain_count"],
+            unsupported_count=payload["unsupported_count"],
+            avg_support_probability=payload["avg_support_probability"],
+            paper_ids=payload["paper_ids"],
+            latency_ms=payload["latency_ms"],
+        )
+        return payload
+
     async def invoke(
         self,
         prompt: str,
@@ -482,12 +762,60 @@ class AgentSystemFactory:
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> InvocationOutput:
-        """Execute a single-agent invocation with multimodal raw-PDF reading and auto-summary."""
+        """Execute a single-agent invocation with Decision 1 routing, raw PDF reading, and claim verification."""
         started_ms = int(time.time() * 1000)
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
         try:
+            all_papers = self.paper_store.list_papers()
+            allowed_set = set(paper_ids) if paper_ids else None
+            scoped_papers = (
+                [p for p in all_papers if p.paper_id in allowed_set]
+                if allowed_set is not None
+                else all_papers
+            )
+
+            # Use Cases #2 & #4: Dynamic Query Router + Instant Paper Selection in ONE forward pass
+            routing = await self._run_query_router(
+                wm,
+                prompt=prompt,
+                papers=scoped_papers,
+                explicit_paper_ids=paper_ids,
+            )
+
+            thinking_override = routing.thinking_level if routing is not None else None
+            effective_prompt = prompt
+            if routing is not None and scoped_papers:
+                by_id = {p.paper_id: p for p in scoped_papers}
+                if routing.route == "metadata_only":
+                    catalog_brief = "\n".join(
+                        f"- {p.paper_id} | {p.title} ({p.page_count} pages, {p.source_type}): "
+                        f"{(p.analysis.summary if p.analysis else '')[:350]}"
+                        for p in scoped_papers[:30]
+                    )
+                    effective_prompt = (
+                        f"{prompt}\n\n"
+                        "[Context from Gemini Decision 1 Router (route=metadata_only): "
+                        "Answer directly from the catalog below without opening raw PDFs unless "
+                        f"full-text verification is genuinely needed.\n{catalog_brief}]"
+                    )
+                elif routing.selected_paper_ids:
+                    selected_lines = [
+                        f"- paper_id={pid} | title={by_id[pid].title}"
+                        for pid in routing.selected_paper_ids
+                        if pid in by_id
+                    ]
+                    if selected_lines:
+                        effective_prompt = (
+                            f"{prompt}\n\n"
+                            f"[Context from Gemini Decision 1 Router (route={routing.route}, "
+                            f"thinking={routing.thinking_level}): Pre-selected relevant paper(s):\n"
+                            + "\n".join(selected_lines)
+                            + "\nYou may call `read_paper(paper_id)` directly without calling "
+                            "`list_papers` first unless you need other papers.]"
+                        )
+
             tools = [
                 *build_catalog_tools(self.paper_store, allowed_paper_ids=paper_ids),
                 *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
@@ -502,6 +830,7 @@ class AgentSystemFactory:
                 working_memory=wm,
                 session_id=session_id,
                 user_id=user_id,
+                thinking_level_override=thinking_override,
             )
 
             invocation_state: dict[str, Any] = {
@@ -517,7 +846,7 @@ class AgentSystemFactory:
             }
 
             coro = agent.invoke_async(
-                prompt,
+                effective_prompt,
                 invocation_state=invocation_state,
                 idempotency_token=request_id,
                 cancel_signal=signal,
@@ -530,8 +859,24 @@ class AgentSystemFactory:
                 raise
 
             metrics_summary = _extract_compact_metrics(result)
-
             answer = str(result).strip()
+
+            # Use Case #3: Real Multimodal Claim Verification over the exact read PDF(s)
+            read_paper_ids = list(wm.get("read_paper_ids") or [])
+            claim_verification = await self._run_claim_verification(
+                wm,
+                answer=answer,
+                read_paper_ids=read_paper_ids,
+            )
+
+            decisions_payload: dict[str, Any] = {}
+            if routing is not None:
+                decisions_payload["routing"] = routing.to_dict()
+            if claim_verification is not None:
+                decisions_payload["claim_verification"] = claim_verification
+            if decisions_payload:
+                metrics_summary["decisions"] = decisions_payload
+
             self._save_trace(
                 ExecutionTraceRecord(
                     trace_id=trace_id,
@@ -554,6 +899,7 @@ class AgentSystemFactory:
                 user_id=user_id,
                 loop_trace=wm.get_trace(),
                 metrics=metrics_summary,
+                decisions=decisions_payload,
             )
         except Exception as exc:
             self._save_trace(

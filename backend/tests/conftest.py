@@ -131,8 +131,15 @@ class StubModelFactory(ModelProviderFactory):
         super().__init__(settings or Settings())
         self._orchestrator_responder = orchestrator_responder
         self._specialist_responder = specialist_responder
+        self.requested_thinking_levels: list[str | None] = []
 
-    def build(self, role: Literal["orchestrator", "specialist"] = "orchestrator") -> Model:
+    def build(
+        self,
+        role: Literal["orchestrator", "specialist"] = "orchestrator",
+        *,
+        thinking_level_override: str | None = None,
+    ) -> Model:
+        self.requested_thinking_levels.append(thinking_level_override)
         responder = (
             self._orchestrator_responder
             if role == "orchestrator"

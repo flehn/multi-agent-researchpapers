@@ -36,6 +36,41 @@ export interface LoopEvent {
   details: Record<string, unknown>;
 }
 
+export interface QueryRoutingDecision {
+  route: "metadata_only" | "single_paper_low_thinking" | "deep_multimodal_high_thinking";
+  route_confidence: number;
+  thinking_level: "low" | "high";
+  route_probabilities: Record<string, number>;
+  selected_paper_ids: string[];
+  paper_scores: Record<string, number>;
+  latency_ms: number;
+  model_id: string;
+}
+
+export interface ClaimVerificationItem {
+  claim: string;
+  supported_probability: number;
+  confidence: number;
+  verdict: "supported" | "uncertain" | "unsupported";
+}
+
+export interface ClaimVerificationSummary {
+  total_claims: number;
+  supported_count: number;
+  uncertain_count: number;
+  unsupported_count: number;
+  avg_support_probability: number;
+  paper_ids: string[];
+  latency_ms: number;
+  model_id: string;
+  claims: ClaimVerificationItem[];
+}
+
+export interface InvocationDecisions {
+  routing?: QueryRoutingDecision;
+  claim_verification?: ClaimVerificationSummary;
+}
+
 export interface InvocationResult {
   response: string;
   session_id: string;
@@ -43,6 +78,7 @@ export interface InvocationResult {
   sources: SourceEvidence[];
   loop_trace: LoopEvent[];
   metrics: Record<string, unknown>;
+  decisions?: InvocationDecisions;
   timestamp_ms: number;
 }
 

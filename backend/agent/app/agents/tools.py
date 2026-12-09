@@ -112,6 +112,10 @@ def build_paper_reader_tools(
                         }
                     ],
                 }
+            read_ids = list(wm.get("read_paper_ids") or [])
+            if paper_id not in read_ids:
+                read_ids.append(paper_id)
+                wm.put("read_paper_ids", read_ids, author="paper_agent")
             wm.record_trace(
                 "paper_agent",
                 "tool",
@@ -145,6 +149,10 @@ def build_paper_reader_tools(
             }
 
         full_text = doc.full_text
+        read_ids = list(wm.get("read_paper_ids") or [])
+        if paper_id not in read_ids:
+            read_ids.append(paper_id)
+            wm.put("read_paper_ids", read_ids, author="paper_agent")
         wm.record_trace(
             "paper_agent",
             "tool",
