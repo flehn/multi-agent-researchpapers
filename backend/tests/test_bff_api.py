@@ -47,6 +47,23 @@ class FakeAgentCoreClient:
                     }
                 ).encode("utf-8")
             }
+        if payload.get("stream"):
+            done_payload = json.dumps(
+                {
+                    "type": "done",
+                    "response": f"Streamed: {payload['prompt']}",
+                    "session_id": payload["session_id"],
+                }
+            )
+            sse_bytes = (
+                b'event: thinking\ndata: {"type":"thinking","message":"Analyzing..."}\n\n'
+                b'event: tool_start\ndata: {"type":"tool_start","tool_use_id":"t1","tool_name":"read_paper","label":"Reading paper"}\n\n'
+                + f"event: done\ndata: {done_payload}\n\n".encode()
+            )
+            return {
+                "contentType": "text/event-stream",
+                "response": sse_bytes,
+            }
         return {
             "response": json.dumps(
                 {
@@ -84,6 +101,8 @@ def test_bff_auth_and_endpoints(tmp_path: Path) -> None:
 
     assert client.get("/ping").status_code == 200
     assert client.post("/api/invocations", json={"prompt": "hi"}).status_code == 401
+    assert client.post("/api/invocations/stream", json={"prompt": "hi"}).status_code == 401
+    assert client.get("/api/papers/search?q=transformers").status_code == 401
 
     headers = {"Authorization": "Bearer valid-jwt"}
     upload = client.post(
@@ -94,6 +113,21 @@ def test_bff_auth_and_endpoints(tmp_path: Path) -> None:
     assert upload.status_code == 200
     assert upload.json()["title"] == "Verified Upload"
     assert upload.json()["status"] == "processed"
+    pid = upload.json()["paper_id"]
+
+    # Search, document view, and raw file serving through BFF
+    search = client.get("/api/papers/search?q=transformers", headers=headers)
+    assert search.status_code == 200
+    assert len(search.json()) == 1
+    assert search.json()[0]["paper"]["paper_id"] == pid
+
+    doc = client.get(f"/api/papers/{pid}/document", headers=headers)
+    assert doc.status_code == 200
+    assert "transformers" in doc.json()["full_text"]
+
+    raw_file = client.get(f"/api/papers/{pid}/file", headers=headers)
+    assert raw_file.status_code == 200
+    assert b"Paper body about transformers." in raw_file.content
 
     ask = client.post(
         "/api/invocations",
@@ -102,5 +136,20 @@ def test_bff_auth_and_endpoints(tmp_path: Path) -> None:
     )
     assert ask.status_code == 200
     assert ask.json()["response"] == "Answered: What is this paper about?"
+
+    # SSE stream through BFF
+    with client.stream(
+        "POST",
+        "/api/invocations/stream",
+        headers=headers,
+        json={"prompt": "Stream this!"},
+    ) as sse_res:
+        assert sse_res.status_code == 200
+        assert "text/event-stream" in sse_res.headers.get("content-type", "")
+        sse_text = "".join(sse_res.iter_text())
+    assert '"type":"thinking"' in sse_text
+    assert '"type":"tool_start"' in sse_text
+    assert "Streamed: Stream this!" in sse_text
+
     assert len(client.get("/api/papers", headers=headers).json()) == 1
     assert len(client.get("/api/traces", headers=headers).json()) == 1

@@ -16,6 +16,42 @@ from botocore.config import Config as BotoConfig
 from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata
 
 
+def safe_download_filename(meta: PaperMetadata) -> str:
+    """Build a safe ASCII filename for inline Content-Disposition headers."""
+    if meta.raw_storage_key:
+        raw_name = Path(meta.raw_storage_key).name
+        prefix = f"{meta.paper_id}_"
+        if raw_name.startswith(prefix):
+            raw_name = raw_name[len(prefix) :]
+        cleaned = "".join(ch for ch in raw_name if ch.isalnum() or ch in ("-", "_", ".", " ")).strip()
+        if cleaned:
+            return cleaned[:120]
+    base = "".join(ch if ch.isalnum() or ch in ("-", "_", " ") else "_" for ch in meta.title).strip()
+    base = "_".join(base.split())[:80] or meta.paper_id
+    ext = ".pdf" if meta.has_raw_pdf or "pdf" in meta.content_type.lower() else ".txt"
+    return f"{base}{ext}"
+
+
+def _extract_snippet(text: str, terms: list[str], radius: int = 85) -> str:
+    lower = text.lower()
+    pos = -1
+    for term in terms:
+        idx = lower.find(term)
+        if idx != -1 and (pos == -1 or idx < pos):
+            pos = idx
+    if pos == -1:
+        compact = " ".join(text.split())
+        return compact[: radius * 2] + ("..." if len(compact) > radius * 2 else "")
+    start = max(0, pos - radius)
+    end = min(len(text), pos + radius + 40)
+    snippet = " ".join(text[start:end].split())
+    if start > 0:
+        snippet = "..." + snippet
+    if end < len(text):
+        snippet = snippet + "..."
+    return snippet
+
+
 class PaperStore(ABC):
     """Persistence contract for papers (raw files + parsed documents + metadata index)."""
 
@@ -48,6 +84,91 @@ class PaperStore(ABC):
     @abstractmethod
     def delete(self, paper_id: str) -> bool:
         raise NotImplementedError
+
+    def search_papers(self, query: str) -> list[dict[str, Any]]:
+        """Search papers across title, metadata, study analysis, and parsed document text."""
+        cleaned = query.strip().lower()
+        papers = self.list_papers()
+        if not cleaned:
+            return [{"paper": p.model_dump(), "match_field": "", "snippet": ""} for p in papers]
+
+        terms = [t for t in cleaned.split() if t]
+        scored: list[tuple[int, int, dict[str, Any]]] = []
+
+        for idx, meta in enumerate(papers):
+            analysis = meta.analysis
+            title_hay = meta.title.lower()
+            meta_fields: list[tuple[str, str, int]] = [
+                ("title", meta.title, 100),
+                ("source", meta.source_ref, 40),
+            ]
+            if analysis:
+                meta_fields.extend(
+                    [
+                        ("authors", ", ".join(analysis.authors), 85),
+                        ("topics", ", ".join(analysis.topics), 80),
+                        ("study_type", analysis.study_type, 75),
+                        ("summary", analysis.summary, 65),
+                        ("main_approach", analysis.main_approach, 55),
+                        ("key_findings", " ".join(analysis.key_findings), 55),
+                        ("limitations", " ".join(analysis.limitations), 50),
+                        ("sample_size", analysis.sample_size, 50),
+                    ]
+                )
+
+            combined_meta = "\n".join(val for _, val, _ in meta_fields if val).lower()
+            if all(term in combined_meta for term in terms):
+                best_score = 10
+                best_field = "metadata"
+                best_snippet = ""
+                if cleaned in title_hay:
+                    best_score = 120
+                    best_field = "title"
+                else:
+                    for field_name, field_val, weight in meta_fields:
+                        low = field_val.lower()
+                        if field_val and weight > best_score and any(term in low for term in terms):
+                            best_score = weight
+                            best_field = field_name
+                            best_snippet = (
+                                ""
+                                if field_name == "title"
+                                else _extract_snippet(field_val, terms)
+                            )
+                scored.append(
+                    (
+                        best_score,
+                        -idx,
+                        {
+                            "paper": meta.model_dump(),
+                            "match_field": best_field,
+                            "snippet": best_snippet,
+                        },
+                    )
+                )
+                continue
+
+            # Also check parsed page text for papers with extracted text
+            if meta.char_count > 0:
+                doc = self.get(meta.paper_id)
+                if doc is not None:
+                    body = doc.full_text
+                    low_body = body.lower()
+                    if body and all(term in low_body for term in terms):
+                        scored.append(
+                            (
+                                35,
+                                -idx,
+                                {
+                                    "paper": meta.model_dump(),
+                                    "match_field": "document_text",
+                                    "snippet": _extract_snippet(body, terms),
+                                },
+                            )
+                        )
+
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [entry for _, _, entry in scored]
 
 
 class LocalPaperStore(PaperStore):
@@ -287,6 +408,29 @@ class AwsPaperStore(PaperStore):
             )
         )
 
+    def create_presigned_download_url(
+        self,
+        *,
+        s3_key: str,
+        content_type: str = "application/pdf",
+        filename: str = "paper.pdf",
+        expires_in: int = 900,
+    ) -> str:
+        """Generate a short-lived S3 presigned GET URL for inline browser document viewing."""
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        return str(
+            self._s3.generate_presigned_url(
+                ClientMethod="get_object",
+                Params={
+                    "Bucket": self._bucket_name,
+                    "Key": s3_key,
+                    "ResponseContentType": content_type,
+                    "ResponseContentDisposition": f'inline; filename="{safe_name}"',
+                },
+                ExpiresIn=expires_in,
+            )
+        )
+
     def get_object_bytes(self, s3_key: str) -> bytes:
         """Read arbitrary staged upload bytes from the Papers S3 bucket."""
         obj = self._s3.get_object(Bucket=self._bucket_name, Key=s3_key)
@@ -297,3 +441,46 @@ class AwsPaperStore(PaperStore):
         """Delete a staged object from the Papers S3 bucket."""
         with contextlib.suppress(Exception):
             self._s3.delete_object(Bucket=self._bucket_name, Key=s3_key)
+
+
+def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, Any] | None:
+    """Return full paper metadata, parsed pages/text, and inline view URL (if S3-backed)."""
+    doc = store.get(paper_id)
+    if doc is None:
+        return None
+    meta = doc.metadata
+    filename = safe_download_filename(meta)
+    download_url: str | None = None
+    if isinstance(store, AwsPaperStore) and meta.raw_storage_key:
+        download_url = store.create_presigned_download_url(
+            s3_key=meta.raw_storage_key,
+            content_type=meta.content_type or "application/pdf",
+            filename=filename,
+        )
+    has_raw_file = bool(meta.raw_storage_key) or meta.has_raw_pdf
+    return {
+        "metadata": meta.model_dump(),
+        "filename": filename,
+        "content_type": meta.content_type,
+        "has_raw_file": has_raw_file,
+        "has_raw_pdf": meta.has_raw_pdf,
+        "download_url": download_url,
+        "pages": [{"page_number": p.page_number, "text": p.text} for p in doc.pages],
+        "full_text": doc.full_text,
+    }
+
+
+def resolve_paper_file_bytes(store: PaperStore, paper_id: str) -> tuple[bytes, str, str] | None:
+    """Resolve raw stored document bytes (or parsed text fallback) with media type and filename."""
+    doc = store.get(paper_id)
+    if doc is None:
+        return None
+    meta = doc.metadata
+    filename = safe_download_filename(meta)
+    raw = store.get_raw_bytes(paper_id)
+    if raw is not None:
+        media_type = meta.content_type or (
+            "application/pdf" if meta.has_raw_pdf else "text/plain; charset=utf-8"
+        )
+        return raw, media_type, filename
+    return doc.full_text.encode("utf-8"), "text/plain; charset=utf-8", filename

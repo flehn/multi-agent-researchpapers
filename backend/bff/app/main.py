@@ -8,13 +8,21 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Iterator
 from typing import Annotated, Any, Protocol
 
 import boto3
 from botocore.config import Config as BotoConfig
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi.responses import StreamingResponse
 from paper_core.models import PaperMetadata
-from paper_core.store import AwsPaperStore, LocalPaperStore, PaperStore
+from paper_core.store import (
+    AwsPaperStore,
+    LocalPaperStore,
+    PaperStore,
+    build_document_view_payload,
+    resolve_paper_file_bytes,
+)
 from paper_core.traces import (
     DynamoDBTraceStore,
     ExecutionTraceRecord,
@@ -214,6 +222,117 @@ def create_app(
             raise HTTPException(status_code=502, detail=str(resp["error"]))
         return resp
 
+    @app.post("/api/invocations/stream")
+    @app.post("/invocations/stream")
+    def invoke_agent_stream(
+        payload: BffInvocationRequest,
+        authorization: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        """Stream live agent thinking, tool calls, structured UI answer, and text tokens via SSE."""
+        _check_auth(authorization)
+        if not payload.prompt.strip() and not payload.images:
+            raise HTTPException(
+                status_code=400, detail="Either prompt or at least one image attachment is required."
+            )
+        normalized_images: list[dict[str, str]] = []
+        for img in payload.images:
+            ct = img.content_type.split(";")[0].strip().lower()
+            if ct == "image/jpg":
+                ct = "image/jpeg"
+            if ct not in {"image/png", "image/jpeg"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported image type '{img.content_type}'. Allowed: image/png, image/jpeg.",
+                )
+            normalized_images.append(
+                {
+                    "filename": img.filename,
+                    "content_type": ct,
+                    "data_b64": img.data_b64,
+                }
+            )
+        session_id = _normalize_runtime_session_id(payload.session_id)
+        request_body = json.dumps(
+            {
+                "action": "ask",
+                "prompt": payload.prompt,
+                "stream": True,
+                "session_id": session_id,
+                "paper_ids": payload.paper_ids,
+                "images": normalized_images,
+                "metadata": payload.metadata,
+            }
+        ).encode("utf-8")
+
+        def _stream_gen() -> Iterator[bytes]:
+            try:
+                result = client.invoke_agent_runtime(
+                    agentRuntimeArn=runtime_arn,
+                    runtimeSessionId=session_id,
+                    contentType="application/json",
+                    accept="text/event-stream",
+                    payload=request_body,
+                )
+            except Exception as exc:
+                err = {
+                    "type": "error",
+                    "error": f"AgentCore Runtime streaming failed: {exc}",
+                    "session_id": session_id,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
+                return
+
+            content_type = str(result.get("contentType") or "").lower()
+            raw_stream = result.get("response", result)
+
+            if hasattr(raw_stream, "iter_chunks"):
+                if "application/json" in content_type and "text/event-stream" not in content_type:
+                    decoded = _decode_runtime_response(raw_stream)
+                    ev = {"type": "done", **decoded}
+                    yield f"event: done\ndata: {json.dumps(ev, default=str)}\n\n".encode()
+                    return
+                for chunk in raw_stream.iter_chunks(chunk_size=1024):
+                    if chunk:
+                        yield chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                return
+
+            if hasattr(raw_stream, "read"):
+                raw_bytes = raw_stream.read()
+                data = raw_bytes if isinstance(raw_bytes, bytes) else str(raw_bytes).encode("utf-8")
+            elif isinstance(raw_stream, (bytes, bytearray)):
+                data = bytes(raw_stream)
+            elif isinstance(raw_stream, str):
+                data = raw_stream.encode("utf-8")
+            else:
+                ev = {"type": "done", **_decode_runtime_response(raw_stream)}
+                yield f"event: done\ndata: {json.dumps(ev, default=str)}\n\n".encode()
+                return
+
+            stripped = data.lstrip()
+            if (
+                "text/event-stream" in content_type
+                or stripped.startswith((b"data:", b"event:", b":"))
+            ):
+                yield data
+            else:
+                try:
+                    decoded = json.loads(data.decode("utf-8"))
+                except Exception:
+                    decoded = {"response": data.decode("utf-8", errors="replace")}
+                ev = {"type": "done", **decoded}
+                yield f"event: done\ndata: {json.dumps(ev, default=str)}\n\n".encode()
+
+        return StreamingResponse(
+            _stream_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.post("/api/papers/upload-url", response_model=PresignedUploadResponse)
     @app.post("/papers/upload-url", response_model=PresignedUploadResponse)
     def create_upload_url(
@@ -316,6 +435,51 @@ def create_app(
     def list_papers(authorization: str | None = Header(default=None)) -> list[PaperMetadata]:
         _check_auth(authorization)
         return store.list_papers()
+
+    @app.get("/api/papers/search")
+    @app.get("/papers/search")
+    def search_papers(
+        q: str = "",
+        authorization: str | None = Header(default=None),
+    ) -> list[dict[str, Any]]:
+        """Text search across paper metadata, study profiles, and parsed document text."""
+        _check_auth(authorization)
+        return store.search_papers(q)
+
+    @app.get("/api/papers/{paper_id}/document")
+    @app.get("/papers/{paper_id}/document")
+    def get_paper_document(
+        paper_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Return paper metadata, parsed pages/text, and short-lived presigned inline view URL."""
+        _check_auth(authorization)
+        payload = build_document_view_payload(store, paper_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        return payload
+
+    @app.get("/api/papers/{paper_id}/file")
+    @app.get("/papers/{paper_id}/file")
+    def get_paper_file(
+        paper_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        """Serve the actual stored PDF or text document inline."""
+        _check_auth(authorization)
+        resolved = resolve_paper_file_bytes(store, paper_id)
+        if resolved is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        data, media_type, filename = resolved
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'inline; filename="{safe_name}"',
+                "Cache-Control": "private, max-age=300",
+            },
+        )
 
     @app.delete("/api/papers/{paper_id}")
     @app.delete("/papers/{paper_id}")

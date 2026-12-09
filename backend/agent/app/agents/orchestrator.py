@@ -8,11 +8,12 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
-from paper_core.models import IngestionResult, PaperMetadata
+from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer
 from paper_core.parser import (
     inspect_url_metadata,
     parse_paper_bytes,
@@ -36,6 +37,7 @@ from app.agents.decisions import (
 )
 from app.agents.models import ModelProviderFactory
 from app.agents.tools import (
+    build_answer_tools,
     build_catalog_tools,
     build_ingestion_tools,
     build_paper_reader_tools,
@@ -60,6 +62,7 @@ class InvocationOutput:
     stop_reason: str
     session_id: str
     user_id: str
+    structured_answer: StructuredAnswer | None = None
     loop_trace: list[TraceEntry] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     decisions: dict[str, Any] = field(default_factory=dict)
@@ -153,10 +156,11 @@ class AgentSystemFactory:
     ) -> Agent:
         """Build the single unified `paper_agent` with Strands auto-summary context compaction."""
         system_prompt = (
-            "You are the Paper Research Agent (multimodal VLM). You handle everything for this "
-            "research paper library: evaluating & ingesting URLs/uploads, answering questions over "
-            "stored papers, and searching the web for related research.\n\n"
-            "When evaluating a URL or uploaded document:\n"
+            "You are the Paper Research Agent (multimodal VLM) for a plain-English science and "
+            "research paper knowledge base. You handle evaluating & ingesting URLs/uploads, "
+            "answering user knowledge questions backed by the papers in this library, and "
+            "searching the web for related research.\n\n"
+            "=== WHEN EVALUATING A URL OR UPLOADED DOCUMENT ===\n"
             "1. For a URL: call `inspect_webpage(url)` first. Decide if it is genuinely a "
             "research/technical paper (or landing page for one). If it is NOT a paper (shopping, "
             "news, login page, broken link), do NOT save it—explain clearly why it was rejected.\n"
@@ -165,19 +169,53 @@ class AgentSystemFactory:
             "figures, tables, and equations). If paywalled or abstract-only, call "
             "`lookup_open_access_pdf(query, doi)` to check OpenAlex/arXiv. Never bypass paywalls.\n"
             "3. Only after verifying the document is a valid paper, call `save_paper` with "
-            "`title`, `authors`, `summary`, `key_findings`, `topics`, `sections`, and `page_count` "
+            "`title`, `authors`, `summary` (in plain English), `key_findings`, `topics`, `sections`, "
+            "`page_count`, plus `study_type` (e.g., Randomized Controlled Trial, Correlational Study, "
+            "Meta-Analysis, Empirical Benchmark), `sample_size`, `main_approach`, and `limitations` "
             "covering the ENTIRE paper to persist it to S3 and DynamoDB.\n\n"
-            "When answering questions:\n"
+            "=== WHEN ANSWERING USER KNOWLEDGE QUESTIONS ===\n"
             "1. For stored papers: if pre-selected paper IDs or catalog metadata are already "
             "provided in the prompt context, use them directly (skip `list_papers`) and call "
             "`read_paper(paper_id)` directly when you need full raw PDF details. Otherwise call "
-            "`list_papers` first.\n"
-            "2. Use `get_paper_overview` for quick metadata and `read_paper(paper_id)` to read "
-            "the full raw PDF directly (including figures, tables, and equations).\n"
-            "3. For external facts, recent papers, benchmarks, or explicit web research requests: "
-            "use your built-in web search capability and `web_fetch(url)` to inspect webpages "
-            "and cite the source URLs clearly. Distinguish between findings from stored papers "
-            "and findings from the live web."
+            "`list_papers` first, then read relevant papers with `read_paper(paper_id)` (and "
+            "`get_paper_overview` if helpful). For external facts or explicit web research "
+            "requests, use your built-in web search and `web_fetch(url)` and clearly distinguish "
+            "between stored papers and web sources. If the library does not cover the question, "
+            "say so clearly (set `confidence_level='insufficient'`).\n"
+            "2. SIMPLE, CRYSTAL-CLEAR ENGLISH IS EXTREMELY IMPORTANT:\n"
+            "   - Your #1 priority is that the user genuinely understands the topic on the first read.\n"
+            "   - NEVER assume previous background knowledge, scientific training, or statistics knowledge.\n"
+            "   - Write in warm, plain, everyday English. Break ideas into short, digestible steps.\n"
+            "   - Avoid academic jargon whenever possible; whenever a technical term is necessary, "
+            "explain it immediately in plain words AND add it to `glossary`.\n"
+            "   - Include an `everyday_analogy` whenever a real-world comparison makes the concept click.\n"
+            "3. SCIENTIFIC RIGOR & STUDY-QUALITY RATING FOR EVERY BACKING PAPER:\n"
+            "   In addition to answering simply, rigorously and honestly rate how well EACH paper "
+            "actually analyzed the claim:\n"
+            "   - Study Design & Causation: Was it a true causal experiment (e.g., randomized controlled "
+            "trial / controlled intervention), quasi-experimental, meta-analysis, computational "
+            "benchmark/simulation, or ONLY a correlational/observational study, case study, or "
+            "theoretical review? Set `proves_causation=True` ONLY when the design can genuinely "
+            "establish cause-and-effect; set `proves_causation=False` for correlational/observational work.\n"
+            "   - Participants / Sample Adequacy: Report the actual sample size (participants, trials, "
+            "or datasets) and honestly judge whether there were enough participants/data "
+            "(`sample_adequacy`: 'large', 'moderate', 'small', or 'not_applicable') with a plain-English note.\n"
+            "   - Main Approach: Explain HOW the researchers studied or tested the claim in simple terms.\n"
+            "   - Main Findings: List the key results relevant to the user's question in plain English.\n"
+            "   - Limitations: Honestly list key caveats/weaknesses (e.g., correlation only, small or "
+            "narrow sample, self-reported data, short duration, lab-only setting, missing control group).\n"
+            "   - Evidence Rating (1-5): 5 = strong causal experiment/meta-analysis with large sample; "
+            "4 = solid causal/quasi-experimental or thorough benchmark with minor caveats; "
+            "3 = useful moderate evidence (e.g., large correlational study or small/caveated experiment); "
+            "2 = weak/preliminary (small sample, confounded correlation, pilot); "
+            "1 = very weak/theoretical/tangential. Always explain why in `rating_rationale`.\n"
+            "4. ALWAYS RENDER USING UI ELEMENTS (`present_answer`):\n"
+            "   - Before finishing your reply to any knowledge question, ALWAYS call `present_answer(...)` "
+            "with the complete structured fields (`short_answer`, `confidence_level`, `confidence_summary`, "
+            "`simple_explanation`, `everyday_analogy`, `key_takeaways`, `glossary`, `paper_evaluations`, "
+            "and `follow_up_questions`).\n"
+            "   - After `present_answer` succeeds, keep your final text message to a single concise "
+            "plain-English sentence summarizing the answer, since the UI displays all cards directly."
         )
 
         session_manager = (
@@ -915,6 +953,7 @@ class AgentSystemFactory:
             tools = [
                 *build_catalog_tools(self.paper_store, allowed_paper_ids=paper_ids),
                 *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
+                *build_answer_tools(),
                 *build_ingestion_tools(
                     self.paper_store,
                     original_url="",
@@ -977,7 +1016,17 @@ class AgentSystemFactory:
                 raise
 
             metrics_summary = _extract_compact_metrics(result)
+
+            raw_structured = wm.get("structured_answer")
+            structured_answer = (
+                StructuredAnswer.model_validate(raw_structured)
+                if isinstance(raw_structured, dict)
+                else None
+            )
+
             answer = str(result).strip()
+            if not answer and structured_answer is not None:
+                answer = structured_answer.short_answer
 
             # Use Case #3: Real Multimodal Claim Verification over the exact read PDF(s)/images
             read_paper_ids = list(wm.get("read_paper_ids") or [])
@@ -1025,6 +1074,7 @@ class AgentSystemFactory:
                 stop_reason=str(result.stop_reason),
                 session_id=session_id,
                 user_id=user_id,
+                structured_answer=structured_answer,
                 loop_trace=wm.get_trace(),
                 metrics=metrics_summary,
                 decisions=decisions_payload,
@@ -1046,3 +1096,432 @@ class AgentSystemFactory:
                 )
             )
             raise
+
+    def _friendly_tool_label(self, tool_name: str) -> str:
+        labels = {
+            "list_papers": "Checking paper library",
+            "get_paper_overview": "Inspecting paper overview",
+            "read_paper": "Reading full research paper",
+            "present_answer": "Building plain-English UI & evidence ratings",
+            "inspect_webpage": "Inspecting paper webpage",
+            "lookup_open_access_pdf": "Searching open-access PDFs",
+            "download_and_preview_paper": "Downloading & previewing paper",
+            "save_paper": "Saving paper to library",
+            "web_fetch": "Fetching web research page",
+        }
+        return labels.get(tool_name, f"Running {tool_name}")
+
+    def _friendly_tool_input(self, tool_name: str, tool_input: Any) -> str:
+        if not isinstance(tool_input, dict):
+            return ""
+        if tool_name in {"read_paper", "get_paper_overview"}:
+            pid = str(tool_input.get("paper_id") or "").strip()
+            if pid:
+                doc = self.paper_store.get(pid)
+                if doc is not None:
+                    return f"Reading '{doc.metadata.title}'"
+                return f"Paper ID: {pid}"
+        if tool_name == "present_answer":
+            evals = tool_input.get("paper_evaluations")
+            count = len(evals) if isinstance(evals, list) else 0
+            if count:
+                return f"Rating {count} {'paper' if count == 1 else 'papers'} & formatting UI cards"
+            return "Formatting plain-English UI cards"
+        if tool_name in {"inspect_webpage", "download_and_preview_paper", "web_fetch"}:
+            url = str(tool_input.get("url") or "").strip()
+            return url[:120] if url else ""
+        return ""
+
+    async def invoke_stream(
+        self,
+        prompt: str,
+        *,
+        user_id: str,
+        session_id: str,
+        paper_ids: list[str] | None = None,
+        images: list[dict[str, Any]] | None = None,
+        request_id: str | None = None,
+        cancel_signal: threading.Event | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream live agent thinking, tool calls, structured answer UI, decisions, and text tokens."""
+        started_ms = int(time.time() * 1000)
+        trace_id = request_id or uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        signal = cancel_signal or threading.Event()
+        deadline = time.monotonic() + self.settings.request_timeout_seconds
+
+        yield {
+            "type": "status",
+            "phase": "thinking",
+            "message": "Routing question & checking paper library...",
+            "session_id": session_id,
+            "timestamp_ms": int(time.time() * 1000),
+        }
+
+        tool_names_by_id: dict[str, str] = {}
+        started_tool_ids: set[str] = set()
+        emitted_structured = False
+        final_result: Any = None
+        cycle_num = 0
+        seen_reasoning_via_top_level = False
+
+        try:
+            all_papers = self.paper_store.list_papers()
+            allowed_set = set(paper_ids) if paper_ids else None
+            scoped_papers = (
+                [p for p in all_papers if p.paper_id in allowed_set]
+                if allowed_set is not None
+                else all_papers
+            )
+
+            routing = await self._run_query_router(
+                wm,
+                prompt=prompt,
+                papers=scoped_papers,
+                explicit_paper_ids=paper_ids,
+                images=images,
+            )
+
+            thinking_override = routing.thinking_level if routing is not None else None
+            effective_prompt = prompt
+            if routing is not None:
+                yield {
+                    "type": "thinking",
+                    "cycle": 0,
+                    "message": (
+                        f"Selected route: {routing.route.replace('_', ' ')} "
+                        f"({len(routing.selected_paper_ids)} pre-selected papers)"
+                        if routing.selected_paper_ids
+                        else f"Selected route: {routing.route.replace('_', ' ')}"
+                    ),
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                if routing.route == "web_research":
+                    effective_prompt = (
+                        f"{prompt}\n\n"
+                        "[Context from Gemini Decision 1 Router (route=web_research): "
+                        "Use your built-in web search and `web_fetch(url)` to look up current "
+                        "information or external papers on the web, and cite the source URLs.]"
+                    )
+                elif scoped_papers:
+                    by_id = {p.paper_id: p for p in scoped_papers}
+                    if routing.route == "metadata_only":
+                        catalog_brief = "\n".join(
+                            f"- {p.paper_id} | {p.title} ({p.page_count} pages, {p.source_type}): "
+                            f"{(p.analysis.summary if p.analysis else '')[:350]}"
+                            for p in scoped_papers[:30]
+                        )
+                        effective_prompt = (
+                            f"{prompt}\n\n"
+                            "[Context from Gemini Decision 1 Router (route=metadata_only): "
+                            "Answer directly from the catalog below without opening raw PDFs unless "
+                            f"full-text verification is genuinely needed.\n{catalog_brief}]"
+                        )
+                    elif routing.selected_paper_ids:
+                        selected_lines = [
+                            f"- paper_id={pid} | title={by_id[pid].title}"
+                            for pid in routing.selected_paper_ids
+                            if pid in by_id
+                        ]
+                        if selected_lines:
+                            effective_prompt = (
+                                f"{prompt}\n\n"
+                                f"[Context from Gemini Decision 1 Router (route={routing.route}, "
+                                f"thinking={routing.thinking_level}): Pre-selected relevant paper(s):\n"
+                                + "\n".join(selected_lines)
+                                + "\nYou may call `read_paper(paper_id)` directly without calling "
+                                "`list_papers` first unless you need other papers.]"
+                            )
+
+            tools = [
+                *build_catalog_tools(self.paper_store, allowed_paper_ids=paper_ids),
+                *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
+                *build_answer_tools(),
+                *build_ingestion_tools(
+                    self.paper_store,
+                    original_url="",
+                    http_client=http_client,
+                ),
+            ]
+            if self.settings.enable_web_fetch:
+                tools.append(
+                    make_web_fetch(
+                        mode="markdown",
+                        client=http_client,
+                        max_content_chars=30_000,
+                    )
+                )
+            agent = self._build_paper_agent(
+                tools=tools,
+                working_memory=wm,
+                session_id=session_id,
+                user_id=user_id,
+                thinking_level_override=thinking_override,
+                enable_web_search=self.settings.enable_web_search,
+            )
+
+            invocation_state: dict[str, Any] = {
+                WORKING_MEMORY_STATE_KEY: wm,
+                "user_id": user_id,
+                "session_id": session_id,
+                "paper_ids": paper_ids,
+                "request_id": trace_id,
+            }
+            limits: Limits = {
+                "turns": self.settings.orchestrator_max_turns,
+                "total_tokens": self.settings.max_total_tokens,
+            }
+
+            prompt_input: Any = effective_prompt
+            if images:
+                image_blocks: list[dict[str, Any]] = []
+                for img in images[:4]:
+                    raw = img.get("bytes")
+                    fmt = "png" if img.get("content_type") == "image/png" else "jpeg"
+                    if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+                        image_blocks.append(
+                            {"image": {"format": fmt, "source": {"bytes": bytes(raw)}}}
+                        )
+                if image_blocks:
+                    prompt_input = [{"text": effective_prompt}, *image_blocks]
+
+            async for ev in agent.stream_async(
+                prompt_input,
+                invocation_state=invocation_state,
+                idempotency_token=request_id,
+                cancel_signal=signal,
+                limits=limits,
+            ):
+                if time.monotonic() > deadline:
+                    signal.set()
+                    raise TimeoutError("Agent invocation timed out.")
+
+                if not isinstance(ev, dict):
+                    continue
+
+                if ev.get("start_event_loop"):
+                    cycle_num += 1
+                    yield {
+                        "type": "thinking",
+                        "cycle": cycle_num,
+                        "message": (
+                            "Analyzing your question..."
+                            if cycle_num == 1
+                            else "Synthesizing findings from the papers..."
+                        ),
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+
+                # Live reasoning / thinking tokens (Gemini thinking_config or Claude thinking)
+                top_reasoning = ev.get("reasoningText")
+                if isinstance(top_reasoning, str) and top_reasoning:
+                    seen_reasoning_via_top_level = True
+                    yield {
+                        "type": "thinking_delta",
+                        "delta": top_reasoning,
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+
+                raw_ev = ev.get("event")
+                if isinstance(raw_ev, dict):
+                    cb_start = raw_ev.get("contentBlockStart")
+                    if isinstance(cb_start, dict):
+                        tool_use = cb_start.get("start", {}).get("toolUse")
+                        if isinstance(tool_use, dict):
+                            tu_id = str(tool_use.get("toolUseId") or uuid.uuid4().hex[:8])
+                            tu_name = str(tool_use.get("name") or "tool")
+                            tool_names_by_id[tu_id] = tu_name
+                            if tu_id not in started_tool_ids:
+                                started_tool_ids.add(tu_id)
+                                yield {
+                                    "type": "tool_start",
+                                    "tool_use_id": tu_id,
+                                    "tool_name": tu_name,
+                                    "label": self._friendly_tool_label(tu_name),
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+
+                    if not seen_reasoning_via_top_level:
+                        cb_delta = raw_ev.get("contentBlockDelta")
+                        if isinstance(cb_delta, dict):
+                            rc = cb_delta.get("delta", {}).get("reasoningContent")
+                            if isinstance(rc, dict):
+                                r_text = rc.get("text") or (
+                                    rc.get("reasoningText", {}).get("text")
+                                    if isinstance(rc.get("reasoningText"), dict)
+                                    else ""
+                                )
+                                if isinstance(r_text, str) and r_text:
+                                    yield {
+                                        "type": "thinking_delta",
+                                        "delta": r_text,
+                                        "timestamp_ms": int(time.time() * 1000),
+                                    }
+
+                # Live answer text token streaming
+                text_chunk = ev.get("data")
+                if isinstance(text_chunk, str) and text_chunk:
+                    yield {
+                        "type": "text_delta",
+                        "delta": text_chunk,
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+
+                # Complete assistant toolUse (with parsed arguments) or user toolResult
+                msg = ev.get("message")
+                if isinstance(msg, dict):
+                    role = msg.get("role")
+                    blocks = msg.get("content", [])
+                    if role == "assistant" and isinstance(blocks, list):
+                        for block in blocks:
+                            if isinstance(block, dict) and "toolUse" in block:
+                                tu = block["toolUse"]
+                                tu_id = str(tu.get("toolUseId") or "")
+                                tu_name = str(tu.get("name") or tool_names_by_id.get(tu_id, "tool"))
+                                tool_names_by_id[tu_id] = tu_name
+                                detail = self._friendly_tool_input(tu_name, tu.get("input"))
+                                if tu_id and tu_id not in started_tool_ids:
+                                    started_tool_ids.add(tu_id)
+                                    yield {
+                                        "type": "tool_start",
+                                        "tool_use_id": tu_id,
+                                        "tool_name": tu_name,
+                                        "label": self._friendly_tool_label(tu_name),
+                                        "detail": detail,
+                                        "timestamp_ms": int(time.time() * 1000),
+                                    }
+                                elif detail:
+                                    yield {
+                                        "type": "tool_update",
+                                        "tool_use_id": tu_id,
+                                        "tool_name": tu_name,
+                                        "detail": detail,
+                                        "timestamp_ms": int(time.time() * 1000),
+                                    }
+                    elif role == "user" and isinstance(blocks, list):
+                        for block in blocks:
+                            if isinstance(block, dict) and "toolResult" in block:
+                                tr = block["toolResult"]
+                                tu_id = str(tr.get("toolUseId") or "")
+                                tu_name = tool_names_by_id.get(tu_id, "tool")
+                                status = str(tr.get("status") or "success")
+                                yield {
+                                    "type": "tool_end",
+                                    "tool_use_id": tu_id,
+                                    "tool_name": tu_name,
+                                    "status": "error" if status == "error" else "ok",
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+                        raw_sa = wm.get("structured_answer")
+                        if not emitted_structured and isinstance(raw_sa, dict):
+                            emitted_structured = True
+                            validated = StructuredAnswer.model_validate(raw_sa)
+                            yield {
+                                "type": "structured_answer",
+                                "structured_answer": validated.model_dump(),
+                                "timestamp_ms": int(time.time() * 1000),
+                            }
+
+                if "result" in ev:
+                    final_result = ev["result"]
+
+            metrics_summary = _extract_compact_metrics(final_result)
+            raw_structured = wm.get("structured_answer")
+            structured_answer = (
+                StructuredAnswer.model_validate(raw_structured)
+                if isinstance(raw_structured, dict)
+                else None
+            )
+            answer = str(final_result).strip() if final_result is not None else ""
+            if not answer and structured_answer is not None:
+                answer = structured_answer.short_answer
+
+            read_paper_ids = list(wm.get("read_paper_ids") or [])
+            if read_paper_ids:
+                yield {
+                    "type": "status",
+                    "phase": "thinking",
+                    "message": "Verifying claims against paper documents...",
+                    "session_id": session_id,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+            claim_verification = await self._run_claim_verification(
+                wm,
+                answer=answer,
+                read_paper_ids=read_paper_ids,
+            )
+
+            decisions_payload: dict[str, Any] = {}
+            if routing is not None:
+                decisions_payload["routing"] = routing.to_dict()
+            if claim_verification is not None:
+                decisions_payload["claim_verification"] = claim_verification
+            if decisions_payload:
+                metrics_summary["decisions"] = decisions_payload
+
+            saved_ids = list(wm.get("saved_paper_ids") or [])
+            ingested_papers = [
+                loaded.metadata.model_dump()
+                for sid in saved_ids
+                if (loaded := self.paper_store.get(str(sid))) is not None
+            ]
+            input_summary = f"{prompt} (+{len(images)} image(s))" if images else prompt
+
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ask",
+                    status="ok",
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    session_id=session_id,
+                    user_id=user_id,
+                    input_summary=input_summary,
+                    output_summary=answer,
+                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+                    metrics=metrics_summary,
+                )
+            )
+            yield {
+                "type": "done",
+                "response": answer,
+                "session_id": session_id,
+                "model_id": self.settings.active_model_id,
+                "structured_answer": (
+                    structured_answer.model_dump() if structured_answer is not None else None
+                ),
+                "sources": [],
+                "loop_trace": [entry.to_dict() for entry in wm.get_trace()],
+                "metrics": metrics_summary,
+                "decisions": decisions_payload,
+                "ingested_papers": ingested_papers,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+        except Exception as exc:
+            err_msg = (
+                "Agent invocation timed out."
+                if isinstance(exc, TimeoutError)
+                else f"Agent invocation failed ({type(exc).__name__}): {exc}"
+            )
+            self._save_trace(
+                ExecutionTraceRecord(
+                    trace_id=trace_id,
+                    action="ask",
+                    status="error",
+                    started_at_ms=started_ms,
+                    duration_ms=int(time.time() * 1000) - started_ms,
+                    session_id=session_id,
+                    user_id=user_id,
+                    input_summary=prompt,
+                    error=err_msg,
+                    events=[e.to_dict() for e in wm.get_trace()],
+                )
+            )
+            yield {
+                "type": "error",
+                "error": err_msg,
+                "session_id": session_id,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+

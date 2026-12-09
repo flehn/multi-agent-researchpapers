@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Annotated, Any, Literal
 
 import httpx
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from paper_core.models import IngestionResult, PaperMetadata
-from paper_core.store import AwsPaperStore, LocalPaperStore, PaperStore
+from fastapi.responses import StreamingResponse
+from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer
+from paper_core.store import (
+    AwsPaperStore,
+    LocalPaperStore,
+    PaperStore,
+    build_document_view_payload,
+    resolve_paper_file_bytes,
+)
 from paper_core.traces import (
     DynamoDBTraceStore,
     ExecutionTraceRecord,
@@ -36,6 +46,7 @@ class ChatImageAttachment(BaseModel):
 class InvocationRequest(BaseModel):
     action: Literal["ask", "ingest_link", "ingest_upload", "ingest_s3"] = "ask"
     prompt: str | None = Field(default=None, max_length=32000)
+    stream: bool = False
     url: str | None = None
     title: str | None = None
     filename: str | None = None
@@ -53,6 +64,7 @@ class InvocationResponse(BaseModel):
     response: str
     session_id: str
     model_id: str
+    structured_answer: StructuredAnswer | None = None
     sources: list[dict[str, Any]] = Field(default_factory=list)
     loop_trace: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
@@ -129,12 +141,89 @@ def create_app(
         """Required Bedrock AgentCore Runtime health check endpoint."""
         return PingResponse(status="Healthy", time_of_last_update=int(time.time()))
 
-    @app.post("/invocations", response_model=InvocationResponse)
+    def _decode_chat_images(items: list[ChatImageAttachment]) -> list[dict[str, Any]]:
+        decoded: list[dict[str, Any]] = []
+        for idx, img in enumerate(items[:MAX_CHAT_IMAGES]):
+            try:
+                img_bytes = base64.b64decode(img.data_b64)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid base64 image at index {idx}."
+                ) from exc
+            if not img_bytes:
+                raise HTTPException(status_code=400, detail=f"Image at index {idx} is empty.")
+            if len(img_bytes) > MAX_CHAT_IMAGE_BYTES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Image '{img.filename}' exceeds the 6 MB inline chat image limit.",
+                )
+            decoded.append(
+                {
+                    "filename": img.filename,
+                    "content_type": img.content_type,
+                    "bytes": img_bytes,
+                }
+            )
+        return decoded
+
+    def _sse_stream_response(
+        *,
+        prompt: str,
+        user_id: str,
+        session_id: str,
+        paper_ids: list[str] | None,
+        images: list[dict[str, Any]] | None = None,
+    ) -> StreamingResponse:
+        async def event_generator() -> AsyncIterator[bytes]:
+            stream = system.invoke_stream(
+                prompt,
+                user_id=user_id,
+                session_id=session_id,
+                paper_ids=paper_ids,
+                images=images,
+                request_id=str(uuid.uuid4()),
+                http_client=http_client,
+            )
+            ait = stream.__aiter__()
+            pending_next: asyncio.Task[dict[str, Any]] | None = None
+            try:
+                while True:
+                    if pending_next is None:
+                        pending_next = asyncio.create_task(ait.__anext__())
+                    done, _ = await asyncio.wait({pending_next}, timeout=12.0)
+                    if not done:
+                        yield b": keepalive\n\n"
+                        continue
+                    try:
+                        event = pending_next.result()
+                    except StopAsyncIteration:
+                        pending_next = None
+                        break
+                    pending_next = None
+                    ev_type = str(event.get("type") or "message")
+                    frame = f"event: {ev_type}\ndata: {json.dumps(event, default=str)}\n\n"
+                    yield frame.encode("utf-8")
+            finally:
+                if pending_next is not None and not pending_next.done():
+                    pending_next.cancel()
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/invocations", response_model=None)
     async def invocations(
         payload: InvocationRequest,
         x_amzn_bedrock_agentcore_runtime_session_id: str | None = Header(default=None),
-    ) -> InvocationResponse:
-        """Required Bedrock AgentCore Runtime invocation endpoint."""
+        accept: str | None = Header(default=None),
+    ) -> InvocationResponse | StreamingResponse:
+        """Required Bedrock AgentCore Runtime invocation endpoint (JSON or SSE stream)."""
         session_id = (
             payload.session_id
             or x_amzn_bedrock_agentcore_runtime_session_id
@@ -260,28 +349,7 @@ def create_app(
                 timestamp_ms=int(time.time() * 1000),
             )
 
-        decoded_images: list[dict[str, Any]] = []
-        for idx, img in enumerate(payload.images[:MAX_CHAT_IMAGES]):
-            try:
-                img_bytes = base64.b64decode(img.data_b64)
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=400, detail=f"Invalid base64 image at index {idx}."
-                ) from exc
-            if not img_bytes:
-                raise HTTPException(status_code=400, detail=f"Image at index {idx} is empty.")
-            if len(img_bytes) > MAX_CHAT_IMAGE_BYTES:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Image '{img.filename}' exceeds the 6 MB inline chat image limit.",
-                )
-            decoded_images.append(
-                {
-                    "filename": img.filename,
-                    "content_type": img.content_type,
-                    "bytes": img_bytes,
-                }
-            )
+        decoded_images = _decode_chat_images(payload.images)
 
         prompt = (payload.prompt or "").strip()
         if not prompt and decoded_images:
@@ -293,6 +361,15 @@ def create_app(
             raise HTTPException(status_code=400, detail="prompt or image attachment is required.")
 
         paper_ids = payload.paper_ids or payload.metadata.get("paper_ids")
+
+        if payload.stream or (accept and "text/event-stream" in accept.lower()):
+            return _sse_stream_response(
+                prompt=prompt,
+                user_id=user_id,
+                session_id=session_id,
+                paper_ids=paper_ids,
+                images=decoded_images or None,
+            )
 
         try:
             output = await system.invoke(
@@ -325,11 +402,42 @@ def create_app(
             response=output.answer,
             session_id=output.session_id,
             model_id=cfg.active_model_id,
+            structured_answer=output.structured_answer,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             decisions=output.decisions,
             ingested_papers=output.ingested_papers,
             timestamp_ms=int(time.time() * 1000),
+        )
+
+    @app.post("/invocations/stream")
+    async def invocations_stream(
+        payload: InvocationRequest,
+        x_amzn_bedrock_agentcore_runtime_session_id: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        """Stream live agent thinking, tool calls, structured UI answer, and text tokens via SSE."""
+        decoded_images = _decode_chat_images(payload.images)
+        prompt = (payload.prompt or "").strip()
+        if not prompt and decoded_images:
+            prompt = (
+                "Analyze the attached image(s). If they contain research paper URLs, arXiv IDs, "
+                "or references, list them clearly (and ingest them if appropriate)."
+            )
+        if not prompt:
+            raise HTTPException(status_code=400, detail="prompt or image attachment is required.")
+        session_id = (
+            payload.session_id
+            or x_amzn_bedrock_agentcore_runtime_session_id
+            or str(uuid.uuid4())
+        )
+        user_id = payload.user_id or "anonymous"
+        paper_ids = payload.paper_ids or payload.metadata.get("paper_ids")
+        return _sse_stream_response(
+            prompt=prompt,
+            user_id=user_id,
+            session_id=session_id,
+            paper_ids=paper_ids,
+            images=decoded_images or None,
         )
 
     @app.get("/config")
@@ -384,6 +492,36 @@ def create_app(
     async def list_papers() -> list[PaperMetadata]:
         """List all verified papers stored in S3/DynamoDB."""
         return store.list_papers()
+
+    @app.get("/papers/search")
+    async def search_papers(q: str = "") -> list[dict[str, Any]]:
+        """Text search across stored paper metadata, study profiles, and parsed document text."""
+        return store.search_papers(q)
+
+    @app.get("/papers/{paper_id}/document")
+    async def get_paper_document(paper_id: str) -> dict[str, Any]:
+        """Return complete paper metadata, parsed pages/text, and inline view URL if S3-backed."""
+        payload = build_document_view_payload(store, paper_id)
+        if payload is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        return payload
+
+    @app.get("/papers/{paper_id}/file")
+    async def get_paper_file(paper_id: str) -> Response:
+        """Serve the actual stored PDF or text document inline."""
+        resolved = resolve_paper_file_bytes(store, paper_id)
+        if resolved is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        data, media_type, filename = resolved
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'inline; filename="{safe_name}"',
+                "Cache-Control": "private, max-age=300",
+            },
+        )
 
     @app.get("/papers/{paper_id}")
     async def get_paper(paper_id: str) -> dict[str, Any]:

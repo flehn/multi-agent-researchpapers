@@ -5,7 +5,116 @@ from __future__ import annotations
 import time
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+EvidenceLevel = Literal["strong", "moderate", "preliminary", "mixed", "insufficient"]
+CausalStrength = Literal[
+    "causal_experiment",
+    "quasi_experimental",
+    "correlational",
+    "meta_analysis",
+    "benchmark_simulation",
+    "qualitative_case_study",
+    "theoretical_review",
+]
+SampleAdequacy = Literal["large", "moderate", "small", "not_applicable"]
+ClaimStance = Literal["supports", "partially_supports", "contradicts", "contextual"]
+
+
+def _normalize_evidence_level(value: object) -> str:
+    raw = str(value or "moderate").strip().lower().replace(" ", "_").replace("-", "_")
+    mapping = {
+        "high": "strong",
+        "very_strong": "strong",
+        "strong": "strong",
+        "medium": "moderate",
+        "moderate": "moderate",
+        "low": "preliminary",
+        "weak": "preliminary",
+        "early": "preliminary",
+        "preliminary": "preliminary",
+        "mixed": "mixed",
+        "conflicting": "mixed",
+        "inconclusive": "mixed",
+        "none": "insufficient",
+        "not_covered": "insufficient",
+        "insufficient": "insufficient",
+    }
+    return mapping.get(raw, "moderate")
+
+
+def _normalize_study_design(value: object) -> str:
+    raw = str(value or "correlational").strip().lower().replace(" ", "_").replace("-", "_")
+    if raw in {
+        "causal_experiment",
+        "quasi_experimental",
+        "correlational",
+        "meta_analysis",
+        "benchmark_simulation",
+        "qualitative_case_study",
+        "theoretical_review",
+    }:
+        return raw
+    if any(k in raw for k in ("meta", "systematic_review")):
+        return "meta_analysis"
+    if any(k in raw for k in ("quasi", "natural_exp", "diff_in_diff", "instrumental")):
+        return "quasi_experimental"
+    if any(k in raw for k in ("rct", "random", "causal", "controlled_exp", "experiment")):
+        return "causal_experiment"
+    if any(k in raw for k in ("benchmark", "simulation", "ablation", "computational", "empirical_eval")):
+        return "benchmark_simulation"
+    if any(k in raw for k in ("qualitative", "case_study", "interview", "ethnog")):
+        return "qualitative_case_study"
+    if any(k in raw for k in ("theory", "theoretical", "review", "survey_paper", "opinion", "position")):
+        return "theoretical_review"
+    return "correlational"
+
+
+def _normalize_sample_adequacy(value: object) -> str:
+    raw = str(value or "moderate").strip().lower().replace(" ", "_").replace("-", "_")
+    mapping = {
+        "large": "large",
+        "high": "large",
+        "well_powered": "large",
+        "strong": "large",
+        "adequate": "moderate",
+        "medium": "moderate",
+        "moderate": "moderate",
+        "small": "small",
+        "low": "small",
+        "limited": "small",
+        "underpowered": "small",
+        "tiny": "small",
+        "n/a": "not_applicable",
+        "na": "not_applicable",
+        "none": "not_applicable",
+        "not_reported": "not_applicable",
+        "not_applicable": "not_applicable",
+    }
+    return mapping.get(raw, "moderate")
+
+
+def _normalize_claim_stance(value: object) -> str:
+    raw = str(value or "supports").strip().lower().replace(" ", "_").replace("-", "_")
+    mapping = {
+        "supports": "supports",
+        "support": "supports",
+        "supporting": "supports",
+        "confirms": "supports",
+        "partially_supports": "partially_supports",
+        "partial": "partially_supports",
+        "mixed": "partially_supports",
+        "nuanced": "partially_supports",
+        "contradicts": "contradicts",
+        "refutes": "contradicts",
+        "opposes": "contradicts",
+        "challenges": "contradicts",
+        "contextual": "contextual",
+        "context": "contextual",
+        "background": "contextual",
+        "neutral": "contextual",
+    }
+    return mapping.get(raw, "supports")
 
 
 class PaperPage(BaseModel):
@@ -24,6 +133,89 @@ class PaperAnalysis(BaseModel):
     key_findings: list[str] = Field(default_factory=list)
     topics: list[str] = Field(default_factory=list)
     sections: list[str] = Field(default_factory=list)
+    study_type: str = ""
+    sample_size: str = ""
+    main_approach: str = ""
+    limitations: list[str] = Field(default_factory=list)
+
+
+class ExplanationStep(BaseModel):
+    """Single bite-sized plain-English step explaining a concept with zero assumed prior knowledge."""
+
+    title: str
+    explanation: str
+
+
+class GlossaryTerm(BaseModel):
+    """Plain-English explanation of any technical or scientific term mentioned in the answer."""
+
+    term: str
+    plain_meaning: str
+
+
+class PaperEvidenceEvaluation(BaseModel):
+    """Structured scientific quality appraisal of a single paper for a specific claim/question."""
+
+    paper_id: str = ""
+    paper_title: str
+    authors_or_year: str = ""
+    relevance_stance: ClaimStance = "supports"
+    evidence_rating: int = Field(default=3, ge=1, le=5)
+    evidence_rating_label: str = ""
+    study_design: CausalStrength = "correlational"
+    study_design_label: str = ""
+    proves_causation: bool = False
+    sample_size: str = ""
+    sample_adequacy: SampleAdequacy = "moderate"
+    sample_adequacy_note: str = ""
+    main_approach: str = ""
+    main_findings: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    rating_rationale: str = ""
+    citation_pages: list[str] = Field(default_factory=list)
+
+    @field_validator("relevance_stance", mode="before")
+    @classmethod
+    def _v_stance(cls, v: object) -> str:
+        return _normalize_claim_stance(v)
+
+    @field_validator("study_design", mode="before")
+    @classmethod
+    def _v_design(cls, v: object) -> str:
+        return _normalize_study_design(v)
+
+    @field_validator("sample_adequacy", mode="before")
+    @classmethod
+    def _v_sample(cls, v: object) -> str:
+        return _normalize_sample_adequacy(v)
+
+    @field_validator("evidence_rating", mode="before")
+    @classmethod
+    def _v_rating(cls, v: object) -> int:
+        try:
+            num = int(round(float(v)))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 3
+        return max(1, min(5, num))
+
+
+class StructuredAnswer(BaseModel):
+    """UI-first plain-English knowledge answer paired with per-paper scientific rigor ratings."""
+
+    short_answer: str
+    confidence_level: EvidenceLevel = "moderate"
+    confidence_summary: str = ""
+    simple_explanation: list[ExplanationStep] = Field(default_factory=list)
+    everyday_analogy: str = ""
+    key_takeaways: list[str] = Field(default_factory=list)
+    glossary: list[GlossaryTerm] = Field(default_factory=list)
+    paper_evaluations: list[PaperEvidenceEvaluation] = Field(default_factory=list)
+    follow_up_questions: list[str] = Field(default_factory=list)
+
+    @field_validator("confidence_level", mode="before")
+    @classmethod
+    def _v_confidence(cls, v: object) -> str:
+        return _normalize_evidence_level(v)
 
 
 class PaperMetadata(BaseModel):

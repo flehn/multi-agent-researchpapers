@@ -1,3 +1,18 @@
+export type EvidenceLevel = "strong" | "moderate" | "preliminary" | "mixed" | "insufficient";
+
+export type CausalStrength =
+  | "causal_experiment"
+  | "quasi_experimental"
+  | "correlational"
+  | "meta_analysis"
+  | "benchmark_simulation"
+  | "qualitative_case_study"
+  | "theoretical_review";
+
+export type SampleAdequacy = "large" | "moderate" | "small" | "not_applicable";
+
+export type ClaimStance = "supports" | "partially_supports" | "contradicts" | "contextual";
+
 export interface PaperAnalysis {
   title?: string | null;
   authors: string[];
@@ -5,6 +20,52 @@ export interface PaperAnalysis {
   key_findings: string[];
   topics: string[];
   sections: string[];
+  study_type?: string;
+  sample_size?: string;
+  main_approach?: string;
+  limitations?: string[];
+}
+
+export interface ExplanationStep {
+  title: string;
+  explanation: string;
+}
+
+export interface GlossaryTerm {
+  term: string;
+  plain_meaning: string;
+}
+
+export interface PaperEvidenceEvaluation {
+  paper_id: string;
+  paper_title: string;
+  authors_or_year: string;
+  relevance_stance: ClaimStance;
+  evidence_rating: number;
+  evidence_rating_label: string;
+  study_design: CausalStrength;
+  study_design_label: string;
+  proves_causation: boolean;
+  sample_size: string;
+  sample_adequacy: SampleAdequacy;
+  sample_adequacy_note: string;
+  main_approach: string;
+  main_findings: string[];
+  limitations: string[];
+  rating_rationale: string;
+  citation_pages: string[];
+}
+
+export interface StructuredAnswer {
+  short_answer: string;
+  confidence_level: EvidenceLevel;
+  confidence_summary: string;
+  simple_explanation: ExplanationStep[];
+  everyday_analogy: string;
+  key_takeaways: string[];
+  glossary: GlossaryTerm[];
+  paper_evaluations: PaperEvidenceEvaluation[];
+  follow_up_questions: string[];
 }
 
 export interface PaperMetadata {
@@ -85,6 +146,7 @@ export interface InvocationResult {
   response: string;
   session_id: string;
   model_id: string;
+  structured_answer?: StructuredAnswer | null;
   sources: SourceEvidence[];
   loop_trace: LoopEvent[];
   metrics: Record<string, unknown>;
@@ -431,6 +493,117 @@ export async function deletePaper(paperId: string, token: string | null): Promis
   });
 }
 
+export interface PaperSearchHit {
+  paper: PaperMetadata;
+  match_field: string;
+  snippet: string;
+}
+
+export interface PaperDocumentPage {
+  page_number: number;
+  text: string;
+}
+
+export interface PaperDocumentView {
+  metadata: PaperMetadata;
+  filename: string;
+  content_type: string;
+  has_raw_file: boolean;
+  has_raw_pdf: boolean;
+  download_url?: string | null;
+  pages: PaperDocumentPage[];
+  full_text: string;
+}
+
+export type AgentStreamEvent =
+  | { type: "status"; phase?: string; message: string; session_id?: string; timestamp_ms?: number }
+  | { type: "thinking"; cycle?: number; message: string; timestamp_ms?: number }
+  | { type: "thinking_delta"; delta: string; timestamp_ms?: number }
+  | {
+      type: "tool_start";
+      tool_use_id: string;
+      tool_name: string;
+      label: string;
+      detail?: string;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "tool_update";
+      tool_use_id: string;
+      tool_name: string;
+      detail: string;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "tool_end";
+      tool_use_id: string;
+      tool_name: string;
+      status: "ok" | "error";
+      timestamp_ms?: number;
+    }
+  | { type: "structured_answer"; structured_answer: StructuredAnswer; timestamp_ms?: number }
+  | { type: "text_delta"; delta: string; timestamp_ms?: number }
+  | ({ type: "done" } & InvocationResult)
+  | { type: "error"; error: string; session_id?: string; timestamp_ms?: number };
+
+export async function searchPapers(
+  query: string,
+  token: string | null
+): Promise<PaperSearchHit[]> {
+  return tracedFetch<PaperSearchHit[]>(`/papers/search?q=${encodeURIComponent(query)}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function getPaperDocument(
+  paperId: string,
+  token: string | null
+): Promise<PaperDocumentView> {
+  return tracedFetch<PaperDocumentView>(`/papers/${encodeURIComponent(paperId)}/document`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function fetchPaperFileBlob(
+  paperId: string,
+  token: string | null
+): Promise<{ blob: Blob; contentType: string }> {
+  const path = `/papers/${encodeURIComponent(paperId)}/file`;
+  const started = performance.now();
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: authHeaders(token),
+  });
+  const durationMs = Math.round(performance.now() - started);
+  if (!res.ok) {
+    const rawText = await res.text();
+    const errMsg = extractErrorMessage(rawText, res.status);
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs: Date.now(),
+      method: "GET",
+      path,
+      status: res.status,
+      ok: false,
+      durationMs,
+      error: errMsg,
+    });
+    throw new Error(errMsg);
+  }
+  const blob = await res.blob();
+  const contentType = res.headers.get("content-type") || blob.type || "application/octet-stream";
+  recordApiLog({
+    id: crypto.randomUUID(),
+    timestampMs: Date.now(),
+    method: "GET",
+    path,
+    status: res.status,
+    ok: true,
+    durationMs,
+    responsePreview: `${contentType} (${blob.size} bytes)`,
+  });
+  return { blob, contentType };
+}
+
 export async function askPapers(params: {
   prompt: string;
   sessionId: string;
@@ -464,6 +637,199 @@ export async function askPapers(params: {
     },
     logPreview
   );
+}
+
+export async function askPapersStream(params: {
+  prompt: string;
+  sessionId: string;
+  paperIds?: string[];
+  images?: ChatImageAttachment[];
+  token: string | null;
+  onEvent: (event: AgentStreamEvent) => void;
+  signal?: AbortSignal;
+}): Promise<InvocationResult> {
+  const path = "/invocations/stream";
+  const payload = {
+    prompt: params.prompt,
+    session_id: params.sessionId,
+    paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
+    images: params.images && params.images.length > 0 ? params.images : undefined,
+  };
+  const body = JSON.stringify(payload);
+  const logPreview = JSON.stringify({
+    prompt: params.prompt,
+    session_id: params.sessionId,
+    paper_ids: payload.paper_ids,
+    images: params.images?.map((i) => ({
+      filename: i.filename,
+      content_type: i.content_type,
+      b64_chars: i.data_b64.length,
+    })),
+  });
+
+  const started = performance.now();
+  const timestampMs = Date.now();
+  const res = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers: authHeaders(params.token, {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    }),
+    body,
+    signal: params.signal,
+  });
+
+  if (res.status === 404 || res.status === 405) {
+    return askPapers({
+      prompt: params.prompt,
+      sessionId: params.sessionId,
+      paperIds: params.paperIds,
+      images: params.images,
+      token: params.token,
+    });
+  }
+
+  if (!res.ok) {
+    const rawText = await res.text();
+    const errMsg = extractErrorMessage(rawText, res.status);
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
+      method: "POST",
+      path,
+      status: res.status,
+      ok: false,
+      durationMs: Math.round(performance.now() - started),
+      requestPreview: logPreview,
+      responsePreview: rawText.slice(0, 1500),
+      error: errMsg,
+    });
+    throw new Error(errMsg);
+  }
+
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("text/event-stream") || !res.body) {
+    const json = (await res.json()) as InvocationResult;
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
+      method: "POST",
+      path,
+      status: res.status,
+      ok: true,
+      durationMs: Math.round(performance.now() - started),
+      requestPreview: body,
+      responsePreview: JSON.stringify(json).slice(0, 1500),
+    });
+    params.onEvent({ type: "done", ...json });
+    return json;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  const streamState: {
+    finalResult: InvocationResult | null;
+    accumulatedText: string;
+    latestStructured: StructuredAnswer | null;
+    eventCount: number;
+  } = {
+    finalResult: null,
+    accumulatedText: "",
+    latestStructured: null,
+    eventCount: 0,
+  };
+
+  const processFrame = (rawFrame: string) => {
+    const lines = rawFrame.split("\n");
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith(":")) continue;
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const payloadStr = dataLines.join("\n").trim();
+    if (!payloadStr) return;
+
+    let parsed: AgentStreamEvent;
+    try {
+      parsed = JSON.parse(payloadStr) as AgentStreamEvent;
+    } catch {
+      return;
+    }
+    streamState.eventCount += 1;
+    if (parsed.type === "text_delta") {
+      streamState.accumulatedText += parsed.delta;
+    } else if (parsed.type === "structured_answer") {
+      streamState.latestStructured = parsed.structured_answer;
+    } else if (parsed.type === "done") {
+      streamState.finalResult = parsed;
+    } else if (parsed.type === "error") {
+      throw new Error(parsed.error || "Agent streaming error");
+    }
+    params.onEvent(parsed);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let sepIndex = buffer.indexOf("\n\n");
+      while (sepIndex !== -1) {
+        const frame = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        if (frame.trim()) {
+          processFrame(frame);
+        }
+        sepIndex = buffer.indexOf("\n\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processFrame(buffer);
+    }
+  } catch (err) {
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
+      method: "POST",
+      path,
+      status: res.status,
+      ok: false,
+      durationMs: Math.round(performance.now() - started),
+      requestPreview: body,
+      error: err instanceof Error ? err.message : "SSE stream interrupted",
+    });
+    throw err;
+  }
+
+  const result: InvocationResult = streamState.finalResult ?? {
+    response: streamState.accumulatedText || streamState.latestStructured?.short_answer || "",
+    session_id: params.sessionId,
+    model_id: "",
+    structured_answer: streamState.latestStructured,
+    sources: [],
+    loop_trace: [],
+    metrics: {},
+    timestamp_ms: Date.now(),
+  };
+
+  recordApiLog({
+    id: crypto.randomUUID(),
+    timestampMs,
+    method: "POST",
+    path,
+    status: res.status,
+    ok: true,
+    durationMs: Math.round(performance.now() - started),
+    requestPreview: body,
+    responsePreview: `SSE stream completed (${streamState.eventCount} events): ${result.response.slice(0, 300)}`,
+  });
+
+  return result;
 }
 
 export type RuntimeConfigMap = Record<string, Record<string, unknown>>;

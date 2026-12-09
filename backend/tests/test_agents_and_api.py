@@ -254,3 +254,202 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     assert all(t["status"] == "ok" and "traces" not in t["metrics"] for t in ask_traces)
 
     assert client.delete(f"/papers/{paper_id}").status_code == 200
+
+
+def test_structured_ui_answer_and_study_quality_rating(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=str(tmp_path))
+    store = LocalPaperStore(tmp_path)
+    trace_store = LocalTraceStore(tmp_path)
+
+    def structured_responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
+        prompt, results = latest_turn_prompt_and_results(messages)
+        tool_names = {spec["name"] for spec in tool_specs}
+
+        if prompt.startswith("Evaluate this uploaded"):
+            if "save_paper" not in results:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "save_paper",
+                            "input": {
+                                "title": "Sleep and Memory Consolidation",
+                                "authors": ["A. Researcher", "B. Scientist"],
+                                "summary": "Tested whether a full night of sleep improves word recall.",
+                                "key_findings": ["Participants who slept recalled 22% more words."],
+                                "topics": ["sleep", "memory"],
+                                "study_type": "Randomized Controlled Trial",
+                                "sample_size": "180 healthy adults",
+                                "main_approach": "Randomly split volunteers into sleep vs. awake groups.",
+                                "limitations": ["Only tested young adults over 24 hours."],
+                            },
+                        }
+                    ]
+                }
+            return {"text": "Saved study."}
+
+        assert "present_answer" in tool_names
+        if "list_papers" not in results:
+            return {"tool_calls": [{"name": "list_papers", "input": {}}]}
+        papers = json.loads(results["list_papers"][-1])["papers"]
+        pid = papers[0]["paper_id"]
+        if "read_paper" not in results:
+            return {"tool_calls": [{"name": "read_paper", "input": {"paper_id": pid}}]}
+        if "present_answer" not in results:
+            return {
+                "tool_calls": [
+                    {
+                        "name": "present_answer",
+                        "input": {
+                            "short_answer": "Yes — getting a full night of sleep helps your brain lock in new memories.",
+                            "confidence_level": "Strong",
+                            "confidence_summary": "Backed by a randomized controlled experiment, though it only lasted 24 hours.",
+                            "simple_explanation": [
+                                {
+                                    "title": "Your brain replays what you learned",
+                                    "explanation": "While you sleep, your brain practices new information so it sticks better the next morning.",
+                                }
+                            ],
+                            "everyday_analogy": "Think of sleep like clicking 'Save' on a document after typing it.",
+                            "key_takeaways": [
+                                "People who slept remembered 22% more words than people who stayed awake."
+                            ],
+                            "glossary": [
+                                {
+                                    "term": "Randomized Controlled Trial",
+                                    "plain_meaning": "A fair test where people are split into groups by chance so we can see true cause and effect.",
+                                }
+                            ],
+                            "paper_evaluations": [
+                                {
+                                    "paper_id": pid,
+                                    "paper_title": "Sleep and Memory Consolidation",
+                                    "authors_or_year": "Researcher & Scientist",
+                                    "relevance_stance": "supports",
+                                    "evidence_rating": 4,
+                                    "evidence_rating_label": "Strong Causal Experiment",
+                                    "study_design": "RCT",
+                                    "study_design_label": "Randomized Controlled Trial",
+                                    "proves_causation": True,
+                                    "sample_size": "180 healthy adults",
+                                    "sample_adequacy": "moderate",
+                                    "sample_adequacy_note": "Large enough for clear short-term differences, though only young adults were tested.",
+                                    "main_approach": "Volunteers learned word pairs and were randomly assigned to sleep or stay awake before a recall test.",
+                                    "main_findings": ["Sleep group recalled 22% more words after 24 hours."],
+                                    "limitations": [
+                                        "Only tested young healthy adults.",
+                                        "Did not measure memory beyond 24 hours.",
+                                    ],
+                                    "rating_rationale": "Random assignment establishes cause and effect, but the short timeframe keeps it at 4/5.",
+                                    "citation_pages": ["p. 1"],
+                                }
+                            ],
+                            "follow_up_questions": ["Does a short nap give the same benefit as a full night?"],
+                        },
+                    }
+                ]
+            }
+        return {"text": "Yes — a full night of sleep helps your brain lock in new memories."}
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=structured_responder),
+    )
+    app = create_app(
+        settings=cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        agent_system=system,
+    )
+    client = TestClient(app)
+
+    upload = client.post(
+        "/papers/upload",
+        files={
+            "file": (
+                "sleep_rct.txt",
+                b"Randomized trial of 180 adults showing 22% better word recall after sleep.",
+                "text/plain",
+            )
+        },
+    )
+    assert upload.status_code == 200
+    paper_meta = upload.json()
+    assert paper_meta["analysis"]["study_type"] == "Randomized Controlled Trial"
+    assert paper_meta["analysis"]["sample_size"] == "180 healthy adults"
+    assert paper_meta["analysis"]["limitations"] == ["Only tested young adults over 24 hours."]
+
+    ask = client.post(
+        "/invocations",
+        json={"prompt": "Does sleep actually help me remember what I study?", "session_id": "sess-ui"},
+    )
+    assert ask.status_code == 200
+    body = ask.json()
+    sa = body["structured_answer"]
+    assert sa is not None
+    assert sa["confidence_level"] == "strong"
+    assert sa["short_answer"].startswith("Yes")
+    assert len(sa["simple_explanation"]) == 1
+    assert sa["everyday_analogy"].startswith("Think of sleep")
+    assert len(sa["glossary"]) == 1
+    assert len(sa["paper_evaluations"]) == 1
+    ev = sa["paper_evaluations"][0]
+    assert ev["study_design"] == "causal_experiment"
+    assert ev["proves_causation"] is True
+    assert ev["evidence_rating"] == 4
+    assert ev["sample_adequacy"] == "moderate"
+    assert len(ev["limitations"]) == 2
+
+    # Paper text search matches both title/metadata and full-text body with snippet
+    pid = paper_meta["paper_id"]
+    search_title = client.get("/papers/search", params={"q": "Memory Consolidation"})
+    assert search_title.status_code == 200
+    assert len(search_title.json()) == 1
+    assert search_title.json()[0]["paper"]["paper_id"] == pid
+
+    search_body = client.get("/papers/search", params={"q": "22% better word recall"})
+    assert search_body.status_code == 200
+    assert len(search_body.json()) == 1
+    assert search_body.json()[0]["paper"]["paper_id"] == pid
+    assert "word recall" in search_body.json()[0]["snippet"].lower()
+
+    # Paper document view + inline raw file serving
+    doc_res = client.get(f"/papers/{pid}/document")
+    assert doc_res.status_code == 200
+    doc_payload = doc_res.json()
+    assert doc_payload["metadata"]["paper_id"] == pid
+    assert "22% better word recall" in doc_payload["full_text"]
+
+    file_res = client.get(f"/papers/{pid}/file")
+    assert file_res.status_code == 200
+    assert "inline;" in file_res.headers.get("content-disposition", "")
+    assert b"22% better word recall" in file_res.content
+
+    # SSE streaming (/invocations/stream and /invocations with stream=True)
+    for endpoint, req_body in [
+        ("/invocations/stream", {"prompt": "Does sleep help?", "session_id": "sess-sse-1"}),
+        ("/invocations", {"prompt": "Does sleep help?", "session_id": "sess-sse-2", "stream": True}),
+    ]:
+        with client.stream("POST", endpoint, json=req_body) as stream_res:
+            assert stream_res.status_code == 200
+            assert "text/event-stream" in stream_res.headers.get("content-type", "")
+            raw_sse = "".join(stream_res.iter_text())
+
+        events = []
+        for frame in raw_sse.split("\n\n"):
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+        event_types = [e["type"] for e in events]
+        assert "status" in event_types
+        assert "thinking" in event_types
+        assert "tool_start" in event_types
+        assert "tool_end" in event_types
+        assert "structured_answer" in event_types
+        assert "text_delta" in event_types
+        assert event_types[-1] == "done"
+        done_ev = events[-1]
+        assert done_ev["structured_answer"]["confidence_level"] == "strong"
+
+

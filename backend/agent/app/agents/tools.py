@@ -7,7 +7,13 @@ import re
 from typing import Any
 
 import httpx
-from paper_core.models import PaperAnalysis
+from paper_core.models import (
+    ExplanationStep,
+    GlossaryTerm,
+    PaperAnalysis,
+    PaperEvidenceEvaluation,
+    StructuredAnswer,
+)
 from paper_core.parser import fetch_and_parse_url, inspect_url_metadata, search_open_access_pdf
 from paper_core.store import PaperStore
 from strands import ToolContext, tool
@@ -25,7 +31,7 @@ def build_catalog_tools(
 
     @tool(context=True)
     def list_papers(tool_context: ToolContext) -> str:
-        """List available papers with their IDs, titles, page counts, and summaries."""
+        """List available papers with their IDs, titles, page counts, summaries, and study profiles."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         papers = store.list_papers()
         if allowed_set is not None:
@@ -40,6 +46,8 @@ def build_catalog_tools(
                 "status": p.status,
                 "summary": p.analysis.summary if p.analysis else "",
                 "topics": p.analysis.topics if p.analysis else [],
+                "study_type": p.analysis.study_type if p.analysis else "",
+                "sample_size": p.analysis.sample_size if p.analysis else "",
             }
             for p in papers
         ]
@@ -364,8 +372,12 @@ def build_ingestion_tools(
         topics: list[str] | None = None,
         sections: list[str] | None = None,
         page_count: int | None = None,
+        study_type: str = "",
+        sample_size: str = "",
+        main_approach: str = "",
+        limitations: list[str] | None = None,
     ) -> str:
-        """Persist the verified paper (raw file + metadata) to S3 and DynamoDB."""
+        """Persist the verified paper (raw file + metadata + plain-English study profile) to S3 and DynamoDB."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         doc = pending.get("doc")
         if doc is None:
@@ -382,6 +394,10 @@ def build_ingestion_tools(
             key_findings=[str(f) for f in (key_findings or []) if str(f).strip()],
             topics=[str(t) for t in (topics or []) if str(t).strip()],
             sections=[str(s) for s in (sections or []) if str(s).strip()],
+            study_type=study_type.strip(),
+            sample_size=sample_size.strip(),
+            main_approach=main_approach.strip(),
+            limitations=[str(item) for item in (limitations or []) if str(item).strip()],
         )
         doc.metadata.analysis = analysis
         if analysis.title:
@@ -424,3 +440,150 @@ def build_ingestion_tools(
     if original_url is not None or allow_url_tools:
         return [inspect_webpage, lookup_open_access_pdf, download_and_preview_paper, save_paper]
     return [save_paper]
+
+
+def build_answer_tools() -> list[Any]:
+    """Tools for rendering structured, UI-first plain-English answers with evidence appraisals."""
+
+    @tool(context=True)
+    def present_answer(
+        tool_context: ToolContext,
+        short_answer: str,
+        confidence_level: str = "moderate",
+        confidence_summary: str = "",
+        simple_explanation: list[dict[str, str]] | None = None,
+        everyday_analogy: str = "",
+        key_takeaways: list[str] | None = None,
+        glossary: list[dict[str, str]] | None = None,
+        paper_evaluations: list[dict[str, Any]] | None = None,
+        follow_up_questions: list[str] | None = None,
+    ) -> str:
+        """Render the final answer as rich visual UI cards instead of a wall of plain text.
+
+        ALWAYS call this tool when answering a user's knowledge question. Write every field in
+        simple, everyday English assuming zero prior background knowledge.
+
+        Args:
+            short_answer: 1-2 crystal-clear sentences answering the user's question in plain English.
+            confidence_level: Overall evidence strength across the papers:
+                "strong", "moderate", "preliminary", "mixed", or "insufficient".
+            confidence_summary: 1 plain-English sentence explaining WHY evidence strength is at this level.
+            simple_explanation: 2-5 bite-sized step cards walking through the topic from scratch.
+                Each item: {"title": "Short plain heading", "explanation": "Simple 1-3 sentence explanation"}.
+            everyday_analogy: Optional relatable real-world analogy that makes the idea click.
+            key_takeaways: 2-4 short, scannable bullet takeaways in plain English.
+            glossary: Plain-English definitions for any technical/scientific terms mentioned.
+                Each item: {"term": "Technical term", "plain_meaning": "Simple everyday meaning"}.
+            paper_evaluations: Scientific quality appraisal for EACH paper backing the answer.
+                Each item dict supports:
+                - paper_id (str): Paper ID from list_papers (if available).
+                - paper_title (str, required): Readable title of the paper.
+                - authors_or_year (str): Short label like "Smith et al., 2023".
+                - relevance_stance (str): "supports", "partially_supports", "contradicts", or "contextual".
+                - evidence_rating (int, 1-5): How rigorously this paper analyzed this claim (5=strongest, 1=weakest).
+                - evidence_rating_label (str): Short plain label like "Strong Causal Experiment" or "Correlational Only".
+                - study_design (str): One of "causal_experiment", "quasi_experimental", "correlational",
+                  "meta_analysis", "benchmark_simulation", "qualitative_case_study", "theoretical_review".
+                - study_design_label (str): Plain-English study type (e.g., "Randomized Controlled Trial" or "Observational Survey").
+                - proves_causation (bool): True ONLY if the study design can establish cause-and-effect; False for correlational/observational studies.
+                - sample_size (str): Exact participants/data studied (e.g., "420 adults", "12 benchmarks", "Not reported").
+                - sample_adequacy (str): "large", "moderate", "small", or "not_applicable".
+                - sample_adequacy_note (str): Plain-English verdict on whether there were enough participants/data.
+                - main_approach (str): Simple explanation of HOW the researchers tested or measured this.
+                - main_findings (list[str]): Plain-English bullet list of what the paper found relevant to this question.
+                - limitations (list[str]): Honest bullet list of caveats, weaknesses, or missing pieces.
+                - rating_rationale (str): 1-2 plain-English sentences explaining why this paper got its 1-5 rating.
+                - citation_pages (list[str]): Optional page/table references like ["p. 4", "Table 2"].
+            follow_up_questions: 2-3 simple suggested next questions the user might want to explore.
+        """
+        wm = get_or_create_working_memory(tool_context.invocation_state)
+
+        steps: list[ExplanationStep] = []
+        for item in simple_explanation or []:
+            if not isinstance(item, dict):
+                continue
+            step_title = str(item.get("title") or "").strip()
+            step_body = str(item.get("explanation") or "").strip()
+            if step_title and step_body:
+                steps.append(ExplanationStep(title=step_title, explanation=step_body))
+
+        terms: list[GlossaryTerm] = []
+        for item in glossary or []:
+            if not isinstance(item, dict):
+                continue
+            term = str(item.get("term") or "").strip()
+            meaning = str(item.get("plain_meaning") or "").strip()
+            if term and meaning:
+                terms.append(GlossaryTerm(term=term, plain_meaning=meaning))
+
+        evaluations: list[PaperEvidenceEvaluation] = []
+        for item in paper_evaluations or []:
+            if not isinstance(item, dict):
+                continue
+            title_val = str(item.get("paper_title") or item.get("title") or "").strip()
+            if not title_val:
+                continue
+            cleaned_item = dict(item)
+            cleaned_item["paper_title"] = title_val
+            for list_field in ("main_findings", "limitations", "citation_pages"):
+                raw_list = cleaned_item.get(list_field)
+                if isinstance(raw_list, str):
+                    cleaned_item[list_field] = [raw_list.strip()] if raw_list.strip() else []
+                elif isinstance(raw_list, list):
+                    cleaned_item[list_field] = [str(x).strip() for x in raw_list if str(x).strip()]
+                else:
+                    cleaned_item[list_field] = []
+            try:
+                evaluations.append(PaperEvidenceEvaluation.model_validate(cleaned_item))
+            except Exception as exc:
+                return json.dumps(
+                    {
+                        "rendered": False,
+                        "error": f"Invalid paper_evaluations entry for '{title_val}': {exc}",
+                    }
+                )
+
+        try:
+            structured = StructuredAnswer(
+                short_answer=short_answer.strip(),
+                confidence_level=confidence_level,  # type: ignore[arg-type]
+                confidence_summary=confidence_summary.strip(),
+                simple_explanation=steps,
+                everyday_analogy=everyday_analogy.strip(),
+                key_takeaways=[str(t).strip() for t in (key_takeaways or []) if str(t).strip()],
+                glossary=terms,
+                paper_evaluations=evaluations,
+                follow_up_questions=[
+                    str(q).strip() for q in (follow_up_questions or []) if str(q).strip()
+                ],
+            )
+        except Exception as exc:
+            return json.dumps({"rendered": False, "error": f"Invalid structured answer: {exc}"})
+
+        if not structured.short_answer:
+            return json.dumps({"rendered": False, "error": "short_answer must not be empty."})
+
+        wm.put("structured_answer", structured.model_dump(), author="paper_agent")
+        wm.record_trace(
+            "paper_agent",
+            "tool",
+            "present_answer",
+            confidence_level=structured.confidence_level,
+            steps=len(structured.simple_explanation),
+            papers_evaluated=len(structured.paper_evaluations),
+            glossary_terms=len(structured.glossary),
+        )
+        return json.dumps(
+            {
+                "rendered": True,
+                "confidence_level": structured.confidence_level,
+                "papers_evaluated": len(structured.paper_evaluations),
+                "note": (
+                    "The interactive UI cards are now populated. Reply with a brief 1-sentence "
+                    "plain-English closing line (do not repeat the whole structured breakdown in text)."
+                ),
+            }
+        )
+
+    return [present_answer]
+
