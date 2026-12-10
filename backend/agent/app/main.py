@@ -14,13 +14,17 @@ import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from paper_core.dynamodb_store import (
+    DynamoDBPaperStore,
+    create_aws_dynamodb_paper_store,
+    create_local_dynamodb_paper_store,
+)
+from paper_core.embedder import build_embedder
 from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer
+from paper_core.reranker import build_reranker
 from paper_core.store import (
-    AwsPaperStore,
-    LocalPaperStore,
-    PaperStore,
-    build_document_view_payload,
-    resolve_paper_file_bytes,
+    abuild_document_view_payload,
+    aresolve_paper_file_bytes,
 )
 from paper_core.traces import (
     DynamoDBTraceStore,
@@ -86,14 +90,50 @@ class PingResponse(BaseModel):
     time_of_last_update: int
 
 
-def _build_paper_store(cfg: Settings) -> PaperStore:
-    if cfg.paper_store_backend == "aws":
-        return AwsPaperStore(
-            table_name=cfg.dynamodb_table_name,
-            bucket_name=cfg.papers_s3_bucket,
+def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
+    is_aws = cfg.paper_store_backend == "aws"
+    api_key = cfg.openrouter_api_key or cfg.nemotron_api_key
+    embedder = build_embedder(
+        provider=cfg.embedding_provider,
+        dimensions=cfg.embedding_dimensions,
+        aws_region=cfg.aws_region,
+        nemotron_url=cfg.nemotron_embed_url,
+        nemotron_model=cfg.nemotron_embed_model,
+        nemotron_api_key=api_key,
+        nemotron_api_key_secret_arn=cfg.nemotron_api_key_secret_arn,
+        nemotron_sagemaker_endpoint=cfg.nemotron_sagemaker_endpoint,
+        allow_local_fallback=not is_aws,
+    )
+    reranker = build_reranker(
+        provider=cfg.reranker_provider,
+        endpoint_url=cfg.reranker_url,
+        model_id=cfg.reranker_model_id,
+        api_key=api_key,
+        api_key_secret_arn=cfg.nemotron_api_key_secret_arn,
+        aws_region=cfg.aws_region,
+        allow_disabled_without_credentials=not is_aws,
+    )
+    if is_aws:
+        return create_aws_dynamodb_paper_store(
+            table_name=cfg.agent_storage_table_name,
+            s3_bucket=cfg.papers_s3_bucket,
             region_name=cfg.aws_region,
+            embedder=embedder,
+            reranker=reranker,
+            rerank_candidates=cfg.reranker_candidates,
+            index_name=cfg.vector_index_name,
+            default_search_results=cfg.memory_top_k,
         )
-    return LocalPaperStore(cfg.data_dir)
+    return create_local_dynamodb_paper_store(
+        cfg.data_dir,
+        table_name=cfg.agent_storage_table_name,
+        embedder=embedder,
+        reranker=reranker,
+        rerank_candidates=cfg.reranker_candidates,
+        dimensions=cfg.embedding_dimensions,
+        index_name=cfg.vector_index_name,
+        default_search_results=cfg.memory_top_k,
+    )
 
 
 def _build_trace_store(cfg: Settings) -> TraceStore:
@@ -108,7 +148,7 @@ def _build_trace_store(cfg: Settings) -> TraceStore:
 def create_app(
     *,
     settings: Settings | None = None,
-    paper_store: PaperStore | None = None,
+    paper_store: DynamoDBPaperStore | None = None,
     trace_store: TraceStore | None = None,
     agent_system: AgentSystemFactory | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -490,26 +530,26 @@ def create_app(
 
     @app.get("/papers", response_model=list[PaperMetadata])
     async def list_papers() -> list[PaperMetadata]:
-        """List all verified papers stored in S3/DynamoDB."""
-        return store.list_papers()
+        """List all verified papers stored in strands-dynamodb-storage."""
+        return await store.alist_papers()
 
     @app.get("/papers/search")
     async def search_papers(q: str = "") -> list[dict[str, Any]]:
-        """Text search across stored paper metadata, study profiles, and parsed document text."""
-        return store.search_papers(q)
+        """Semantic vector search across papers via DynamoDBMemoryStore."""
+        return await store.asearch_papers(q)
 
     @app.get("/papers/{paper_id}/document")
     async def get_paper_document(paper_id: str) -> dict[str, Any]:
-        """Return complete paper metadata, parsed pages/text, and inline view URL if S3-backed."""
-        payload = build_document_view_payload(store, paper_id)
+        """Return complete paper metadata, parsed pages/text, and inline view URL if available."""
+        payload = await abuild_document_view_payload(store, paper_id)
         if payload is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return payload
 
     @app.get("/papers/{paper_id}/file")
     async def get_paper_file(paper_id: str) -> Response:
-        """Serve the actual stored PDF or text document inline."""
-        resolved = resolve_paper_file_bytes(store, paper_id)
+        """Serve the actual stored PDF or text document inline from DynamoDBStorage."""
+        resolved = await aresolve_paper_file_bytes(store, paper_id)
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         data, media_type, filename = resolved
@@ -526,7 +566,7 @@ def create_app(
     @app.get("/papers/{paper_id}")
     async def get_paper(paper_id: str) -> dict[str, Any]:
         """Return paper metadata, agent analysis, and page summary."""
-        doc = store.get(paper_id)
+        doc = await store.aget(paper_id)
         if doc is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {
@@ -536,8 +576,8 @@ def create_app(
 
     @app.delete("/papers/{paper_id}")
     async def delete_paper(paper_id: str) -> dict[str, Any]:
-        """Delete a paper from S3 and DynamoDB."""
-        deleted = store.delete(paper_id)
+        """Delete a paper (and its vector index entries + offloaded S3 object) from DynamoDBStorage."""
+        deleted = await store.adelete(paper_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {"deleted": True, "paper_id": paper_id}

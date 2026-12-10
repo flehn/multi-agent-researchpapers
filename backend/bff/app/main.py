@@ -15,10 +15,25 @@ import boto3
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
+from paper_core.dynamodb_store import (
+    DynamoDBPaperStore,
+    create_aws_dynamodb_paper_store,
+    create_local_dynamodb_paper_store,
+)
+from paper_core.embedder import (
+    DEFAULT_NEMOTRON_DIMENSIONS,
+    DEFAULT_NEMOTRON_MODEL,
+    DEFAULT_NEMOTRON_URL,
+    build_embedder,
+)
 from paper_core.models import PaperMetadata
+from paper_core.reranker import (
+    DEFAULT_OPENROUTER_RERANK_MODEL,
+    DEFAULT_OPENROUTER_RERANK_URL,
+    build_reranker,
+)
 from paper_core.store import (
     AwsPaperStore,
-    LocalPaperStore,
     PaperStore,
     build_document_view_payload,
     resolve_paper_file_bytes,
@@ -129,14 +144,41 @@ def create_app(
 
     if paper_store is not None:
         store = paper_store
-    elif os.getenv("PAPERS_S3_BUCKET") and os.getenv("DYNAMODB_TABLE_NAME"):
-        store = AwsPaperStore(
-            table_name=os.environ["DYNAMODB_TABLE_NAME"],
-            bucket_name=os.environ["PAPERS_S3_BUCKET"],
+    elif os.getenv("AGENT_STORAGE_TABLE_NAME") and os.getenv("PAPERS_S3_BUCKET"):
+        dims = int(os.getenv("EMBEDDING_DIMENSIONS", str(DEFAULT_NEMOTRON_DIMENSIONS)))
+        api_key = os.getenv("OPENROUTER_API_KEY", "") or os.getenv("NEMOTRON_API_KEY", "")
+        secret_arn = os.getenv("NEMOTRON_API_KEY_SECRET_ARN", "")
+        embedder = build_embedder(
+            provider=os.getenv("EMBEDDING_PROVIDER", "nemotron"),
+            dimensions=dims,
+            aws_region=region,
+            nemotron_url=os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
+            nemotron_model=os.getenv("NEMOTRON_EMBED_MODEL", DEFAULT_NEMOTRON_MODEL),
+            nemotron_api_key=api_key,
+            nemotron_api_key_secret_arn=secret_arn,
+            nemotron_sagemaker_endpoint=os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT", ""),
+            allow_local_fallback=False,
+        )
+        reranker = build_reranker(
+            provider=os.getenv("RERANKER_PROVIDER", "openrouter"),
+            endpoint_url=os.getenv("RERANKER_URL", DEFAULT_OPENROUTER_RERANK_URL),
+            model_id=os.getenv("RERANKER_MODEL_ID", DEFAULT_OPENROUTER_RERANK_MODEL),
+            api_key=api_key,
+            api_key_secret_arn=secret_arn,
+            aws_region=region,
+            allow_disabled_without_credentials=False,
+        )
+        store = create_aws_dynamodb_paper_store(
+            table_name=os.environ["AGENT_STORAGE_TABLE_NAME"],
+            s3_bucket=os.environ["PAPERS_S3_BUCKET"],
             region_name=region,
+            embedder=embedder,
+            reranker=reranker,
+            rerank_candidates=int(os.getenv("RERANKER_CANDIDATES", "20")),
+            index_name=os.getenv("VECTOR_INDEX_NAME", "vector_index"),
         )
     else:
-        store = LocalPaperStore(os.getenv("DATA_DIR", "./data"))
+        store = create_local_dynamodb_paper_store(os.getenv("DATA_DIR", "./data"))
 
     if trace_store is not None:
         traces = trace_store
@@ -341,7 +383,10 @@ def create_app(
     ) -> PresignedUploadResponse:
         """Issue a presigned S3 PUT URL so large PDFs upload directly to S3 bypassing WAF/ALB."""
         _check_auth(authorization)
-        if not isinstance(store, AwsPaperStore):
+        can_stage = (
+            isinstance(store, DynamoDBPaperStore) and store.supports_staged_s3_upload
+        ) or isinstance(store, AwsPaperStore)
+        if not can_stage:
             raise HTTPException(
                 status_code=501,
                 detail="Direct S3 presigned upload is only enabled on AWS storage.",
@@ -349,7 +394,7 @@ def create_app(
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", payload.filename.rsplit("/", 1)[-1]) or "paper.pdf"
         s3_key = f"staging/{uuid.uuid4().hex}/{safe_name}"
         content_type = payload.content_type or "application/pdf"
-        upload_url = store.create_presigned_upload_url(s3_key=s3_key, content_type=content_type)
+        upload_url = store.create_presigned_upload_url(s3_key=s3_key, content_type=content_type)  # type: ignore[union-attr]
         return PresignedUploadResponse(
             upload_url=upload_url,
             s3_key=s3_key,
@@ -532,7 +577,7 @@ def create_app(
                 "gemini_thinking_level": os.getenv("GEMINI_THINKING_LEVEL", "low (dynamic: low/high)"),
                 "gemini_decision_model_id": os.getenv("GEMINI_DECISION_MODEL_ID", "gemini-decision-1"),
                 "decision_model_enabled": os.getenv("ENABLE_DECISION_MODEL", "true"),
-                "decision_capabilities": "ingestion_gatekeeper, query_router, paper_selector, multimodal_claim_verifier",
+                "decision_capabilities": "ingestion_gatekeeper, query_router, multimodal_claim_verifier",
                 "web_search": (
                     "native Strands GeminiModel GoogleSearch"
                     if os.getenv("ENABLE_WEB_SEARCH", "true").lower() == "true"
@@ -545,7 +590,8 @@ def create_app(
                 ),
                 "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
                 "bedrock_model_id": bedrock_model,
-                "agent_architecture": "single-agent (paper_agent) + gemini-decision-1 control plane",
+                "agent_architecture": "single-agent (paper_agent) + strands-dynamodb-storage retrieval + gemini-decision-1",
+                "paper_retrieval": "strands-dynamodb-storage ONLY (DynamoDBMemoryStore + DynamoDBStorage S3 offload)",
                 "pdf_ingestion_mode": "raw-bytes-direct-vlm (no pypdf)",
                 "conversation_manager": "SummarizingConversationManager (proactive_threshold=0.15, preserve_recent=6)",
                 "agent_runtime_arn": runtime_arn,
@@ -562,13 +608,21 @@ def create_app(
                 "cloudfront_read_timeout_s": 60,
             },
             "storage_and_sessions": {
-                "paper_store_backend": os.getenv(
-                    "PAPER_STORE_BACKEND",
-                    "aws" if isinstance(store, AwsPaperStore) else "local",
+                "paper_store_backend": os.getenv("PAPER_STORE_BACKEND", "aws"),
+                "agent_storage_table_name": os.getenv("AGENT_STORAGE_TABLE_NAME", "(local)"),
+                "vector_index_name": os.getenv("VECTOR_INDEX_NAME", "vector_index"),
+                "embedding_provider": os.getenv("EMBEDDING_PROVIDER", "nemotron"),
+                "embedding_model": os.getenv("NEMOTRON_EMBED_MODEL", DEFAULT_NEMOTRON_MODEL),
+                "embedding_dimensions": int(
+                    os.getenv("EMBEDDING_DIMENSIONS", str(DEFAULT_NEMOTRON_DIMENSIONS))
                 ),
+                "nemotron_endpoint": os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT")
+                or os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
+                "reranker_provider": os.getenv("RERANKER_PROVIDER", "openrouter"),
+                "reranker_model": os.getenv("RERANKER_MODEL_ID", DEFAULT_OPENROUTER_RERANK_MODEL),
                 "papers_s3_bucket": os.getenv("PAPERS_S3_BUCKET", "(local)"),
-                "dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),
-                "session_storage_backend": os.getenv("SESSION_STORAGE_BACKEND", "s3"),
+                "traces_dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),
+                "session_storage_backend": os.getenv("SESSION_STORAGE_BACKEND", "dynamodb"),
                 "s3_session_prefix": os.getenv("S3_SESSION_PREFIX", "sessions/"),
             },
             "auth_and_edge": {

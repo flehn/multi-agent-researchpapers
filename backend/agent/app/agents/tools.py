@@ -1,4 +1,4 @@
-"""Strands @tool builders for paper ingestion, catalog inspection, and direct paper reading."""
+"""Strands @tool builders for paper ingestion and DynamoDBStorage-only paper retrieval."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 import httpx
+from paper_core.dynamodb_store import DynamoDBPaperStore
 from paper_core.models import (
     ExplanationStep,
     GlossaryTerm,
@@ -15,45 +16,9 @@ from paper_core.models import (
     StructuredAnswer,
 )
 from paper_core.parser import fetch_and_parse_url, inspect_url_metadata, search_open_access_pdf
-from paper_core.store import PaperStore
 from strands import ToolContext, tool
 
 from app.loop.working_memory import get_or_create_working_memory
-
-
-def build_catalog_tools(
-    store: PaperStore,
-    *,
-    allowed_paper_ids: list[str] | None = None,
-) -> list[Any]:
-    """Tools for inspecting the ingested paper catalog."""
-    allowed_set = set(allowed_paper_ids) if allowed_paper_ids else None
-
-    @tool(context=True)
-    def list_papers(tool_context: ToolContext) -> str:
-        """List available papers with their IDs, titles, page counts, summaries, and study profiles."""
-        wm = get_or_create_working_memory(tool_context.invocation_state)
-        papers = store.list_papers()
-        if allowed_set is not None:
-            papers = [p for p in papers if p.paper_id in allowed_set]
-        wm.record_trace("catalog", "tool", "list_papers", count=len(papers))
-        payload = [
-            {
-                "paper_id": p.paper_id,
-                "title": p.title,
-                "source_type": p.source_type,
-                "page_count": p.page_count,
-                "status": p.status,
-                "summary": p.analysis.summary if p.analysis else "",
-                "topics": p.analysis.topics if p.analysis else [],
-                "study_type": p.analysis.study_type if p.analysis else "",
-                "sample_size": p.analysis.sample_size if p.analysis else "",
-            }
-            for p in papers
-        ]
-        return json.dumps({"papers": payload})
-
-    return [list_papers]
 
 
 def _safe_doc_name(title: str, fallback: str) -> str:
@@ -61,46 +26,36 @@ def _safe_doc_name(title: str, fallback: str) -> str:
 
 
 def build_paper_reader_tools(
-    store: PaperStore,
+    store: DynamoDBPaperStore,
     *,
     allowed_paper_ids: list[str] | None = None,
 ) -> list[Any]:
-    """Direct multimodal paper reading tools (overview + raw PDF bytes / text reader)."""
+    """Direct multimodal paper reading tool backed exclusively by strands-dynamodb-storage.
+
+    Paper discovery happens exclusively through Strands ``MemoryManager`` + ``DynamoDBMemoryStore``
+    (``search_papers``). Once a ``paper_id`` is retrieved from DynamoDB vector search, ``read_paper``
+    hydrates its full raw PDF/image/text bytes via ``DynamoDBStorage.read`` (with transparent S3
+    offload for payloads >380 KB).
+    """
+    if not isinstance(store, DynamoDBPaperStore):
+        raise TypeError("Agent paper retrieval requires DynamoDBPaperStore (strands-dynamodb-storage).")
+
     allowed_set = set(allowed_paper_ids) if allowed_paper_ids else None
 
-    def _get_allowed_doc(paper_id: str):
+    async def _get_allowed_doc(paper_id: str):
         if allowed_set is not None and paper_id not in allowed_set:
             return None
-        return store.get(paper_id)
+        return await store.aget(paper_id)
 
     @tool(context=True)
-    def get_paper_overview(tool_context: ToolContext, paper_id: str) -> str:
-        """Return a paper's metadata and full-PDF analysis (summary, key findings, topics, sections)."""
-        wm = get_or_create_working_memory(tool_context.invocation_state)
-        doc = _get_allowed_doc(paper_id)
-        if doc is None:
-            return json.dumps({"error": f"Paper '{paper_id}' not found."})
-        wm.record_trace("paper_agent", "tool", "get_paper_overview", paper_id=paper_id)
-        return json.dumps(
-            {
-                "paper_id": doc.metadata.paper_id,
-                "title": doc.metadata.title,
-                "page_count": doc.metadata.page_count,
-                "has_raw_pdf": doc.metadata.has_raw_pdf,
-                "raw_size_bytes": doc.metadata.raw_size_bytes,
-                "analysis": doc.metadata.analysis.model_dump() if doc.metadata.analysis else None,
-            }
-        )
-
-    @tool(context=True)
-    def read_paper(tool_context: ToolContext, paper_id: str) -> dict[str, Any]:
-        """Load a stored paper from S3 and return its raw PDF bytes (or full text) directly to the VLM.
+    async def read_paper(tool_context: ToolContext, paper_id: str) -> dict[str, Any]:
+        """Load a stored paper from DynamoDBStorage (with S3 offload) and return its raw PDF/image/text to the VLM.
 
         Args:
-            paper_id: Identifier of the paper to read.
+            paper_id: Identifier of a paper discovered via `search_papers`.
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
-        doc = _get_allowed_doc(paper_id)
+        doc = await _get_allowed_doc(paper_id)
         if doc is None:
             return {
                 "status": "error",
@@ -108,14 +63,18 @@ def build_paper_reader_tools(
             }
 
         if doc.metadata.has_raw_pdf:
-            raw_bytes = store.get_raw_bytes(paper_id)
+            raw_bytes = await store.aget_raw_bytes(paper_id)
             if not raw_bytes:
                 return {
                     "status": "error",
                     "content": [
                         {
                             "text": json.dumps(
-                                {"error": f"Raw PDF bytes for '{paper_id}' are missing in storage."}
+                                {
+                                    "error": (
+                                        f"Raw PDF bytes for '{paper_id}' are missing in DynamoDBStorage."
+                                    )
+                                }
                             )
                         }
                     ],
@@ -129,6 +88,7 @@ def build_paper_reader_tools(
                 "tool",
                 "read_paper",
                 paper_id=paper_id,
+                storage="strands-dynamodb-storage",
                 mode="raw_pdf_bytes",
                 bytes=len(raw_bytes),
             )
@@ -157,14 +117,18 @@ def build_paper_reader_tools(
             }
 
         if doc.metadata.has_raw_image:
-            raw_bytes = store.get_raw_bytes(paper_id)
+            raw_bytes = await store.aget_raw_bytes(paper_id)
             if not raw_bytes:
                 return {
                     "status": "error",
                     "content": [
                         {
                             "text": json.dumps(
-                                {"error": f"Raw image bytes for '{paper_id}' are missing in storage."}
+                                {
+                                    "error": (
+                                        f"Raw image bytes for '{paper_id}' are missing in DynamoDBStorage."
+                                    )
+                                }
                             )
                         }
                     ],
@@ -179,6 +143,7 @@ def build_paper_reader_tools(
                 "tool",
                 "read_paper",
                 paper_id=paper_id,
+                storage="strands-dynamodb-storage",
                 mode="raw_image_bytes",
                 format=img_fmt,
                 bytes=len(raw_bytes),
@@ -216,6 +181,7 @@ def build_paper_reader_tools(
             "tool",
             "read_paper",
             paper_id=paper_id,
+            storage="strands-dynamodb-storage",
             mode="text",
             chars=len(full_text),
         )
@@ -235,11 +201,11 @@ def build_paper_reader_tools(
             ],
         }
 
-    return [get_paper_overview, read_paper]
+    return [read_paper]
 
 
 def build_ingestion_tools(
-    store: PaperStore,
+    store: DynamoDBPaperStore,
     *,
     original_url: str | None = None,
     staged_doc: Any | None = None,
@@ -363,7 +329,7 @@ def build_ingestion_tools(
             }
 
     @tool(context=True)
-    def save_paper(
+    async def save_paper(
         tool_context: ToolContext,
         title: str,
         summary: str,
@@ -377,7 +343,7 @@ def build_ingestion_tools(
         main_approach: str = "",
         limitations: list[str] | None = None,
     ) -> str:
-        """Persist the verified paper (raw file + metadata + plain-English study profile) to S3 and DynamoDB."""
+        """Persist the verified paper (raw file + metadata + vector embedding) via strands-dynamodb-storage."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         doc = pending.get("doc")
         if doc is None:
@@ -406,7 +372,7 @@ def build_ingestion_tools(
             doc.metadata.page_count = page_count
         doc.metadata.status = "processed"
 
-        store.save(
+        await store.asave(
             doc,
             raw_bytes=pending.get("raw_bytes"),
             raw_filename=pending.get("filename"),
@@ -425,6 +391,7 @@ def build_ingestion_tools(
             "save_paper",
             paper_id=doc.metadata.paper_id,
             title=doc.metadata.title,
+            storage="strands-dynamodb-storage",
         )
         return json.dumps(
             {
@@ -476,7 +443,7 @@ def build_answer_tools() -> list[Any]:
                 Each item: {"term": "Technical term", "plain_meaning": "Simple everyday meaning"}.
             paper_evaluations: Scientific quality appraisal for EACH paper backing the answer.
                 Each item dict supports:
-                - paper_id (str): Paper ID from list_papers (if available).
+                - paper_id (str): Paper ID from search_papers (if available).
                 - paper_title (str, required): Readable title of the paper.
                 - authors_or_year (str): Short label like "Smith et al., 2023".
                 - relevance_stance (str): "supports", "partially_supports", "contradicts", or "contextual".

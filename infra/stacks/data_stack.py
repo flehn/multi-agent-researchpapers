@@ -8,7 +8,7 @@ from constructs import Construct
 
 
 class DataStack(Stack):
-    """Amazon DynamoDB single-table store (sessions + paper metadata) and S3 Papers bucket."""
+    """Amazon DynamoDB tables (traces + strands-dynamodb-storage vector table) and S3 Papers bucket."""
 
     def __init__(
         self,
@@ -20,6 +20,7 @@ class DataStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
+        # Existing PK/SK table retained for execution traces (GSI1 + expires_at TTL).
         self.table = dynamodb.Table(
             self,
             "SessionsTable",
@@ -43,6 +44,63 @@ class DataStack(Stack):
             sort_key=dynamodb.Attribute(name="GSI1SK", type=dynamodb.AttributeType.STRING),
             projection_type=dynamodb.ProjectionType.ALL,
         )
+
+        # Dedicated strands-dynamodb-storage table (lowercase pk/sk + DynamoDB native vector index)
+        # backing paper catalog/raw docs (with S3 offload), DynamoDBMemoryStore vector search,
+        # and Strands SnapshotSessionManager sessions.
+        self.agent_storage_table_name = f"{config.prefix}-agent-storage"
+        self.agent_storage_table = dynamodb.CfnTable(
+            self,
+            "AgentStorageTable",
+            table_name=self.agent_storage_table_name,
+            billing_mode="PAY_PER_REQUEST",
+            attribute_definitions=[
+                dynamodb.CfnTable.AttributeDefinitionProperty(
+                    attribute_name="pk", attribute_type="S"
+                ),
+                dynamodb.CfnTable.AttributeDefinitionProperty(
+                    attribute_name="sk", attribute_type="S"
+                ),
+            ],
+            key_schema=[
+                dynamodb.CfnTable.KeySchemaProperty(attribute_name="pk", key_type="HASH"),
+                dynamodb.CfnTable.KeySchemaProperty(attribute_name="sk", key_type="RANGE"),
+            ],
+            time_to_live_specification=dynamodb.CfnTable.TimeToLiveSpecificationProperty(
+                attribute_name="expireAt",
+                enabled=True,
+            ),
+            sse_specification=dynamodb.CfnTable.SSESpecificationProperty(
+                sse_enabled=True,
+            ),
+            point_in_time_recovery_specification=dynamodb.CfnTable.PointInTimeRecoverySpecificationProperty(
+                point_in_time_recovery_enabled=config.is_prod,
+            ),
+            deletion_protection_enabled=config.is_prod,
+            vector_indexes=[
+                dynamodb.CfnTable.VectorIndexProperty(
+                    index_name=config.vector_index_name,
+                    vector_attribute=dynamodb.CfnTable.VectorAttributeProperty(
+                        attribute_name="vector",
+                    ),
+                    search_schema=[
+                        dynamodb.CfnTable.SearchSchemaElementProperty(
+                            attribute_name="pk",
+                            search_schema_element_type="HASH",
+                        )
+                    ],
+                    projection=dynamodb.CfnTable.ProjectionProperty(
+                        projection_type="ALL",
+                    ),
+                    dimensions=config.embedding_dimensions,
+                    distance_function="COSINE",
+                )
+            ],
+        )
+        self.agent_storage_table.apply_removal_policy(
+            RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY
+        )
+        self.agent_storage_table_arn = self.agent_storage_table.attr_arn
 
         self.papers_bucket = s3.Bucket(
             self,
@@ -77,4 +135,6 @@ class DataStack(Stack):
 
         CfnOutput(self, "SessionsTableName", value=self.table.table_name)
         CfnOutput(self, "SessionsTableArn", value=self.table.table_arn)
+        CfnOutput(self, "AgentStorageTableName", value=self.agent_storage_table_name)
+        CfnOutput(self, "AgentStorageTableArn", value=self.agent_storage_table_arn)
         CfnOutput(self, "PapersBucketName", value=self.papers_bucket.bucket_name)

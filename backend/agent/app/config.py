@@ -32,14 +32,33 @@ class Settings(BaseSettings):
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
     subagent_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
-    # Paper storage backend
+    # Paper storage & retrieval (exclusively via strands-dynamodb-storage)
     paper_store_backend: Literal["local", "aws"] = "local"
     data_dir: str = "./data"
+    agent_storage_table_name: str = "paper-qa-dev-agent-storage"
     dynamodb_table_name: str = "paper-qa-dev-sessions"
     papers_s3_bucket: str = ""
 
-    # Strands session storage backend
-    session_storage_backend: Literal["memory", "dynamodb", "s3"] = "memory"
+    # Semantic vector index + Nemotron-3.5-Embed-1B (via OpenRouter by default)
+    embedding_provider: Literal["nemotron", "bedrock", "local"] = "nemotron"
+    embedding_dimensions: int = Field(default=2048, ge=128, le=4096)
+    vector_index_name: str = "vector_index"
+    nemotron_embed_url: str = "https://openrouter.ai/api/v1/embeddings"
+    nemotron_embed_model: str = "nvidia/nemotron-3.5-embed-1b:free"
+    openrouter_api_key: str = ""
+    nemotron_api_key: str = ""
+    nemotron_api_key_secret_arn: str = ""
+    nemotron_sagemaker_endpoint: str = ""
+    memory_top_k: int = Field(default=5, ge=1, le=20)
+
+    # Second-stage post-retrieval reranker (via OpenRouter Nemotron 3.5 Rerank 8B by default)
+    reranker_provider: Literal["openrouter", "bedrock", "none"] = "openrouter"
+    reranker_url: str = "https://openrouter.ai/api/v1/rerank"
+    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
+    reranker_candidates: int = Field(default=20, ge=2, le=100)
+
+    # Strands session storage backend (shares AgentStorageTable when "dynamodb")
+    session_storage_backend: Literal["memory", "dynamodb", "s3"] = "dynamodb"
     s3_session_prefix: str = "sessions/"
 
     # Agent loop limits & Strands auto-summary context compaction
@@ -73,7 +92,7 @@ class Settings(BaseSettings):
                 "decision_model_enabled": self.enable_decision_model,
                 "gemini_decision_model_id": self.gemini_decision_model_id,
                 "decision_capabilities": (
-                    "ingestion_gatekeeper, query_router, paper_selector, multimodal_claim_verifier"
+                    "ingestion_gatekeeper, query_router, multimodal_claim_verifier"
                     if self.enable_decision_model
                     else "disabled"
                 ),
@@ -97,7 +116,8 @@ class Settings(BaseSettings):
                     )
                 ),
                 "bedrock_model_id": self.bedrock_model_id,
-                "agent_architecture": "single-agent (paper_agent) + gemini-decision-1 control plane",
+                "agent_architecture": "single-agent (paper_agent) + strands-dynamodb-storage retrieval + gemini-decision-1",
+                "paper_retrieval": "strands-dynamodb-storage ONLY (DynamoDBMemoryStore + DynamoDBStorage S3 offload)",
                 "pdf_ingestion_mode": "raw-bytes-direct-vlm (no pypdf)",
                 "conversation_manager": (
                     f"SummarizingConversationManager("
@@ -113,8 +133,18 @@ class Settings(BaseSettings):
                 "environment": self.environment,
                 "aws_region": self.aws_region,
                 "paper_store_backend": self.paper_store_backend,
+                "agent_storage_table_name": self.agent_storage_table_name,
+                "vector_index_name": self.vector_index_name,
+                "embedding_provider": self.embedding_provider,
+                "embedding_model": self.nemotron_embed_model
+                if self.embedding_provider == "nemotron"
+                else self.embedding_provider,
+                "embedding_dimensions": self.embedding_dimensions,
+                "nemotron_endpoint": self.nemotron_sagemaker_endpoint or self.nemotron_embed_url,
+                "reranker_provider": self.reranker_provider,
+                "reranker_model": self.reranker_model_id if self.reranker_provider != "none" else "disabled",
                 "papers_s3_bucket": self.papers_s3_bucket or "(local)",
-                "dynamodb_table_name": self.dynamodb_table_name,
+                "traces_dynamodb_table_name": self.dynamodb_table_name,
                 "session_storage_backend": self.session_storage_backend,
                 "s3_session_prefix": self.s3_session_prefix,
             },

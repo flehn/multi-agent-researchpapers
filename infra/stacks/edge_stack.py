@@ -12,6 +12,7 @@ from aws_cdk import aws_elasticloadbalancingv2 as elbv2
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_wafv2 as wafv2
 from config import PlatformConfig
 from constructs import Construct
@@ -32,6 +33,8 @@ class EdgeStack(Stack):
         vpc: ec2.IVpc,
         alb_sg: ec2.ISecurityGroup,
         sessions_table: dynamodb.ITable,
+        agent_storage_table_name: str,
+        agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         agent_runtime_arn: str,
         **kwargs,
@@ -49,6 +52,8 @@ class EdgeStack(Stack):
                 vpc=vpc,
                 alb_sg=alb_sg,
                 sessions_table=sessions_table,
+                agent_storage_table_name=agent_storage_table_name,
+                agent_storage_table_arn=agent_storage_table_arn,
                 papers_bucket=papers_bucket,
                 agent_runtime_arn=agent_runtime_arn,
             )
@@ -63,6 +68,8 @@ class EdgeStack(Stack):
         vpc: ec2.IVpc,
         alb_sg: ec2.ISecurityGroup,
         sessions_table: dynamodb.ITable,
+        agent_storage_table_name: str,
+        agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         agent_runtime_arn: str,
     ) -> None:
@@ -102,6 +109,46 @@ class EdgeStack(Stack):
         papers_bucket.grant_read_write(task_def.task_role)
         task_def.task_role.add_to_policy(
             iam.PolicyStatement(
+                sid="BffAgentStorageTableAccess",
+                actions=[
+                    "dynamodb:PutItem",
+                    "dynamodb:GetItem",
+                    "dynamodb:DeleteItem",
+                    "dynamodb:Query",
+                    "dynamodb:UpdateItem",
+                ],
+                resources=[agent_storage_table_arn],
+            )
+        )
+        task_def.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="BffAgentStorageVectorSearch",
+                actions=["dynamodb:SearchVectors"],
+                resources=[
+                    agent_storage_table_arn,
+                    f"{agent_storage_table_arn}/index/*",
+                ],
+            )
+        )
+        if config.nemotron_secret_name:
+            nemotron_secret = secretsmanager.Secret.from_secret_name_v2(
+                self,
+                "BffNemotronApiKeySecret",
+                config.nemotron_secret_name,
+            )
+            nemotron_secret.grant_read(task_def.task_role)
+        if config.nemotron_sagemaker_endpoint:
+            task_def.task_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BffNemotronSageMakerInvoke",
+                    actions=["sagemaker:InvokeEndpoint"],
+                    resources=[
+                        f"arn:{self.partition}:sagemaker:{self.region}:{self.account}:endpoint/{config.nemotron_sagemaker_endpoint}"
+                    ],
+                )
+            )
+        task_def.task_role.add_to_policy(
+            iam.PolicyStatement(
                 sid="InvokeAgentCoreRuntime",
                 actions=["bedrock-agentcore:InvokeAgentRuntime"],
                 resources=[agent_runtime_arn, f"{agent_runtime_arn}/*"],
@@ -124,30 +171,54 @@ class EdgeStack(Stack):
             removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
         )
 
+        bff_env: dict[str, str] = {
+            "AWS_REGION": self.region,
+            "AGENT_RUNTIME_ARN": agent_runtime_arn,
+            "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
+            "DYNAMODB_TABLE_NAME": sessions_table.table_name,
+            "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
+            "REQUIRE_AUTH_HEADER": "true",
+            "ENVIRONMENT": config.environment,
+            "MODEL_PROVIDER": config.model_provider,
+            "GEMINI_MODEL_ID": config.gemini_model_id,
+            "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
+            "GEMINI_API_KEY_SECRET_NAME": config.gemini_secret_name,
+            "BEDROCK_MODEL_ID": config.bedrock_model_id,
+            "AGENTCORE_NETWORK_MODE": config.agentcore_network_mode,
+            "PAPER_STORE_BACKEND": "aws",
+            "SESSION_STORAGE_BACKEND": "dynamodb",
+            "EMBEDDING_PROVIDER": config.embedding_provider,
+            "EMBEDDING_DIMENSIONS": str(config.embedding_dimensions),
+            "VECTOR_INDEX_NAME": config.vector_index_name,
+            "NEMOTRON_EMBED_URL": config.nemotron_embed_url,
+            "NEMOTRON_EMBED_MODEL": config.nemotron_embed_model,
+            "RERANKER_PROVIDER": config.reranker_provider,
+            "RERANKER_URL": config.reranker_url,
+            "RERANKER_MODEL_ID": config.reranker_model_id,
+            "RERANKER_CANDIDATES": str(config.reranker_candidates),
+            "S3_SESSION_PREFIX": "sessions/",
+            "ENABLE_WAF": str(config.enable_waf).lower(),
+            "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
+            "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
+        }
+        if config.nemotron_secret_name:
+            bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
+        if config.nemotron_sagemaker_endpoint:
+            bff_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if config.reranker_provider == "bedrock":
+            task_def.task_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BffBedrockRerankAccess",
+                    actions=["bedrock:Rerank", "bedrock:InvokeModel"],
+                    resources=["*"],
+                )
+            )
+
         container = task_def.add_container(
             "BffContainer",
             image=container_image,
             logging=ecs.LogDrivers.aws_logs(stream_prefix="bff", log_group=log_group),
-            environment={
-                "AWS_REGION": self.region,
-                "AGENT_RUNTIME_ARN": agent_runtime_arn,
-                "DYNAMODB_TABLE_NAME": sessions_table.table_name,
-                "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
-                "REQUIRE_AUTH_HEADER": "true",
-                "ENVIRONMENT": config.environment,
-                "MODEL_PROVIDER": config.model_provider,
-                "GEMINI_MODEL_ID": config.gemini_model_id,
-                "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
-                "GEMINI_API_KEY_SECRET_NAME": config.gemini_secret_name,
-                "BEDROCK_MODEL_ID": config.bedrock_model_id,
-                "AGENTCORE_NETWORK_MODE": config.agentcore_network_mode,
-                "PAPER_STORE_BACKEND": "aws",
-                "SESSION_STORAGE_BACKEND": "s3",
-                "S3_SESSION_PREFIX": "sessions/",
-                "ENABLE_WAF": str(config.enable_waf).lower(),
-                "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
-                "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
-            },
+            environment=bff_env,
         )
         container.add_port_mappings(ecs.PortMapping(container_port=8080))
 

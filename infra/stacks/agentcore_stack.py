@@ -30,6 +30,8 @@ class AgentCoreStack(Stack):
         vpc: ec2.IVpc,
         agentcore_sg: ec2.ISecurityGroup,
         sessions_table: dynamodb.ITable,
+        agent_storage_table_name: str,
+        agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         oidc_discovery_url: str,
         allowed_client_ids: list[str],
@@ -107,6 +109,31 @@ class AgentCoreStack(Stack):
         sessions_table.grant_read_write_data(self.execution_role)
         papers_bucket.grant_read_write(self.execution_role)
 
+        # Least-privilege permissions for strands-dynamodb-storage (DynamoDBStorage + SearchVectors)
+        self.execution_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="AgentStorageTableAccess",
+                actions=[
+                    "dynamodb:PutItem",
+                    "dynamodb:GetItem",
+                    "dynamodb:DeleteItem",
+                    "dynamodb:Query",
+                    "dynamodb:UpdateItem",
+                ],
+                resources=[agent_storage_table_arn],
+            )
+        )
+        self.execution_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="AgentStorageVectorSearch",
+                actions=["dynamodb:SearchVectors"],
+                resources=[
+                    agent_storage_table_arn,
+                    f"{agent_storage_table_arn}/index/*",
+                ],
+            )
+        )
+
         # Reference the existing AWS Secrets Manager secret holding GEMINI_API_KEY
         self.gemini_api_key_secret = secretsmanager.Secret.from_secret_name_v2(
             self,
@@ -114,6 +141,25 @@ class AgentCoreStack(Stack):
             config.gemini_secret_name,
         )
         self.gemini_api_key_secret.grant_read(self.execution_role)
+
+        if config.nemotron_secret_name:
+            self.nemotron_api_key_secret = secretsmanager.Secret.from_secret_name_v2(
+                self,
+                "NemotronApiKeySecret",
+                config.nemotron_secret_name,
+            )
+            self.nemotron_api_key_secret.grant_read(self.execution_role)
+
+        if config.nemotron_sagemaker_endpoint:
+            self.execution_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="NemotronSageMakerInvoke",
+                    actions=["sagemaker:InvokeEndpoint"],
+                    resources=[
+                        f"arn:{self.partition}:sagemaker:{self.region}:{self.account}:endpoint/{config.nemotron_sagemaker_endpoint}"
+                    ],
+                )
+            )
 
         self.log_group = logs.LogGroup(
             self,
@@ -153,6 +199,47 @@ class AgentCoreStack(Stack):
             )
         )
 
+        runtime_env: dict[str, str] = {
+            "AWS_REGION": self.region,
+            "MODEL_PROVIDER": config.model_provider,
+            "GEMINI_MODEL_ID": config.gemini_model_id,
+            "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
+            "GEMINI_DECISION_MODEL_ID": "gemini-decision-1",
+            "ENABLE_DECISION_MODEL": "true",
+            "ENABLE_WEB_SEARCH": "true",
+            "ENABLE_WEB_FETCH": "true",
+            "GEMINI_API_KEY_SECRET_ARN": config.gemini_secret_name,
+            "BEDROCK_MODEL_ID": config.bedrock_model_id,
+            "SUBAGENT_MODEL_ID": config.bedrock_model_id,
+            "PAPER_STORE_BACKEND": "aws",
+            "SESSION_STORAGE_BACKEND": "dynamodb",
+            "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
+            "DYNAMODB_TABLE_NAME": sessions_table.table_name,
+            "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
+            "EMBEDDING_PROVIDER": config.embedding_provider,
+            "EMBEDDING_DIMENSIONS": str(config.embedding_dimensions),
+            "VECTOR_INDEX_NAME": config.vector_index_name,
+            "NEMOTRON_EMBED_URL": config.nemotron_embed_url,
+            "NEMOTRON_EMBED_MODEL": config.nemotron_embed_model,
+            "RERANKER_PROVIDER": config.reranker_provider,
+            "RERANKER_URL": config.reranker_url,
+            "RERANKER_MODEL_ID": config.reranker_model_id,
+            "RERANKER_CANDIDATES": str(config.reranker_candidates),
+            "ENVIRONMENT": config.environment,
+        }
+        if config.nemotron_secret_name:
+            runtime_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
+        if config.nemotron_sagemaker_endpoint:
+            runtime_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if config.reranker_provider == "bedrock":
+            self.execution_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BedrockRerankAccess",
+                    actions=["bedrock:Rerank", "bedrock:InvokeModel"],
+                    resources=["*"],
+                )
+            )
+
         self.runtime = bedrockagentcore.CfnRuntime(
             self,
             "AgentCoreRuntime",
@@ -167,30 +254,15 @@ class AgentCoreStack(Stack):
             ),
             authorizer_configuration=authorizer_config,
             network_configuration=network_config,
-            environment_variables={
-                "AWS_REGION": self.region,
-                "MODEL_PROVIDER": config.model_provider,
-                "GEMINI_MODEL_ID": config.gemini_model_id,
-                "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
-                "GEMINI_DECISION_MODEL_ID": "gemini-decision-1",
-                "ENABLE_DECISION_MODEL": "true",
-                "ENABLE_WEB_SEARCH": "true",
-                "ENABLE_WEB_FETCH": "true",
-                "GEMINI_API_KEY_SECRET_ARN": config.gemini_secret_name,
-                "BEDROCK_MODEL_ID": config.bedrock_model_id,
-                "SUBAGENT_MODEL_ID": config.bedrock_model_id,
-                "PAPER_STORE_BACKEND": "aws",
-                "SESSION_STORAGE_BACKEND": "s3",
-                "DYNAMODB_TABLE_NAME": sessions_table.table_name,
-                "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
-                "ENVIRONMENT": config.environment,
-            },
+            environment_variables=runtime_env,
         )
 
         CfnOutput(self, "AgentRuntimeArn", value=self.runtime.attr_agent_runtime_arn)
         CfnOutput(self, "AgentRuntimeId", value=self.runtime.attr_agent_runtime_id)
         CfnOutput(self, "GeminiApiKeySecretName", value=config.gemini_secret_name)
         CfnOutput(self, "GeminiApiKeySecretArn", value=self.gemini_api_key_secret.secret_arn)
+        if config.nemotron_secret_name:
+            CfnOutput(self, "NemotronApiKeySecretName", value=config.nemotron_secret_name)
 
         self.memory: bedrockagentcore.CfnMemory | None = None
         if config.enable_agentcore_memory:

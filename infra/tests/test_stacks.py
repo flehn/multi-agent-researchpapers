@@ -48,7 +48,34 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
     }
 
     data_tpl = Template.from_stack(stacks["paper-qa-prod-data"])
-    data_tpl.resource_count_is("AWS::DynamoDB::Table", 1)
+    data_tpl.resource_count_is("AWS::DynamoDB::Table", 2)
+    data_tpl.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {
+            "TableName": "paper-qa-prod-agent-storage",
+            "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"},
+            ],
+            "TimeToLiveSpecification": {
+                "AttributeName": "expireAt",
+                "Enabled": True,
+            },
+            "VectorIndexes": [
+                {
+                    "IndexName": "vector_index",
+                    "VectorAttribute": {"AttributeName": "vector"},
+                    "SearchSchema": [
+                        {"AttributeName": "pk", "SearchSchemaElementType": "HASH"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"},
+                    "Dimensions": 2048,
+                    "DistanceFunction": "COSINE",
+                }
+            ],
+        },
+    )
     data_tpl.resource_count_is("AWS::S3::Bucket", 1)
     data_tpl.has_resource_properties(
         "AWS::S3::Bucket",
@@ -72,9 +99,40 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
             "EnvironmentVariables": Match.object_like(
                 {
                     "PAPER_STORE_BACKEND": "aws",
-                    "SESSION_STORAGE_BACKEND": "s3",
+                    "SESSION_STORAGE_BACKEND": "dynamodb",
+                    "AGENT_STORAGE_TABLE_NAME": "paper-qa-prod-agent-storage",
+                    "EMBEDDING_PROVIDER": "nemotron",
+                    "EMBEDDING_DIMENSIONS": "2048",
+                    "VECTOR_INDEX_NAME": "vector_index",
+                    "NEMOTRON_EMBED_URL": "https://openrouter.ai/api/v1/embeddings",
+                    "NEMOTRON_EMBED_MODEL": "nvidia/nemotron-3.5-embed-1b:free",
+                    "NEMOTRON_API_KEY_SECRET_ARN": "prod_openrouter_api_key_research_papers",
+                    "RERANKER_PROVIDER": "openrouter",
+                    "RERANKER_URL": "https://openrouter.ai/api/v1/rerank",
+                    "RERANKER_MODEL_ID": "nvidia/nemotron-3.5-rerank-8b:free",
                 }
             ),
+        },
+    )
+    ac_tpl.has_output(
+        "NemotronApiKeySecretName",
+        {"Value": "prod_openrouter_api_key_research_papers"},
+    )
+    ac_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "AgentStorageVectorSearch",
+                                "Action": "dynamodb:SearchVectors",
+                            }
+                        )
+                    ]
+                )
+            }
         },
     )
     ac_tpl.resource_count_is("AWS::BedrockAgentCore::Memory", 1)
@@ -84,6 +142,23 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
     edge_tpl.resource_count_is("AWS::ECS::Service", 1)
     edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 1)
     edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
+    edge_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "BffAgentStorageVectorSearch",
+                                "Action": "dynamodb:SearchVectors",
+                            }
+                        )
+                    ]
+                )
+            }
+        },
+    )
 
 
 def test_headless_mode_omits_edge_stack() -> None:

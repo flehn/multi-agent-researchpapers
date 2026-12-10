@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
+from paper_core.dynamodb_store import DynamoDBPaperStore, create_local_dynamodb_paper_store
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
-from paper_core.store import LocalPaperStore
 
 BFF_MAIN_PATH = Path(__file__).resolve().parents[1] / "bff" / "app" / "main.py"
 _spec = importlib.util.spec_from_file_location("bff_main", BFF_MAIN_PATH)
@@ -24,7 +24,7 @@ create_bff_app = _bff_mod.create_app
 
 
 class FakeAgentCoreClient:
-    def __init__(self, store: LocalPaperStore) -> None:
+    def __init__(self, store: DynamoDBPaperStore) -> None:
         self.store = store
         self.calls: list[dict[str, Any]] = []
 
@@ -77,7 +77,7 @@ class FakeAgentCoreClient:
 def test_bff_auth_and_endpoints(tmp_path: Path) -> None:
     from paper_core.traces import ExecutionTraceRecord, LocalTraceStore
 
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
     trace_store.save(
         ExecutionTraceRecord(

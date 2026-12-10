@@ -935,6 +935,7 @@ dependencies = [
     { name = "pydantic-settings" },
     { name = "python-multipart" },
     { name = "strands-agents", extra = ["web-fetch"] },
+    { name = "strands-dynamodb-storage" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -956,7 +957,7 @@ infra = [
 requires-dist = [
     { name = "aws-cdk-lib", marker = "extra == 'infra'", specifier = ">=2.270.0,<3.0.0" },
     { name = "beautifulsoup4", specifier = ">=4.12.0" },
-    { name = "boto3", specifier = ">=1.38.0" },
+    { name = "boto3", specifier = ">=1.43.64" },
     { name = "constructs", marker = "extra == 'infra'", specifier = ">=10.4.0,<11.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "google-genai", specifier = ">=3.2.0" },
@@ -968,7 +969,8 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.12" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
     { name = "strands-agents", extras = ["web-fetch"], specifier = ">=1.69.0" },
-    { name = "strands-dynamodb-storage", marker = "extra == 'aws'", specifier = ">=0.1.0" },
+    { name = "strands-dynamodb-storage", specifier = ">=0.3.0" },
+    { name = "strands-dynamodb-storage", marker = "extra == 'aws'", specifier = ">=0.3.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
 ]
 provides-extras = ["aws", "infra", "dev"]

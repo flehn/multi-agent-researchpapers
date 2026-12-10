@@ -47,6 +47,19 @@ class PlatformConfig:
     gemini_secret_name: str = "prod_gemini_api_key_research_papers"
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
+    embedding_provider: str = "nemotron"
+    embedding_dimensions: int = 2048
+    vector_index_name: str = "vector_index"
+    nemotron_embed_url: str = "https://openrouter.ai/api/v1/embeddings"
+    nemotron_embed_model: str = "nvidia/nemotron-3.5-embed-1b:free"
+    nemotron_secret_name: str = "prod_openrouter_api_key_research_papers"
+    nemotron_sagemaker_endpoint: str = ""
+
+    reranker_provider: str = "openrouter"
+    reranker_url: str = "https://openrouter.ai/api/v1/rerank"
+    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
+    reranker_candidates: int = 20
+
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
 
@@ -109,6 +122,45 @@ class PlatformConfig:
             bedrock_model_id=str(
                 scope.node.try_get_context("bedrock_model_id")
                 or "us.anthropic.claude-sonnet-4-6"
+            ),
+            embedding_provider=str(
+                scope.node.try_get_context("embedding_provider") or "nemotron"
+            ).lower(),
+            embedding_dimensions=int(
+                scope.node.try_get_context("embedding_dimensions") or 2048
+            ),
+            vector_index_name=str(
+                scope.node.try_get_context("vector_index_name") or "vector_index"
+            ),
+            nemotron_embed_url=str(
+                scope.node.try_get_context("nemotron_embed_url")
+                or "https://openrouter.ai/api/v1/embeddings"
+            ),
+            nemotron_embed_model=str(
+                scope.node.try_get_context("nemotron_embed_model")
+                or "nvidia/nemotron-3.5-embed-1b:free"
+            ),
+            nemotron_secret_name=str(
+                scope.node.try_get_context("nemotron_secret_name")
+                if scope.node.try_get_context("nemotron_secret_name") is not None
+                else "prod_openrouter_api_key_research_papers"
+            ),
+            nemotron_sagemaker_endpoint=str(
+                scope.node.try_get_context("nemotron_sagemaker_endpoint") or ""
+            ),
+            reranker_provider=str(
+                scope.node.try_get_context("reranker_provider") or "openrouter"
+            ).lower(),
+            reranker_url=str(
+                scope.node.try_get_context("reranker_url")
+                or "https://openrouter.ai/api/v1/rerank"
+            ),
+            reranker_model_id=str(
+                scope.node.try_get_context("reranker_model_id")
+                or "nvidia/nemotron-3.5-rerank-8b:free"
+            ),
+            reranker_candidates=int(
+                scope.node.try_get_context("reranker_candidates") or 20
             ),
             auth_callback_urls=_as_str_tuple(
                 scope.node.try_get_context("auth_callback_urls"),
