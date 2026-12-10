@@ -393,6 +393,8 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     return steps.sort((a, b) => b.startedAtMs - a.startedAtMs);
   }, [traces]);
 
+  const [copiedPromptTraceId, setCopiedPromptTraceId] = useState<string | null>(null);
+
   const filteredTraces = useMemo(() => {
     const q = search.trim().toLowerCase();
     return traces.filter((t) => {
@@ -400,7 +402,12 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
       if (statusFilter === "issues" && t.status === "ok") return false;
       if (actionFilter !== "all" && t.action !== actionFilter) return false;
       if (q) {
-        const hay = `${t.trace_id} ${t.action} ${t.input_summary} ${t.output_summary} ${t.error ?? ""}`.toLowerCase();
+        const skillsText = (t.loaded_skills ?? [])
+          .map((s) => `${s.name} ${s.description} ${s.status}`)
+          .join(" ");
+        const thinkingText = (t.thinking_steps ?? []).map((s) => s.text).join(" ");
+        const hay =
+          `${t.trace_id} ${t.action} ${t.input_summary} ${t.output_summary} ${t.error ?? ""} ${t.system_prompt ?? ""} ${skillsText} ${thinkingText}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -445,6 +452,23 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     () => (selectedTrace ? extractDecisionSteps(selectedTrace) : []),
     [selectedTrace]
   );
+
+  const selectedTraceSkills = selectedTrace?.loaded_skills ?? [];
+  const selectedTraceThinkingSteps = selectedTrace?.thinking_steps ?? [];
+  const selectedTraceSystemPrompt = selectedTrace?.system_prompt ?? "";
+  const activatedSkillsCount = selectedTraceSkills.filter((s) => s.status === "activated").length;
+
+  async function handleCopySystemPrompt(traceId: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedPromptTraceId(traceId);
+      window.setTimeout(() => {
+        setCopiedPromptTraceId((curr) => (curr === traceId ? null : curr));
+      }, 1800);
+    } catch {
+      // Clipboard may be unavailable in non-HTTPS contexts
+    }
+  }
 
   const errorTraceCount = traces.filter((t) => t.status !== "ok").length;
   const failedApiCount = apiLogs.filter((l) => !l.ok).length;
@@ -581,7 +605,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
 
           <input
             type="search"
-            placeholder="Search traces, decisions, errors..."
+            placeholder="Search traces, prompts, skills, thoughts..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -615,6 +639,8 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             ) : (
               filteredTraces.map((trace) => {
                 const dCount = extractDecisionSteps(trace).length;
+                const thinkingCount = trace.thinking_steps?.length ?? 0;
+                const skillCount = trace.loaded_skills?.length ?? 0;
                 return (
                   <button
                     key={trace.trace_id}
@@ -629,7 +655,15 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     <div className="trace-row-top">
                       <span className={`status-pill ${trace.status}`}>{trace.status}</span>
                       <span className="action-tag">{trace.action}</span>
-                      {dCount > 0 && <span className="layer-pill decision">D1: {dCount}</span>}
+                      <span className="trace-row-badges">
+                        {dCount > 0 && <span className="layer-pill decision">D1: {dCount}</span>}
+                        {thinkingCount > 0 && (
+                          <span className="layer-pill thinking">Think: {thinkingCount}</span>
+                        )}
+                        {skillCount > 0 && (
+                          <span className="layer-pill skill">Skills: {skillCount}</span>
+                        )}
+                      </span>
                       <span className="muted-sm">{trace.duration_ms} ms</span>
                     </div>
                     <div className="trace-row-input">{trace.input_summary || "(empty input)"}</div>
@@ -681,6 +715,202 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     <pre className="code-block">{selectedTrace.output_summary || "—"}</pre>
                   </div>
                 </div>
+
+                {/* System Prompt */}
+                <details
+                  className="detail-section trace-inspector-panel"
+                  open={Boolean(selectedTraceSystemPrompt)}
+                >
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">System Prompt</span>
+                    <span className="trace-panel-meta">
+                      {selectedTraceSystemPrompt ? (
+                        <span className="layer-pill">
+                          {selectedTraceSystemPrompt.length.toLocaleString()} chars
+                        </span>
+                      ) : (
+                        <span className="muted-sm">not invoked</span>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    {selectedTraceSystemPrompt ? (
+                      <>
+                        <div className="trace-panel-actions">
+                          <span className="muted-sm">
+                            Effective system prompt sent to the model (including plugin injections)
+                          </span>
+                          <button
+                            type="button"
+                            className="text-toggle-btn"
+                            onClick={() =>
+                              void handleCopySystemPrompt(
+                                selectedTrace.trace_id,
+                                selectedTraceSystemPrompt
+                              )
+                            }
+                          >
+                            {copiedPromptTraceId === selectedTrace.trace_id
+                              ? "Copied!"
+                              : "Copy prompt"}
+                          </button>
+                        </div>
+                        <pre className="code-block trace-system-prompt">
+                          {selectedTraceSystemPrompt}
+                        </pre>
+                      </>
+                    ) : (
+                      <p className="muted">
+                        No agent system prompt recorded (this trace completed before invoking the
+                        agent, e.g. blocked by the pre-ingestion gatekeeper).
+                      </p>
+                    )}
+                  </div>
+                </details>
+
+                {/* Loaded Skills */}
+                <details
+                  className="detail-section trace-inspector-panel"
+                  open={selectedTraceSkills.length > 0}
+                >
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">
+                      Loaded Skills ({selectedTraceSkills.length})
+                    </span>
+                    <span className="trace-panel-meta">
+                      {selectedTraceSkills.length > 0 ? (
+                        <>
+                          {activatedSkillsCount > 0 && (
+                            <span className="layer-pill skill-activated">
+                              {activatedSkillsCount} activated
+                            </span>
+                          )}
+                          <span className="layer-pill skill">
+                            {selectedTraceSkills.length - activatedSkillsCount} available
+                          </span>
+                        </>
+                      ) : (
+                        <span className="muted-sm">none loaded</span>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    {selectedTraceSkills.length === 0 ? (
+                      <p className="muted">
+                        No Strands AgentSkills were loaded for this run. Configure{" "}
+                        <code>AGENT_SKILLS_DIRS</code> or attach <code>AgentSkills</code> to load{" "}
+                        <code>SKILL.md</code> skills.
+                      </p>
+                    ) : (
+                      <div className="trace-skills-grid">
+                        {selectedTraceSkills.map((skill, idx) => (
+                          <div
+                            key={`${skill.name}-${idx}`}
+                            className={`trace-skill-card ${skill.status === "activated" ? "is-activated" : ""}`}
+                          >
+                            <div className="trace-skill-head">
+                              <code className="trace-skill-name">{skill.name}</code>
+                              <span
+                                className={`layer-pill ${
+                                  skill.status === "activated" ? "skill-activated" : "skill"
+                                }`}
+                              >
+                                {skill.status}
+                              </span>
+                              {skill.source && (
+                                <span className="muted-sm trace-skill-source">{skill.source}</span>
+                              )}
+                            </div>
+                            {skill.description && (
+                              <p className="trace-skill-desc">{skill.description}</p>
+                            )}
+                            {skill.allowed_tools && skill.allowed_tools.length > 0 && (
+                              <div className="trace-skill-tools">
+                                <span className="muted-sm">Allowed tools:</span>
+                                {skill.allowed_tools.map((toolName) => (
+                                  <span key={toolName} className="topic-tag">
+                                    {toolName}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {skill.instructions && (
+                              <details className="trace-skill-instructions">
+                                <summary>View skill instructions</summary>
+                                <pre className="code-block">{skill.instructions}</pre>
+                              </details>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
+
+                {/* Thinking Steps */}
+                <details
+                  className="detail-section trace-inspector-panel"
+                  open={selectedTraceThinkingSteps.length > 0}
+                >
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">
+                      Thinking Steps ({selectedTraceThinkingSteps.length})
+                    </span>
+                    <span className="trace-panel-meta">
+                      {selectedTraceThinkingSteps.length > 0 ? (
+                        <span className="layer-pill thinking">
+                          {selectedTraceThinkingSteps.length}{" "}
+                          {selectedTraceThinkingSteps.length === 1 ? "step" : "steps"}
+                        </span>
+                      ) : (
+                        <span className="muted-sm">none captured</span>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    {selectedTraceThinkingSteps.length === 0 ? (
+                      <p className="muted">
+                        No model or routing thinking steps were captured for this trace.
+                      </p>
+                    ) : (
+                      <div className="thinking-steps-stack">
+                        {selectedTraceThinkingSteps.map((step, idx) => (
+                          <div key={`${step.step}-${idx}`} className="thinking-step-card">
+                            <div className="thinking-step-head">
+                              <span className="thinking-step-num">Step {step.step}</span>
+                              <span className="event-time">
+                                +{Math.round(step.timestamp_ms)} ms
+                              </span>
+                              <span className="layer-pill thinking">{step.phase}</span>
+                              <strong className="event-agent">{step.agent_name}</strong>
+                              {step.cycle > 0 && (
+                                <span className="muted-sm">Cycle {step.cycle}</span>
+                              )}
+                              {step.stop_reason && (
+                                <span className="topic-tag">stop: {step.stop_reason}</span>
+                              )}
+                              {step.next_tools && step.next_tools.length > 0 && (
+                                <span className="layer-pill tool">
+                                  → {step.next_tools.join(", ")}
+                                </span>
+                              )}
+                            </div>
+                            {step.text ? (
+                              <pre className="thinking-step-text">{step.text}</pre>
+                            ) : step.redacted ? (
+                              <p className="muted">
+                                Model returned a redacted reasoning block (plain-text summary not
+                                exposed by provider).
+                              </p>
+                            ) : (
+                              <p className="muted">(empty thinking step)</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
 
                 {selectedTraceDecisionSteps.length > 0 && (
                   <div className="detail-section">
@@ -735,14 +965,25 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   <div className="event-timeline">
                     {selectedTrace.events.map((ev, idx) => {
                       const decisionEv = isDecisionEvent(ev);
+                      const thinkingEv = ev.layer === "thinking" || ev.event_name === "ThinkingStep";
                       return (
                         <div
                           key={idx}
-                          className={`event-item ${decisionEv ? "event-item-decision" : ""}`}
+                          className={`event-item ${
+                            decisionEv
+                              ? "event-item-decision"
+                              : thinkingEv
+                                ? "event-item-thinking"
+                                : ""
+                          }`}
                         >
                           <div className="event-head">
                             <span className="event-time">+{Math.round(ev.timestamp_ms)} ms</span>
-                            <span className={`layer-pill ${decisionEv ? "decision" : ev.layer}`}>
+                            <span
+                              className={`layer-pill ${
+                                decisionEv ? "decision" : thinkingEv ? "thinking" : ev.layer
+                              }`}
+                            >
                               {decisionEv ? "decision" : ev.layer}
                             </span>
                             <strong className="event-agent">{ev.agent_name}</strong>

@@ -36,6 +36,8 @@ class PlatformConfig:
     enable_waf: bool = True
     enable_agentcore_memory: bool = True
     enable_agentcore_gateway: bool = False
+    enable_code_interpreter: bool = True
+    code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
 
     max_azs: int = 2
@@ -84,6 +86,12 @@ class PlatformConfig:
             ),
             enable_agentcore_gateway=_as_bool(
                 scope.node.try_get_context("enable_agentcore_gateway"), False
+            ),
+            enable_code_interpreter=_as_bool(
+                scope.node.try_get_context("enable_code_interpreter"), True
+            ),
+            code_interpreter_id=str(
+                scope.node.try_get_context("code_interpreter_id") or "aws.codeinterpreter.v1"
             ),
             enable_vpc_endpoints=_as_bool(
                 scope.node.try_get_context("enable_vpc_endpoints"), is_prod

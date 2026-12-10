@@ -88,6 +88,11 @@ class SequenceStubModel(Model):
                     step = {"text": "done"}
 
         yield {"messageStart": {"role": "assistant"}}
+        thinking = step.get("thinking")
+        if isinstance(thinking, str) and thinking:
+            yield {"contentBlockStart": {"start": {}}}
+            yield {"contentBlockDelta": {"delta": {"reasoningContent": {"text": thinking}}}}
+            yield {"contentBlockStop": {}}
         if "tool_calls" in step:
             for call in step["tool_calls"]:
                 tu_id = f"tu_{uuid.uuid4().hex[:8]}"

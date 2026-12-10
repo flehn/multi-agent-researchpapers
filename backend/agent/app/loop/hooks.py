@@ -22,8 +22,138 @@ from strands.plugins import Plugin, hook
 from app.loop.working_memory import SharedWorkingMemory, get_or_create_working_memory
 
 
+def format_system_prompt(system_prompt: Any, system_prompt_content: Any = None) -> str:
+    """Normalize Strands system_prompt (str or SystemContentBlock list) to plain text."""
+    if isinstance(system_prompt, str) and system_prompt.strip():
+        return system_prompt.strip()
+    blocks = system_prompt if isinstance(system_prompt, list) else system_prompt_content
+    if isinstance(blocks, list):
+        parts: list[str] = []
+        for block in blocks:
+            if isinstance(block, dict):
+                text = block.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+            elif isinstance(block, str) and block.strip():
+                parts.append(block.strip())
+        if parts:
+            return "\n\n".join(parts)
+    return ""
+
+
+def extract_loaded_skills(agent: Any) -> list[dict[str, Any]]:
+    """Inspect attached Strands AgentSkills plugins and agent state for loaded & activated skills."""
+    if agent is None:
+        return []
+
+    skills_by_name: dict[str, dict[str, Any]] = {}
+    activated_order: list[str] = []
+
+    plugin_registry = getattr(agent, "_plugin_registry", None)
+    plugins_map = getattr(plugin_registry, "_plugins", None)
+    plugins = list(plugins_map.values()) if isinstance(plugins_map, dict) else []
+
+    for plugin in plugins:
+        get_available = getattr(plugin, "get_available_skills", None)
+        get_activated = getattr(plugin, "get_activated_skills", None)
+        if not callable(get_available):
+            continue
+
+        try:
+            activated = list(get_activated(agent)) if callable(get_activated) else []
+        except Exception:
+            activated = []
+        for name in activated:
+            name_str = str(name)
+            if name_str and name_str not in activated_order:
+                activated_order.append(name_str)
+
+        try:
+            available = list(get_available(agent))
+        except Exception:
+            try:
+                available = list(get_available())
+            except Exception:
+                available = []
+
+        for skill in available:
+            name = str(getattr(skill, "name", "") or "").strip()
+            if not name:
+                continue
+            skill_path = getattr(skill, "path", None)
+            source = str(skill_path / "SKILL.md") if skill_path is not None else "inline"
+            allowed_tools = getattr(skill, "allowed_tools", None)
+            instructions = str(getattr(skill, "instructions", "") or "")
+            skills_by_name[name] = {
+                "name": name,
+                "description": str(getattr(skill, "description", "") or ""),
+                "status": "activated" if name in activated_order else "available",
+                "source": source,
+                "allowed_tools": [str(t) for t in allowed_tools] if allowed_tools else [],
+                "instructions": instructions[:4000],
+            }
+
+    # Also check agent.state["agent_skills"] for activated skill names not already listed
+    agent_state = getattr(agent, "state", None)
+    if agent_state is not None and hasattr(agent_state, "get"):
+        try:
+            state_data = agent_state.get("agent_skills")
+        except Exception:
+            state_data = None
+        if isinstance(state_data, dict):
+            for name in state_data.get("activated_skills", []) or []:
+                name_str = str(name).strip()
+                if not name_str:
+                    continue
+                if name_str in skills_by_name:
+                    skills_by_name[name_str]["status"] = "activated"
+                else:
+                    skills_by_name[name_str] = {
+                        "name": name_str,
+                        "description": "",
+                        "status": "activated",
+                        "source": "agent_state",
+                        "allowed_tools": [],
+                        "instructions": "",
+                    }
+
+    # Present activated skills first, preserving discovery order within each group
+    entries = list(skills_by_name.values())
+    entries.sort(key=lambda s: (0 if s.get("status") == "activated" else 1, s.get("name", "")))
+    return entries
+
+
+def extract_reasoning_from_message(message: Any) -> tuple[list[str], bool]:
+    """Extract plain-text reasoning blocks (and redacted flag) from an assistant Message."""
+    if not isinstance(message, dict):
+        return [], False
+    content = message.get("content")
+    if not isinstance(content, list):
+        return [], False
+
+    texts: list[str] = []
+    has_redacted = False
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        rc = block.get("reasoningContent")
+        if not isinstance(rc, dict):
+            continue
+        if "redactedContent" in rc and rc["redactedContent"] is not None:
+            has_redacted = True
+        rt = rc.get("reasoningText")
+        text = ""
+        if isinstance(rt, dict) and isinstance(rt.get("text"), str):
+            text = rt["text"].strip()
+        elif isinstance(rc.get("text"), str):
+            text = rc["text"].strip()
+        if text:
+            texts.append(text)
+    return texts, has_redacted
+
+
 class AgentLoopTracerPlugin(Plugin):
-    """Observability plugin recording lifecycle events of a Strands Agent Loop."""
+    """Observability plugin recording lifecycle events, prompts, skills, and thinking steps."""
 
     name = "paper-qa:loop-tracer"
 
@@ -34,6 +164,7 @@ class AgentLoopTracerPlugin(Plugin):
     ) -> None:
         self.agent_name = agent_name
         self._active_wm: SharedWorkingMemory | None = default_working_memory
+        self._model_cycle: int = 0
         super().__init__()
 
     def _resolve_wm(self, event: Any) -> SharedWorkingMemory | None:
@@ -44,15 +175,36 @@ class AgentLoopTracerPlugin(Plugin):
             return wm
         return self._active_wm
 
+    def _sync_agent_context(self, event: Any, wm: SharedWorkingMemory) -> None:
+        agent = getattr(event, "agent", None)
+        if agent is None:
+            return
+        prompt_text = format_system_prompt(
+            getattr(agent, "system_prompt", None),
+            getattr(agent, "system_prompt_content", None),
+        )
+        if prompt_text:
+            wm.set_system_prompt(prompt_text)
+        skills = extract_loaded_skills(agent)
+        if skills:
+            wm.set_loaded_skills(skills)
+
     @hook
     def on_before_invocation(self, event: BeforeInvocationEvent) -> None:
+        self._model_cycle = 0
         wm = self._resolve_wm(event)
         if wm is not None:
+            self._sync_agent_context(event, wm)
+            agent = getattr(event, "agent", None)
+            sandbox_obj = getattr(agent, "sandbox", None) if agent is not None else None
             wm.record_trace(
                 self.agent_name,
                 "hook",
                 "BeforeInvocationEvent",
                 initial_messages=len(event.messages or []),
+                system_prompt_chars=len(wm.get_system_prompt()),
+                loaded_skills_count=len(wm.get_loaded_skills()),
+                sandbox=type(sandbox_obj).__name__ if sandbox_obj is not None else None,
             )
 
     @hook
@@ -75,6 +227,7 @@ class AgentLoopTracerPlugin(Plugin):
     def on_before_model_call(self, event: BeforeModelCallEvent) -> None:
         wm = self._resolve_wm(event)
         if wm is not None:
+            self._sync_agent_context(event, wm)
             wm.record_trace(
                 self.agent_name,
                 "hook",
@@ -84,17 +237,39 @@ class AgentLoopTracerPlugin(Plugin):
 
     @hook
     def on_after_model_call(self, event: AfterModelCallEvent) -> None:
+        self._model_cycle += 1
         wm = self._resolve_wm(event)
         if wm is not None:
             stop_reason = (
                 event.stop_response.stop_reason if event.stop_response is not None else "error"
             )
+            has_thinking = False
+            if event.stop_response is not None and event.stop_response.message is not None:
+                message = event.stop_response.message
+                reasoning_texts, has_redacted = extract_reasoning_from_message(message)
+                next_tools = [
+                    str(b["toolUse"].get("name") or "tool")
+                    for b in message.get("content", [])
+                    if isinstance(b, dict) and "toolUse" in b and isinstance(b["toolUse"], dict)
+                ]
+                if reasoning_texts or has_redacted:
+                    has_thinking = True
+                    wm.record_thinking_step(
+                        agent_name=self.agent_name,
+                        text="\n\n".join(reasoning_texts),
+                        cycle=self._model_cycle,
+                        phase="model_reasoning",
+                        stop_reason=str(stop_reason),
+                        next_tools=next_tools,
+                        redacted=bool(has_redacted and not reasoning_texts),
+                    )
             wm.record_trace(
                 self.agent_name,
                 "hook",
                 "AfterModelCallEvent",
                 stop_reason=stop_reason,
                 has_exception=event.exception is not None,
+                has_thinking=has_thinking,
             )
 
     @hook
@@ -124,14 +299,17 @@ class AgentLoopTracerPlugin(Plugin):
     def on_after_tool_call(self, event: AfterToolCallEvent) -> None:
         wm = self._resolve_wm(event)
         if wm is not None:
+            tool_name = event.tool_use.get("name")
             wm.record_trace(
                 self.agent_name,
                 "hook",
                 "AfterToolCallEvent",
-                tool_name=event.tool_use.get("name"),
+                tool_name=tool_name,
                 status=event.result.get("status"),
                 duration_s=round(event.duration, 4) if event.duration is not None else None,
             )
+            if tool_name == "skills":
+                self._sync_agent_context(event, wm)
 
     @hook
     def on_after_tools(self, event: AfterToolsEvent) -> None:
@@ -148,6 +326,7 @@ class AgentLoopTracerPlugin(Plugin):
     def on_after_invocation(self, event: AfterInvocationEvent) -> None:
         wm = self._resolve_wm(event)
         if wm is not None:
+            self._sync_agent_context(event, wm)
             stop_reason = event.result.stop_reason if event.result is not None else "none"
             wm.record_trace(
                 self.agent_name,

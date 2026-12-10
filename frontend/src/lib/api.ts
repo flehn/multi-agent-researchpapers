@@ -155,6 +155,27 @@ export interface InvocationResult {
   timestamp_ms: number;
 }
 
+export interface TraceSkillRecord {
+  name: string;
+  description: string;
+  status: "activated" | "available";
+  source?: string;
+  allowed_tools?: string[];
+  instructions?: string;
+}
+
+export interface TraceThinkingStep {
+  step: number;
+  cycle: number;
+  agent_name: string;
+  phase: string;
+  timestamp_ms: number;
+  text: string;
+  stop_reason?: string | null;
+  next_tools?: string[];
+  redacted?: boolean;
+}
+
 export interface ExecutionTraceRecord {
   trace_id: string;
   action: "ask" | "ingest_link" | "ingest_upload";
@@ -166,6 +187,9 @@ export interface ExecutionTraceRecord {
   input_summary: string;
   output_summary: string;
   error?: string | null;
+  system_prompt?: string;
+  loaded_skills?: TraceSkillRecord[];
+  thinking_steps?: TraceThinkingStep[];
   sources: SourceEvidence[];
   events: LoopEvent[];
   metrics: Record<string, unknown>;

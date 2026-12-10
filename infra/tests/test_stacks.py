@@ -73,8 +73,35 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
                 {
                     "PAPER_STORE_BACKEND": "aws",
                     "SESSION_STORAGE_BACKEND": "s3",
+                    "ENABLE_NOTEBOOK": "true",
+                    "ENABLE_PYTHON_REPL": "true",
+                    "SANDBOX_BACKEND": "agentcore",
+                    "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": "aws.codeinterpreter.v1",
                 }
             ),
+        },
+    )
+    ac_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "BedrockAgentCoreCodeInterpreter",
+                                "Action": Match.array_with(
+                                    [
+                                        "bedrock-agentcore:StartCodeInterpreterSession",
+                                        "bedrock-agentcore:InvokeCodeInterpreter",
+                                        "bedrock-agentcore:StopCodeInterpreterSession",
+                                    ]
+                                ),
+                            }
+                        )
+                    ]
+                )
+            }
         },
     )
     ac_tpl.resource_count_is("AWS::BedrockAgentCore::Memory", 1)

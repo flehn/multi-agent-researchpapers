@@ -107,6 +107,23 @@ class AgentCoreStack(Stack):
         sessions_table.grant_read_write_data(self.execution_role)
         papers_bucket.grant_read_write(self.execution_role)
 
+        if config.enable_code_interpreter:
+            self.execution_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BedrockAgentCoreCodeInterpreter",
+                    actions=[
+                        "bedrock-agentcore:StartCodeInterpreterSession",
+                        "bedrock-agentcore:InvokeCodeInterpreter",
+                        "bedrock-agentcore:GetCodeInterpreterSession",
+                        "bedrock-agentcore:StopCodeInterpreterSession",
+                    ],
+                    resources=[
+                        f"arn:{self.partition}:bedrock-agentcore:{self.region}:aws:code-interpreter/{config.code_interpreter_id}",
+                        f"arn:{self.partition}:bedrock-agentcore:{self.region}:{self.account}:code-interpreter-custom/*",
+                    ],
+                )
+            )
+
         # Reference the existing AWS Secrets Manager secret holding GEMINI_API_KEY
         self.gemini_api_key_secret = secretsmanager.Secret.from_secret_name_v2(
             self,
@@ -176,6 +193,10 @@ class AgentCoreStack(Stack):
                 "ENABLE_DECISION_MODEL": "true",
                 "ENABLE_WEB_SEARCH": "true",
                 "ENABLE_WEB_FETCH": "true",
+                "ENABLE_NOTEBOOK": "true",
+                "ENABLE_PYTHON_REPL": "true" if config.enable_code_interpreter else "false",
+                "SANDBOX_BACKEND": "agentcore" if config.enable_code_interpreter else "none",
+                "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": config.code_interpreter_id,
                 "GEMINI_API_KEY_SECRET_ARN": config.gemini_secret_name,
                 "BEDROCK_MODEL_ID": config.bedrock_model_id,
                 "SUBAGENT_MODEL_ID": config.bedrock_model_id,

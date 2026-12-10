@@ -2453,6 +2453,208 @@ select:focus-visible {
   text-decoration: underline;
 }
 
+.trace-row-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  align-items: center;
+}
+
+.layer-pill.thinking {
+  background: #fef3c7;
+  color: #92400e;
+  border-color: #fcd34d;
+}
+
+.layer-pill.skill {
+  background: #e0f2fe;
+  color: #075985;
+  border-color: #bae6fd;
+}
+
+.layer-pill.skill-activated {
+  background: var(--good-bg);
+  color: var(--good);
+  border-color: var(--good-border);
+}
+
+.event-item-thinking {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.trace-inspector-panel {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 0.55rem 0.75rem;
+}
+
+.trace-panel-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text);
+  font-weight: 600;
+  font-size: 0.83rem;
+}
+
+.trace-panel-summary::-webkit-details-marker {
+  display: none;
+}
+
+.trace-panel-title::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+
+.trace-inspector-panel[open] .trace-panel-title::before {
+  content: "▾ ";
+}
+
+.trace-panel-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.trace-panel-body {
+  margin-top: 0.55rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.trace-panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.trace-system-prompt {
+  max-height: 280px;
+  overflow-y: auto;
+  line-height: 1.5;
+  margin-top: 0;
+}
+
+.trace-skills-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.trace-skill-card {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-soft);
+  padding: 0.6rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.trace-skill-card.is-activated {
+  border-color: var(--good-border);
+  background: #f3faf6;
+}
+
+.trace-skill-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.trace-skill-name {
+  font-weight: 700;
+  font-size: 0.8rem;
+  color: var(--text);
+}
+
+.trace-skill-source {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.trace-skill-desc {
+  margin: 0;
+  font-size: 0.79rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.trace-skill-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.trace-skill-instructions summary {
+  cursor: pointer;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.trace-skill-instructions .code-block {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.thinking-steps-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.thinking-step-card {
+  border: 1px solid #fde68a;
+  background: #fffdf5;
+  border-radius: 9px;
+  padding: 0.6rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.thinking-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.77rem;
+}
+
+.thinking-step-num {
+  font-weight: 700;
+  color: #92400e;
+}
+
+.thinking-step-text {
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid #f3e8c8;
+  font-family: var(--font-sans);
+  font-size: 0.81rem;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
 /* =========================================================
    PAPER TEXT SEARCH & OPEN PAPER CONTROLS
    ========================================================= */

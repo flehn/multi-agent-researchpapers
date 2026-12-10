@@ -453,3 +453,155 @@ def test_structured_ui_answer_and_study_quality_rating(tmp_path: Path) -> None:
         assert done_ev["structured_answer"]["confidence_level"] == "strong"
 
 
+def test_traces_capture_system_prompt_loaded_skills_and_thinking_steps(tmp_path: Path) -> None:
+    from app.agents.models import ModelProviderFactory
+    from paper_core.traces import DynamoDBTraceStore, ExecutionTraceRecord
+    from strands.vended_plugins.skills import Skill
+
+    # 1. Verify GeminiModel enables include_thoughts=True so thought summaries are returned
+    gemini_cfg = Settings(
+        data_dir=str(tmp_path),
+        model_provider="gemini",
+        gemini_api_key="test-key-123",
+        gemini_thinking_level="low",
+    )
+    gemini_model = ModelProviderFactory(gemini_cfg).build(role="orchestrator")
+    thinking_cfg = gemini_model.get_config()["params"]["thinking_config"]
+    assert thinking_cfg == {"thinking_level": "low", "include_thoughts": True}
+
+    # 2. Configure two skills (one filesystem SKILL.md, one inline Skill)
+    skill_dir = tmp_path / "skills" / "study-rigor"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\n"
+        "name: study-rigor\n"
+        "description: Audit study design, randomization, and sample adequacy.\n"
+        "---\n"
+        "# Study Rigor\n"
+        "Always distinguish randomized experiments from observational correlations.\n",
+        encoding="utf-8",
+    )
+    inline_skill = Skill(
+        name="plain-english-glossary",
+        description="Translate technical jargon into everyday vocabulary.",
+        instructions="Define every statistical or domain term in simple words.",
+    )
+
+    cfg = Settings(data_dir=str(tmp_path), enable_decision_model=False)
+    store = LocalPaperStore(tmp_path)
+    trace_store = LocalTraceStore(tmp_path)
+
+    def thinking_and_skills_responder(
+        messages: Any, tool_specs: list[Any], sys_prompt: str
+    ) -> dict[str, Any]:
+        _prompt, results = latest_turn_prompt_and_results(messages)
+        tool_names = {spec["name"] for spec in tool_specs}
+        assert "skills" in tool_names
+        assert "<available_skills>" in sys_prompt
+        if "skills" not in results:
+            return {
+                "thinking": "Step 1: Activate the study-rigor skill before evaluating the claim.",
+                "tool_calls": [{"name": "skills", "input": {"skill_name": "study-rigor"}}],
+            }
+        return {
+            "thinking": "Step 2: Now that study-rigor is active, synthesize a concise plain-English answer.",
+            "text": "Checked study rigor using the loaded skill.",
+        }
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=thinking_and_skills_responder),
+        skills=[str(tmp_path / "skills"), inline_skill],
+    )
+    app = create_app(
+        settings=cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        agent_system=system,
+    )
+    client = TestClient(app)
+
+    # Non-streaming invocation
+    res = client.post(
+        "/invocations",
+        json={"prompt": "Is this study causal?", "session_id": "sess-trace-fields-1"},
+    )
+    assert res.status_code == 200
+
+    # Streaming invocation
+    with client.stream(
+        "POST",
+        "/invocations/stream",
+        json={"prompt": "Is this study causal?", "session_id": "sess-trace-fields-2"},
+    ) as stream_res:
+        assert stream_res.status_code == 200
+        raw_sse = "".join(stream_res.iter_text())
+    assert '"type": "thinking_delta"' in raw_sse
+
+    traces_res = client.get("/traces")
+    assert traces_res.status_code == 200
+    traces = traces_res.json()
+    assert len(traces) == 2
+
+    for trace in traces:
+        # System prompt includes both base instructions and AgentSkills XML
+        assert "Paper Research Agent" in trace["system_prompt"]
+        assert "<available_skills>" in trace["system_prompt"]
+        assert "study-rigor" in trace["system_prompt"]
+
+        # Loaded skills reflect both skills, with study-rigor marked activated
+        skills_by_name = {s["name"]: s for s in trace["loaded_skills"]}
+        assert set(skills_by_name.keys()) == {"study-rigor", "plain-english-glossary"}
+        assert skills_by_name["study-rigor"]["status"] == "activated"
+        assert "randomization" in skills_by_name["study-rigor"]["description"].lower()
+        assert "observational correlations" in skills_by_name["study-rigor"]["instructions"]
+        assert skills_by_name["plain-english-glossary"]["status"] == "available"
+
+        # Thinking steps capture both cycles in order with tool decisions
+        steps = trace["thinking_steps"]
+        assert len(steps) == 2
+        assert steps[0]["step"] == 1
+        assert steps[0]["cycle"] == 1
+        assert steps[0]["phase"] == "model_reasoning"
+        assert "Activate the study-rigor skill" in steps[0]["text"]
+        assert steps[0]["next_tools"] == ["skills"]
+        assert steps[0]["stop_reason"] == "tool_use"
+        assert steps[1]["step"] == 2
+        assert steps[1]["cycle"] == 2
+        assert "synthesize a concise" in steps[1]["text"]
+        assert steps[1]["next_tools"] == []
+        assert steps[1]["stop_reason"] == "end_turn"
+
+        # Chronological events also include ThinkingStep entries
+        thinking_events = [e for e in trace["events"] if e["event_name"] == "ThinkingStep"]
+        assert len(thinking_events) == 2
+        assert all(e["layer"] == "thinking" for e in thinking_events)
+
+    # 3. Verify DynamoDBTraceStore preserves and caps the new trace fields
+    saved_items: dict[str, dict[str, Any]] = {}
+
+    class FakeTable:
+        def put_item(self, Item: dict[str, Any]) -> None:
+            saved_items[Item["PK"]] = Item
+
+        def get_item(self, Key: dict[str, Any]) -> dict[str, Any]:
+            item = saved_items.get(Key["PK"])
+            return {"Item": item} if item is not None else {}
+
+    class FakeDDB:
+        def Table(self, _name: str) -> FakeTable:
+            return FakeTable()
+
+    ddb_store = DynamoDBTraceStore(table_name="test-table", dynamodb_resource=FakeDDB())
+    raw_record = ExecutionTraceRecord.model_validate(traces[0])
+    ddb_store.save(raw_record)
+    reloaded = ddb_store.get(raw_record.trace_id)
+    assert reloaded is not None
+    assert reloaded.system_prompt == raw_record.system_prompt
+    assert reloaded.loaded_skills == raw_record.loaded_skills
+    assert reloaded.thinking_steps == raw_record.thinking_steps
+
+
+

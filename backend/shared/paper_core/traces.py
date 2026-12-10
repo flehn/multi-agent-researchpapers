@@ -26,6 +26,9 @@ class ExecutionTraceRecord(BaseModel):
     input_summary: str = ""
     output_summary: str = ""
     error: str | None = None
+    system_prompt: str = ""
+    loaded_skills: list[dict[str, Any]] = Field(default_factory=list)
+    thinking_steps: list[dict[str, Any]] = Field(default_factory=list)
     sources: list[dict[str, Any]] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
@@ -97,11 +100,28 @@ class DynamoDBTraceStore(TraceStore):
 
     def save(self, record: ExecutionTraceRecord) -> ExecutionTraceRecord:
         # Cap serialized payload size safely well below DynamoDB's 400 KB limit
+        trimmed_thinking = [
+            {
+                **step,
+                "text": str(step.get("text", ""))[:8000],
+            }
+            for step in record.thinking_steps[:50]
+        ]
+        trimmed_skills = [
+            {
+                **skill,
+                "instructions": str(skill.get("instructions", ""))[:4000],
+            }
+            for skill in record.loaded_skills[:50]
+        ]
         trimmed = record.model_copy(
             update={
                 "events": record.events[:200],
                 "output_summary": record.output_summary[:4000],
                 "input_summary": record.input_summary[:2000],
+                "system_prompt": record.system_prompt[:24000],
+                "loaded_skills": trimmed_skills,
+                "thinking_steps": trimmed_thinking,
             }
         )
         expires_at = int(time.time()) + self._ttl_days * 86400
