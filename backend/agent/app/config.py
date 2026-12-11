@@ -68,12 +68,12 @@ class Settings(BaseSettings):
     chunk_overlap_chars: int = Field(default=220, ge=0, le=2000)
     max_chunks_per_paper: int = Field(default=500, ge=1, le=5000)
 
-    # Semantic vector index + Nemotron-3.5-Embed-1B (supports multimodal PDF figures/graphs + text)
+    # Semantic vector index + multimodal embeddings (default: google/gemini-embedding-2 via OpenRouter)
     embedding_provider: Literal["nemotron", "bedrock", "local"] = "nemotron"
     embedding_dimensions: int = Field(default=2048, ge=128, le=4096)
     vector_index_name: str = "vector_index"
     nemotron_embed_url: str = "https://openrouter.ai/api/v1/embeddings"
-    nemotron_embed_model: str = "nvidia/nemotron-3.5-embed-1b:free"
+    nemotron_embed_model: str = "google/gemini-embedding-2"
     openrouter_api_key: str = ""
     nemotron_api_key: str = ""
     nemotron_api_key_secret_arn: str = ""

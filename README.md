@@ -12,7 +12,7 @@ flowchart LR
     BFF -->|"InvokeAgentRuntime\n(ingest_link / ingest_upload / ask)"| Runtime["Bedrock AgentCore Runtime\nStrands VLM Paper Agent"]
     Runtime -->|"Semantic Discovery ONLY\n(search_papers + MemoryManager)"| Mem["strands-dynamodb-storage\nDynamoDBMemoryStore\n(2048-d COSINE Vector Index)"]
     Runtime -->|"Full PDF/Doc Read ONLY\n(read_paper)"| Store["strands-dynamodb-storage\nDynamoDBStorage (pk/sk)\n+ Auto S3 Offload (>380 KB)"]
-    Mem -->|"Nemotron-3.5-Embed-1B + Rerank-8B"| Embed["OpenRouter API\n(or NIM / vLLM / SageMaker)"]
+    Mem -->|"Gemini Embedding 2 + Rerank-8B"| Embed["OpenRouter API\n(or NIM / vLLM / SageMaker)"]
     Store -->|"Offload >380 KB"| S3["Amazon S3 (PapersBucket)"]
     Runtime -->|"Sessions"| Store
     Runtime -->|"Traces"| TracesDDB["Amazon DynamoDB\nTraces Table"]
@@ -25,7 +25,7 @@ flowchart LR
 
 1. **Unified Paper Ingestion (`paper_agent`)**:
    - Every link (`POST /papers/link`), uploaded file (`POST /papers/upload`), or S3 staged upload is screened by `gemini-decision-1` and evaluated directly by the multimodal VLM agent.
-   - For valid papers, `save_paper(...)` persists metadata, parsed documents, and raw PDF/image bytes via **`strands-dynamodb-storage` (`DynamoDBStorage` with automatic S3 offload >380 KB)** AND indexes searchable paper profiles (plus text chunks and multimodal image embeddings) into **`DynamoDBMemoryStore`** using **`nvidia/nemotron-3.5-embed-1b:free`** via OpenRouter (2048-dim COSINE vector index).
+   - For valid papers, `save_paper(...)` persists metadata, parsed documents, and raw PDF/image bytes via **`strands-dynamodb-storage` (`DynamoDBStorage` with automatic S3 offload >380 KB)** AND indexes searchable paper profiles (plus text chunks and multimodal image embeddings) into **`DynamoDBMemoryStore`** using **`google/gemini-embedding-2`** via OpenRouter (2048-dim Matryoshka COSINE vector index).
 
 2. **Paper Retrieval & Q&A (EXCLUSIVELY via `strands-dynamodb-storage`)**:
    - The agent has no `list_papers` tool and receives no catalog dump from Decision 1.

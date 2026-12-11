@@ -1,7 +1,8 @@
 """Embedding adapters with connection pooling, batching, and query LRU caching.
 
-Supports NVIDIA Nemotron-3.5-Embed-1B (OpenRouter, NIM, in-VPC vLLM, SageMaker),
-Amazon Bedrock Titan, and deterministic LocalHashEmbedder for offline tests.
+Supports Google Gemini Embedding 2 (default via OpenRouter) and NVIDIA
+Nemotron-3.5-Embed-1B (OpenRouter, NIM, in-VPC vLLM, SageMaker), Amazon Bedrock
+Titan, and deterministic LocalHashEmbedder for offline tests.
 """
 
 from __future__ import annotations
@@ -25,10 +26,10 @@ from strands_dynamodb_storage import BedrockEmbedder, Embedder, EmbeddingPurpose
 from paper_core.secrets import PLACEHOLDER_KEY, resolve_api_key
 
 DEFAULT_NEMOTRON_URL = "https://openrouter.ai/api/v1/embeddings"
-DEFAULT_NEMOTRON_MODEL = "nvidia/nemotron-3.5-embed-1b:free"
+DEFAULT_NEMOTRON_MODEL = "google/gemini-embedding-2"
 DEFAULT_NEMOTRON_DIMENSIONS = 2048
 MIN_NEMOTRON_DIMENSIONS = 128
-MAX_NEMOTRON_DIMENSIONS = 2048
+MAX_NEMOTRON_DIMENSIONS = 3072
 
 NemotronApiFormat = Literal["auto", "openrouter", "openai", "vllm", "sagemaker"]
 
@@ -46,7 +47,7 @@ def _validate_and_fit_vector(
     dimensions: int,
     model_id: str,
 ) -> list[float]:
-    """Validate embedding response, apply Matryoshka truncation + L2 renorm if needed."""
+    """Validate embedding response, apply Matryoshka truncation if needed, and L2-normalize."""
     if not isinstance(raw, list) or not raw:
         raise StorageError(f"Embedding model '{model_id}' returned an empty or non-list vector.")
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in raw):
@@ -54,13 +55,15 @@ def _validate_and_fit_vector(
 
     vec = [float(v) for v in raw]
     if len(vec) > dimensions:
-        # Nemotron-3.5-Embed-1B supports Matryoshka truncation from the end + L2 renormalization.
-        vec = _l2_normalize(vec[:dimensions])
+        # Matryoshka truncation from the end (e.g. 3072 -> 2048 or 2048 -> 1024).
+        vec = vec[:dimensions]
     if len(vec) != dimensions:
         raise StorageError(
             f"Embedding model '{model_id}' returned {len(vec)} dimensions; expected {dimensions}."
         )
-    return vec
+    # Truncated Matryoshka outputs (such as google/gemini-embedding-2 at <3072 dims)
+    # are not guaranteed to be unit length; always L2-normalize for cosine retrieval.
+    return _l2_normalize(vec)
 
 
 class _QueryEmbeddingCache:
@@ -254,9 +257,10 @@ class NemotronEmbedder:
                 payload = {
                     "model": self.model_id,
                     "input": batch,
-                    "input_type": "query" if purpose == "query" else "document",
+                    "input_type": self._openrouter_input_type(purpose),
                     "encoding_format": "float",
                     "dimensions": self.dimensions,
+                    "provider": {"allow_fallbacks": True},
                 }
                 data = await self._post_json(payload)
             elif fmt == "vllm":
@@ -283,6 +287,13 @@ class NemotronEmbedder:
             results.extend(vectors)
         return results
 
+    def _openrouter_input_type(self, purpose: EmbeddingPurpose) -> str:
+        """Map embedding purpose to the OpenRouter input_type expected by the target model."""
+        lowered = self.model_id.lower()
+        if lowered.startswith(("google/", "cohere/")):
+            return "search_query" if purpose == "query" else "search_document"
+        return "query" if purpose == "query" else "document"
+
     async def embed_multimodal(
         self,
         *,
@@ -295,7 +306,7 @@ class NemotronEmbedder:
         cleaned_text = (text or "").strip()
         if not cleaned_text and not image_bytes:
             raise ValueError("NemotronEmbedder requires text, image_bytes, or both.")
-        if image_bytes is not None and purpose == "query":
+        if image_bytes is not None and purpose == "query" and self.model_id.lower().startswith("nvidia/"):
             raise ValueError("Nemotron-3.5-Embed-1B queries must be text-only (images require purpose='document').")
 
         fmt = self.resolved_format
@@ -342,12 +353,16 @@ class NemotronEmbedder:
         image_mime_type: str,
         purpose: EmbeddingPurpose,
     ) -> dict[str, Any]:
-        input_type = "query" if purpose == "query" else "document"
+        input_type = self._openrouter_input_type(purpose)
         if image_bytes is None:
             input_val: Any = [text]
         else:
             b64 = base64.b64encode(image_bytes).decode("ascii")
-            mime = image_mime_type if image_mime_type in {"image/png", "image/jpeg"} else "image/png"
+            mime = (
+                image_mime_type
+                if image_mime_type in {"image/png", "image/jpeg", "image/webp"}
+                else "image/png"
+            )
             content: list[dict[str, Any]] = []
             if text:
                 content.append({"type": "text", "text": text})
@@ -365,6 +380,7 @@ class NemotronEmbedder:
             "input_type": input_type,
             "encoding_format": "float",
             "dimensions": self.dimensions,
+            "provider": {"allow_fallbacks": True},
         }
 
     def _build_openai_nim_payload(
@@ -476,7 +492,7 @@ class NemotronEmbedder:
             )
 
         client = self._get_http_client()
-        retryable_statuses = {429, 500, 502, 503, 504}
+        retryable_statuses = {429, 500, 502, 503, 504, 524, 529}
         has_image = self._payload_has_image(payload)
         max_attempts = 1 + self._max_retries
         last_error: StorageError | None = None

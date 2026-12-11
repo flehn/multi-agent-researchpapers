@@ -128,6 +128,77 @@ async def test_nemotron_embedder_openrouter_nim_vllm_sagemaker_and_matryoshka() 
 
 
 @pytest.mark.asyncio
+async def test_gemini_embedding_2_openrouter_default_contract() -> None:
+    captured: list[dict[str, Any]] = []
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append({"url": str(request.url), "headers": dict(request.headers), "body": body})
+        # Simulate transient OpenRouter 529 overload on first call to verify retry
+        if attempts == 1:
+            return httpx.Response(529, text='{"error":{"message":"provider overloaded"}}')
+        inp = body["input"]
+        count = len(inp) if isinstance(inp, list) else 1
+        # Return unnormalized 2048-d vector (and 3072-d on batch) to verify Matryoshka truncation + L2 norm
+        raw_dim = 3072 if count > 1 else 2048
+        raw_vec = [2.0 if i % 2 == 0 else -1.0 for i in range(raw_dim)]
+        return httpx.Response(
+            200,
+            json={"data": [{"index": i, "embedding": raw_vec} for i in range(count)]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        embedder = NemotronEmbedder(
+            api_key="sk-or-v1-gemini-test",
+            retry_backoff_seconds=0.0,
+            http_client=client,
+        )
+        assert embedder.model_id == "google/gemini-embedding-2"
+        assert embedder.dimensions == 2048
+        assert embedder.resolved_format == "openrouter"
+
+        q_vec = await embedder.embed("How does DIAMOND train a diffusion world model?", purpose="query")
+        assert len(q_vec) == 2048
+        assert abs(math.sqrt(sum(v * v for v in q_vec)) - 1.0) < 1e-5
+
+        mm_vec = await embedder.embed_multimodal(
+            text="Poster figure showing Atari rollout frames",
+            image_bytes=b"\x89PNG\r\n\x1a\nfake",
+            image_mime_type="image/webp",
+            purpose="document",
+        )
+        assert len(mm_vec) == 2048
+        assert abs(math.sqrt(sum(v * v for v in mm_vec)) - 1.0) < 1e-5
+
+        batch_vecs = await embedder.embed_batch(["chunk one", "chunk two"], purpose="document")
+        assert len(batch_vecs) == 2
+        for vec in batch_vecs:
+            assert len(vec) == 2048
+            assert abs(math.sqrt(sum(v * v for v in vec)) - 1.0) < 1e-5
+
+        # First query call failed with 529 then succeeded on retry -> index 1 is successful query payload
+        assert captured[0]["body"]["model"] == "google/gemini-embedding-2"
+        assert captured[1]["body"]["input_type"] == "search_query"
+        assert captured[1]["body"]["dimensions"] == 2048
+        assert captured[1]["body"]["provider"] == {"allow_fallbacks": True}
+
+        # Multimodal document call
+        assert captured[2]["body"]["input_type"] == "search_document"
+        assert captured[2]["body"]["provider"] == {"allow_fallbacks": True}
+        mm_blocks = captured[2]["body"]["input"][0]["content"]
+        assert mm_blocks[0] == {"type": "text", "text": "Poster figure showing Atari rollout frames"}
+        assert mm_blocks[1]["image_url"]["url"].startswith("data:image/webp;base64,")
+
+        # Batched document call
+        assert captured[3]["body"]["input_type"] == "search_document"
+        assert captured[3]["body"]["input"] == ["chunk one", "chunk two"]
+        assert captured[3]["body"]["provider"] == {"allow_fallbacks": True}
+
+
+@pytest.mark.asyncio
 async def test_openrouter_and_bedrock_rerankers_reorder_dynamodb_results(tmp_path: Path) -> None:
     rerank_requests: list[dict[str, Any]] = []
 

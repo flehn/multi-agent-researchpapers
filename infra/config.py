@@ -54,7 +54,7 @@ class PlatformConfig:
     embedding_dimensions: int = 2048
     vector_index_name: str = "vector_index"
     nemotron_embed_url: str = "https://openrouter.ai/api/v1/embeddings"
-    nemotron_embed_model: str = "nvidia/nemotron-3.5-embed-1b:free"
+    nemotron_embed_model: str = "google/gemini-embedding-2"
     nemotron_secret_name: str = "prod_openrouter_api_key_research_papers"
     nemotron_sagemaker_endpoint: str = ""
 
@@ -160,7 +160,7 @@ class PlatformConfig:
             ),
             nemotron_embed_model=str(
                 scope.node.try_get_context("nemotron_embed_model")
-                or "nvidia/nemotron-3.5-embed-1b:free"
+                or "google/gemini-embedding-2"
             ),
             nemotron_secret_name=str(
                 scope.node.try_get_context("nemotron_secret_name")
