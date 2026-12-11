@@ -65,9 +65,10 @@ def test_parse_real_pdf_and_image_only_pdf_without_ocr() -> None:
     assert doc.metadata.has_raw_pdf is True
     assert doc.metadata.raw_size_bytes == len(pdf_bytes)
     assert doc.metadata.page_count == 1
-    assert doc.pages == []  # No pypdf extraction; raw PDF bytes go directly to Gemini 4 Neon
+    assert len(doc.pages) == 1
+    assert "Attention Is All You Need" in doc.pages[0].text
 
-    # Image-only / scanned PDF also passes straight through without OCR or pypdf
+    # Image-only / scanned PDF still passes straight through without OCR (pages=[])
     image_only_pdf = _build_minimal_pdf("")
     img_doc = parse_paper_bytes(image_only_pdf, filename="scanned.pdf")
     assert img_doc.metadata.has_raw_pdf is True

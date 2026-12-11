@@ -14,6 +14,7 @@ from paper_core.models import (
     PaperAnalysis,
     PaperEvidenceEvaluation,
     StructuredAnswer,
+    VisualEvidence,
 )
 from paper_core.parser import fetch_and_parse_url, inspect_url_metadata, search_open_access_pdf
 from strands import ToolContext, tool
@@ -26,6 +27,31 @@ def _safe_doc_name(title: str, fallback: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", title)[:48] or fallback
 
 
+def _parse_page_spec(spec: str, max_page: int) -> list[int]:
+    """Parse a page range string like '1-3, 5' into sorted 1-based page numbers."""
+    pages: set[int] = set()
+    for part in spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            pieces = token.split("-", 1)
+            try:
+                lo, hi = int(pieces[0].strip()), int(pieces[1].strip())
+            except ValueError:
+                continue
+            for num in range(max(1, min(lo, hi)), min(max_page, max(lo, hi)) + 1):
+                pages.add(num)
+        else:
+            try:
+                num = int(token)
+            except ValueError:
+                continue
+            if 1 <= num <= max_page:
+                pages.add(num)
+    return sorted(pages)
+
+
 def build_paper_reader_tools(
     store: DynamoDBPaperStore,
     *,
@@ -33,10 +59,10 @@ def build_paper_reader_tools(
 ) -> list[Any]:
     """Direct multimodal paper reading tool backed exclusively by strands-dynamodb-storage.
 
-    Paper discovery happens exclusively through Strands ``MemoryManager`` injection (pre-selection)
-    and the agent's follow-up ``search_papers`` tool, both backed by ``DynamoDBMemoryStore``. Once a ``paper_id`` is retrieved from DynamoDB vector search, ``read_paper``
-    hydrates its full raw PDF/image/text bytes via ``DynamoDBStorage.read`` (with transparent S3
-    offload for payloads >380 KB).
+    Supports:
+    - ``read_paper(paper_id)``: full raw PDF/image/text hydrated to the VLM (plus figure asset index).
+    - ``read_paper(paper_id, pages="2-4")``: targeted extracted page text (saves context tokens).
+    - ``read_paper(paper_id, asset_id="p3_img1_...")``: direct visual inspection of a retrieved figure/graph.
     """
     if not isinstance(store, DynamoDBPaperStore):
         raise TypeError("Agent paper retrieval requires DynamoDBPaperStore (strands-dynamodb-storage).")
@@ -49,11 +75,18 @@ def build_paper_reader_tools(
         return await store.aget(paper_id)
 
     @tool(context=True)
-    async def read_paper(tool_context: ToolContext, paper_id: str) -> dict[str, Any]:
-        """Load a stored paper from DynamoDBStorage (with S3 offload) and return its raw PDF/image/text to the VLM.
+    async def read_paper(
+        tool_context: ToolContext,
+        paper_id: str,
+        pages: str = "",
+        asset_id: str = "",
+    ) -> dict[str, Any]:
+        """Load a stored paper, specific page range, or extracted figure/graph from DynamoDBStorage.
 
         Args:
             paper_id: Identifier of a paper discovered via `search_papers`.
+            pages: Optional page range (e.g. "2-4" or "1,5") to read extracted text without loading the whole PDF.
+            asset_id: Optional visual asset_id (from search_papers or read_paper metadata) to inspect a specific figure/graph image directly.
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
         doc = await _get_allowed_doc(paper_id)
@@ -62,6 +95,155 @@ def build_paper_reader_tools(
                 "status": "error",
                 "content": [{"text": json.dumps({"error": f"Paper '{paper_id}' not found."})}],
             }
+
+        # Mode 1: Direct inspection of a specific extracted figure/graph/chart image
+        cleaned_asset = (asset_id or "").strip()
+        if cleaned_asset:
+            resolved_visual = await store.aget_visual_bytes(paper_id, cleaned_asset)
+            if resolved_visual is None:
+                return {
+                    "status": "error",
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "error": (
+                                        f"Visual asset '{cleaned_asset}' not found for paper '{paper_id}'."
+                                    )
+                                }
+                            )
+                        }
+                    ],
+                }
+            img_bytes, mime_type = resolved_visual
+            img_fmt = "jpeg" if mime_type == "image/jpeg" else "png"
+            matched_asset = next(
+                (a for a in doc.visual_assets if a.asset_id == cleaned_asset),
+                None,
+            )
+            caption = matched_asset.caption if matched_asset else ""
+            page_num = matched_asset.page_number if matched_asset else 1
+            kind = matched_asset.kind if matched_asset else "embedded_image"
+
+            viewed = list(wm.get("viewed_visuals") or [])
+            visual_entry = {
+                "paper_id": doc.metadata.paper_id,
+                "asset_id": cleaned_asset,
+                "paper_title": doc.metadata.title,
+                "page_number": page_num,
+                "caption": caption,
+                "kind": kind,
+                "mime_type": mime_type,
+                "image_url": f"/api/papers/{doc.metadata.paper_id}/visuals/{cleaned_asset}",
+            }
+            if not any(
+                v.get("paper_id") == visual_entry["paper_id"]
+                and v.get("asset_id") == visual_entry["asset_id"]
+                for v in viewed
+            ):
+                viewed.append(visual_entry)
+                wm.put("viewed_visuals", viewed, author="paper_agent")
+
+            read_ids = list(wm.get("read_paper_ids") or [])
+            if paper_id not in read_ids:
+                read_ids.append(paper_id)
+                wm.put("read_paper_ids", read_ids, author="paper_agent")
+
+            wm.record_trace(
+                "paper_agent",
+                "tool",
+                "read_paper",
+                paper_id=paper_id,
+                asset_id=cleaned_asset,
+                mode="visual_asset",
+                bytes=len(img_bytes),
+            )
+            return {
+                "status": "success",
+                "content": [
+                    {
+                        "text": json.dumps(
+                            {
+                                "paper_id": doc.metadata.paper_id,
+                                "title": doc.metadata.title,
+                                "asset_id": cleaned_asset,
+                                "page_number": page_num,
+                                "caption": caption,
+                                "image_url": visual_entry["image_url"],
+                                "mode": "visual_asset",
+                                "bytes": len(img_bytes),
+                            }
+                        )
+                    },
+                    {
+                        "image": {
+                            "format": img_fmt,
+                            "source": {"bytes": img_bytes},
+                        }
+                    },
+                ],
+            }
+
+        # Mode 2: Targeted extracted page-range text read (keeps context lean for long papers)
+        cleaned_pages = (pages or "").strip()
+        if cleaned_pages and doc.pages:
+            max_pg = max(p.page_number for p in doc.pages)
+            wanted = set(_parse_page_spec(cleaned_pages, max_pg))
+            selected_pages = [p for p in doc.pages if p.page_number in wanted]
+            if selected_pages:
+                read_ids = list(wm.get("read_paper_ids") or [])
+                if paper_id not in read_ids:
+                    read_ids.append(paper_id)
+                    wm.put("read_paper_ids", read_ids, author="paper_agent")
+                page_visuals = [
+                    {
+                        "asset_id": a.asset_id,
+                        "page_number": a.page_number,
+                        "kind": a.kind,
+                        "caption": a.caption,
+                        "image_url": f"/api/papers/{doc.metadata.paper_id}/visuals/{a.asset_id}",
+                    }
+                    for a in doc.visual_assets
+                    if a.page_number in wanted
+                ]
+                text_body = "\n\n".join(f"[Page {p.page_number}]\n{p.text}" for p in selected_pages)
+                wm.record_trace(
+                    "paper_agent",
+                    "tool",
+                    "read_paper",
+                    paper_id=paper_id,
+                    pages=cleaned_pages,
+                    mode="page_text",
+                    chars=len(text_body),
+                )
+                return {
+                    "status": "success",
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "paper_id": doc.metadata.paper_id,
+                                    "title": doc.metadata.title,
+                                    "pages": [p.page_number for p in selected_pages],
+                                    "mode": "page_text",
+                                    "text": text_body,
+                                    "visual_assets": page_visuals,
+                                }
+                            )
+                        }
+                    ],
+                }
+
+        visual_catalog = [
+            {
+                "asset_id": a.asset_id,
+                "page_number": a.page_number,
+                "kind": a.kind,
+                "caption": a.caption,
+                "image_url": f"/api/papers/{doc.metadata.paper_id}/visuals/{a.asset_id}",
+            }
+            for a in doc.visual_assets
+        ]
 
         if doc.metadata.has_raw_pdf:
             raw_bytes = await store.aget_raw_bytes(paper_id)
@@ -92,6 +274,7 @@ def build_paper_reader_tools(
                 storage="strands-dynamodb-storage",
                 mode="raw_pdf_bytes",
                 bytes=len(raw_bytes),
+                visual_assets=len(visual_catalog),
             )
             return {
                 "status": "success",
@@ -104,6 +287,7 @@ def build_paper_reader_tools(
                                 "page_count": doc.metadata.page_count,
                                 "mode": "raw_pdf_bytes",
                                 "bytes": len(raw_bytes),
+                                "visual_assets": visual_catalog,
                             }
                         )
                     },
@@ -160,6 +344,7 @@ def build_paper_reader_tools(
                                 "mode": "raw_image_bytes",
                                 "format": img_fmt,
                                 "bytes": len(raw_bytes),
+                                "visual_assets": visual_catalog,
                             }
                         )
                     },
@@ -196,6 +381,7 @@ def build_paper_reader_tools(
                             "title": doc.metadata.title,
                             "mode": "text",
                             "text": full_text,
+                            "visual_assets": visual_catalog,
                         }
                     )
                 }
@@ -318,7 +504,13 @@ def build_paper_search_tools(
             excluded_paper_ids=excluded or None,
         )
 
+        if store.last_telemetry is not None:
+            tel_list = list(wm.get("retrieval_telemetry") or [])
+            tel_list.append({"source": SEARCH_PAPERS_TOOL, "query": cleaned, **store.last_telemetry.to_dict()})
+            wm.put("retrieval_telemetry", tel_list, author="paper_agent")
+
         seen: list[str] = list(wm.get("seen_paper_ids") or [])
+        matched_visuals: list[dict[str, Any]] = list(wm.get("matched_visuals") or [])
         results: list[dict[str, Any]] = []
         papers: dict[str, str] = {}
         for entry in entries:
@@ -328,24 +520,53 @@ def build_paper_search_tools(
                 continue
             papers.setdefault(pid, str(meta.get("title") or ""))
             text = entry.content.strip()
-            results.append(
-                {
-                    "paper_id": pid,
-                    "title": meta.get("title"),
-                    "chunk_type": meta.get("chunk_type"),
-                    "page_number": meta.get("page_number"),
-                    "content": text[:_SNIPPET_CHARS] + ("..." if len(text) > _SNIPPET_CHARS else ""),
-                    "found_by": list(meta.get("_retrieval_sources") or ["vector"]),
-                    "rerank_score": _round_or_none(meta.get("_rerank_score")),
-                    "bm25_score": _round_or_none(meta.get("_bm25_score")),
-                }
-            )
+            row: dict[str, Any] = {
+                "paper_id": pid,
+                "title": meta.get("title"),
+                "chunk_type": meta.get("chunk_type"),
+                "page_number": meta.get("page_number"),
+                "section": meta.get("section"),
+                "content": text[:_SNIPPET_CHARS] + ("..." if len(text) > _SNIPPET_CHARS else ""),
+                "found_by": list(meta.get("_retrieval_sources") or ["vector"]),
+                "rerank_score": _round_or_none(meta.get("_rerank_score")),
+                "bm25_score": _round_or_none(meta.get("_bm25_score")),
+            }
+            asset_id = str(meta.get("asset_id") or "").strip()
+            if asset_id:
+                visual_url = f"/api/papers/{pid}/visuals/{asset_id}"
+                row["asset_id"] = asset_id
+                row["caption"] = meta.get("caption") or ""
+                row["visual_kind"] = meta.get("visual_kind") or "embedded_image"
+                row["visual_url"] = visual_url
+                if not any(
+                    v.get("paper_id") == pid and v.get("asset_id") == asset_id
+                    for v in matched_visuals
+                ):
+                    matched_visuals.append(
+                        {
+                            "paper_id": pid,
+                            "asset_id": asset_id,
+                            "paper_title": str(meta.get("title") or ""),
+                            "page_number": int(meta.get("page_number") or 1),
+                            "caption": str(meta.get("caption") or ""),
+                            "kind": str(meta.get("visual_kind") or "embedded_image"),
+                            "mime_type": str(meta.get("mime_type") or "image/png"),
+                            "image_url": visual_url,
+                        }
+                    )
+            results.append(row)
+        if matched_visuals:
+            wm.put("matched_visuals", matched_visuals, author="paper_agent")
         new_ids = [pid for pid in papers if pid not in seen]
         wm.put("seen_paper_ids", [*seen, *new_ids], author="paper_agent")
         history.append(
             {"query": cleaned, "mode": mode, "result_count": len(results), "paper_ids": list(papers)}
         )
         wm.put("paper_search_history", history, author="paper_agent")
+        trace_extra: dict[str, Any] = {}
+        if store.last_telemetry is not None:
+            trace_extra["retrieval_ms"] = round(store.last_telemetry.total_ms, 2)
+            trace_extra["search_backend"] = store.last_telemetry.backend
         wm.record_trace(
             "paper_agent",
             "tool",
@@ -358,6 +579,7 @@ def build_paper_search_tools(
             results=len(results),
             new_papers=len(new_ids),
             storage="strands-dynamodb-storage",
+            **trace_extra,
         )
 
         payload: dict[str, Any] = {
@@ -521,7 +743,7 @@ def build_ingestion_tools(
         main_approach: str = "",
         limitations: list[str] | None = None,
     ) -> str:
-        """Persist the verified paper (raw file + metadata + vector embedding) via strands-dynamodb-storage."""
+        """Persist the verified paper (raw file + text chunks + multimodal figures) via DynamoDBStorage."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         doc = pending.get("doc")
         if doc is None:
@@ -530,6 +752,12 @@ def build_ingestion_tools(
                     "error": "No paper has been downloaded or staged yet. Call download_and_preview_paper first."
                 }
             )
+
+        # Deduplicate identical binary uploads by SHA-256 hash so re-uploads update in place.
+        if doc.metadata.content_sha256:
+            existing = await store.afind_by_content_hash(doc.metadata.content_sha256)
+            if existing is not None:
+                doc.metadata.paper_id = existing.paper_id
 
         analysis = PaperAnalysis(
             title=title.strip() or doc.metadata.title,
@@ -569,6 +797,7 @@ def build_ingestion_tools(
             "save_paper",
             paper_id=doc.metadata.paper_id,
             title=doc.metadata.title,
+            visual_assets=doc.metadata.visual_asset_count,
             storage="strands-dynamodb-storage",
         )
         return json.dumps(
@@ -577,6 +806,7 @@ def build_ingestion_tools(
                 "paper_id": doc.metadata.paper_id,
                 "title": doc.metadata.title,
                 "page_count": doc.metadata.page_count,
+                "visual_asset_count": doc.metadata.visual_asset_count,
                 "raw_storage_key": doc.metadata.raw_storage_key,
                 "document_storage_key": doc.metadata.document_storage_key,
             }
@@ -588,7 +818,7 @@ def build_ingestion_tools(
 
 
 def build_answer_tools() -> list[Any]:
-    """Tools for rendering structured, UI-first plain-English answers with evidence appraisals."""
+    """Tools for rendering structured, UI-first plain-English answers with evidence appraisals & visuals."""
 
     @tool(context=True)
     def present_answer(
@@ -601,12 +831,14 @@ def build_answer_tools() -> list[Any]:
         key_takeaways: list[str] | None = None,
         glossary: list[dict[str, str]] | None = None,
         paper_evaluations: list[dict[str, Any]] | None = None,
+        visuals: list[dict[str, Any]] | None = None,
         follow_up_questions: list[str] | None = None,
     ) -> str:
-        """Render the final answer as rich visual UI cards instead of a wall of plain text.
+        """Render the final answer as rich visual UI cards (including relevant paper figures/graphs).
 
-        ALWAYS call this tool when answering a user's knowledge question. Write every field in
-        simple, everyday English assuming zero prior background knowledge.
+        Call this tool when answering a user's knowledge question. Write every field in simple,
+        everyday English assuming zero prior background knowledge (unless the user explicitly
+        requested a technical format such as BibTeX, CSV/JSON extraction, or code).
 
         Args:
             short_answer: 1-2 crystal-clear sentences answering the user's question in plain English.
@@ -620,25 +852,9 @@ def build_answer_tools() -> list[Any]:
             glossary: Plain-English definitions for any technical/scientific terms mentioned.
                 Each item: {"term": "Technical term", "plain_meaning": "Simple everyday meaning"}.
             paper_evaluations: Scientific quality appraisal for EACH paper backing the answer.
-                Each item dict supports:
-                - paper_id (str): Paper ID from search_papers (if available).
-                - paper_title (str, required): Readable title of the paper.
-                - authors_or_year (str): Short label like "Smith et al., 2023".
-                - relevance_stance (str): "supports", "partially_supports", "contradicts", or "contextual".
-                - evidence_rating (int, 1-5): How rigorously this paper analyzed this claim (5=strongest, 1=weakest).
-                - evidence_rating_label (str): Short plain label like "Strong Causal Experiment" or "Correlational Only".
-                - study_design (str): One of "causal_experiment", "quasi_experimental", "correlational",
-                  "meta_analysis", "benchmark_simulation", "qualitative_case_study", "theoretical_review".
-                - study_design_label (str): Plain-English study type (e.g., "Randomized Controlled Trial" or "Observational Survey").
-                - proves_causation (bool): True ONLY if the study design can establish cause-and-effect; False for correlational/observational studies.
-                - sample_size (str): Exact participants/data studied (e.g., "420 adults", "12 benchmarks", "Not reported").
-                - sample_adequacy (str): "large", "moderate", "small", or "not_applicable".
-                - sample_adequacy_note (str): Plain-English verdict on whether there were enough participants/data.
-                - main_approach (str): Simple explanation of HOW the researchers tested or measured this.
-                - main_findings (list[str]): Plain-English bullet list of what the paper found relevant to this question.
-                - limitations (list[str]): Honest bullet list of caveats, weaknesses, or missing pieces.
-                - rating_rationale (str): 1-2 plain-English sentences explaining why this paper got its 1-5 rating.
-                - citation_pages (list[str]): Optional page/table references like ["p. 4", "Table 2"].
+            visuals: Relevant figures, graphs, charts, or diagrams from the papers to display in the answer.
+                Each item: {"paper_id": "...", "asset_id": "...", "paper_title": "...", "page_number": 3,
+                "caption": "Figure 2: ...", "relevance_note": "Shows the 3x speedup curve."}.
             follow_up_questions: 2-3 simple suggested next questions the user might want to explore.
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
@@ -688,6 +904,36 @@ def build_answer_tools() -> list[Any]:
                     }
                 )
 
+        visual_items: list[VisualEvidence] = []
+        for item in visuals or []:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("paper_id") or "").strip()
+            aid = str(item.get("asset_id") or "").strip()
+            img_url = str(item.get("image_url") or "").strip()
+            img_data = str(item.get("image_data_url") or "").strip()
+            if not img_url and pid and aid:
+                img_url = f"/api/papers/{pid}/visuals/{aid}"
+            if not img_url and not img_data:
+                continue
+            try:
+                visual_items.append(
+                    VisualEvidence(
+                        paper_id=pid,
+                        asset_id=aid,
+                        paper_title=str(item.get("paper_title") or item.get("title") or "").strip(),
+                        page_number=max(1, int(item.get("page_number") or 1)),
+                        caption=str(item.get("caption") or "").strip(),
+                        kind=str(item.get("kind") or "embedded_image").strip(),
+                        mime_type=str(item.get("mime_type") or "image/png").strip(),
+                        image_url=img_url,
+                        image_data_url=img_data,
+                        relevance_note=str(item.get("relevance_note") or "").strip(),
+                    )
+                )
+            except Exception:
+                continue
+
         try:
             structured = StructuredAnswer(
                 short_answer=short_answer.strip(),
@@ -698,6 +944,7 @@ def build_answer_tools() -> list[Any]:
                 key_takeaways=[str(t).strip() for t in (key_takeaways or []) if str(t).strip()],
                 glossary=terms,
                 paper_evaluations=evaluations,
+                visuals=visual_items,
                 follow_up_questions=[
                     str(q).strip() for q in (follow_up_questions or []) if str(q).strip()
                 ],
@@ -716,6 +963,7 @@ def build_answer_tools() -> list[Any]:
             confidence_level=structured.confidence_level,
             steps=len(structured.simple_explanation),
             papers_evaluated=len(structured.paper_evaluations),
+            visuals=len(structured.visuals),
             glossary_terms=len(structured.glossary),
         )
         return json.dumps(
@@ -723,6 +971,7 @@ def build_answer_tools() -> list[Any]:
                 "rendered": True,
                 "confidence_level": structured.confidence_level,
                 "papers_evaluated": len(structured.paper_evaluations),
+                "visuals_attached": len(structured.visuals),
                 "note": (
                     "The interactive UI cards are now populated. Reply with a brief 1-sentence "
                     "plain-English closing line (do not repeat the whole structured breakdown in text)."

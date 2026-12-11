@@ -1,11 +1,14 @@
-"""Application settings for the AgentCore + Strands multi-agent Paper Q&A runtime."""
+"""Application settings for the AgentCore + Strands Paper Q&A runtime."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_BUNDLED_SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 
 
 class Settings(BaseSettings):
@@ -46,16 +49,26 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_api_key_secret_arn: str = ""
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
-    subagent_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
-    # Paper storage & retrieval (exclusively via strands-dynamodb-storage)
+    # Paper storage & retrieval (DynamoDBStorage + optional in-VPC Qdrant/OpenSearch hybrid engine)
     paper_store_backend: Literal["local", "aws"] = "local"
     data_dir: str = "./data"
     agent_storage_table_name: str = "paper-qa-dev-agent-storage"
     dynamodb_table_name: str = "paper-qa-dev-sessions"
     papers_s3_bucket: str = ""
 
-    # Semantic vector index + Nemotron-3.5-Embed-1B (via OpenRouter by default)
+    # Production 100k+ docs / sub-100ms in-VPC hybrid search engine ("dynamodb" | "qdrant" | "opensearch")
+    search_engine_backend: Literal["dynamodb", "qdrant", "opensearch"] = "dynamodb"
+    search_engine_url: str = ""
+    search_engine_collection: str = "research_papers"
+    search_engine_api_key: str = ""
+
+    # Structure-aware overlapping chunking (applied to PyMuPDF-extracted PDFs, HTML, and text)
+    chunk_chars: int = Field(default=1400, ge=200, le=8000)
+    chunk_overlap_chars: int = Field(default=220, ge=0, le=2000)
+    max_chunks_per_paper: int = Field(default=500, ge=1, le=5000)
+
+    # Semantic vector index + Nemotron-3.5-Embed-1B (supports multimodal PDF figures/graphs + text)
     embedding_provider: Literal["nemotron", "bedrock", "local"] = "nemotron"
     embedding_dimensions: int = Field(default=2048, ge=128, le=4096)
     vector_index_name: str = "vector_index"
@@ -67,16 +80,17 @@ class Settings(BaseSettings):
     nemotron_sagemaker_endpoint: str = ""
     memory_top_k: int = Field(default=5, ge=1, le=20)
 
-    # Second-stage post-retrieval reranker (via OpenRouter Nemotron 3.5 Rerank 8B by default)
+    # Second-stage post-retrieval reranker with optional sub-100ms budget & margin skip
     reranker_provider: Literal["openrouter", "bedrock", "none"] = "openrouter"
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
     reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
     reranker_candidates: int = Field(default=20, ge=2, le=100)
+    reranker_budget_ms: float = Field(default=0.0, ge=0.0)
+    reranker_skip_margin: float = Field(default=0.0, ge=0.0, le=1.0)
 
-    # Hybrid retrieval: BM25 keyword + DynamoDB vector search, merged by RRF and the reranker
+    # Hybrid retrieval: inverted-index BM25 + vector search, merged by RRF and budgeted reranker
     retrieval_mode: Literal["hybrid", "vector"] = "hybrid"
     bm25_candidates: int = Field(default=20, ge=1, le=100)
-    # Agent-driven follow-up searches (search_papers) allowed per turn after pre-selection
     max_paper_searches_per_turn: int = Field(default=6, ge=1, le=20)
 
     # Strands session storage backend (shares AgentStorageTable when "dynamodb")
@@ -85,14 +99,14 @@ class Settings(BaseSettings):
 
     # Agent loop limits & Strands auto-summary context compaction
     orchestrator_max_turns: int = Field(default=8, ge=1, le=30)
-    subagent_max_turns: int = Field(default=6, ge=1, le=30)
     max_total_tokens: int = Field(default=128000, ge=256)
     max_tool_calls_per_invocation: int = Field(default=16, ge=1, le=100)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
     context_compression_threshold: float = Field(default=0.15, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
 
-    # Optional comma-separated skill directories / SKILL.md paths for Strands AgentSkills
+    # Bundled + custom skill directories for Strands AgentSkills
+    enable_default_skills: bool = True
     agent_skills_dirs: str = ""
 
     # CORS origins for local frontend development
@@ -108,7 +122,12 @@ class Settings(BaseSettings):
 
     @property
     def agent_skills_dirs_list(self) -> list[str]:
-        return [p.strip() for p in self.agent_skills_dirs.split(",") if p.strip()]
+        dirs = [p.strip() for p in self.agent_skills_dirs.split(",") if p.strip()]
+        if self.enable_default_skills and DEFAULT_BUNDLED_SKILLS_DIR.is_dir():
+            default_str = str(DEFAULT_BUNDLED_SKILLS_DIR)
+            if default_str not in dirs:
+                dirs.insert(0, default_str)
+        return dirs
 
     def public_config(self) -> dict[str, dict[str, object]]:
         """Non-secret runtime & infrastructure variables for the Observability Dashboard."""
@@ -166,9 +185,12 @@ class Settings(BaseSettings):
                     )
                 ),
                 "bedrock_model_id": self.bedrock_model_id,
-                "agent_architecture": "single-agent (paper_agent) + strands-dynamodb-storage retrieval + gemini-decision-1",
-                "paper_retrieval": "strands-dynamodb-storage ONLY (DynamoDBMemoryStore + DynamoDBStorage S3 offload)",
-                "pdf_ingestion_mode": "raw-bytes-direct-vlm (no pypdf)",
+                "agent_architecture": "single-agent (paper_agent) + AgentSkills + multimodal hybrid RAG + gemini-decision-1",
+                "paper_retrieval": (
+                    f"search_engine={self.search_engine_backend} "
+                    f"(chunk={self.chunk_chars}c/{self.chunk_overlap_chars}c overlap, multimodal PDF figures)"
+                ),
+                "pdf_ingestion_mode": "pymupdf-text+figures-multimodal-embed + raw-bytes-direct-vlm",
                 "conversation_manager": (
                     f"SummarizingConversationManager("
                     f"proactive_threshold={self.context_compression_threshold}, "
@@ -183,6 +205,8 @@ class Settings(BaseSettings):
                 "environment": self.environment,
                 "aws_region": self.aws_region,
                 "paper_store_backend": self.paper_store_backend,
+                "search_engine_backend": self.search_engine_backend,
+                "search_engine_url": self.search_engine_url or "(dynamodb-native)",
                 "agent_storage_table_name": self.agent_storage_table_name,
                 "vector_index_name": self.vector_index_name,
                 "embedding_provider": self.embedding_provider,
@@ -193,9 +217,10 @@ class Settings(BaseSettings):
                 "nemotron_endpoint": self.nemotron_sagemaker_endpoint or self.nemotron_embed_url,
                 "reranker_provider": self.reranker_provider,
                 "reranker_model": self.reranker_model_id if self.reranker_provider != "none" else "disabled",
+                "reranker_budget_ms": self.reranker_budget_ms,
+                "reranker_skip_margin": self.reranker_skip_margin,
                 "papers_s3_bucket": self.papers_s3_bucket or "(local)",
                 "traces_dynamodb_table_name": self.dynamodb_table_name,
                 "session_storage_backend": self.session_storage_backend,
-                "s3_session_prefix": self.s3_session_prefix,
             },
         }

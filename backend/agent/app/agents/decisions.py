@@ -255,6 +255,43 @@ def extract_verifiable_claims(answer: str, max_claims: int = MAX_CLAIMS_TO_VERIF
     return claims
 
 
+def extract_verifiable_claims_from_structured_answer(
+    structured_answer: Any | None,
+    fallback_text: str = "",
+    *,
+    max_claims: int = MAX_CLAIMS_TO_VERIFY,
+) -> list[str]:
+    """Extract factual claims from a StructuredAnswer's UI cards (plus fallback text).
+
+    When the agent calls ``present_answer(...)``, the closing assistant text is only a
+    1-sentence summary; verifying only ``str(result)`` misses every actual claim shown in
+    ``short_answer``, ``simple_explanation``, ``key_takeaways``, and ``paper_evaluations``.
+    """
+    segments: list[str] = []
+    if structured_answer is not None:
+        short_ans = getattr(structured_answer, "short_answer", "") or ""
+        if short_ans:
+            segments.append(str(short_ans))
+        for takeaway in getattr(structured_answer, "key_takeaways", []) or []:
+            if takeaway:
+                segments.append(str(takeaway))
+        for ev in getattr(structured_answer, "paper_evaluations", []) or []:
+            title = getattr(ev, "paper_title", "") or ""
+            for finding in getattr(ev, "main_findings", []) or []:
+                if finding:
+                    segments.append(f"{title}: {finding}" if title else str(finding))
+        for step in getattr(structured_answer, "simple_explanation", []) or []:
+            expl = getattr(step, "explanation", "") or ""
+            if expl:
+                segments.append(str(expl))
+
+    if fallback_text.strip():
+        segments.append(fallback_text.strip())
+
+    combined = "\n".join(segments)
+    return extract_verifiable_claims(combined, max_claims=max_claims)
+
+
 def _noul_values(answers: dict[str, Any], key: str, default_prob: float = 0.5) -> tuple[float, float]:
     ans = answers.get(key)
     if ans is None:
@@ -531,11 +568,18 @@ class GeminiDecisionService:
                 f"topics={topics} | summary={summary}"
             )
 
-        catalog_text = "\n".join(catalog_lines) if catalog_lines else "(No papers stored yet.)"
-        shared_text = (
-            f"USER QUERY:\n{prompt}\n\n"
-            f"PAPER LIBRARY CATALOG ({len(scoped_papers)} papers):\n{catalog_text}"
-        )
+        if scoped_papers:
+            catalog_text = "\n".join(catalog_lines)
+            shared_text = (
+                f"USER QUERY:\n{prompt}\n\n"
+                f"PAPER LIBRARY CATALOG ({len(scoped_papers)} papers):\n{catalog_text}"
+            )
+        else:
+            shared_text = (
+                f"USER QUERY:\n{prompt}\n\n"
+                "PAPER LIBRARY: Indexed via hybrid BM25 + semantic vector search "
+                "(route strictly on query intent, analytical depth, and whether live web search is needed)."
+            )
         shared_input: Any
         if images:
             input_blocks: list[dict[str, Any]] = [{"type": "text", "text": shared_text}]

@@ -230,7 +230,6 @@ class AgentCoreStack(Stack):
             "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": config.code_interpreter_id,
             "GEMINI_API_KEY_SECRET_ARN": config.gemini_secret_name,
             "BEDROCK_MODEL_ID": config.bedrock_model_id,
-            "SUBAGENT_MODEL_ID": config.bedrock_model_id,
             "PAPER_STORE_BACKEND": "aws",
             "SESSION_STORAGE_BACKEND": "dynamodb",
             "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
@@ -245,10 +244,16 @@ class AgentCoreStack(Stack):
             "RERANKER_URL": config.reranker_url,
             "RERANKER_MODEL_ID": config.reranker_model_id,
             "RERANKER_CANDIDATES": str(config.reranker_candidates),
+            "RERANKER_BUDGET_MS": str(config.reranker_budget_ms),
+            "RERANKER_SKIP_MARGIN": str(config.reranker_skip_margin),
             "RETRIEVAL_MODE": config.retrieval_mode,
             "BM25_CANDIDATES": str(config.bm25_candidates),
+            "SEARCH_ENGINE_BACKEND": config.search_engine_backend,
+            "SEARCH_ENGINE_COLLECTION": config.search_engine_collection,
             "ENVIRONMENT": config.environment,
         }
+        if config.search_engine_url:
+            runtime_env["SEARCH_ENGINE_URL"] = config.search_engine_url
         if config.nemotron_secret_name:
             runtime_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:

@@ -3,12 +3,13 @@ from __future__ import annotations
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_sqs as sqs
 from config import PlatformConfig
 from constructs import Construct
 
 
 class DataStack(Stack):
-    """Amazon DynamoDB tables (traces + strands-dynamodb-storage vector table) and S3 Papers bucket."""
+    """Amazon DynamoDB tables, S3 Papers bucket, and optional SQS async ingestion queue."""
 
     def __init__(
         self,
@@ -30,7 +31,6 @@ class DataStack(Stack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             encryption=dynamodb.TableEncryption.AWS_MANAGED,
             time_to_live_attribute="expires_at",
-            stream=dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
             point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
                 point_in_time_recovery_enabled=config.is_prod,
             ),
@@ -102,6 +102,7 @@ class DataStack(Stack):
         )
         self.agent_storage_table_arn = self.agent_storage_table.attr_arn
 
+        cors_origins = list(config.cors_allowed_origins or config.auth_callback_urls) or ["*"]
         self.papers_bucket = s3.Bucket(
             self,
             "PapersBucket",
@@ -118,8 +119,8 @@ class DataStack(Stack):
                         s3.HttpMethods.GET,
                         s3.HttpMethods.HEAD,
                     ],
-                    allowed_origins=["*"],
-                    allowed_headers=["*"],
+                    allowed_origins=cors_origins,
+                    allowed_headers=["Content-Type", "Authorization", "x-amz-*"],
                     exposed_headers=["ETag"],
                     max_age=3000,
                 )
@@ -132,6 +133,35 @@ class DataStack(Stack):
                 )
             ],
         )
+
+        self.ingestion_dlq: sqs.Queue | None = None
+        self.ingestion_queue: sqs.Queue | None = None
+        if config.enable_async_ingestion:
+            self.ingestion_dlq = sqs.Queue(
+                self,
+                "IngestionDlq",
+                queue_name=f"{config.prefix}-ingestion-dlq",
+                encryption=sqs.QueueEncryption.SQS_MANAGED,
+                enforce_ssl=True,
+                retention_period=Duration.days(14),
+                removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+            )
+            self.ingestion_queue = sqs.Queue(
+                self,
+                "IngestionQueue",
+                queue_name=f"{config.prefix}-ingestion-queue",
+                encryption=sqs.QueueEncryption.SQS_MANAGED,
+                enforce_ssl=True,
+                visibility_timeout=Duration.minutes(5),
+                retention_period=Duration.days(4),
+                dead_letter_queue=sqs.DeadLetterQueue(
+                    max_receive_count=3,
+                    queue=self.ingestion_dlq,
+                ),
+                removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+            )
+            CfnOutput(self, "IngestionQueueUrl", value=self.ingestion_queue.queue_url)
+            CfnOutput(self, "IngestionQueueArn", value=self.ingestion_queue.queue_arn)
 
         CfnOutput(self, "SessionsTableName", value=self.table.table_name)
         CfnOutput(self, "SessionsTableArn", value=self.table.table_arn)

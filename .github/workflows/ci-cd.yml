@@ -48,10 +48,21 @@ jobs:
         run: uv sync --extra infra --extra dev
 
       - name: Ruff lint
-        run: uv run ruff check backend infra
+        run: uv run ruff check backend infra evals
 
       - name: Pytest (backend + CDK)
         run: uv run pytest -v
+
+      - name: Deterministic Retrieval & Visual IR Gate (Tier 1)
+        run: uv run python evals/harnesses/eval_retrieval.py --gate
+
+      - name: Sub-100ms Retrieval Latency Gate (Tier 1)
+        run: uv run python evals/harnesses/bench_latency_scale.py --chunks 10000 --queries 50 --max-p95-ms 100
+
+      - name: Decision & Agent Evaluator Smoke Gate (Tier 1)
+        run: |
+          uv run python evals/harnesses/eval_decisions.py --gate
+          uv run python evals/harnesses/eval_agent_strands.py --gate
 
       - name: Set up Node 22
         uses: actions/setup-node@v4

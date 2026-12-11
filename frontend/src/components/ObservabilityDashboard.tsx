@@ -231,12 +231,11 @@ function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
             route: {routing.route.replace(/_/g, " ")} ({formatPct(routing.route_confidence)})
           </span>
           <span className="decision-pill">thinking_level: {routing.thinking_level}</span>
-          <span className="decision-pill">
-            pre-selected papers:{" "}
-            {routing.selected_paper_ids.length > 0
-              ? routing.selected_paper_ids.join(", ")
-              : "none"}
-          </span>
+          {routing.selected_paper_ids.length > 0 && (
+            <span className="decision-pill">
+              pre-selected papers: {routing.selected_paper_ids.join(", ")}
+            </span>
+          )}
         </div>
         {routeProbs.length > 0 && (
           <div className="decision-subgrid">
@@ -937,6 +936,79 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     </div>
                   </div>
                 )}
+
+                {(() => {
+                  const retrieval = (
+                    selectedTrace.metrics as {
+                      retrieval?: {
+                        backend?: string;
+                        call_count?: number;
+                        avg_total_ms?: number;
+                        max_total_ms?: number;
+                        embed_cache_hits?: number;
+                        calls?: Array<{
+                          backend?: string;
+                          mode?: string;
+                          total_ms?: number;
+                          embed_ms?: number;
+                          dense_ms?: number;
+                          sparse_ms?: number;
+                          fuse_ms?: number;
+                          rerank_ms?: number;
+                          embed_cache_hit?: boolean;
+                          rerank_skipped?: boolean;
+                          rerank_skip_reason?: string;
+                          candidate_count?: number;
+                          result_count?: number;
+                        }>;
+                      };
+                    }
+                  )?.retrieval;
+                  if (!retrieval) return null;
+                  const underSlo = (retrieval.max_total_ms ?? 0) < 100;
+                  return (
+                    <div className="detail-section retrieval-telemetry-box">
+                      <div className="decision-step-head">
+                        <strong>Retrieval Latency Telemetry</strong>
+                        <span className={`verify-pill ${underSlo ? "ok" : "warn"}`}>
+                          max {retrieval.max_total_ms ?? 0} ms {underSlo ? "(sub-100ms)" : "(>100ms)"}
+                        </span>
+                        <span className="decision-pill">
+                          backend: {retrieval.backend ?? "dynamodb"}
+                        </span>
+                        <span className="decision-pill">
+                          avg: {retrieval.avg_total_ms ?? 0} ms · calls: {retrieval.call_count ?? 0}
+                        </span>
+                        <span className="decision-pill">
+                          embed cache hits: {retrieval.embed_cache_hits ?? 0}
+                        </span>
+                      </div>
+                      {Array.isArray(retrieval.calls) && retrieval.calls.length > 0 && (
+                        <div className="retrieval-calls-list">
+                          {retrieval.calls.map((c, cIdx) => (
+                            <div key={cIdx} className="retrieval-call-row">
+                              <span>
+                                #{cIdx + 1} <code>{c.mode ?? "hybrid"}</code> ({c.backend ?? "ddb"})
+                              </span>
+                              <span>
+                                total <strong>{c.total_ms ?? 0}ms</strong> (embed {c.embed_ms ?? 0}ms ·
+                                dense {c.dense_ms ?? 0}ms · sparse {c.sparse_ms ?? 0}ms · rerank{" "}
+                                {c.rerank_ms ?? 0}ms)
+                              </span>
+                              <span>
+                                {c.result_count ?? 0}/{c.candidate_count ?? 0} hits
+                                {c.embed_cache_hit ? " · cache-hit" : ""}
+                                {c.rerank_skipped
+                                  ? ` · rerank-skipped(${c.rerank_skip_reason || "auto"})`
+                                  : ""}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {Object.keys(selectedTrace.metrics).length > 0 && (
                   <details className="detail-section">

@@ -74,6 +74,7 @@ class AgentCoreCodeInterpreterSandbox(Sandbox):
         self._client = client
         self._session_id: str | None = None
         self._session_lock = asyncio.Lock()
+        self.collected_output_files: list[OutputFile] = []
 
     @property
     def session_id(self) -> str | None:
@@ -260,6 +261,8 @@ class AgentCoreCodeInterpreterSandbox(Sandbox):
             cancel_signal=cancel_signal,
         )
         chunks, final_result = self._parse_execution_events(events)
+        if final_result.output_files:
+            self.collected_output_files.extend(final_result.output_files)
         for chunk in chunks:
             yield chunk
         yield final_result

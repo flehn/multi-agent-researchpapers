@@ -199,8 +199,37 @@ class PaperEvidenceEvaluation(BaseModel):
         return max(1, min(5, num))
 
 
+class PaperVisualAsset(BaseModel):
+    """Image, chart, graph, or figure page extracted from a paper for multimodal embedding & display."""
+
+    asset_id: str
+    paper_id: str = ""
+    page_number: int = Field(default=1, ge=1)
+    kind: Literal["embedded_image", "figure_page", "uploaded_image"] = "embedded_image"
+    mime_type: Literal["image/png", "image/jpeg"] = "image/png"
+    width: int = 0
+    height: int = 0
+    caption: str = ""
+    storage_key: str = ""
+
+
+class VisualEvidence(BaseModel):
+    """Relevant figure, graph, chart, or generated plot returned inside an answer."""
+
+    paper_id: str = ""
+    asset_id: str = ""
+    paper_title: str = ""
+    page_number: int = Field(default=1, ge=1)
+    caption: str = ""
+    kind: str = "embedded_image"
+    mime_type: str = "image/png"
+    image_url: str = ""
+    image_data_url: str = ""
+    relevance_note: str = ""
+
+
 class StructuredAnswer(BaseModel):
-    """UI-first plain-English knowledge answer paired with per-paper scientific rigor ratings."""
+    """UI-first plain-English knowledge answer paired with per-paper scientific rigor ratings & visuals."""
 
     short_answer: str
     confidence_level: EvidenceLevel = "moderate"
@@ -210,6 +239,7 @@ class StructuredAnswer(BaseModel):
     key_takeaways: list[str] = Field(default_factory=list)
     glossary: list[GlossaryTerm] = Field(default_factory=list)
     paper_evaluations: list[PaperEvidenceEvaluation] = Field(default_factory=list)
+    visuals: list[VisualEvidence] = Field(default_factory=list)
     follow_up_questions: list[str] = Field(default_factory=list)
 
     @field_validator("confidence_level", mode="before")
@@ -219,7 +249,7 @@ class StructuredAnswer(BaseModel):
 
 
 class PaperMetadata(BaseModel):
-    """Lightweight paper catalog record stored in DynamoDB (PK=PAPER#<id>, SK=META)."""
+    """Lightweight paper catalog record stored in DynamoDB."""
 
     paper_id: str
     title: str
@@ -230,19 +260,23 @@ class PaperMetadata(BaseModel):
     char_count: int = Field(..., ge=0)
     has_raw_pdf: bool = False
     has_raw_image: bool = False
+    visual_asset_count: int = 0
     raw_size_bytes: int = 0
     raw_storage_key: str | None = None
     document_storage_key: str | None = None
+    content_sha256: str = ""
+    tenant_id: str = "default"
     status: Literal["parsed", "processed", "failed"] = "parsed"
     analysis: PaperAnalysis | None = None
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
 
 
 class PaperDocument(BaseModel):
-    """Complete paper representation stored in S3 (metadata + full pages)."""
+    """Complete paper representation (metadata, full pages, and extracted visual figures/graphs)."""
 
     metadata: PaperMetadata
     pages: list[PaperPage] = Field(default_factory=list)
+    visual_assets: list[PaperVisualAsset] = Field(default_factory=list)
 
     @property
     def full_text(self) -> str:

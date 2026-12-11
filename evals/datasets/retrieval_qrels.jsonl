@@ -1,0 +1,14 @@
+{"query_id": "lex-01", "slice": "lexical", "query": "RCT-4821 magnesium L-threonate hippocampus", "relevant_paper_ids": ["p-rct-sleep"], "mode": "hybrid"}
+{"query_id": "lex-02", "slice": "lexical", "query": "FlashAttention-3 warp-specialized Hopper FP8", "relevant_paper_ids": ["p-flash3"], "mode": "hybrid"}
+{"query_id": "lex-03", "slice": "lexical", "query": "BMR-7742 double-blind crossover placebo washout", "relevant_paper_ids": ["p-rct-sleep"], "mode": "hybrid"}
+{"query_id": "sem-01", "slice": "semantic", "query": "How does overlapping tile scheduling speed up GPU attention kernels?", "relevant_paper_ids": ["p-flash3"], "mode": "hybrid"}
+{"query_id": "sem-02", "slice": "semantic", "query": "Does observational coffee consumption prove longevity or only correlation?", "relevant_paper_ids": ["p-coffee-obs"], "mode": "hybrid"}
+{"query_id": "sem-03", "slice": "semantic", "query": "Meta-analysis combining randomized trials of intermittent fasting on HbA1c", "relevant_paper_ids": ["p-fasting-meta"], "mode": "hybrid"}
+{"query_id": "body-01", "slice": "pdf_body", "query": "Appendix Table 9 sensitivity analysis excluding shift workers yielded HR 0.91", "relevant_paper_ids": ["p-pdf-multimodal"], "mode": "hybrid"}
+{"query_id": "body-02", "slice": "pdf_body", "query": "Section 6 long-horizon ablation temperature tau=0.07 calibration drift", "relevant_paper_ids": ["p-pdf-multimodal"], "mode": "hybrid"}
+{"query_id": "body-03", "slice": "pdf_body", "query": "Supplemental Protocol Z-994 acoustic stimulation phase lock latency 14.2 ms", "relevant_paper_ids": ["p-pdf-multimodal"], "mode": "hybrid"}
+{"query_id": "vis-01", "slice": "visual_figure", "query": "Figure 1 neural latency scaling curve chart across batch sizes", "relevant_paper_ids": ["p-pdf-multimodal"], "expect_visual": true, "mode": "hybrid"}
+{"query_id": "vis-02", "slice": "visual_figure", "query": "Figure 2 architectural diagram comparing dense and sparse retrieval throughput", "relevant_paper_ids": ["p-pdf-multimodal"], "expect_visual": true, "mode": "hybrid"}
+{"query_id": "multi-01", "slice": "multi_paper", "query": "Compare randomized controlled trial sleep evidence vs observational coffee cohort", "relevant_paper_ids": ["p-rct-sleep", "p-coffee-obs"], "mode": "hybrid"}
+{"query_id": "flt-01", "slice": "filtered_scope", "query": "metabolic biomarkers and randomized trials", "relevant_paper_ids": ["p-fasting-meta"], "allowed_paper_ids": ["p-fasting-meta"], "mode": "hybrid"}
+{"query_id": "flt-02", "slice": "filtered_scope", "query": "GPU attention throughput and scaling", "relevant_paper_ids": ["p-pdf-multimodal"], "excluded_paper_ids": ["p-flash3"], "mode": "hybrid"}

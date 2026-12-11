@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY shared/paper_core ./paper_core
 COPY agent/app ./app
+COPY agent/skills ./skills
 
 RUN useradd --create-home --uid 10001 agentuser \
     && mkdir -p /app/data \

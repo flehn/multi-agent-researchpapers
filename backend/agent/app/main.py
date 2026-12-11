@@ -20,8 +20,9 @@ from paper_core.dynamodb_store import (
     create_local_dynamodb_paper_store,
 )
 from paper_core.embedder import build_embedder
-from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer
+from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer, VisualEvidence
 from paper_core.reranker import build_reranker
+from paper_core.search_engine import build_search_engine
 from paper_core.store import (
     abuild_document_view_payload,
     aresolve_paper_file_bytes,
@@ -69,6 +70,7 @@ class InvocationResponse(BaseModel):
     session_id: str
     model_id: str
     structured_answer: StructuredAnswer | None = None
+    visuals: list[VisualEvidence] = Field(default_factory=list)
     sources: list[dict[str, Any]] = Field(default_factory=list)
     loop_trace: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
@@ -113,6 +115,13 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
         aws_region=cfg.aws_region,
         allow_disabled_without_credentials=not is_aws,
     )
+    search_engine = build_search_engine(
+        backend=cfg.search_engine_backend,
+        url=cfg.search_engine_url,
+        collection=cfg.search_engine_collection,
+        api_key=cfg.search_engine_api_key,
+        dimensions=cfg.embedding_dimensions,
+    )
     if is_aws:
         return create_aws_dynamodb_paper_store(
             table_name=cfg.agent_storage_table_name,
@@ -121,8 +130,14 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
             embedder=embedder,
             reranker=reranker,
             rerank_candidates=cfg.reranker_candidates,
+            rerank_budget_ms=cfg.reranker_budget_ms,
+            rerank_skip_margin=cfg.reranker_skip_margin,
             retrieval_mode=cfg.retrieval_mode,
             bm25_candidates=cfg.bm25_candidates,
+            chunk_chars=cfg.chunk_chars,
+            chunk_overlap_chars=cfg.chunk_overlap_chars,
+            max_chunks_per_paper=cfg.max_chunks_per_paper,
+            search_engine=search_engine,
             index_name=cfg.vector_index_name,
             default_search_results=cfg.memory_top_k,
         )
@@ -132,8 +147,14 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
         embedder=embedder,
         reranker=reranker,
         rerank_candidates=cfg.reranker_candidates,
+        rerank_budget_ms=cfg.reranker_budget_ms,
+        rerank_skip_margin=cfg.reranker_skip_margin,
         retrieval_mode=cfg.retrieval_mode,
         bm25_candidates=cfg.bm25_candidates,
+        chunk_chars=cfg.chunk_chars,
+        chunk_overlap_chars=cfg.chunk_overlap_chars,
+        max_chunks_per_paper=cfg.max_chunks_per_paper,
+        search_engine=search_engine,
         dimensions=cfg.embedding_dimensions,
         index_name=cfg.vector_index_name,
         default_search_results=cfg.memory_top_k,
@@ -447,6 +468,7 @@ def create_app(
             session_id=output.session_id,
             model_id=cfg.active_model_id,
             structured_answer=output.structured_answer,
+            visuals=output.visuals,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             decisions=output.decisions,
@@ -533,8 +555,20 @@ def create_app(
         return outcome.paper
 
     @app.get("/papers", response_model=list[PaperMetadata])
-    async def list_papers() -> list[PaperMetadata]:
-        """List all verified papers stored in strands-dynamodb-storage."""
+    async def list_papers(
+        response: Response,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> list[PaperMetadata]:
+        """List verified papers stored in strands-dynamodb-storage (supports cursor pagination)."""
+        if limit is not None or cursor is not None:
+            items, next_cursor = await store.alist_papers_page(
+                limit=limit or 50,
+                cursor=cursor,
+            )
+            if next_cursor:
+                response.headers["X-Next-Cursor"] = next_cursor
+            return items
         return await store.alist_papers()
 
     @app.get("/papers/search")
@@ -567,15 +601,38 @@ def create_app(
             },
         )
 
+    @app.get("/papers/{paper_id}/visuals/{asset_id}")
+    async def get_paper_visual(paper_id: str, asset_id: str) -> Response:
+        """Serve an extracted PDF figure/graph image asset inline."""
+        doc = await store.aget(paper_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        resolved = await store.aget_visual_bytes(paper_id, asset_id)
+        if resolved is None:
+            raise HTTPException(
+                status_code=404, detail=f"Visual asset '{asset_id}' not found for paper '{paper_id}'."
+            )
+        data, media_type = resolved
+        ext = "jpg" if media_type == "image/jpeg" else "png"
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'inline; filename="{paper_id}-{asset_id}.{ext}"',
+                "Cache-Control": "private, max-age=600",
+            },
+        )
+
     @app.get("/papers/{paper_id}")
     async def get_paper(paper_id: str) -> dict[str, Any]:
-        """Return paper metadata, agent analysis, and page summary."""
+        """Return paper metadata, agent analysis, page summary, and extracted visual assets."""
         doc = await store.aget(paper_id)
         if doc is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {
             "metadata": doc.metadata.model_dump(),
             "pages": [{"page_number": p.page_number, "char_count": len(p.text)} for p in doc.pages],
+            "visual_assets": [a.model_dump() for a in doc.visual_assets],
         }
 
     @app.delete("/papers/{paper_id}")

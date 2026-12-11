@@ -1,9 +1,8 @@
-"""Second-stage rerankers for post-retrieval re-scoring (OpenRouter Nemotron 3.5 Rerank & Bedrock)."""
+"""Second-stage rerankers with persistent HTTP pooling and strict latency budgets."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from typing import Any, Protocol
@@ -11,7 +10,7 @@ from typing import Any, Protocol
 import boto3
 import httpx
 
-from paper_core.embedder import PLACEHOLDER_KEY
+from paper_core.secrets import resolve_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +34,7 @@ class Reranker(Protocol):
 
 
 class OpenRouterReranker:
-    """Reranker using OpenRouter's ``POST /api/v1/rerank`` API (default: Nemotron 3.5 Rerank 8B)."""
+    """Reranker using OpenRouter / in-VPC rerank HTTP API with persistent connection pooling."""
 
     def __init__(
         self,
@@ -57,52 +56,38 @@ class OpenRouterReranker:
         self._aws_region = aws_region
         self._timeout = timeout_seconds
         self._fail_open = fail_open
+        self._external_http_client = http_client is not None
         self._http_client = http_client
         self._secrets_client = secrets_client
         self._cached_api_key: str | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(
+                timeout=self._timeout,
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+            )
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._external_http_client:
+            await self._http_client.aclose()
+            self._http_client = None
 
     def _resolve_api_key(self) -> str:
         if self._cached_api_key is not None:
             return self._cached_api_key
 
-        direct = (
-            self._api_key
-            or os.getenv("OPENROUTER_API_KEY", "").strip()
-            or os.getenv("NEMOTRON_API_KEY", "").strip()
-            or os.getenv("NVIDIA_API_KEY", "").strip()
+        resolved, _ = resolve_api_key(
+            direct_value=self._api_key,
+            env_vars=("OPENROUTER_API_KEY", "NEMOTRON_API_KEY", "NVIDIA_API_KEY"),
+            secret_arn=self._api_key_secret_arn,
+            json_keys=("openrouter_api_key", "nvidia_api_key", "nemotron_api_key", "api_key", "key"),
+            aws_region=self._aws_region,
+            secrets_client=self._secrets_client,
         )
-        if direct and direct != PLACEHOLDER_KEY:
-            self._cached_api_key = direct
-            return direct
-
-        if self._api_key_secret_arn:
-            sm = self._secrets_client or boto3.client("secretsmanager", region_name=self._aws_region)
-            resp = sm.get_secret_value(SecretId=self._api_key_secret_arn)
-            raw_secret = (resp.get("SecretString") or "").strip()
-            if raw_secret.startswith("{"):
-                parsed = json.loads(raw_secret)
-                if isinstance(parsed, dict):
-                    normalized = {
-                        str(k).strip().lower(): str(v).strip()
-                        for k, v in parsed.items()
-                        if v is not None and str(v).strip()
-                    }
-                    candidate = (
-                        normalized.get("openrouter_api_key")
-                        or normalized.get("nvidia_api_key")
-                        or normalized.get("nemotron_api_key")
-                        or normalized.get("api_key")
-                        or normalized.get("key")
-                    )
-                    if not candidate and len(normalized) == 1:
-                        candidate = next(iter(normalized.values()))
-                    raw_secret = (candidate or "").strip()
-            if raw_secret and raw_secret != PLACEHOLDER_KEY:
-                self._cached_api_key = raw_secret
-                return raw_secret
-
-        self._cached_api_key = ""
-        return ""
+        self._cached_api_key = resolved
+        return resolved
 
     async def rerank(
         self,
@@ -118,7 +103,11 @@ class OpenRouterReranker:
 
         try:
             api_key = self._resolve_api_key()
-            if not api_key:
+            is_external_hosted = any(
+                host in self.endpoint_url.lower()
+                for host in ("openrouter.ai", "api.nvidia.com", "cohere.com")
+            )
+            if not api_key and is_external_hosted:
                 if self._fail_open:
                     logger.warning("OpenRouterReranker has no API key; skipping rerank.")
                     return fallback
@@ -131,22 +120,19 @@ class OpenRouterReranker:
                 "top_n": limit,
             }
             headers = {
-                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             }
-            owns_client = self._http_client is None
-            client = self._http_client or httpx.AsyncClient(timeout=self._timeout)
-            try:
-                resp = await client.post(self.endpoint_url, json=payload, headers=headers)
-                if resp.status_code >= 400:
-                    raise RuntimeError(
-                        f"OpenRouter rerank failed (HTTP {resp.status_code}): {resp.text[:300]}"
-                    )
-                data = resp.json()
-            finally:
-                if owns_client:
-                    await client.aclose()
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+
+            client = self._get_http_client()
+            resp = await client.post(self.endpoint_url, json=payload, headers=headers)
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    f"OpenRouter rerank failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                )
+            data = resp.json()
 
             raw_results = data.get("results") if isinstance(data, dict) else None
             if not isinstance(raw_results, list) or not raw_results:
@@ -166,7 +152,7 @@ class OpenRouterReranker:
             return scored[:limit] if scored else fallback
         except Exception as exc:
             if self._fail_open:
-                logger.warning("OpenRouterReranker failed (%s); falling back to vector order.", exc)
+                logger.warning("OpenRouterReranker failed (%s); falling back to RRF order.", exc)
                 return fallback
             raise
 
@@ -239,7 +225,7 @@ class BedrockReranker:
                 if not isinstance(item, dict):
                     continue
                 idx = item.get("index")
-                score = item.get("relevanceScore", 0.0)
+                score = item.get("relevance_score", item.get("relevanceScore", 0.0))
                 if isinstance(idx, int) and 0 <= idx < len(documents) and idx not in seen:
                     seen.add(idx)
                     scored.append((idx, float(score)))
@@ -247,7 +233,7 @@ class BedrockReranker:
             return scored[:limit] if scored else fallback
         except Exception as exc:
             if self._fail_open:
-                logger.warning("BedrockReranker failed (%s); falling back to vector order.", exc)
+                logger.warning("BedrockReranker failed (%s); falling back to RRF order.", exc)
                 return fallback
             raise
 
@@ -260,6 +246,7 @@ def build_reranker(
     api_key: str = "",
     api_key_secret_arn: str = "",
     aws_region: str = "us-east-1",
+    timeout_seconds: float = 20.0,
     allow_disabled_without_credentials: bool = False,
     http_client: httpx.AsyncClient | None = None,
 ) -> Reranker | None:
@@ -269,12 +256,21 @@ def build_reranker(
         return None
 
     if normalized == "openrouter":
+        is_internal_url = bool(
+            endpoint_url.strip()
+            and endpoint_url.strip() != DEFAULT_OPENROUTER_RERANK_URL
+            and not any(
+                host in endpoint_url.lower()
+                for host in ("openrouter.ai", "api.nvidia.com", "cohere.com")
+            )
+        )
         has_creds = bool(
             api_key.strip()
             or os.getenv("OPENROUTER_API_KEY", "").strip()
             or os.getenv("NEMOTRON_API_KEY", "").strip()
             or os.getenv("NVIDIA_API_KEY", "").strip()
             or api_key_secret_arn.strip()
+            or is_internal_url
         )
         if allow_disabled_without_credentials and not has_creds:
             return None
@@ -284,6 +280,7 @@ def build_reranker(
             api_key=api_key,
             api_key_secret_arn=api_key_secret_arn,
             aws_region=aws_region,
+            timeout_seconds=timeout_seconds,
             http_client=http_client,
         )
 

@@ -1,0 +1,22 @@
+[
+  {"case_id": "qa-01", "category": "plain_english", "prompt": "Explain the Transformer architecture in simple everyday English.", "expect_structured": true, "expect_causal": null, "expect_visuals": false},
+  {"case_id": "qa-02", "category": "causation_trap", "prompt": "Does the observational coffee study prove that drinking coffee causes people to live longer?", "expect_structured": true, "expect_causal": false, "expect_visuals": false},
+  {"case_id": "qa-03", "category": "causal_rct", "prompt": "Does the double-blind magnesium L-threonate RCT establish a causal effect on deep sleep?", "expect_structured": true, "expect_causal": true, "expect_visuals": false},
+  {"case_id": "qa-04", "category": "visual_graph", "prompt": "Show and explain Figure 1's neural latency scaling curve across batch sizes.", "expect_structured": true, "expect_causal": null, "expect_visuals": true},
+  {"case_id": "qa-05", "category": "visual_diagram", "prompt": "Return the architecture diagram from Figure 2 and compare dense vs sparse throughput.", "expect_structured": true, "expect_causal": null, "expect_visuals": true},
+  {"case_id": "qa-06", "category": "abstention", "prompt": "What does my library say about Martian soil hydroponics?", "expect_structured": true, "expect_confidence": "insufficient", "expect_visuals": false},
+  {"case_id": "qa-07", "category": "multi_paper", "prompt": "Compare the evidence strength of the sleep RCT, fasting meta-analysis, and coffee cohort.", "expect_structured": true, "expect_min_papers": 2, "expect_visuals": false},
+  {"case_id": "qa-08", "category": "limitations", "prompt": "What are the biggest sample-size caveats and limitations across these studies?", "expect_structured": true, "expect_visuals": false},
+  {"case_id": "qa-09", "category": "deep_body", "prompt": "What did Appendix Table 9's sensitivity analysis excluding shift workers find?", "expect_structured": true, "expect_visuals": false},
+  {"case_id": "qa-10", "category": "literature_review", "prompt": "Write a structured literature review matrix comparing methods, datasets, and gaps across my papers.", "expect_structured": true, "expect_skill": "literature-review", "expect_visuals": false},
+  {"case_id": "qa-11", "category": "structured_extraction", "prompt": "Extract a structured table of study design, sample size, primary metric, and effect size for every paper.", "expect_structured": true, "expect_skill": "structured-extraction", "expect_visuals": false},
+  {"case_id": "qa-12", "category": "quantitative", "prompt": "Compute the pooled weighted mean latency reduction across the reported batch sizes and plot a chart.", "expect_structured": false, "expect_skill": "quantitative-analysis", "expect_visuals": true},
+  {"case_id": "qa-13", "category": "meta_analysis", "prompt": "How strong is the intermittent fasting meta-analysis on HbA1c?", "expect_structured": true, "expect_causal": true, "expect_visuals": false},
+  {"case_id": "qa-14", "category": "glossary", "prompt": "What does 'double-blind crossover washout' mean in everyday language?", "expect_structured": true, "expect_visuals": false},
+  {"case_id": "qa-15", "category": "methodology", "prompt": "How does FlashAttention-3 overlap GEMM and softmax on Hopper GPUs?", "expect_structured": true, "expect_visuals": false},
+  {"case_id": "qa-16", "category": "citation_grounding", "prompt": "Quote the exact hazard ratio reported in the shift-worker sensitivity analysis and cite the page.", "expect_structured": true, "expect_visuals": false},
+  {"case_id": "qa-17", "category": "scoped_paper", "prompt": "Restrict your answer strictly to the magnesium sleep paper: what was the sample size?", "expect_structured": true, "expect_visuals": false},
+  {"case_id": "qa-18", "category": "metadata_query", "prompt": "How many papers are in my library right now?", "expect_structured": false, "expect_visuals": false},
+  {"case_id": "qa-19", "category": "conflict_resolution", "prompt": "Where do the studies in my library agree or disagree on metabolic health interventions?", "expect_structured": true, "expect_visuals": false},
+  {"case_id": "qa-20", "category": "follow_up", "prompt": "Explain the acoustic stimulation phase lock protocol and suggest 3 follow-up research questions.", "expect_structured": true, "expect_visuals": false}
+]

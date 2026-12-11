@@ -56,6 +56,19 @@ export interface PaperEvidenceEvaluation {
   citation_pages: string[];
 }
 
+export interface VisualEvidence {
+  paper_id: string;
+  paper_title: string;
+  asset_id: string;
+  page_number: number;
+  caption: string;
+  kind: "embedded_image" | "figure_page" | "uploaded_image" | "generated_plot" | string;
+  mime_type?: string;
+  image_url: string;
+  image_data_url: string;
+  relevance_note: string;
+}
+
 export interface StructuredAnswer {
   short_answer: string;
   confidence_level: EvidenceLevel;
@@ -65,6 +78,7 @@ export interface StructuredAnswer {
   key_takeaways: string[];
   glossary: GlossaryTerm[];
   paper_evaluations: PaperEvidenceEvaluation[];
+  visuals?: VisualEvidence[];
   follow_up_questions: string[];
 }
 
@@ -77,6 +91,7 @@ export interface PaperMetadata {
   page_count: number;
   char_count: number;
   has_raw_pdf: boolean;
+  visual_asset_count?: number;
   status: "parsed" | "processed" | "failed";
   analysis?: PaperAnalysis | null;
   created_at_ms: number;
@@ -147,6 +162,7 @@ export interface InvocationResult {
   session_id: string;
   model_id: string;
   structured_answer?: StructuredAnswer | null;
+  visuals?: VisualEvidence[];
   sources: SourceEvidence[];
   loop_trace: LoopEvent[];
   metrics: Record<string, unknown>;
@@ -626,6 +642,25 @@ export async function fetchPaperFileBlob(
     responsePreview: `${contentType} (${blob.size} bytes)`,
   });
   return { blob, contentType };
+}
+
+export async function fetchVisualAssetBlobUrl(
+  imageUrl: string,
+  token: string | null
+): Promise<string> {
+  const normalizedUrl = imageUrl.startsWith("http")
+    ? imageUrl
+    : imageUrl.startsWith("/api/")
+      ? `${API_BASE}${imageUrl.slice(4)}`
+      : `${API_BASE}${imageUrl.startsWith("/") ? imageUrl : `/${imageUrl}`}`;
+  const res = await fetch(normalizedUrl, {
+    headers: authHeaders(token),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch visual (${res.status})`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 export async function askPapers(params: {

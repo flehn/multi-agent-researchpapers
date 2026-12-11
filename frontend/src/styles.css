@@ -3369,3 +3369,189 @@ select:focus-visible {
     height: 95vh;
   }
 }
+
+/* Visual Evidence Gallery (PDF figures, graphs, uploaded images, sandbox plots) */
+.visual-gallery-section .section-heading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.visual-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 0.9rem;
+}
+
+.visual-card {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.visual-img-btn {
+  display: block;
+  width: 100%;
+  padding: 0.5rem;
+  background: #ffffff;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  cursor: zoom-in;
+}
+
+.visual-card-img {
+  display: block;
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+.visual-card-placeholder {
+  height: 150px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 0.8rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.visual-card-meta {
+  padding: 0.65rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.visual-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.visual-kind-pill,
+.visual-page-pill {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.visual-kind-pill.graph_page,
+.visual-kind-pill.generated_plot {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+
+.visual-kind-pill.figure {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #065f46;
+}
+
+.visual-caption {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.visual-note {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.visual-open-btn {
+  margin-left: 0;
+  align-self: flex-start;
+  margin-top: 0.15rem;
+}
+
+.visual-lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+}
+
+.visual-lightbox-content {
+  max-width: min(960px, 94vw);
+  max-height: 92vh;
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 1rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  overflow: auto;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.45);
+}
+
+.visual-lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.visual-lightbox-img {
+  max-width: 100%;
+  max-height: 72vh;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+
+.visual-lightbox-caption {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--text);
+}
+
+/* Retrieval Latency Telemetry panel */
+.retrieval-telemetry-box {
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  border-radius: 10px;
+  padding: 0.65rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.retrieval-calls-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.retrieval-call-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+  padding: 0.3rem 0.5rem;
+  background: rgba(255, 255, 255, 0.75);
+  border-radius: 6px;
+}

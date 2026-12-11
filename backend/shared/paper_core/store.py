@@ -443,6 +443,29 @@ class AwsPaperStore(PaperStore):
             self._s3.delete_object(Bucket=self._bucket_name, Key=s3_key)
 
 
+def _resolve_presigned_download_url(
+    store: Any,
+    meta: PaperMetadata,
+    filename: str,
+) -> str | None:
+    """Resolve a short-lived S3 presigned GET URL on any store that supports it."""
+    if not meta.raw_storage_key:
+        return None
+    presign_fn = getattr(store, "create_presigned_download_url", None)
+    if not callable(presign_fn):
+        return None
+    if getattr(store, "supports_presigned_download", isinstance(store, AwsPaperStore)):
+        with contextlib.suppress(Exception):
+            return str(
+                presign_fn(
+                    s3_key=meta.raw_storage_key,
+                    content_type=meta.content_type or "application/pdf",
+                    filename=filename,
+                )
+            )
+    return None
+
+
 def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, Any] | None:
     """Return full paper metadata, parsed pages/text, and inline view URL (if S3-backed)."""
     doc = store.get(paper_id)
@@ -450,13 +473,7 @@ def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, A
         return None
     meta = doc.metadata
     filename = safe_download_filename(meta)
-    download_url: str | None = None
-    if isinstance(store, AwsPaperStore) and meta.raw_storage_key:
-        download_url = store.create_presigned_download_url(
-            s3_key=meta.raw_storage_key,
-            content_type=meta.content_type or "application/pdf",
-            filename=filename,
-        )
+    download_url = _resolve_presigned_download_url(store, meta, filename)
     has_raw_file = bool(meta.raw_storage_key) or meta.has_raw_pdf
     return {
         "metadata": meta.model_dump(),
@@ -493,13 +510,7 @@ async def abuild_document_view_payload(store: Any, paper_id: str) -> dict[str, A
         return None
     meta = doc.metadata
     filename = safe_download_filename(meta)
-    download_url: str | None = None
-    if isinstance(store, AwsPaperStore) and meta.raw_storage_key:
-        download_url = store.create_presigned_download_url(
-            s3_key=meta.raw_storage_key,
-            content_type=meta.content_type or "application/pdf",
-            filename=filename,
-        )
+    download_url = _resolve_presigned_download_url(store, meta, filename)
     has_raw_file = bool(meta.raw_storage_key) or meta.has_raw_pdf
     return {
         "metadata": meta.model_dump(),

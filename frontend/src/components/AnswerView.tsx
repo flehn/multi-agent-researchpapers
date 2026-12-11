@@ -6,10 +6,14 @@ import {
   PaperEvidenceEvaluation,
   SampleAdequacy,
   StructuredAnswer,
+  VisualEvidence,
 } from "../lib/api";
+import { VisualGallery } from "./VisualGallery";
 
 interface AnswerViewProps {
   answer: StructuredAnswer;
+  visuals?: VisualEvidence[];
+  accessToken?: string | null;
   fallbackText?: string;
   traceCount?: number;
   modelId?: string;
@@ -362,6 +366,8 @@ function PaperEvaluationCard({
 
 export function AnswerView({
   answer,
+  visuals,
+  accessToken,
   fallbackText,
   traceCount,
   modelId,
@@ -370,6 +376,7 @@ export function AnswerView({
   disabled = false,
 }: AnswerViewProps) {
   const confidence = CONFIDENCE_META[answer.confidence_level] ?? CONFIDENCE_META.moderate;
+  const resolvedVisuals = visuals && visuals.length > 0 ? visuals : (answer.visuals ?? []);
   const [selectedGlossaryIdx, setSelectedGlossaryIdx] = useState<number>(0);
   const [showAllGlossary, setShowAllGlossary] = useState<boolean>(answer.glossary.length <= 3);
   const [expandedPapers, setExpandedPapers] = useState<Record<number, boolean>>(() => {
@@ -543,6 +550,15 @@ export function AnswerView({
             </div>
           )}
         </section>
+      )}
+
+      {/* 4.5. Returned Paper Figures, Graphs & Sandbox Plots */}
+      {resolvedVisuals.length > 0 && (
+        <VisualGallery
+          visuals={resolvedVisuals}
+          accessToken={accessToken}
+          onOpenPaper={onOpenPaper}
+        />
       )}
 
       {/* 5. Scientific Evidence & Study-Quality Rating Section */}

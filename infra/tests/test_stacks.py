@@ -217,3 +217,79 @@ def test_headless_mode_omits_edge_stack() -> None:
             )
         },
     )
+
+
+def test_hardened_defaults_and_async_sqs_ingestion() -> None:
+    """Verify default AgentCoreMemory is disabled, SQS ingestion queue is provisioned in prod,
+    and BFF receives Cognito JWT, search engine, rerank budget, and origin verify settings.
+    """
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "prod",
+            "enable_frontend": True,
+            "enable_alb": True,
+            "enable_waf": True,
+            "enable_async_ingestion": True,
+            "search_engine_backend": "qdrant",
+            "search_engine_url": "http://qdrant.internal:6333",
+            "origin_verify_secret": "cf-origin-secret-token",
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+            "auth_callback_urls": ["https://papers.example.com"],
+            "auth_logout_urls": ["https://papers.example.com"],
+        },
+        env=TEST_ENV,
+    )
+    stacks = {stack.stack_name: stack for stack in app.node.children}
+
+    # AgentCoreMemory is off by default (no unused paid resource)
+    ac_tpl = Template.from_stack(stacks["paper-qa-prod-agentcore"])
+    ac_tpl.resource_count_is("AWS::BedrockAgentCore::Memory", 0)
+    ac_tpl.has_resource_properties(
+        "AWS::BedrockAgentCore::Runtime",
+        {
+            "EnvironmentVariables": Match.object_like(
+                {
+                    "SEARCH_ENGINE_BACKEND": "qdrant",
+                    "SEARCH_ENGINE_URL": "http://qdrant.internal:6333",
+                    "RERANKER_BUDGET_MS": "35",
+                }
+            )
+        },
+    )
+
+    # DataStack creates SQS ingestion queue + DLQ and removes unused DynamoDB stream
+    data_tpl = Template.from_stack(stacks["paper-qa-prod-data"])
+    data_tpl.resource_count_is("AWS::SQS::Queue", 2)
+    data_tpl.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {
+            "TableName": "paper-qa-prod-sessions",
+            "StreamSpecification": Match.absent(),
+        },
+    )
+
+    # EdgeStack passes Cognito Pool/Client IDs, SQS queue URL, and CloudFront X-Origin-Verify
+    edge_tpl = Template.from_stack(stacks["paper-qa-prod-edge"])
+    edge_tpl.has_resource_properties(
+        "AWS::ECS::TaskDefinition",
+        {
+            "ContainerDefinitions": Match.array_with(
+                [
+                    Match.object_like(
+                        {
+                            "Environment": Match.array_with(
+                                [
+                                    Match.object_like({"Name": "COGNITO_USER_POOL_ID"}),
+                                    {"Name": "SEARCH_ENGINE_BACKEND", "Value": "qdrant"},
+                                    {"Name": "ORIGIN_VERIFY_SECRET", "Value": "cf-origin-secret-token"},
+                                    Match.object_like({"Name": "INGESTION_QUEUE_URL"}),
+                                ]
+                            )
+                        }
+                    )
+                ]
+            )
+        },
+    )

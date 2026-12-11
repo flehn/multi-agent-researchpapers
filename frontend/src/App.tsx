@@ -3,6 +3,7 @@ import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivit
 import { AnswerView } from "./components/AnswerView";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
+import { VisualGallery } from "./components/VisualGallery";
 import {
   AgentStreamEvent,
   ChatImageAttachment,
@@ -10,6 +11,7 @@ import {
   PaperMetadata,
   PaperSearchHit,
   StructuredAnswer,
+  VisualEvidence,
   addPaperLink,
   askPapersStream,
   deletePaper,
@@ -42,6 +44,7 @@ interface ChatMessage {
   content: string;
   images?: { filename: string; previewUrl: string }[];
   structuredAnswer?: StructuredAnswer | null;
+  visuals?: VisualEvidence[];
   traceCount?: number;
   modelId?: string;
   decisions?: InvocationDecisions;
@@ -210,6 +213,10 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
     return {
       ...msg,
       structuredAnswer: ev.structured_answer,
+      visuals:
+        ev.structured_answer.visuals && ev.structured_answer.visuals.length > 0
+          ? ev.structured_answer.visuals
+          : msg.visuals,
       content: msg.content || ev.structured_answer.short_answer,
       activity: { ...prevActivity, statusMessage: "Finalizing answer..." },
     };
@@ -224,10 +231,17 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
   }
 
   if (ev.type === "done") {
+    const resolvedVisuals =
+      ev.visuals && ev.visuals.length > 0
+        ? ev.visuals
+        : ev.structured_answer?.visuals && ev.structured_answer.visuals.length > 0
+          ? ev.structured_answer.visuals
+          : msg.visuals;
     return {
       ...msg,
       content: ev.response || msg.content,
       structuredAnswer: ev.structured_answer ?? msg.structuredAnswer ?? null,
+      visuals: resolvedVisuals,
       traceCount: ev.loop_trace?.length ?? msg.traceCount,
       modelId: ev.model_id || msg.modelId,
       decisions: ev.decisions ?? msg.decisions,
@@ -1086,6 +1100,8 @@ export function App() {
                         {msg.structuredAnswer ? (
                           <AnswerView
                             answer={msg.structuredAnswer}
+                            visuals={msg.visuals}
+                            accessToken={accessToken}
                             fallbackText={msg.content}
                             traceCount={msg.traceCount}
                             modelId={msg.modelId}
@@ -1105,6 +1121,13 @@ export function App() {
                               )}
                             </div>
                             <p className="bubble-text">{msg.content}</p>
+                            {msg.visuals && msg.visuals.length > 0 && (
+                              <VisualGallery
+                                visuals={msg.visuals}
+                                accessToken={accessToken}
+                                onOpenPaper={openPaperByIdOrTitle}
+                              />
+                            )}
                           </div>
                         ) : null}
 

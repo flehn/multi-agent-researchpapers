@@ -63,6 +63,9 @@ def build_app(
             agent_storage_table_arn=data.agent_storage_table_arn,
             papers_bucket=data.papers_bucket,
             agent_runtime_arn=agentcore.runtime.attr_agent_runtime_arn,
+            cognito_user_pool_id=auth.user_pool.user_pool_id,
+            cognito_client_id=auth.web_client.user_pool_client_id,
+            ingestion_queue=data.ingestion_queue,
             env=resolved_env,
         )
 
