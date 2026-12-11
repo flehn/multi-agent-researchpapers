@@ -26,6 +26,22 @@ class Settings(BaseSettings):
     enable_decision_model: bool = True
     enable_web_search: bool = True
     enable_web_fetch: bool = True
+    enable_notebook: bool = True
+    notebook_max_size_bytes: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
+    enable_python_repl: bool = True
+
+    # Pluggable Strands Sandbox (python_repl is ONLY attached when an isolated sandbox is active)
+    sandbox_backend: Literal["none", "agentcore", "docker", "ssh"] = "none"
+    sandbox_agentcore_code_interpreter_id: str = "aws.codeinterpreter.v1"
+    sandbox_agentcore_session_timeout_seconds: int = Field(default=900, ge=60, le=28800)
+    sandbox_docker_container: str | None = None
+    sandbox_docker_working_dir: str | None = None
+    sandbox_docker_user: str | None = None
+    sandbox_ssh_host: str | None = None
+    sandbox_ssh_working_dir: str = "/tmp"
+    sandbox_ssh_identity_file: str | None = None
+    sandbox_ssh_port: int = Field(default=22, ge=1, le=65535)
+
     decision_timeout_seconds: float = Field(default=15.0, gt=0.1)
     gemini_api_key: str = ""
     gemini_api_key_secret_arn: str = ""
@@ -70,6 +86,9 @@ class Settings(BaseSettings):
     context_compression_threshold: float = Field(default=0.15, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
 
+    # Optional comma-separated skill directories / SKILL.md paths for Strands AgentSkills
+    agent_skills_dirs: str = ""
+
     # CORS origins for local frontend development
     cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
@@ -80,6 +99,10 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
+
+    @property
+    def agent_skills_dirs_list(self) -> list[str]:
+        return [p.strip() for p in self.agent_skills_dirs.split(",") if p.strip()]
 
     def public_config(self) -> dict[str, dict[str, object]]:
         """Non-secret runtime & infrastructure variables for the Observability Dashboard."""
@@ -105,6 +128,27 @@ class Settings(BaseSettings):
                     "native Strands vended_tools.web_fetch (markdown)"
                     if self.enable_web_fetch
                     else "disabled"
+                ),
+                "notebook": (
+                    f"native Strands vended_tools.notebook (max {self.notebook_max_size_bytes} bytes, session-persisted)"
+                    if self.enable_notebook
+                    else "disabled"
+                ),
+                "python_repl": (
+                    f"native Strands vended_tools.python_repl (sandbox={self.sandbox_backend})"
+                    if self.enable_python_repl and self.sandbox_backend != "none"
+                    else "disabled (requires isolated sandbox)"
+                ),
+                "sandbox_backend": self.sandbox_backend,
+                "sandbox_agentcore_code_interpreter_id": (
+                    self.sandbox_agentcore_code_interpreter_id
+                    if self.sandbox_backend == "agentcore"
+                    else "(not active)"
+                ),
+                "agent_skills_dirs": (
+                    ", ".join(self.agent_skills_dirs_list)
+                    if self.agent_skills_dirs_list
+                    else "(none)"
                 ),
                 "gemini_api_key_source": (
                     "env:GEMINI_API_KEY"

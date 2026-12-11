@@ -8,7 +8,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -25,9 +25,14 @@ from paper_core.traces import ExecutionTraceRecord, TraceStore
 from strands import Agent
 from strands.agent.conversation_manager import SummarizingConversationManager
 from strands.memory import MemoryManager
+from strands.sandbox.base import Sandbox
+from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvironment
 from strands.session import SnapshotSessionManager
 from strands.storage import InMemoryStorage, S3Storage, Storage
 from strands.types.agent import Limits
+from strands.vended_plugins.skills import AgentSkills
+from strands.vended_tools.notebook import make_notebook
+from strands.vended_tools.python_repl import make_python_repl
 from strands.vended_tools.web_fetch import make_web_fetch
 
 from app.agents.decisions import (
@@ -43,13 +48,14 @@ from app.agents.tools import (
     build_paper_reader_tools,
 )
 from app.config import Settings
-from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook
+from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook, extract_loaded_skills
 from app.loop.middleware import register_loop_middlewares
 from app.loop.working_memory import (
     WORKING_MEMORY_STATE_KEY,
     SharedWorkingMemory,
     TraceEntry,
 )
+from app.sandbox import close_sandbox, create_sandbox
 
 MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
 
@@ -134,6 +140,8 @@ class AgentSystemFactory:
         session_storage: Storage[Any, Any] | None = None,
         model_factory: ModelProviderFactory | None = None,
         decision_service: DecisionService | None = None,
+        skills: list[Any] | None = None,
+        sandbox_factory: Callable[[str], Sandbox | None] | None = None,
     ) -> None:
         if not isinstance(paper_store, DynamoDBPaperStore):
             raise TypeError(
@@ -147,6 +155,97 @@ class AgentSystemFactory:
         self.model_factory = model_factory or ModelProviderFactory(settings)
         self.decision_service: DecisionService = decision_service or GeminiDecisionService(
             settings, self.model_factory
+        )
+        self._skills: list[Any] = (
+            list(skills) if skills is not None else list(settings.agent_skills_dirs_list)
+        )
+        self._sandbox_factory = sandbox_factory
+
+    def _resolve_sandbox(self, session_id: str) -> Sandbox | None:
+        """Create an isolated per-request Sandbox backend (or None if disabled)."""
+        sandbox = (
+            self._sandbox_factory(session_id)
+            if self._sandbox_factory is not None
+            else create_sandbox(self.settings, session_id=session_id)
+        )
+        if isinstance(sandbox, NotASandboxLocalEnvironment):
+            raise ValueError(
+                "Refusing to use NotASandboxLocalEnvironment for sandboxed execution; "
+                "configure an isolated sandbox (agentcore, docker, or ssh)."
+            )
+        return sandbox
+
+    def _build_qa_tools(
+        self,
+        *,
+        paper_ids: list[str] | None,
+        http_client: httpx.AsyncClient | None,
+        active_sandbox: Sandbox | None,
+    ) -> list[Any]:
+        """Assemble Q&A tools including Strands notebook and strictly sandboxed python_repl."""
+        tools: list[Any] = [
+            *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
+            *build_answer_tools(),
+            *build_ingestion_tools(
+                self.paper_store,
+                original_url="",
+                http_client=http_client,
+            ),
+        ]
+        if self.settings.enable_web_fetch:
+            tools.append(
+                make_web_fetch(
+                    mode="markdown",
+                    client=http_client,
+                    max_content_chars=30_000,
+                )
+            )
+        if self.settings.enable_notebook:
+            tools.append(
+                make_notebook(
+                    max_notebook_size_bytes=self.settings.notebook_max_size_bytes,
+                )
+            )
+        # Strict isolation guard: only attach python_repl when backed by a real isolated Sandbox
+        if (
+            self.settings.enable_python_repl
+            and active_sandbox is not None
+            and not isinstance(active_sandbox, NotASandboxLocalEnvironment)
+        ):
+            tools.append(make_python_repl(sandbox=active_sandbox))
+        return tools
+
+    def _build_trace_record(
+        self,
+        wm: SharedWorkingMemory,
+        *,
+        trace_id: str,
+        action: Literal["ask", "ingest_link", "ingest_upload"],
+        status: Literal["ok", "rejected", "paywalled", "error"],
+        started_at_ms: int,
+        session_id: str = "",
+        user_id: str = "anonymous",
+        input_summary: str = "",
+        output_summary: str = "",
+        error: str | None = None,
+        metrics: dict[str, Any] | None = None,
+    ) -> ExecutionTraceRecord:
+        return ExecutionTraceRecord(
+            trace_id=trace_id,
+            action=action,
+            status=status,
+            started_at_ms=started_at_ms,
+            duration_ms=int(time.time() * 1000) - started_at_ms,
+            session_id=session_id,
+            user_id=user_id,
+            input_summary=input_summary,
+            output_summary=output_summary,
+            error=error,
+            system_prompt=wm.get_system_prompt(),
+            loaded_skills=_sanitize_json_safe(wm.get_loaded_skills()),
+            thinking_steps=_sanitize_json_safe(wm.get_thinking_steps()),
+            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
+            metrics=metrics or {},
         )
 
     def _save_trace(self, record: ExecutionTraceRecord) -> None:
@@ -164,6 +263,7 @@ class AgentSystemFactory:
         user_id: str = "anonymous",
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,
+        sandbox: Sandbox | None = None,
     ) -> Agent:
         """Build the unified `paper_agent` with DynamoDBStorage sessions and DynamoDBMemoryStore."""
         system_prompt = (
@@ -224,7 +324,13 @@ class AgentSystemFactory:
             "3 = useful moderate evidence (e.g., large correlational study or small/caveated experiment); "
             "2 = weak/preliminary (small sample, confounded correlation, pilot); "
             "1 = very weak/theoretical/tangential. Always explain why in `rating_rationale`.\n"
-            "4. ALWAYS RENDER USING UI ELEMENTS (`present_answer`):\n"
+            "4. PLANNING NOTEBOOK & SANDBOXED PYTHON COMPUTATION:\n"
+            "   - For multi-step research synthesis or cross-paper comparisons, you may use `notebook` "
+            "(a session-persisted scratchpad) to outline steps, compare numbers across papers, and track progress.\n"
+            "   - When `python_repl` is available (running in an isolated sandbox), use it to double-check "
+            "numerical calculations, effect sizes, percentages, confidence intervals, or unit conversions "
+            "rather than doing arithmetic mentally.\n"
+            "5. ALWAYS RENDER USING UI ELEMENTS (`present_answer`):\n"
             "   - Before finishing your reply to any knowledge question, ALWAYS call `present_answer(...)` "
             "with the complete structured fields (`short_answer`, `confidence_level`, `confidence_summary`, "
             "`simple_explanation`, `everyday_analogy`, `key_takeaways`, `glossary`, `paper_evaluations`, "
@@ -232,6 +338,7 @@ class AgentSystemFactory:
             "   - After `present_answer` succeeds, keep your final text message to a single concise "
             "plain-English sentence summarizing the answer, since the UI displays all cards directly."
         )
+        working_memory.set_system_prompt(system_prompt)
 
         session_manager = (
             SnapshotSessionManager(
@@ -254,33 +361,45 @@ class AgentSystemFactory:
             else None
         )
 
-        agent = Agent(
-            name="paper_agent",
-            model=self.model_factory.build(
+        plugins: list[Any] = []
+        if self._skills:
+            plugins.append(AgentSkills(skills=self._skills))
+        plugins.append(
+            AgentLoopTracerPlugin(
+                agent_name="paper_agent",
+                default_working_memory=working_memory,
+            )
+        )
+
+        agent_kwargs: dict[str, Any] = {
+            "name": "paper_agent",
+            "model": self.model_factory.build(
                 role="orchestrator",
                 thinking_level_override=thinking_level_override,
                 enable_web_search=enable_web_search,
             ),
-            system_prompt=system_prompt,
-            tools=tools,
-            storage=self.session_storage if session_manager is not None else None,
-            session_manager=session_manager,
-            memory_manager=memory_manager,
-            conversation_manager=conversation_manager,
-            plugins=[
-                AgentLoopTracerPlugin(
-                    agent_name="paper_agent",
-                    default_working_memory=working_memory,
-                )
-            ],
-            hooks=[
+            "system_prompt": system_prompt,
+            "tools": tools,
+            "storage": self.session_storage if session_manager is not None else None,
+            "session_manager": session_manager,
+            "memory_manager": memory_manager,
+            "conversation_manager": conversation_manager,
+            "plugins": plugins,
+            "hooks": [
                 ToolQuotaHook(
                     agent_name="paper_agent",
                     max_tool_calls=self.settings.max_tool_calls_per_invocation,
                 )
             ],
-            callback_handler=None,
-        )
+            "callback_handler": None,
+        }
+        if sandbox is not None:
+            agent_kwargs["sandbox"] = sandbox
+
+        agent = Agent(**agent_kwargs)
+        initial_skills = extract_loaded_skills(agent)
+        if initial_skills:
+            working_memory.set_loaded_skills(initial_skills)
         register_loop_middlewares(agent, agent_name="paper_agent", working_memory=working_memory)
         return agent
 
@@ -367,16 +486,15 @@ class AgentSystemFactory:
                     "reject_prompt_injection",
                 }:
                     self._save_trace(
-                        ExecutionTraceRecord(
+                        self._build_trace_record(
+                            wm,
                             trace_id=trace_id,
                             action="ingest_link",
                             status="rejected",
                             started_at_ms=started_ms,
-                            duration_ms=int(time.time() * 1000) - started_ms,
                             input_summary=cleaned_url,
                             output_summary=gate_decision.reason,
                             error=gate_decision.reason,
-                            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                             metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
                         )
                     )
@@ -397,16 +515,15 @@ class AgentSystemFactory:
                     if not oa_hits:
                         msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/arXiv."
                         self._save_trace(
-                            ExecutionTraceRecord(
+                            self._build_trace_record(
+                                wm,
                                 trace_id=trace_id,
                                 action="ingest_link",
                                 status="paywalled",
                                 started_at_ms=started_ms,
-                                duration_ms=int(time.time() * 1000) - started_ms,
                                 input_summary=cleaned_url,
                                 output_summary=msg,
                                 error=msg,
-                                events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                                 metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
                             )
                         )
@@ -454,15 +571,14 @@ class AgentSystemFactory:
                 doc = await self.paper_store.aget(str(saved_id))
                 if doc is not None:
                     self._save_trace(
-                        ExecutionTraceRecord(
+                        self._build_trace_record(
+                            wm,
                             trace_id=trace_id,
                             action="ingest_link",
                             status="ok",
                             started_at_ms=started_ms,
-                            duration_ms=int(time.time() * 1000) - started_ms,
                             input_summary=cleaned_url,
                             output_summary=f"Saved paper '{doc.metadata.title}' ({doc.metadata.paper_id})",
-                            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                             metrics=metrics_summary,
                         )
                     )
@@ -481,16 +597,15 @@ class AgentSystemFactory:
                 else ("rejected" if outcome_status == "rejected" else "error")
             )
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ingest_link",
                     status=trace_status,
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     input_summary=cleaned_url,
                     output_summary=message,
                     error=message or "Paper was not saved.",
-                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                     metrics=metrics_summary,
                 )
             )
@@ -503,15 +618,14 @@ class AgentSystemFactory:
             )
         except Exception as exc:
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ingest_link",
                     status="error",
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     input_summary=url,
                     error=f"{type(exc).__name__}: {exc}",
-                    events=[e.to_dict() for e in wm.get_trace()],
                 )
             )
             raise
@@ -578,16 +692,15 @@ class AgentSystemFactory:
                 "reject_prompt_injection",
             }:
                 self._save_trace(
-                    ExecutionTraceRecord(
+                    self._build_trace_record(
+                        wm,
                         trace_id=trace_id,
                         action="ingest_upload",
                         status="rejected",
                         started_at_ms=started_ms,
-                        duration_ms=int(time.time() * 1000) - started_ms,
                         input_summary=filename,
                         output_summary=gate_decision.reason,
                         error=gate_decision.reason,
-                        events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                         metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
                     )
                 )
@@ -716,15 +829,14 @@ class AgentSystemFactory:
                     else f"Saved paper '{primary.title}' ({primary.paper_id})"
                 )
                 self._save_trace(
-                    ExecutionTraceRecord(
+                    self._build_trace_record(
+                        wm,
                         trace_id=trace_id,
                         action="ingest_upload",
                         status="ok",
                         started_at_ms=started_ms,
-                        duration_ms=int(time.time() * 1000) - started_ms,
                         input_summary=filename,
                         output_summary=summary_text,
-                        events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                         metrics=metrics_summary,
                     )
                 )
@@ -739,16 +851,15 @@ class AgentSystemFactory:
 
             outcome_status = _classify_uncommitted_outcome(message)
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ingest_upload",
                     status="rejected" if outcome_status == "rejected" else "error",
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     input_summary=filename,
                     output_summary=message,
                     error=message or "Uploaded file was not saved.",
-                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                     metrics=metrics_summary,
                 )
             )
@@ -761,15 +872,14 @@ class AgentSystemFactory:
             )
         except Exception as exc:
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ingest_upload",
                     status="error",
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     input_summary=filename,
                     error=f"{type(exc).__name__}: {exc}",
-                    events=[e.to_dict() for e in wm.get_trace()],
                 )
             )
             raise
@@ -814,6 +924,22 @@ class AgentSystemFactory:
                 thinking_level=routing.thinking_level,
                 attached_images=len(images or []),
                 latency_ms=routing.latency_ms,
+            )
+            selected_summary = (
+                f"; pre-selected papers: {', '.join(routing.selected_paper_ids)}"
+                if routing.selected_paper_ids
+                else ""
+            )
+            wm.record_thinking_step(
+                agent_name="decision_model",
+                cycle=0,
+                phase="routing",
+                text=(
+                    f"Selected route '{routing.route}' "
+                    f"(confidence {routing.route_confidence:.0%}, "
+                    f"thinking_level={routing.thinking_level})"
+                    f"{selected_summary}."
+                ),
             )
         return routing
 
@@ -936,6 +1062,7 @@ class AgentSystemFactory:
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
+        active_sandbox: Sandbox | None = None
         try:
             # Dynamic Query Router (thinking level / web research) without catalog bypass
             routing = await self._run_query_router(
@@ -957,23 +1084,12 @@ class AgentSystemFactory:
                 enable_injection=True,
             )
 
-            tools = [
-                *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
-                *build_answer_tools(),
-                *build_ingestion_tools(
-                    self.paper_store,
-                    original_url="",
-                    http_client=http_client,
-                ),
-            ]
-            if self.settings.enable_web_fetch:
-                tools.append(
-                    make_web_fetch(
-                        mode="markdown",
-                        client=http_client,
-                        max_content_chars=30_000,
-                    )
-                )
+            active_sandbox = self._resolve_sandbox(session_id)
+            tools = self._build_qa_tools(
+                paper_ids=paper_ids,
+                http_client=http_client,
+                active_sandbox=active_sandbox,
+            )
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
@@ -982,6 +1098,7 @@ class AgentSystemFactory:
                 user_id=user_id,
                 thinking_level_override=thinking_override,
                 enable_web_search=self.settings.enable_web_search,
+                sandbox=active_sandbox,
             )
 
             invocation_state: dict[str, Any] = {
@@ -1062,17 +1179,16 @@ class AgentSystemFactory:
                 f"{prompt} (+{len(images)} image(s))" if images else prompt
             )
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ask",
                     status="ok",
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     session_id=session_id,
                     user_id=user_id,
                     input_summary=input_summary,
                     output_summary=answer,
-                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                     metrics=metrics_summary,
                 )
             )
@@ -1089,20 +1205,21 @@ class AgentSystemFactory:
             )
         except Exception as exc:
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ask",
                     status="error",
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     session_id=session_id,
                     user_id=user_id,
                     input_summary=prompt,
                     error=f"{type(exc).__name__}: {exc}",
-                    events=[e.to_dict() for e in wm.get_trace()],
                 )
             )
             raise
+        finally:
+            await close_sandbox(active_sandbox)
 
     def _friendly_tool_label(self, tool_name: str) -> str:
         labels = {
@@ -1114,6 +1231,9 @@ class AgentSystemFactory:
             "download_and_preview_paper": "Downloading & previewing paper",
             "save_paper": "Saving & indexing paper in DynamoDBStorage",
             "web_fetch": "Fetching web research page",
+            "notebook": "Updating research notebook",
+            "python_repl": "Running Python in isolated sandbox",
+            "skills": "Loading agent skill",
         }
         return labels.get(tool_name, f"Running {tool_name}")
 
@@ -1132,6 +1252,14 @@ class AgentSystemFactory:
             if count:
                 return f"Rating {count} {'paper' if count == 1 else 'papers'} & formatting UI cards"
             return "Formatting plain-English UI cards"
+        if tool_name == "notebook":
+            mode = str(tool_input.get("mode") or "").strip()
+            nb_name = str(tool_input.get("name") or "default").strip()
+            return f"{mode} notebook '{nb_name}'" if mode else f"notebook '{nb_name}'"
+        if tool_name == "python_repl":
+            code = str(tool_input.get("code") or "").strip()
+            first_line = next((ln.strip() for ln in code.splitlines() if ln.strip()), "")
+            return first_line[:100] if first_line else "Executing Python snippet"
         if tool_name in {"inspect_webpage", "download_and_preview_paper", "web_fetch"}:
             url = str(tool_input.get("url") or "").strip()
             return url[:120] if url else ""
@@ -1170,6 +1298,7 @@ class AgentSystemFactory:
         final_result: Any = None
         cycle_num = 0
         seen_reasoning_via_top_level = False
+        active_sandbox: Sandbox | None = None
 
         try:
             routing = await self._run_query_router(
@@ -1198,23 +1327,12 @@ class AgentSystemFactory:
                 enable_injection=True,
             )
 
-            tools = [
-                *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
-                *build_answer_tools(),
-                *build_ingestion_tools(
-                    self.paper_store,
-                    original_url="",
-                    http_client=http_client,
-                ),
-            ]
-            if self.settings.enable_web_fetch:
-                tools.append(
-                    make_web_fetch(
-                        mode="markdown",
-                        client=http_client,
-                        max_content_chars=30_000,
-                    )
-                )
+            active_sandbox = self._resolve_sandbox(session_id)
+            tools = self._build_qa_tools(
+                paper_ids=paper_ids,
+                http_client=http_client,
+                active_sandbox=active_sandbox,
+            )
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
@@ -1223,6 +1341,7 @@ class AgentSystemFactory:
                 user_id=user_id,
                 thinking_level_override=thinking_override,
                 enable_web_search=self.settings.enable_web_search,
+                sandbox=active_sandbox,
             )
 
             invocation_state: dict[str, Any] = {
@@ -1433,17 +1552,16 @@ class AgentSystemFactory:
             input_summary = f"{prompt} (+{len(images)} image(s))" if images else prompt
 
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ask",
                     status="ok",
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     session_id=session_id,
                     user_id=user_id,
                     input_summary=input_summary,
                     output_summary=answer,
-                    events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
                     metrics=metrics_summary,
                 )
             )
@@ -1469,17 +1587,16 @@ class AgentSystemFactory:
                 else f"Agent invocation failed ({type(exc).__name__}): {exc}"
             )
             self._save_trace(
-                ExecutionTraceRecord(
+                self._build_trace_record(
+                    wm,
                     trace_id=trace_id,
                     action="ask",
                     status="error",
                     started_at_ms=started_ms,
-                    duration_ms=int(time.time() * 1000) - started_ms,
                     session_id=session_id,
                     user_id=user_id,
                     input_summary=prompt,
                     error=err_msg,
-                    events=[e.to_dict() for e in wm.get_trace()],
                 )
             )
             yield {
@@ -1488,4 +1605,6 @@ class AgentSystemFactory:
                 "session_id": session_id,
                 "timestamp_ms": int(time.time() * 1000),
             }
+        finally:
+            await close_sandbox(active_sandbox)
 

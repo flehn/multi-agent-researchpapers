@@ -91,7 +91,10 @@ class ModelProviderFactory:
                 (thinking_level_override or self.settings.gemini_thinking_level).strip().lower()
             )
             if thinking_level in {"low", "medium", "high", "xhigh"}:
-                params["thinking_config"] = {"thinking_level": thinking_level}
+                params["thinking_config"] = {
+                    "thinking_level": thinking_level,
+                    "include_thoughts": True,
+                }
 
             use_search = (
                 self.settings.enable_web_search

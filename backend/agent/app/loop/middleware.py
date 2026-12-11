@@ -10,6 +10,7 @@ from strands.middleware import ExecuteToolStage, InvokeModelStage
 from strands.middleware.stages import ExecuteToolContext, InvokeModelContext
 from strands.types._events import TypedEvent
 
+from app.loop.hooks import extract_loaded_skills, format_system_prompt
 from app.loop.working_memory import SharedWorkingMemory, get_or_create_working_memory
 
 
@@ -25,12 +26,22 @@ def register_loop_middlewares(
         next_fn: Callable[[InvokeModelContext], AsyncGenerator[TypedEvent, None]],
     ) -> AsyncGenerator[TypedEvent, None]:
         wm = working_memory or get_or_create_working_memory(context.invocation_state)
+        effective_prompt = format_system_prompt(
+            context.system_prompt,
+            getattr(context.agent, "system_prompt_content", None),
+        )
+        if effective_prompt:
+            wm.set_system_prompt(effective_prompt)
+        skills = extract_loaded_skills(context.agent)
+        if skills:
+            wm.set_loaded_skills(skills)
         wm.record_trace(
             agent_name,
             "middleware",
             "InvokeModelStage.Start",
             message_count=len(context.messages),
             tool_count=len(context.tool_specs),
+            system_prompt_chars=len(effective_prompt),
         )
         started = time.perf_counter()
         try:

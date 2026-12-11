@@ -110,6 +110,10 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
                     "RERANKER_PROVIDER": "openrouter",
                     "RERANKER_URL": "https://openrouter.ai/api/v1/rerank",
                     "RERANKER_MODEL_ID": "nvidia/nemotron-3.5-rerank-8b:free",
+                    "ENABLE_NOTEBOOK": "true",
+                    "ENABLE_PYTHON_REPL": "true",
+                    "SANDBOX_BACKEND": "agentcore",
+                    "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": "aws.codeinterpreter.v1",
                 }
             ),
         },
@@ -128,6 +132,29 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
                             {
                                 "Sid": "AgentStorageVectorSearch",
                                 "Action": "dynamodb:SearchVectors",
+                            }
+                        )
+                    ]
+                )
+            }
+        },
+    )
+    ac_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "BedrockAgentCoreCodeInterpreter",
+                                "Action": Match.array_with(
+                                    [
+                                        "bedrock-agentcore:StartCodeInterpreterSession",
+                                        "bedrock-agentcore:InvokeCodeInterpreter",
+                                        "bedrock-agentcore:StopCodeInterpreterSession",
+                                    ]
+                                ),
                             }
                         )
                     ]

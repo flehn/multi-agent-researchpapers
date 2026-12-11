@@ -16,11 +16,11 @@ WORKING_MEMORY_STATE_KEY = "working_memory"
 
 @dataclass(slots=True)
 class TraceEntry:
-    """Single chronological event captured across hooks, middleware, or tools."""
+    """Single chronological event captured across hooks, middleware, tools, or thinking."""
 
     timestamp_ms: float
     agent_name: str
-    layer: Literal["hook", "middleware", "tool"]
+    layer: Literal["hook", "middleware", "tool", "thinking"]
     event_name: str
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -42,6 +42,9 @@ class SharedWorkingMemory:
         self._data: dict[str, Any] = {}
         self._authors: dict[str, str] = {}
         self._trace: list[TraceEntry] = []
+        self._system_prompt: str = ""
+        self._loaded_skills: list[dict[str, Any]] = []
+        self._thinking_steps: list[dict[str, Any]] = []
         self._start_perf = time.perf_counter()
 
     def put(self, key: str, value: Any, *, author: str = "unknown") -> None:
@@ -62,10 +65,83 @@ class SharedWorkingMemory:
                 for k, v in self._data.items()
             }
 
+    def set_system_prompt(self, prompt: str) -> None:
+        cleaned = (prompt or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._system_prompt = cleaned
+
+    def get_system_prompt(self) -> str:
+        with self._lock:
+            return self._system_prompt
+
+    def set_loaded_skills(self, skills: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._loaded_skills = copy.deepcopy(skills)
+
+    def get_loaded_skills(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._loaded_skills)
+
+    def record_thinking_step(
+        self,
+        *,
+        agent_name: str,
+        text: str,
+        cycle: int = 0,
+        phase: str = "model_reasoning",
+        stop_reason: str | None = None,
+        next_tools: list[str] | None = None,
+        redacted: bool = False,
+    ) -> dict[str, Any]:
+        cleaned = (text or "").strip()
+        elapsed_ms = round((time.perf_counter() - self._start_perf) * 1000.0, 3)
+        with self._lock:
+            step_num = len(self._thinking_steps) + 1
+            step: dict[str, Any] = {
+                "step": step_num,
+                "cycle": cycle,
+                "agent_name": agent_name,
+                "phase": phase,
+                "timestamp_ms": elapsed_ms,
+                "text": cleaned,
+                "stop_reason": stop_reason,
+                "next_tools": list(next_tools or []),
+                "redacted": bool(redacted),
+            }
+            self._thinking_steps.append(step)
+            event_details: dict[str, Any] = {
+                "step": step_num,
+                "cycle": cycle,
+                "phase": phase,
+                "text": cleaned,
+            }
+            if stop_reason:
+                event_details["stop_reason"] = stop_reason
+            if next_tools:
+                event_details["next_tools"] = list(next_tools)
+            if redacted:
+                event_details["redacted"] = True
+            self._trace.append(
+                TraceEntry(
+                    timestamp_ms=elapsed_ms,
+                    agent_name=agent_name,
+                    layer="thinking",
+                    event_name="ThinkingStep",
+                    details=event_details,
+                )
+            )
+            return copy.deepcopy(step)
+
+    def get_thinking_steps(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._thinking_steps)
+
     def record_trace(
         self,
         agent_name: str,
-        layer: Literal["hook", "middleware", "tool"],
+        layer: Literal["hook", "middleware", "tool", "thinking"],
         event_name: str,
         **details: Any,
     ) -> None:

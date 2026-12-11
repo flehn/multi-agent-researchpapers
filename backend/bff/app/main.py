@@ -588,6 +588,19 @@ def create_app(
                     if os.getenv("ENABLE_WEB_FETCH", "true").lower() == "true"
                     else "disabled"
                 ),
+                "notebook": (
+                    "native Strands vended_tools.notebook (session-persisted)"
+                    if os.getenv("ENABLE_NOTEBOOK", "true").lower() == "true"
+                    else "disabled"
+                ),
+                "python_repl": (
+                    f"native Strands vended_tools.python_repl (sandbox={os.getenv('SANDBOX_BACKEND', 'agentcore')})"
+                    if os.getenv("ENABLE_PYTHON_REPL", "true").lower() == "true"
+                    and os.getenv("SANDBOX_BACKEND", "agentcore").lower() != "none"
+                    else "disabled"
+                ),
+                "sandbox_backend": os.getenv("SANDBOX_BACKEND", "agentcore"),
+                "agent_skills_dirs": os.getenv("AGENT_SKILLS_DIRS", "") or "(none)",
                 "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
                 "bedrock_model_id": bedrock_model,
                 "agent_architecture": "single-agent (paper_agent) + strands-dynamodb-storage retrieval + gemini-decision-1",
