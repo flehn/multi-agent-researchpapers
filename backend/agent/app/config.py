@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     # Hybrid retrieval: BM25 keyword + DynamoDB vector search, merged by RRF and the reranker
     retrieval_mode: Literal["hybrid", "vector"] = "hybrid"
     bm25_candidates: int = Field(default=20, ge=1, le=100)
+    # Agent-driven follow-up searches (search_papers) allowed per turn after pre-selection
+    max_paper_searches_per_turn: int = Field(default=6, ge=1, le=20)
 
     # Strands session storage backend (shares AgentStorageTable when "dynamodb")
     session_storage_backend: Literal["memory", "dynamodb", "s3"] = "dynamodb"

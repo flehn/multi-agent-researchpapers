@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from paper_core.dynamodb_store import DynamoDBPaperStore
@@ -18,6 +18,7 @@ from paper_core.models import (
 from paper_core.parser import fetch_and_parse_url, inspect_url_metadata, search_open_access_pdf
 from strands import ToolContext, tool
 
+from app.agents.tool_names import SEARCH_PAPERS_TOOL
 from app.loop.working_memory import get_or_create_working_memory
 
 
@@ -32,8 +33,8 @@ def build_paper_reader_tools(
 ) -> list[Any]:
     """Direct multimodal paper reading tool backed exclusively by strands-dynamodb-storage.
 
-    Paper discovery happens exclusively through Strands ``MemoryManager`` + ``DynamoDBMemoryStore``
-    (``search_papers``). Once a ``paper_id`` is retrieved from DynamoDB vector search, ``read_paper``
+    Paper discovery happens exclusively through Strands ``MemoryManager`` injection (pre-selection)
+    and the agent's follow-up ``search_papers`` tool, both backed by ``DynamoDBMemoryStore``. Once a ``paper_id`` is retrieved from DynamoDB vector search, ``read_paper``
     hydrates its full raw PDF/image/text bytes via ``DynamoDBStorage.read`` (with transparent S3
     offload for payloads >380 KB).
     """
@@ -202,6 +203,183 @@ def build_paper_reader_tools(
         }
 
     return [read_paper]
+
+
+SearchMode = Literal["hybrid", "semantic", "keyword"]
+_SNIPPET_CHARS = 600
+
+
+def _round_or_none(value: Any) -> float | None:
+    try:
+        return None if value is None else round(float(value), 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def build_paper_search_tools(
+    store: DynamoDBPaperStore,
+    *,
+    allowed_paper_ids: list[str] | None = None,
+    max_searches: int = 6,
+    default_max_results: int = 5,
+) -> list[Any]:
+    """Agent-driven follow-up search (``search_papers``) over the DynamoDB paper library.
+
+    The first set of papers is pre-selected automatically (``MemoryManager`` injection runs
+    hybrid BM25 + vector retrieval + reranking on the user's question). When those papers
+    are not enough, the agent calls ``search_papers`` to rerun retrieval with a rewritten
+    query, a different search mode, or with already-seen papers excluded. The UI scope
+    (``allowed_paper_ids``) is always enforced, and a per-turn budget prevents search loops.
+    """
+    if not isinstance(store, DynamoDBPaperStore):
+        raise TypeError("Agent paper search requires DynamoDBPaperStore (strands-dynamodb-storage).")
+    budget = max(1, int(max_searches))
+
+    @tool(name=SEARCH_PAPERS_TOOL, context=True)
+    async def search_papers(
+        tool_context: ToolContext,
+        query: str,
+        mode: SearchMode = "hybrid",
+        max_results: int = default_max_results,
+        exclude_paper_ids: list[str] | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Search the stored research paper library again with a new or refined query.
+
+        Relevant papers for the user's question are already pre-selected and shown to you
+        automatically. Call this tool when those are not enough: they are off-topic, miss
+        part of the question, lack the needed evidence (e.g. no randomized trial, no sample
+        size), or you need more papers for a comparison. Refinement strategies:
+        - Rephrase with synonyms, the technical term, or the plain-English term.
+        - Narrow (add a population, method, or outcome) or broaden (drop constraints).
+        - Split a multi-part question into one search per sub-question.
+        - Use mode="keyword" for exact names (genes, drugs, acronyms, datasets, authors),
+          mode="semantic" for concepts phrased differently, mode="hybrid" (default) otherwise.
+        - Pass exclude_paper_ids with papers you already have to discover new ones.
+        Do not repeat an identical query. Each result has a `paper_id`; call
+        `read_paper(paper_id)` for full text, figures, and tables.
+
+        Args:
+            query: The rewritten search query (keywords or a natural-language question).
+            mode: "hybrid" (BM25 + vector, reranked), "semantic" (vector), or "keyword" (BM25).
+            max_results: Number of passages to return (1-20).
+            exclude_paper_ids: Paper IDs to leave out, e.g. papers you have already seen.
+            reason: One short sentence on why the previous results were not good enough.
+        """
+        wm = get_or_create_working_memory(tool_context.invocation_state)
+        history: list[dict[str, Any]] = list(wm.get("paper_search_history") or [])
+        cleaned = " ".join(str(query or "").split())
+        attempt = len(history) + 1
+
+        def _respond(payload: dict[str, Any], status: str = "success") -> dict[str, Any]:
+            return {"status": status, "content": [{"text": json.dumps(payload, default=str)}]}
+
+        if not cleaned:
+            return _respond({"error": "query must not be empty."}, status="error")
+        if mode not in ("hybrid", "semantic", "keyword"):
+            mode = "hybrid"
+        if len(history) >= budget:
+            wm.record_trace("paper_agent", "tool", SEARCH_PAPERS_TOOL, query=cleaned, budget_exhausted=True)
+            return _respond(
+                {
+                    "query": cleaned,
+                    "results": [],
+                    "note": (
+                        f"Search budget reached ({budget} searches this turn). Answer with the "
+                        "papers you have and state clearly what the library does not cover."
+                    ),
+                    "previous_queries": [h["query"] for h in history],
+                }
+            )
+        if any(h["query"].lower() == cleaned.lower() and h["mode"] == mode for h in history):
+            history.append({"query": cleaned, "mode": mode, "result_count": 0, "paper_ids": [], "duplicate": True})
+            wm.put("paper_search_history", history, author="paper_agent")
+            return _respond(
+                {
+                    "query": cleaned,
+                    "mode": mode,
+                    "attempt": attempt,
+                    "results": [],
+                    "note": (
+                        "You already ran this exact search. Rephrase it (synonyms, broader or "
+                        "narrower terms), switch mode, or exclude papers you have already seen."
+                    ),
+                    "previous_queries": [h["query"] for h in history[:-1]],
+                }
+            )
+
+        limit = max(1, min(int(max_results or default_max_results), 20))
+        excluded = [str(pid) for pid in (exclude_paper_ids or []) if str(pid).strip()]
+        entries = await store.asearch_memory(
+            cleaned,
+            max_search_results=limit,
+            allowed_paper_ids=allowed_paper_ids,
+            mode=mode,
+            excluded_paper_ids=excluded or None,
+        )
+
+        seen: list[str] = list(wm.get("seen_paper_ids") or [])
+        results: list[dict[str, Any]] = []
+        papers: dict[str, str] = {}
+        for entry in entries:
+            meta = entry.metadata or {}
+            pid = str(meta.get("paper_id") or "")
+            if not pid:
+                continue
+            papers.setdefault(pid, str(meta.get("title") or ""))
+            text = entry.content.strip()
+            results.append(
+                {
+                    "paper_id": pid,
+                    "title": meta.get("title"),
+                    "chunk_type": meta.get("chunk_type"),
+                    "page_number": meta.get("page_number"),
+                    "content": text[:_SNIPPET_CHARS] + ("..." if len(text) > _SNIPPET_CHARS else ""),
+                    "found_by": list(meta.get("_retrieval_sources") or ["vector"]),
+                    "rerank_score": _round_or_none(meta.get("_rerank_score")),
+                    "bm25_score": _round_or_none(meta.get("_bm25_score")),
+                }
+            )
+        new_ids = [pid for pid in papers if pid not in seen]
+        wm.put("seen_paper_ids", [*seen, *new_ids], author="paper_agent")
+        history.append(
+            {"query": cleaned, "mode": mode, "result_count": len(results), "paper_ids": list(papers)}
+        )
+        wm.put("paper_search_history", history, author="paper_agent")
+        wm.record_trace(
+            "paper_agent",
+            "tool",
+            SEARCH_PAPERS_TOOL,
+            query=cleaned,
+            mode=mode,
+            attempt=attempt,
+            reason=reason[:300],
+            excluded=len(excluded),
+            results=len(results),
+            new_papers=len(new_ids),
+            storage="strands-dynamodb-storage",
+        )
+
+        payload: dict[str, Any] = {
+            "query": cleaned,
+            "mode": mode,
+            "attempt": attempt,
+            "searches_remaining": budget - attempt,
+            "papers": [{"paper_id": pid, "title": title} for pid, title in papers.items()],
+            "new_paper_ids": new_ids,
+            "results": results,
+            "previous_queries": [h["query"] for h in history[:-1]],
+        }
+        if not results:
+            payload["note"] = (
+                "No matches. Try broader or alternative terms, a different mode, or fewer "
+                "excluded papers. If nothing fits, tell the user the library does not cover it."
+            )
+        elif not new_ids:
+            payload["note"] = "No new papers beyond ones already seen. Rephrase or exclude them to find others."
+        return _respond(payload)
+
+    return [search_papers]
 
 
 def build_ingestion_tools(

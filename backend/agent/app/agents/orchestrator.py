@@ -42,10 +42,14 @@ from app.agents.decisions import (
     QueryRoutingDecision,
 )
 from app.agents.models import ModelProviderFactory
+from app.agents.tool_names import (
+    assert_unique_tool_names,
+)
 from app.agents.tools import (
     build_answer_tools,
     build_ingestion_tools,
     build_paper_reader_tools,
+    build_paper_search_tools,
 )
 from app.config import Settings
 from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook, extract_loaded_skills
@@ -184,6 +188,12 @@ class AgentSystemFactory:
     ) -> list[Any]:
         """Assemble Q&A tools including Strands notebook and strictly sandboxed python_repl."""
         tools: list[Any] = [
+            *build_paper_search_tools(
+                self.paper_store,
+                allowed_paper_ids=paper_ids,
+                max_searches=self.settings.max_paper_searches_per_turn,
+                default_max_results=self.settings.memory_top_k,
+            ),
             *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
             *build_answer_tools(),
             *build_ingestion_tools(
@@ -286,9 +296,17 @@ class AgentSystemFactory:
             "covering the ENTIRE paper to persist and vector-index it in DynamoDBStorage.\n\n"
             "=== WHEN ANSWERING USER KNOWLEDGE QUESTIONS ===\n"
             "1. PAPER RETRIEVAL (EXCLUSIVELY VIA strands-dynamodb-storage):\n"
-            "   - Discover relevant papers ONLY through semantic DynamoDB vector search via "
-            "`search_papers(query)` (and any automatically injected paper memories from "
-            "DynamoDBMemoryStore).\n"
+            "   - Relevant papers are PRE-SELECTED for you automatically: hybrid BM25 keyword + "
+            "semantic vector search over DynamoDBMemoryStore, merged by a reranker, is run on the "
+            "user's question and the top passages are injected into your context.\n"
+            "   - CRITICALLY REVIEW the pre-selected papers first. If they are off-topic, cover only "
+            "part of the question, lack the needed evidence (e.g. no causal study or sample size), "
+            "or you need more papers to compare, call `search_papers(query, mode, exclude_paper_ids)` "
+            "with a REWRITTEN query: use synonyms or the technical term, narrow or broaden it, split "
+            "multi-part questions into separate searches, use mode='keyword' for exact names "
+            "(genes, drugs, acronyms, datasets) and mode='semantic' for differently phrased "
+            "concepts, and exclude papers you already have to discover new ones. Never repeat an "
+            "identical query; stop searching once you have enough evidence or the budget runs out.\n"
             "   - Each search hit includes a `paper_id`, title, summary, key findings, and study "
             "profile. When you need full-text details, figures, tables, charts, or equations from "
             "a discovered paper, call `read_paper(paper_id)` to load its raw PDF/image/text "
@@ -395,6 +413,13 @@ class AgentSystemFactory:
         }
         if sandbox is not None:
             agent_kwargs["sandbox"] = sandbox
+
+        # Fail fast on tool-name collisions (e.g. a MemoryManager or Strands Stash tool
+        # shadowing `search_papers`). Our tools may never use Stash's `search`/`status`.
+        assert_unique_tool_names(
+            tools,
+            external_tools=list(memory_manager.tools) if memory_manager is not None else [],
+        )
 
         agent = Agent(**agent_kwargs)
         initial_skills = extract_loaded_skills(agent)
@@ -1223,7 +1248,7 @@ class AgentSystemFactory:
 
     def _friendly_tool_label(self, tool_name: str) -> str:
         labels = {
-            "search_papers": "Searching paper library (DynamoDB vector search)",
+            "search_papers": "Searching paper library again (hybrid BM25 + vector, reranked)",
             "read_paper": "Reading full research paper from DynamoDBStorage",
             "present_answer": "Building plain-English UI & evidence ratings",
             "inspect_webpage": "Inspecting paper webpage",
@@ -1242,7 +1267,10 @@ class AgentSystemFactory:
             return ""
         if tool_name == "search_papers":
             query = str(tool_input.get("query") or "").strip()
-            return f"Query: '{query[:100]}'" if query else ""
+            mode = str(tool_input.get("mode") or "hybrid").strip()
+            if not query:
+                return ""
+            return f"Query: '{query[:100]}'" + (f" ({mode})" if mode != "hybrid" else "")
         if tool_name == "read_paper":
             pid = str(tool_input.get("paper_id") or "").strip()
             return f"Paper ID: {pid}" if pid else ""

@@ -34,7 +34,6 @@ from strands.memory import (
     MemoryInjectionConfig,
     MemoryManager,
     MemoryStore,
-    MemoryToolConfig,
     SearchOptions,
 )
 from strands_dynamodb_storage import DynamoDBMemoryStore, DynamoDBStorage, Embedder
@@ -50,6 +49,8 @@ PAPERS_CATALOG_NAMESPACE = "papers/catalog"
 LEXICAL_PREFIX = "lexical/"
 LEXICAL_VERSION_KEY = "lexical_version"
 RETRIEVAL_MODES = ("hybrid", "vector")
+# Per-search modes the agent can pick when refining a query.
+SEARCH_MODES = ("hybrid", "semantic", "keyword")
 PAPERS_MEMORY_NAMESPACE = "library/papers"
 PAPERS_MEMORY_STORE_NAME = "papers"
 MAX_TEXT_CHUNKS_PER_PAPER = 16
@@ -389,6 +390,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         lexical_search: LexicalSearchFn | None = None,
         bm25_candidates: int | None = None,
         rrf_k: int = 60,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
     ) -> None:
         self.name = inner.name
         self.description = inner.description
@@ -402,19 +405,35 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self._lexical_search = lexical_search
         self._bm25_candidates = max(1, int(bm25_candidates or rerank_candidates))
         self._rrf_k = rrf_k
+        self._excluded = set(excluded_paper_ids) if excluded_paper_ids else None
+        default_mode = "hybrid" if lexical_search is not None else "semantic"
+        resolved = (mode or default_mode).strip().lower()
+        if resolved not in SEARCH_MODES:
+            raise ValueError(f"search mode must be one of {SEARCH_MODES}; got {mode!r}")
+        if resolved in ("hybrid", "keyword") and lexical_search is None:
+            resolved = "semantic"  # BM25 disabled (RETRIEVAL_MODE=vector): degrade gracefully
+        self.mode = resolved
+
+    def _passes(self, meta: dict[str, Any] | None) -> bool:
+        pid = (meta or {}).get("paper_id")
+        if self._allowed is not None and pid not in self._allowed:
+            return False
+        return not (self._excluded is not None and pid in self._excluded)
 
     async def _vector_search(self, query: str, target: int) -> list[MemoryEntry]:
-        if self._allowed is None:
+        if self._allowed is None and self._excluded is None:
             return await self._inner.search(query, {"max_search_results": min(100, target)})
         overfetch = min(100, max(target * 5, 25))
         entries = await self._inner.search(query, {"max_search_results": overfetch})
-        return [e for e in entries if (e.metadata or {}).get("paper_id") in self._allowed][:target]
+        return [e for e in entries if self._passes(e.metadata)][:target]
 
     async def _bm25_search(self, query: str) -> list[tuple[LexicalDocument, float]]:
         if self._lexical_search is None:
             return []
         try:
-            return await self._lexical_search(query, self._bm25_candidates, self._allowed)
+            top_k = self._bm25_candidates * (3 if self._excluded else 1)
+            hits = await self._lexical_search(query, top_k, self._allowed)
+            return [(d, sc) for d, sc in hits if self._passes(d.metadata)][: self._bm25_candidates]
         except Exception:
             logger.warning("BM25 lexical search failed; continuing with vector results only.", exc_info=True)
             return []
@@ -467,17 +486,28 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
 
     async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
         requested = int((options or {}).get("max_search_results") or self.max_search_results or 5)
-        hybrid = self._lexical_search is not None
-        if not hybrid and self._allowed is None and self._reranker is None:
+        mode = self.mode
+        if (
+            mode == "semantic"
+            and self._allowed is None
+            and self._excluded is None
+            and self._reranker is None
+        ):
             return await self._inner.search(query, {"max_search_results": requested})
 
-        vector_target = max(requested, self._rerank_candidates) if (hybrid or self._reranker) else requested
-        if hybrid:
+        vector_target = (
+            max(requested, self._rerank_candidates)
+            if (mode != "semantic" or self._reranker)
+            else requested
+        )
+        if mode == "hybrid":
             vector_entries, lexical_hits = await asyncio.gather(
                 self._vector_search(query, vector_target),
                 self._bm25_search(query),
             )
             candidates = self._fuse(vector_entries, lexical_hits)
+        elif mode == "keyword":
+            candidates = self._fuse([], await self._bm25_search(query))
         else:
             candidates = await self._vector_search(query, vector_target)
 
@@ -624,6 +654,26 @@ class DynamoDBPaperStore(PaperStore):
         self._staging_s3 = staging_s3_client
         self._default_search_results = default_search_results
 
+    def _scoped_store(
+        self,
+        *,
+        allowed_paper_ids: list[str] | None,
+        max_search_results: int,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
+    ) -> ScopedDynamoDBMemoryStore:
+        return ScopedDynamoDBMemoryStore(
+            self.memory_store,
+            allowed_paper_ids=allowed_paper_ids,
+            max_search_results=max_search_results,
+            reranker=self.reranker,
+            rerank_candidates=self._rerank_candidates,
+            lexical_search=self._lexical_search if self.retrieval_mode == "hybrid" else None,
+            bm25_candidates=self._bm25_candidates,
+            mode=mode,
+            excluded_paper_ids=excluded_paper_ids,
+        )
+
     def build_memory_manager(
         self,
         *,
@@ -631,30 +681,21 @@ class DynamoDBPaperStore(PaperStore):
         max_search_results: int | None = None,
         enable_injection: bool = True,
     ) -> MemoryManager:
-        """Build the Strands ``MemoryManager`` that is the agent's ONLY paper discovery path."""
+        """Build the Strands ``MemoryManager`` that pre-selects papers via automatic injection.
+
+        The manager's generic ``search_memory`` tool is intentionally DISABLED: the agent's
+        follow-up search tool is the purpose-built ``search_papers`` from
+        ``app.agents.tools.build_paper_search_tools`` (query rewriting, search modes, paper
+        exclusion, attempt tracking). Registering both would create a duplicate tool name.
+        """
         top_k = max_search_results or self._default_search_results
-        store: MemoryStore = ScopedDynamoDBMemoryStore(
-            self.memory_store,
+        store: MemoryStore = self._scoped_store(
             allowed_paper_ids=allowed_paper_ids,
             max_search_results=top_k,
-            reranker=self.reranker,
-            rerank_candidates=self._rerank_candidates,
-            lexical_search=self._lexical_search if self.retrieval_mode == "hybrid" else None,
-            bm25_candidates=self._bm25_candidates,
         )
         return MemoryManager(
             stores=[store],
-            search_tool_config=MemoryToolConfig(
-                name="search_papers",
-                description=(
-                    "Hybrid search (BM25 keyword + semantic vector, merged by a reranker) over "
-                    "the research paper library stored in Amazon DynamoDB. Exact terms such as "
-                    "gene names, acronyms, drug names, and statistics match well. Returns matching paper profiles and passages with their "
-                    "`paper_id`, `title`, summary, key findings, and study metadata. Use the "
-                    "returned `paper_id` with `read_paper(paper_id)` to open the full raw PDF "
-                    "or image directly from DynamoDBStorage."
-                ),
-            ),
+            search_tool_config=False,
             add_tool_config=False,
             injection=(MemoryInjectionConfig(max_entries=top_k) if enable_injection else False),
         )
@@ -962,20 +1003,18 @@ class DynamoDBPaperStore(PaperStore):
         *,
         max_search_results: int | None = None,
         allowed_paper_ids: list[str] | None = None,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
     ) -> list[MemoryEntry]:
-        store: MemoryStore = ScopedDynamoDBMemoryStore(
-            self.memory_store,
+        """Hybrid/semantic/keyword search with optional scoping, exclusion, and reranking."""
+        top_k = max_search_results or self._default_search_results
+        store = self._scoped_store(
             allowed_paper_ids=allowed_paper_ids,
-            max_search_results=max_search_results or self._default_search_results,
-            reranker=self.reranker,
-            rerank_candidates=self._rerank_candidates,
-            lexical_search=self._lexical_search if self.retrieval_mode == "hybrid" else None,
-            bm25_candidates=self._bm25_candidates,
+            max_search_results=top_k,
+            mode=mode,
+            excluded_paper_ids=excluded_paper_ids,
         )
-        return await store.search(
-            query,
-            {"max_search_results": max_search_results or self._default_search_results},
-        )
+        return await store.search(query, {"max_search_results": top_k})
 
     async def asearch_papers(self, query: str, *, max_results: int = 10) -> list[dict[str, Any]]:
         """Search papers for UI/BFF using DynamoDBMemoryStore semantic search (plus empty-query list)."""
