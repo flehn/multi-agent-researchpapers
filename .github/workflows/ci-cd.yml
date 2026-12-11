@@ -126,6 +126,7 @@ jobs:
             -c reranker_provider=openrouter \
             -c reranker_url=https://openrouter.ai/api/v1/rerank \
             -c reranker_model_id=nvidia/nemotron-3.5-rerank-8b:free \
+            -c retrieval_mode=hybrid \
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \
             -c enable_alb="${ENABLE_ALB}" \

@@ -121,6 +121,8 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
             embedder=embedder,
             reranker=reranker,
             rerank_candidates=cfg.reranker_candidates,
+            retrieval_mode=cfg.retrieval_mode,
+            bm25_candidates=cfg.bm25_candidates,
             index_name=cfg.vector_index_name,
             default_search_results=cfg.memory_top_k,
         )
@@ -130,6 +132,8 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
         embedder=embedder,
         reranker=reranker,
         rerank_candidates=cfg.reranker_candidates,
+        retrieval_mode=cfg.retrieval_mode,
+        bm25_candidates=cfg.bm25_candidates,
         dimensions=cfg.embedding_dimensions,
         index_name=cfg.vector_index_name,
         default_search_results=cfg.memory_top_k,

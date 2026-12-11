@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
     reranker_candidates: int = Field(default=20, ge=2, le=100)
 
+    # Hybrid retrieval: BM25 keyword + DynamoDB vector search, merged by RRF and the reranker
+    retrieval_mode: Literal["hybrid", "vector"] = "hybrid"
+    bm25_candidates: int = Field(default=20, ge=1, le=100)
+
     # Strands session storage backend (shares AgentStorageTable when "dynamodb")
     session_storage_backend: Literal["memory", "dynamodb", "s3"] = "dynamodb"
     s3_session_prefix: str = "sessions/"

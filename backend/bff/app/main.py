@@ -175,10 +175,16 @@ def create_app(
             embedder=embedder,
             reranker=reranker,
             rerank_candidates=int(os.getenv("RERANKER_CANDIDATES", "20")),
+            retrieval_mode=os.getenv("RETRIEVAL_MODE", "hybrid"),
+            bm25_candidates=int(os.getenv("BM25_CANDIDATES", "20")),
             index_name=os.getenv("VECTOR_INDEX_NAME", "vector_index"),
         )
     else:
-        store = create_local_dynamodb_paper_store(os.getenv("DATA_DIR", "./data"))
+        store = create_local_dynamodb_paper_store(
+            os.getenv("DATA_DIR", "./data"),
+            retrieval_mode=os.getenv("RETRIEVAL_MODE", "hybrid"),
+            bm25_candidates=int(os.getenv("BM25_CANDIDATES", "20")),
+        )
 
     if trace_store is not None:
         traces = trace_store
@@ -632,6 +638,7 @@ def create_app(
                 "nemotron_endpoint": os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT")
                 or os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
                 "reranker_provider": os.getenv("RERANKER_PROVIDER", "openrouter"),
+                "retrieval_mode": os.getenv("RETRIEVAL_MODE", "hybrid"),
                 "reranker_model": os.getenv("RERANKER_MODEL_ID", DEFAULT_OPENROUTER_RERANK_MODEL),
                 "papers_s3_bucket": os.getenv("PAPERS_S3_BUCKET", "(local)"),
                 "traces_dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),

@@ -62,6 +62,9 @@ class PlatformConfig:
     reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
     reranker_candidates: int = 20
 
+    retrieval_mode: str = "hybrid"
+    bm25_candidates: int = 20
+
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
 
@@ -170,6 +173,10 @@ class PlatformConfig:
             reranker_candidates=int(
                 scope.node.try_get_context("reranker_candidates") or 20
             ),
+            retrieval_mode=str(
+                scope.node.try_get_context("retrieval_mode") or "hybrid"
+            ).lower(),
+            bm25_candidates=int(scope.node.try_get_context("bm25_candidates") or 20),
             auth_callback_urls=_as_str_tuple(
                 scope.node.try_get_context("auth_callback_urls"),
                 ("https://localhost:5173",),

@@ -196,6 +196,8 @@ class EdgeStack(Stack):
             "RERANKER_URL": config.reranker_url,
             "RERANKER_MODEL_ID": config.reranker_model_id,
             "RERANKER_CANDIDATES": str(config.reranker_candidates),
+            "RETRIEVAL_MODE": config.retrieval_mode,
+            "BM25_CANDIDATES": str(config.bm25_candidates),
             "S3_SESSION_PREFIX": "sessions/",
             "ENABLE_WAF": str(config.enable_waf).lower(),
             "ENABLE_FRONTEND": str(config.enable_frontend).lower(),

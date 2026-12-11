@@ -245,6 +245,8 @@ class AgentCoreStack(Stack):
             "RERANKER_URL": config.reranker_url,
             "RERANKER_MODEL_ID": config.reranker_model_id,
             "RERANKER_CANDIDATES": str(config.reranker_candidates),
+            "RETRIEVAL_MODE": config.retrieval_mode,
+            "BM25_CANDIDATES": str(config.bm25_candidates),
             "ENVIRONMENT": config.environment,
         }
         if config.nemotron_secret_name:

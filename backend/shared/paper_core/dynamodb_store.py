@@ -19,9 +19,11 @@ import contextlib
 import hashlib
 import io
 import json
+import logging
 import math
 import threading
-from collections.abc import Coroutine
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -37,11 +39,17 @@ from strands.memory import (
 )
 from strands_dynamodb_storage import DynamoDBMemoryStore, DynamoDBStorage, Embedder
 
+from paper_core.bm25 import BM25Index, LexicalDocument, reciprocal_rank_fusion
 from paper_core.embedder import DEFAULT_NEMOTRON_DIMENSIONS, LocalHashEmbedder
 from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata
 from paper_core.store import PaperStore
 
+logger = logging.getLogger(__name__)
+
 PAPERS_CATALOG_NAMESPACE = "papers/catalog"
+LEXICAL_PREFIX = "lexical/"
+LEXICAL_VERSION_KEY = "lexical_version"
+RETRIEVAL_MODES = ("hybrid", "vector")
 PAPERS_MEMORY_NAMESPACE = "library/papers"
 PAPERS_MEMORY_STORE_NAME = "papers"
 MAX_TEXT_CHUNKS_PER_PAPER = 16
@@ -339,13 +347,36 @@ def make_local_vector_search_adapter(ddb_client: LocalDynamoDBClient, ttl_attrib
 
 
 # ---------------------------------------------------------------------------
-# Scoped DynamoDBMemoryStore wrapper (preserves UI paper_ids scoping while still
-# retrieving exclusively through DynamoDBMemoryStore vector search)
+# Scoped hybrid retriever over DynamoDBMemoryStore (vector) + BM25 (lexical),
+# merged by RRF and a second-stage reranker, preserving UI paper_ids scoping.
 # ---------------------------------------------------------------------------
+
+LexicalSearchFn = Callable[[str, int, "set[str] | None"], Awaitable[list[tuple[LexicalDocument, float]]]]
+
+
+def _entry_key(entry: MemoryEntry) -> str:
+    meta = entry.metadata or {}
+    key = meta.get("_key")
+    if isinstance(key, str) and key:
+        return key
+    return f"memory/{PAPERS_MEMORY_STORE_NAME}/{_content_hash(entry.content)}"
+
+
+def _content_hash(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:32]
 
 
 class ScopedDynamoDBMemoryStore(MemoryStore):
-    """Read-only view of ``DynamoDBMemoryStore`` with optional paper scoping and reranking."""
+    """Read-only hybrid view of ``DynamoDBMemoryStore`` with paper scoping and reranking.
+
+    Retrieval pipeline (``retrieval_mode="hybrid"``):
+
+    1. Dense: ``DynamoDBMemoryStore.search`` (DynamoDB ``SearchVectors``, Nemotron embeddings).
+    2. Sparse: Okapi BM25 over the same passages (persisted in ``DynamoDBStorage``).
+    3. Union + dedupe by storage key, ordered by Reciprocal Rank Fusion (RRF).
+    4. The second-stage reranker scores the merged candidate pool and returns the final top-k.
+       If the reranker is disabled or fails open, the RRF order is used.
+    """
 
     def __init__(
         self,
@@ -355,6 +386,9 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         max_search_results: int = 5,
         reranker: Any | None = None,
         rerank_candidates: int = 20,
+        lexical_search: LexicalSearchFn | None = None,
+        bm25_candidates: int | None = None,
+        rrf_k: int = 60,
     ) -> None:
         self.name = inner.name
         self.description = inner.description
@@ -365,24 +399,89 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self._allowed = set(allowed_paper_ids) if allowed_paper_ids else None
         self._reranker = reranker
         self._rerank_candidates = max(1, int(rerank_candidates))
+        self._lexical_search = lexical_search
+        self._bm25_candidates = max(1, int(bm25_candidates or rerank_candidates))
+        self._rrf_k = rrf_k
+
+    async def _vector_search(self, query: str, target: int) -> list[MemoryEntry]:
+        if self._allowed is None:
+            return await self._inner.search(query, {"max_search_results": min(100, target)})
+        overfetch = min(100, max(target * 5, 25))
+        entries = await self._inner.search(query, {"max_search_results": overfetch})
+        return [e for e in entries if (e.metadata or {}).get("paper_id") in self._allowed][:target]
+
+    async def _bm25_search(self, query: str) -> list[tuple[LexicalDocument, float]]:
+        if self._lexical_search is None:
+            return []
+        try:
+            return await self._lexical_search(query, self._bm25_candidates, self._allowed)
+        except Exception:
+            logger.warning("BM25 lexical search failed; continuing with vector results only.", exc_info=True)
+            return []
+
+    def _fuse(
+        self,
+        vector_entries: list[MemoryEntry],
+        lexical_hits: list[tuple[LexicalDocument, float]],
+    ) -> list[MemoryEntry]:
+        """Union dense + sparse hits, dedupe by key, and order by RRF."""
+        merged: dict[str, dict[str, Any]] = {}
+        vector_keys: list[str] = []
+        for entry in vector_entries:
+            key = _entry_key(entry)
+            if key in merged:
+                continue
+            meta = dict(entry.metadata or {})
+            meta["_key"] = key
+            meta["_retrieval_sources"] = ["vector"]
+            if "_score" in meta:
+                meta["_vector_score"] = meta["_score"]
+            merged[key] = {"content": entry.content, "store_name": entry.store_name, "metadata": meta}
+            vector_keys.append(key)
+
+        lexical_keys: list[str] = []
+        for doc, score in lexical_hits:
+            if doc.key in lexical_keys:
+                continue
+            lexical_keys.append(doc.key)
+            if doc.key in merged:
+                meta = merged[doc.key]["metadata"]
+                meta["_retrieval_sources"] = [*meta["_retrieval_sources"], "bm25"]
+            else:
+                meta = dict(doc.metadata or {})
+                meta["_key"] = doc.key
+                meta["_retrieval_sources"] = ["bm25"]
+                merged[doc.key] = {"content": doc.content, "store_name": self.name, "metadata": meta}
+            meta["_bm25_score"] = round(float(score), 6)
+
+        fused = reciprocal_rank_fusion([vector_keys, lexical_keys], k=self._rrf_k)
+        ordered = sorted(merged, key=lambda key: fused.get(key, 0.0), reverse=True)
+        results: list[MemoryEntry] = []
+        for key in ordered:
+            item = merged[key]
+            item["metadata"]["_rrf_score"] = round(fused.get(key, 0.0), 6)
+            results.append(
+                MemoryEntry(content=item["content"], store_name=item["store_name"], metadata=item["metadata"])
+            )
+        return results
 
     async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
         requested = int((options or {}).get("max_search_results") or self.max_search_results or 5)
-        if self._allowed is None and self._reranker is None:
+        hybrid = self._lexical_search is not None
+        if not hybrid and self._allowed is None and self._reranker is None:
             return await self._inner.search(query, {"max_search_results": requested})
 
-        base_target = max(requested, self._rerank_candidates) if self._reranker is not None else requested
-        overfetch = min(100, max(base_target * 5, 25)) if self._allowed is not None else min(100, base_target)
-        entries = await self._inner.search(query, {"max_search_results": overfetch})
-        if self._allowed is not None:
-            entries = [
-                entry
-                for entry in entries
-                if (entry.metadata or {}).get("paper_id") in self._allowed
-            ]
+        vector_target = max(requested, self._rerank_candidates) if (hybrid or self._reranker) else requested
+        if hybrid:
+            vector_entries, lexical_hits = await asyncio.gather(
+                self._vector_search(query, vector_target),
+                self._bm25_search(query),
+            )
+            candidates = self._fuse(vector_entries, lexical_hits)
+        else:
+            candidates = await self._vector_search(query, vector_target)
 
-        if self._reranker is not None and len(entries) > 1:
-            candidates = entries[: max(requested, self._rerank_candidates)]
+        if self._reranker is not None and len(candidates) > 1:
             ranked = await self._reranker.rerank(
                 query,
                 [entry.content for entry in candidates],
@@ -404,7 +503,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             if reranked_entries:
                 return reranked_entries[:requested]
 
-        return entries[:requested]
+        return candidates[:requested]
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +547,10 @@ def _build_paper_profile_text(doc: PaperDocument) -> str:
     return "\n".join(lines)
 
 
+def _format_passage(paper_id: str, title: str, page_num: int, chunk_text: str) -> str:
+    return f"Paper ID: {paper_id} | Title: {title} | Page {page_num}\n{chunk_text}"
+
+
 def _chunk_document_text(doc: PaperDocument) -> list[tuple[int, str]]:
     """Split extracted text pages into bounded passages for semantic indexing."""
     chunks: list[tuple[int, str]] = []
@@ -484,11 +587,20 @@ class DynamoDBPaperStore(PaperStore):
         embedder: Embedder | Any,
         reranker: Any | None = None,
         rerank_candidates: int = 20,
+        retrieval_mode: str = "hybrid",
+        bm25_candidates: int = 20,
         s3_bucket: str = "",
         region_name: str = "us-east-1",
         staging_s3_client: Any | None = None,
         default_search_results: int = 5,
     ) -> None:
+        mode = (retrieval_mode or "hybrid").strip().lower()
+        if mode not in RETRIEVAL_MODES:
+            raise ValueError(f"retrieval_mode must be one of {RETRIEVAL_MODES}; got {retrieval_mode!r}")
+        self.retrieval_mode = mode
+        self._bm25_candidates = max(1, int(bm25_candidates))
+        self._bm25_cache: tuple[bytes, BM25Index] | None = None
+        self._bm25_lock = threading.Lock()
         self.base_storage: DynamoDBStorage = storage
         self.catalog_storage: DynamoDBStorage = storage.namespace(PAPERS_CATALOG_NAMESPACE)
         self.memory_storage: DynamoDBStorage = storage.namespace(PAPERS_MEMORY_NAMESPACE)
@@ -527,14 +639,17 @@ class DynamoDBPaperStore(PaperStore):
             max_search_results=top_k,
             reranker=self.reranker,
             rerank_candidates=self._rerank_candidates,
+            lexical_search=self._lexical_search if self.retrieval_mode == "hybrid" else None,
+            bm25_candidates=self._bm25_candidates,
         )
         return MemoryManager(
             stores=[store],
             search_tool_config=MemoryToolConfig(
                 name="search_papers",
                 description=(
-                    "Semantically search the research paper library stored in Amazon DynamoDB "
-                    "vector storage. Returns matching paper profiles and passages with their "
+                    "Hybrid search (BM25 keyword + semantic vector, merged by a reranker) over "
+                    "the research paper library stored in Amazon DynamoDB. Exact terms such as "
+                    "gene names, acronyms, drug names, and statistics match well. Returns matching paper profiles and passages with their "
                     "`paper_id`, `title`, summary, key findings, and study metadata. Use the "
                     "returned `paper_id` with `read_paper(paper_id)` to open the full raw PDF "
                     "or image directly from DynamoDBStorage."
@@ -560,6 +675,125 @@ class DynamoDBPaperStore(PaperStore):
     def _memkeys_key(paper_id: str) -> str:
         return f"memkeys/{paper_id}.json"
 
+    @staticmethod
+    def _lexical_key(paper_id: str) -> str:
+        return f"{LEXICAL_PREFIX}{paper_id}.json"
+
+    # --- BM25 lexical index (persisted in DynamoDBStorage, cached in-process) ---
+
+    def _memory_key_for(self, content: str) -> str:
+        return f"memory/{self.memory_store.name}/{_content_hash(content)}"
+
+    def _lexical_documents_for(self, document: PaperDocument) -> list[LexicalDocument]:
+        """Build the exact passages that are embedded, keyed like their vector entries."""
+        meta = document.metadata
+        base_meta = self._base_memory_metadata(document)
+        profile_text = _build_paper_profile_text(document)
+        profile_type = "multimodal_profile" if meta.has_raw_image else "profile"
+        docs = [
+            LexicalDocument(
+                key=self._memory_key_for(profile_text),
+                content=profile_text,
+                metadata={**base_meta, "chunk_type": profile_type},
+            )
+        ]
+        for idx, (page_num, chunk_text) in enumerate(_chunk_document_text(document)):
+            passage = _format_passage(meta.paper_id, meta.title, page_num, chunk_text)
+            docs.append(
+                LexicalDocument(
+                    key=self._memory_key_for(passage),
+                    content=passage,
+                    metadata={**base_meta, "chunk_type": "page", "page_number": page_num, "chunk_index": idx},
+                )
+            )
+        return docs
+
+    async def _write_lexical_documents(self, paper_id: str, docs: list[LexicalDocument]) -> None:
+        payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in docs]
+        await self.catalog_storage.write(self._lexical_key(paper_id), json.dumps(payload).encode("utf-8"))
+        await self._bump_lexical_version()
+
+    async def _bump_lexical_version(self) -> None:
+        # Cross-process cache invalidation (AgentCore runtime + BFF share the table).
+        await self.catalog_storage.write(LEXICAL_VERSION_KEY, uuid.uuid4().hex.encode("utf-8"))
+        with self._bm25_lock:
+            self._bm25_cache = None
+
+    async def _load_bm25_index(self) -> BM25Index:
+        version = await self.catalog_storage.read(LEXICAL_VERSION_KEY) or b""
+        with self._bm25_lock:
+            cached = self._bm25_cache
+        if cached is not None and cached[0] == version:
+            return cached[1]
+
+        lexical_keys = await self.catalog_storage.list(LEXICAL_PREFIX)
+        indexed_ids = {k[len(LEXICAL_PREFIX) : -len(".json")] for k in lexical_keys if k.endswith(".json")}
+        payloads = await asyncio.gather(*(self.catalog_storage.read(k) for k in lexical_keys))
+        documents: list[LexicalDocument] = []
+        for raw in payloads:
+            if not raw:
+                continue
+            try:
+                items = json.loads(raw.decode("utf-8"))
+            except Exception:
+                continue
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and item.get("key") and item.get("content"):
+                    documents.append(
+                        LexicalDocument(
+                            key=str(item["key"]),
+                            content=str(item["content"]),
+                            metadata=dict(item.get("metadata") or {}),
+                        )
+                    )
+
+        # Backfill papers that were vector-indexed before BM25 was introduced.
+        backfilled = False
+        for meta_key in await self.catalog_storage.list("meta/"):
+            paper_id = meta_key[len("meta/") : -len(".json")] if meta_key.endswith(".json") else ""
+            if not paper_id or paper_id in indexed_ids:
+                continue
+            doc = await self.aget(paper_id)
+            if doc is None:
+                continue
+            new_docs = self._lexical_documents_for(doc)
+            payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in new_docs]
+            await self.catalog_storage.write(
+                self._lexical_key(paper_id), json.dumps(payload).encode("utf-8")
+            )
+            documents.extend(new_docs)
+            backfilled = True
+        if backfilled:
+            version = uuid.uuid4().hex.encode("utf-8")
+            await self.catalog_storage.write(LEXICAL_VERSION_KEY, version)
+
+        index = BM25Index(documents)
+        with self._bm25_lock:
+            self._bm25_cache = (version, index)
+        return index
+
+    async def _lexical_search(
+        self,
+        query: str,
+        top_k: int,
+        allowed_paper_ids: set[str] | None,
+    ) -> list[tuple[LexicalDocument, float]]:
+        index = await self._load_bm25_index()
+        return index.search(query, top_k=top_k, allowed_paper_ids=allowed_paper_ids)
+
+    @staticmethod
+    def _base_memory_metadata(document: PaperDocument) -> dict[str, Any]:
+        meta = document.metadata
+        return {
+            "paper_id": meta.paper_id,
+            "title": meta.title,
+            "source_type": meta.source_type,
+            "content_type": meta.content_type,
+            "page_count": meta.page_count,
+            "has_raw_pdf": meta.has_raw_pdf,
+            "has_raw_image": meta.has_raw_image,
+        }
+
     async def _delete_paper_memories(self, paper_id: str) -> None:
         raw_keys = await self.catalog_storage.read(self._memkeys_key(paper_id))
         if not raw_keys:
@@ -575,6 +809,10 @@ class DynamoDBPaperStore(PaperStore):
                         await self.memory_storage.delete(key)
         with contextlib.suppress(Exception):
             await self.catalog_storage.delete(self._memkeys_key(paper_id))
+        with contextlib.suppress(Exception):
+            await self.catalog_storage.delete(self._lexical_key(paper_id))
+        with contextlib.suppress(Exception):
+            await self._bump_lexical_version()
 
     async def _index_paper_vectors(
         self,
@@ -586,15 +824,7 @@ class DynamoDBPaperStore(PaperStore):
         meta = document.metadata
         await self._delete_paper_memories(meta.paper_id)
 
-        base_meta: dict[str, Any] = {
-            "paper_id": meta.paper_id,
-            "title": meta.title,
-            "source_type": meta.source_type,
-            "content_type": meta.content_type,
-            "page_count": meta.page_count,
-            "has_raw_pdf": meta.has_raw_pdf,
-            "has_raw_image": meta.has_raw_image,
-        }
+        base_meta = self._base_memory_metadata(document)
 
         written_keys: list[str] = []
         profile_text = _build_paper_profile_text(document)
@@ -627,7 +857,7 @@ class DynamoDBPaperStore(PaperStore):
             written_keys.append(profile_key)
 
         for idx, (page_num, chunk_text) in enumerate(_chunk_document_text(document)):
-            passage = f"Paper ID: {meta.paper_id} | Title: {meta.title} | Page {page_num}\n{chunk_text}"
+            passage = _format_passage(meta.paper_id, meta.title, page_num, chunk_text)
             chunk_key = await self.memory_store.add(
                 passage,
                 {
@@ -644,6 +874,8 @@ class DynamoDBPaperStore(PaperStore):
             self._memkeys_key(meta.paper_id),
             json.dumps(written_keys).encode("utf-8"),
         )
+        # Persist the same passages for the BM25 half of hybrid retrieval.
+        await self._write_lexical_documents(meta.paper_id, self._lexical_documents_for(document))
         return written_keys
 
     async def asave(
@@ -737,6 +969,8 @@ class DynamoDBPaperStore(PaperStore):
             max_search_results=max_search_results or self._default_search_results,
             reranker=self.reranker,
             rerank_candidates=self._rerank_candidates,
+            lexical_search=self._lexical_search if self.retrieval_mode == "hybrid" else None,
+            bm25_candidates=self._bm25_candidates,
         )
         return await store.search(
             query,
@@ -768,6 +1002,7 @@ class DynamoDBPaperStore(PaperStore):
                 {
                     "paper": paper.model_dump(),
                     "match_field": str(meta_map.get("chunk_type") or "semantic_vector"),
+                    "retrieval_sources": list(meta_map.get("_retrieval_sources") or ["vector"]),
                     "snippet": snippet,
                     "score": (
                         meta_map.get("_rerank_score")
@@ -869,6 +1104,8 @@ def create_aws_dynamodb_paper_store(
     embedder: Embedder | Any,
     reranker: Any | None = None,
     rerank_candidates: int = 20,
+    retrieval_mode: str = "hybrid",
+    bm25_candidates: int = 20,
     index_name: str = "vector_index",
     s3_prefix: str = "agent-storage/",
     default_search_results: int = 5,
@@ -896,6 +1133,8 @@ def create_aws_dynamodb_paper_store(
         embedder=embedder,
         reranker=reranker,
         rerank_candidates=rerank_candidates,
+        retrieval_mode=retrieval_mode,
+        bm25_candidates=bm25_candidates,
         s3_bucket=s3_bucket,
         region_name=region_name,
         staging_s3_client=s3_client,
@@ -910,6 +1149,8 @@ def create_local_dynamodb_paper_store(
     embedder: Embedder | Any | None = None,
     reranker: Any | None = None,
     rerank_candidates: int = 20,
+    retrieval_mode: str = "hybrid",
+    bm25_candidates: int = 20,
     dimensions: int = DEFAULT_NEMOTRON_DIMENSIONS,
     index_name: str = "vector_index",
     default_search_results: int = 5,
@@ -934,6 +1175,8 @@ def create_local_dynamodb_paper_store(
         embedder=resolved_embedder,
         reranker=reranker,
         rerank_candidates=rerank_candidates,
+        retrieval_mode=retrieval_mode,
+        bm25_candidates=bm25_candidates,
         s3_bucket="",
         default_search_results=default_search_results,
     )

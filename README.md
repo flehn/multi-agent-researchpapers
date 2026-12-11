@@ -30,6 +30,7 @@ flowchart LR
 2. **Paper Retrieval & Q&A (EXCLUSIVELY via `strands-dynamodb-storage`)**:
    - The agent has no `list_papers` tool and receives no catalog dump from Decision 1.
    - It discovers relevant papers strictly through **`DynamoDBMemoryStore`** (`search_papers` + Strands `MemoryManager` injection) over DynamoDB's native `SearchVectors` vector index, optionally re-scored by a second-stage reranker (**`nvidia/nemotron-3.5-rerank-8b:free`** via OpenRouter, or Amazon Bedrock Rerank).
+   - **Hybrid retrieval** (`RETRIEVAL_MODE=hybrid`, default): every query runs **BM25 keyword search** and **Nemotron vector search** (DynamoDB `SearchVectors`) in parallel over the same passages. Results are unioned, deduplicated by storage key, ordered by Reciprocal Rank Fusion, and then the **reranker merges** the combined pool into the final top-k. If the reranker is disabled or unavailable, the RRF order is used. BM25 passages are persisted in the same `DynamoDBStorage` table (`papers/catalog/lexical/`), cached in-process, and invalidated across the AgentCore runtime and BFF through a version marker; papers indexed before hybrid search are backfilled automatically. Set `RETRIEVAL_MODE=vector` to disable BM25. Tune pool sizes with `BM25_CANDIDATES` and `RERANKER_CANDIDATES`.
    - It opens full raw PDFs, images, or text strictly through **`DynamoDBStorage.read`** (`read_paper(paper_id)`), returning structured UI cards (`present_answer`), rigor ratings, and execution traces.
 
 ---
