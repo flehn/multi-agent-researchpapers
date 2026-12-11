@@ -132,7 +132,7 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
     search_engine = build_search_engine(
         backend=cfg.search_engine_backend,
         url=cfg.search_engine_url,
-        collection=cfg.search_engine_collection,
+        collection_name=cfg.search_engine_collection,
         api_key=cfg.search_engine_api_key,
         dimensions=cfg.embedding_dimensions,
     )

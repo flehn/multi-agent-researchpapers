@@ -697,3 +697,73 @@ def test_claim_verification_extracts_structured_answer_claims_and_default_skills
     assert len(skill_dirs) >= 1
     skill_names = {p.name for p in Path(skill_dirs[0]).iterdir() if (p / "SKILL.md").is_file()}
     assert {"literature-review", "structured-extraction", "quantitative-analysis"} <= skill_names
+
+
+def test_agent_and_bff_prod_startup_smoke_without_injected_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ensure Agent and BFF factories boot cleanly and pass /ping without mocked paper_store."""
+    # 1. Agent with local store factory
+    local_cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        embedding_provider="local",
+        reranker_provider="none",
+        search_engine_backend="dynamodb",
+        search_engine_collection="research_papers",
+    )
+    local_app = create_app(settings=local_cfg)
+    assert TestClient(local_app).get("/ping").status_code == 200
+
+    # 2. Agent with AWS prod store factory (matches infra/stacks/agentcore_stack.py runtime_env)
+    aws_cfg = Settings(
+        aws_region="eu-north-1",
+        environment="prod",
+        paper_store_backend="aws",
+        session_storage_backend="dynamodb",
+        agent_storage_table_name="paper-qa-prod-agent-storage",
+        dynamodb_table_name="paper-qa-prod-sessions",
+        papers_s3_bucket="paper-qa-prod-papers",
+        embedding_provider="nemotron",
+        embedding_dimensions=2048,
+        nemotron_api_key_secret_arn="prod_openrouter_api_key_research_papers",
+        reranker_provider="openrouter",
+        retrieval_mode="hybrid",
+        search_engine_backend="dynamodb",
+        search_engine_collection="research_papers",
+        gemini_api_key_secret_arn="prod_gemini_api_key_research_papers",
+        sandbox_backend="agentcore",
+    )
+    aws_app = create_app(settings=aws_cfg)
+    ping_resp = TestClient(aws_app).get("/ping")
+    assert ping_resp.status_code == 200
+    assert ping_resp.json()["status"] == "Healthy"
+
+    # 3. BFF with AWS prod env vars (matches infra/stacks/edge_stack.py bff_env)
+    bff_path = Path(__file__).resolve().parents[1] / "bff" / "app" / "main.py"
+    spec = importlib.util.spec_from_file_location("bff_main_prod_startup_test", bff_path)
+    assert spec and spec.loader
+    bff_mod = importlib.util.module_from_spec(spec)
+    sys.modules["bff_main_prod_startup_test"] = bff_mod
+    spec.loader.exec_module(bff_mod)
+    monkeypatch.setenv("AWS_REGION", "eu-north-1")
+    monkeypatch.setenv("AGENT_STORAGE_TABLE_NAME", "paper-qa-prod-agent-storage")
+    monkeypatch.setenv("DYNAMODB_TABLE_NAME", "paper-qa-prod-sessions")
+    monkeypatch.setenv("PAPERS_S3_BUCKET", "paper-qa-prod-papers")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "nemotron")
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "2048")
+    monkeypatch.setenv("NEMOTRON_API_KEY_SECRET_ARN", "prod_openrouter_api_key_research_papers")
+    monkeypatch.setenv("RERANKER_PROVIDER", "openrouter")
+    monkeypatch.setenv("SEARCH_ENGINE_BACKEND", "dynamodb")
+    monkeypatch.setenv("SEARCH_ENGINE_COLLECTION", "research_papers")
+    bff_app = bff_mod.create_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/prod",
+        cognito_user_pool_id="eu-north-1_TESTPOOL",
+        cognito_client_id="testclientid",
+        require_auth=True,
+    )
+    bff_ping = TestClient(bff_app).get("/ping")
+    assert bff_ping.status_code == 200
+    assert bff_ping.json()["status"] == "Healthy"
+
