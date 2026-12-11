@@ -16,6 +16,16 @@ on:
           - dev
           - staging
           - prod
+      deploy_target:
+        description: "What to deploy (all, frontend, agent, or bff)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - frontend
+          - agent
+          - bff
       enable_frontend:
         description: "Deploy CloudFront + S3 frontend"
         required: false
@@ -26,59 +36,197 @@ on:
         required: false
         default: true
         type: boolean
+      run_bootstrap:
+        description: "Force npx aws-cdk bootstrap (usually only needed once per account/region)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  # Cancel superseded PR CI runs immediately, but never interrupt an active prod deploy on main.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
     name: Lint, Test & Frontend Build
+    # Standard ubuntu-latest runner (1x multiplier — stays inside GitHub Free 2,000 min/mo if repo becomes private).
     runs-on: ubuntu-latest
+    outputs:
+      run_python: ${{ steps.changes.outputs.run_python }}
+      run_frontend: ${{ steps.changes.outputs.run_frontend }}
+      deploy_needed: ${{ steps.changes.outputs.deploy_needed }}
+      deploy_infra: ${{ steps.changes.outputs.deploy_infra }}
+      deploy_agent: ${{ steps.changes.outputs.deploy_agent }}
+      deploy_bff: ${{ steps.changes.outputs.deploy_bff }}
+      deploy_frontend: ${{ steps.changes.outputs.deploy_frontend }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed paths
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TARGET="${{ inputs.deploy_target || 'all' }}"
+            RUN_PY="true"
+            RUN_FE="true"
+            D_INFRA="false"
+            D_AGENT="false"
+            D_BFF="false"
+            D_FE="false"
+            case "${TARGET}" in
+              all)
+                D_INFRA="true"; D_AGENT="true"; D_BFF="true"; D_FE="true" ;;
+              frontend)
+                RUN_PY="false"; D_FE="true" ;;
+              agent)
+                RUN_FE="false"; D_AGENT="true" ;;
+              bff)
+                RUN_FE="false"; D_BFF="true" ;;
+            esac
+            {
+              echo "run_python=${RUN_PY}"
+              echo "run_frontend=${RUN_FE}"
+              echo "deploy_needed=true"
+              echo "deploy_infra=${D_INFRA}"
+              echo "deploy_agent=${D_AGENT}"
+              echo "deploy_bff=${D_BFF}"
+              echo "deploy_frontend=${D_FE}"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE_SHA="${{ github.event.before }}"
+            HEAD_SHA="${{ github.sha }}"
+          fi
+
+          if [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            CHANGED="ALL"
+          else
+            CHANGED=$(git diff --name-only "${BASE_SHA}" "${HEAD_SHA}" || echo "ALL")
+          fi
+
+          echo "Changed files:"
+          echo "${CHANGED}"
+
+          has_match() {
+            local pattern="$1"
+            if [ "${CHANGED}" = "ALL" ]; then
+              return 0
+            fi
+            echo "${CHANGED}" | grep -Eq "${pattern}"
+          }
+
+          RUN_PY="false"
+          RUN_FE="false"
+          D_INFRA="false"
+          D_AGENT="false"
+          D_BFF="false"
+          D_FE="false"
+
+          if has_match '^(backend/|infra/|evals/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci-cd\.yml$)'; then
+            RUN_PY="true"
+          fi
+          if has_match '^(frontend/|\.github/workflows/ci-cd\.yml$)'; then
+            RUN_FE="true"
+          fi
+          if has_match '^infra/'; then
+            D_INFRA="true"
+          fi
+          if has_match '^(backend/agent/|backend/shared/|backend/\.dockerignore$)'; then
+            D_AGENT="true"
+          fi
+          if has_match '^(backend/bff/|backend/shared/|backend/\.dockerignore$)'; then
+            D_BFF="true"
+          fi
+          if has_match '^frontend/'; then
+            D_FE="true"
+          fi
+
+          D_NEEDED="false"
+          if [ "${D_INFRA}" = "true" ] || [ "${D_AGENT}" = "true" ] || [ "${D_BFF}" = "true" ] || [ "${D_FE}" = "true" ]; then
+            D_NEEDED="true"
+          fi
+
+          echo "Plan -> run_python=${RUN_PY} run_frontend=${RUN_FE} deploy_needed=${D_NEEDED} (infra=${D_INFRA} agent=${D_AGENT} bff=${D_BFF} frontend=${D_FE})"
+          {
+            echo "run_python=${RUN_PY}"
+            echo "run_frontend=${RUN_FE}"
+            echo "deploy_needed=${D_NEEDED}"
+            echo "deploy_infra=${D_INFRA}"
+            echo "deploy_agent=${D_AGENT}"
+            echo "deploy_bff=${D_BFF}"
+            echo "deploy_frontend=${D_FE}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Install uv
+        if: steps.changes.outputs.run_python == 'true'
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Set up Python 3.12
+        if: steps.changes.outputs.run_python == 'true'
         run: uv python install 3.12
 
       - name: Install Python dependencies
+        if: steps.changes.outputs.run_python == 'true'
         run: uv sync --extra infra --extra dev
 
       - name: Ruff lint
+        if: steps.changes.outputs.run_python == 'true'
         run: uv run ruff check backend infra evals
 
       - name: Pytest (backend + CDK)
+        if: steps.changes.outputs.run_python == 'true'
         run: uv run pytest -v
 
       - name: Deterministic Retrieval & Visual IR Gate (Tier 1)
+        if: steps.changes.outputs.run_python == 'true'
         run: uv run python evals/harnesses/eval_retrieval.py --gate
 
       - name: Sub-100ms Retrieval Latency Gate (Tier 1)
+        if: steps.changes.outputs.run_python == 'true'
         run: uv run python evals/harnesses/bench_latency_scale.py --chunks 10000 --queries 50 --max-p95-ms 100
 
       - name: Decision & Agent Evaluator Smoke Gate (Tier 1)
+        if: steps.changes.outputs.run_python == 'true'
         run: |
           uv run python evals/harnesses/eval_decisions.py --gate
           uv run python evals/harnesses/eval_agent_strands.py --gate
 
       - name: Set up Node 22
+        if: steps.changes.outputs.run_frontend == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
 
       - name: Build frontend
+        if: steps.changes.outputs.run_frontend == 'true'
         working-directory: frontend
         run: |
-          npm install
+          npm ci
           npm run build
 
   deploy:
     name: Deploy to AWS (${{ inputs.environment || 'prod' }})
     needs: ci
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci.outputs.deploy_needed == 'true')
+    # Keep standard ubuntu-latest (1x multiplier) so private-repo free-tier minutes are never billed as larger runners.
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment || 'prod' }}
     permissions:
@@ -89,6 +237,10 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
       ENABLE_FRONTEND: ${{ inputs.enable_frontend != '' && inputs.enable_frontend || 'true' }}
       ENABLE_ALB: ${{ inputs.enable_alb != '' && inputs.enable_alb || 'true' }}
+      DEPLOY_INFRA: ${{ needs.ci.outputs.deploy_infra }}
+      DEPLOY_AGENT: ${{ needs.ci.outputs.deploy_agent }}
+      DEPLOY_BFF: ${{ needs.ci.outputs.deploy_bff }}
+      DEPLOY_FRONTEND: ${{ needs.ci.outputs.deploy_frontend }}
     steps:
       - uses: actions/checkout@v4
 
@@ -98,13 +250,44 @@ jobs:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
+      - name: Compute deploy flags
+        id: plan
+        shell: bash
+        run: |
+          RUN_CDK="false"
+          if [ "${DEPLOY_INFRA}" = "true" ] || [ "${DEPLOY_AGENT}" = "true" ] || [ "${DEPLOY_BFF}" = "true" ]; then
+            RUN_CDK="true"
+          fi
+          RUN_FE="false"
+          if [ "${ENABLE_FRONTEND}" = "true" ] && { [ "${DEPLOY_FRONTEND}" = "true" ] || [ "${DEPLOY_INFRA}" = "true" ]; }; then
+            RUN_FE="true"
+          fi
+          echo "Deploy plan -> run_cdk=${RUN_CDK} run_frontend=${RUN_FE} (infra=${DEPLOY_INFRA} agent=${DEPLOY_AGENT} bff=${DEPLOY_BFF} frontend=${DEPLOY_FRONTEND})"
+          {
+            echo "run_cdk=${RUN_CDK}"
+            echo "run_frontend=${RUN_FE}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Set up QEMU & Buildx (ARM64 container builds)
+        if: steps.plan.outputs.run_cdk == 'true'
         uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        if: steps.plan.outputs.run_cdk == 'true'
+        uses: docker/setup-buildx-action@v3
 
       - name: Install uv & Python dependencies
+        if: steps.plan.outputs.run_cdk == 'true'
         uses: astral-sh/setup-uv@v5
-      - run: |
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync CDK Python environment
+        if: steps.plan.outputs.run_cdk == 'true'
+        run: |
           uv python install 3.12
           uv sync --extra infra
 
@@ -112,18 +295,47 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
 
-      - name: CDK Bootstrap & Deploy
+      - name: CDK Deploy (targeted stacks)
+        if: steps.plan.outputs.run_cdk == 'true'
         working-directory: infra
         run: |
+          set -euo pipefail
           export PATH="${GITHUB_WORKSPACE}/.venv/bin:${PATH}"
           if [[ "${AWS_REGION}" == eu-* ]]; then
             MODEL_ID="eu.anthropic.claude-sonnet-4-6"
           else
             MODEL_ID="us.anthropic.claude-sonnet-4-6"
           fi
-          npx --yes aws-cdk bootstrap
-          npx --yes aws-cdk deploy --all \
+
+          # Skip slow bootstrap check unless explicitly requested or CDKToolkit stack does not exist yet.
+          if [ "${{ inputs.run_bootstrap || false }}" = "true" ] || ! aws cloudformation describe-stacks --stack-name CDKToolkit >/dev/null 2>&1; then
+            npx --yes aws-cdk bootstrap
+          else
+            echo "CDKToolkit stack already bootstrapped; skipping cdk bootstrap."
+          fi
+
+          STACK_ARGS=()
+          if [ "${DEPLOY_INFRA}" = "true" ]; then
+            STACK_ARGS=(--all --concurrency 2)
+          else
+            if [ "${DEPLOY_AGENT}" = "true" ]; then
+              STACK_ARGS+=("paper-qa-${DEPLOY_ENV}-agentcore")
+            fi
+            if [ "${DEPLOY_BFF}" = "true" ] && { [ "${ENABLE_ALB}" = "true" ] || [ "${ENABLE_FRONTEND}" = "true" ]; }; then
+              STACK_ARGS+=("paper-qa-${DEPLOY_ENV}-edge")
+            fi
+            if [ "${#STACK_ARGS[@]}" -eq 0 ]; then
+              echo "No enabled CDK stacks match the changed paths; skipping cdk deploy."
+              exit 0
+            fi
+            STACK_ARGS+=(--exclusively --concurrency 2)
+          fi
+
+          echo "Running: aws-cdk deploy ${STACK_ARGS[*]}"
+          npx --yes aws-cdk deploy "${STACK_ARGS[@]}" \
             --require-approval never \
             -c project_name=paper-qa \
             -c environment="${DEPLOY_ENV}" \
@@ -144,11 +356,15 @@ jobs:
             --outputs-file cdk-outputs.json
 
       - name: Sync GEMINI_API_KEY to AWS Secrets Manager (if provided)
+        if: steps.plan.outputs.run_cdk == 'true' && (env.DEPLOY_INFRA == 'true' || env.DEPLOY_AGENT == 'true')
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -n "${GEMINI_API_KEY}" ]; then
-            SECRET_ID=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].GeminiApiKeySecretName // empty" infra/cdk-outputs.json)
+            SECRET_ID=""
+            if [ -f infra/cdk-outputs.json ]; then
+              SECRET_ID=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].GeminiApiKeySecretName // empty" infra/cdk-outputs.json)
+            fi
             if [ -n "${SECRET_ID}" ]; then
               aws secretsmanager put-secret-value \
                 --secret-id "${SECRET_ID}" \
@@ -160,11 +376,15 @@ jobs:
           fi
 
       - name: Sync OPENROUTER_API_KEY to AWS Secrets Manager (if provided)
+        if: steps.plan.outputs.run_cdk == 'true' && (env.DEPLOY_INFRA == 'true' || env.DEPLOY_AGENT == 'true')
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           if [ -n "${OPENROUTER_API_KEY}" ]; then
-            SECRET_ID=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].NemotronApiKeySecretName // empty" infra/cdk-outputs.json)
+            SECRET_ID=""
+            if [ -f infra/cdk-outputs.json ]; then
+              SECRET_ID=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].NemotronApiKeySecretName // empty" infra/cdk-outputs.json)
+            fi
             if [ -n "${SECRET_ID}" ]; then
               if aws secretsmanager describe-secret --secret-id "${SECRET_ID}" >/dev/null 2>&1; then
                 aws secretsmanager put-secret-value \
@@ -181,21 +401,40 @@ jobs:
             echo "OPENROUTER_API_KEY GitHub secret not set; using existing AWS Secrets Manager value."
           fi
 
-      - name: Build & Sync Frontend to S3 (when enabled)
-        if: env.ENABLE_FRONTEND == 'true'
+      - name: Build & Sync Frontend to S3 (when enabled and needed)
+        if: steps.plan.outputs.run_frontend == 'true'
         run: |
+          set -euo pipefail
           AUTH_STACK="paper-qa-${DEPLOY_ENV}-auth"
           EDGE_STACK="paper-qa-${DEPLOY_ENV}-edge"
-          BUCKET=$(jq -r ".[\"${EDGE_STACK}\"].FrontendBucketName // empty" infra/cdk-outputs.json)
-          DIST_ID=$(jq -r ".[\"${EDGE_STACK}\"].FrontendDistributionId // empty" infra/cdk-outputs.json)
-          CF_URL=$(jq -r ".[\"${EDGE_STACK}\"].CloudFrontUrl // empty" infra/cdk-outputs.json)
-          USER_POOL_ID=$(jq -r ".[\"${AUTH_STACK}\"].UserPoolId // empty" infra/cdk-outputs.json)
-          CLIENT_ID=$(jq -r ".[\"${AUTH_STACK}\"].WebClientId // empty" infra/cdk-outputs.json)
-          COGNITO_DOMAIN=$(jq -r ".[\"${AUTH_STACK}\"].CognitoDomainPrefix // empty" infra/cdk-outputs.json)
+
+          get_cfn_output() {
+            local stack="$1"
+            local key="$2"
+            local val=""
+            if [ -f infra/cdk-outputs.json ]; then
+              val=$(jq -r ".[\"${stack}\"].\"${key}\" // empty" infra/cdk-outputs.json)
+            fi
+            if [ -z "${val}" ]; then
+              val=$(aws cloudformation describe-stacks \
+                --stack-name "${stack}" \
+                --query "Stacks[0].Outputs[?OutputKey=='${key}'].OutputValue | [0]" \
+                --output text 2>/dev/null || true)
+              if [ "${val}" = "None" ]; then val=""; fi
+            fi
+            echo "${val}"
+          }
+
+          BUCKET=$(get_cfn_output "${EDGE_STACK}" "FrontendBucketName")
+          DIST_ID=$(get_cfn_output "${EDGE_STACK}" "FrontendDistributionId")
+          CF_URL=$(get_cfn_output "${EDGE_STACK}" "CloudFrontUrl")
+          USER_POOL_ID=$(get_cfn_output "${AUTH_STACK}" "UserPoolId")
+          CLIENT_ID=$(get_cfn_output "${AUTH_STACK}" "WebClientId")
+          COGNITO_DOMAIN=$(get_cfn_output "${AUTH_STACK}" "CognitoDomainPrefix")
 
           if [ -n "${BUCKET}" ]; then
             cd frontend
-            npm install
+            npm ci
             VITE_API_BASE_URL="/api" \
             VITE_COGNITO_REGION="${AWS_REGION}" \
             VITE_COGNITO_USER_POOL_ID="${USER_POOL_ID}" \

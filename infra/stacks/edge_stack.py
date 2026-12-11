@@ -7,6 +7,7 @@ from aws_cdk import aws_cloudfront as cloudfront
 from aws_cdk import aws_cloudfront_origins as origins
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_ec2 as ec2
+from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_ecs as ecs
 from aws_cdk import aws_elasticloadbalancingv2 as elbv2
 from aws_cdk import aws_iam as iam
@@ -173,6 +174,16 @@ class EdgeStack(Stack):
             container_image = ecs.ContainerImage.from_asset(
                 str(BACKEND_DOCKER_CONTEXT),
                 file="bff/Dockerfile",
+                platform=ecr_assets.Platform.LINUX_ARM64,
+                exclude=[
+                    "agent",
+                    "tests",
+                    "data",
+                    "**/__pycache__",
+                    "**/*.pyc",
+                    ".pytest_cache",
+                    ".venv",
+                ],
             )
 
         log_group = logs.LogGroup(

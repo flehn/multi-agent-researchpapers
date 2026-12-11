@@ -1,0 +1,13 @@
+# Exclude tests, caches, and local data from Docker build context so
+# unrelated changes never invalidate CDK container asset hashes.
+tests/
+data/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+.DS_Store

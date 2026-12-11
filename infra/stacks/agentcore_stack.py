@@ -48,6 +48,15 @@ class AgentCoreStack(Stack):
                 directory=str(BACKEND_DOCKER_CONTEXT),
                 file="agent/Dockerfile",
                 platform=ecr_assets.Platform.LINUX_ARM64,
+                exclude=[
+                    "bff",
+                    "tests",
+                    "data",
+                    "**/__pycache__",
+                    "**/*.pyc",
+                    ".pytest_cache",
+                    ".venv",
+                ],
             )
             container_uri = self.agent_image.image_uri
 
