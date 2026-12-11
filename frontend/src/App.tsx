@@ -3,6 +3,7 @@ import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivit
 import { AnswerView } from "./components/AnswerView";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
+import { RagEvalsPage } from "./components/RagEvalsPage";
 import { VisualGallery } from "./components/VisualGallery";
 import {
   AgentStreamEvent,
@@ -258,8 +259,45 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
   return msg;
 }
 
+type AppView = "workspace" | "rag_evals" | "observability";
+
+function resolveViewFromLocation(): AppView {
+  const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
+  const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+  const queryPage = new URLSearchParams(window.location.search).get("page")?.toLowerCase() ?? "";
+  if (path === "/rag_evals" || hash === "rag_evals" || queryPage === "rag_evals") {
+    return "rag_evals";
+  }
+  if (path === "/observability" || hash === "observability" || queryPage === "observability") {
+    return "observability";
+  }
+  return "workspace";
+}
+
 export function App() {
-  const [view, setView] = useState<"workspace" | "observability">("workspace");
+  const [view, setViewState] = useState<AppView>(() => resolveViewFromLocation());
+  const setView = useCallback((next: AppView) => {
+    setViewState(next);
+    const targetHash = next === "workspace" ? "" : `#/${next}`;
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${window.location.search}${targetHash}`
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    const onRouteChange = () => setViewState(resolveViewFromLocation());
+    window.addEventListener("hashchange", onRouteChange);
+    window.addEventListener("popstate", onRouteChange);
+    return () => {
+      window.removeEventListener("hashchange", onRouteChange);
+      window.removeEventListener("popstate", onRouteChange);
+    };
+  }, []);
+
   const [apiErrorCount, setApiErrorCount] = useState<number>(
     () => getApiCallLogs().filter((l) => !l.ok).length
   );
@@ -637,6 +675,14 @@ export function App() {
               Workspace
             </button>
             <button
+              id="tab-rag-evals"
+              type="button"
+              className={view === "rag_evals" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("rag_evals")}
+            >
+              rag_evals
+            </button>
+            <button
               id="tab-observability"
               type="button"
               className={view === "observability" ? "seg-btn active" : "seg-btn"}
@@ -694,6 +740,12 @@ export function App() {
 
       {view === "observability" ? (
         <ObservabilityDashboard accessToken={accessToken} cognitoReady={cognitoReady} />
+      ) : view === "rag_evals" ? (
+        <RagEvalsPage
+          accessToken={accessToken}
+          cognitoReady={cognitoReady}
+          onOpenPaper={(pid) => setViewingPaperId(pid)}
+        />
       ) : (
         <main className="workspace">
           <aside className="sidebar" aria-label="Paper Knowledge Base">

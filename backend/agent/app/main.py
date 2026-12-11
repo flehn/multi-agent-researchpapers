@@ -21,6 +21,7 @@ from paper_core.dynamodb_store import (
 )
 from paper_core.embedder import build_embedder
 from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer, VisualEvidence
+from paper_core.rag_evals import RagSearchTrace
 from paper_core.reranker import build_reranker
 from paper_core.search_engine import build_search_engine
 from paper_core.store import (
@@ -85,6 +86,19 @@ class InvocationResponse(BaseModel):
 class PaperLinkRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
     title: str | None = Field(default=None, max_length=300)
+
+
+class RagEvalSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
+    mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
+    top_k: int = Field(default=8, ge=1, le=30)
+    paper_ids: list[str] | None = None
+    excluded_paper_ids: list[str] | None = None
+    record: bool = True
+
+
+class Bm25TokenizeRequest(BaseModel):
+    text: str = Field(default="", max_length=8000)
 
 
 class PingResponse(BaseModel):
@@ -655,5 +669,43 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return record
+
+    @app.get("/rag-evals/overview")
+    async def get_rag_evals_overview(
+        paper_id: str | None = None,
+        search_limit: int = 40,
+    ) -> dict[str, Any]:
+        """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        return await store.abuild_rag_evals_overview(
+            paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
+            search_limit=max(1, min(search_limit, 100)),
+        )
+
+    @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])
+    async def list_rag_eval_searches(limit: int = 50) -> list[RagSearchTrace]:
+        """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
+        return await store.alist_rag_searches(limit=max(1, min(limit, 100)))
+
+    @app.post("/rag-evals/search", response_model=RagSearchTrace)
+    async def run_rag_eval_search(payload: RagEvalSearchRequest) -> RagSearchTrace:
+        """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
+        cleaned = payload.query.strip()
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="query must not be empty.")
+        _, trace = await store.asearch_memory_with_trace(
+            cleaned,
+            max_search_results=payload.top_k,
+            allowed_paper_ids=payload.paper_ids or None,
+            excluded_paper_ids=payload.excluded_paper_ids or None,
+            mode=payload.mode,
+            trace_source="rag_eval_playground",
+            record_trace=payload.record,
+        )
+        return trace
+
+    @app.post("/rag-evals/bm25/tokenize")
+    async def tokenize_bm25_query(payload: Bm25TokenizeRequest) -> dict[str, Any]:
+        """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
+        return await store.aanalyze_bm25_query(payload.text)
 
     return app

@@ -1316,6 +1316,8 @@ class AgentSystemFactory:
                 enable_injection=True,
                 telemetry_sink=on_telemetry,
                 visual_hit_sink=on_visual_hit,
+                session_id=session_id,
+                trace_id=trace_id,
             )
 
             active_sandbox = self._resolve_sandbox(session_id)
@@ -1584,6 +1586,8 @@ class AgentSystemFactory:
                 enable_injection=True,
                 telemetry_sink=on_telemetry,
                 visual_hit_sink=on_visual_hit,
+                session_id=session_id,
+                trace_id=trace_id,
             )
 
             active_sandbox = self._resolve_sandbox(session_id)

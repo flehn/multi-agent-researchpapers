@@ -107,6 +107,35 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+def tokenize_detailed(text: str) -> dict[str, Any]:
+    """Return full tokenization breakdown (raw matches, removed stopwords, sub-tokens, final tokens)."""
+    raw_matches = _TOKEN_RE.findall(text.lower())
+    removed_stopwords: list[str] = []
+    sub_tokens: list[str] = []
+    tokens: list[str] = []
+    for raw in raw_matches:
+        if raw in _STOPWORDS:
+            removed_stopwords.append(raw)
+            continue
+        tokens.append(raw)
+        if "-" in raw or "." in raw:
+            for part in re.split(r"[.\-]", raw):
+                if not part:
+                    continue
+                if part in _STOPWORDS:
+                    removed_stopwords.append(part)
+                else:
+                    sub_tokens.append(part)
+                    tokens.append(part)
+    return {
+        "raw_token_count": len(raw_matches),
+        "tokens": tokens,
+        "unique_tokens": list(dict.fromkeys(tokens)),
+        "removed_stopwords": removed_stopwords,
+        "expanded_sub_tokens": sub_tokens,
+    }
+
+
 @dataclass
 class LexicalDocument:
     """A passage indexed for BM25, sharing its key with the vector store entry."""
@@ -129,9 +158,14 @@ class BM25Index:
         self.k1 = k1
         self.b = b
         self.documents: list[LexicalDocument] = []
+        self._key_to_idx: dict[str, int] = {}
+        self._term_freqs: list[Counter[str]] = []
         self._doc_lens: list[int] = []
         self._paper_ids: list[str | None] = []
         self._postings: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        self._doc_freq: Counter[str] = Counter()
+        self._corpus_tf: Counter[str] = Counter()
+        self._term_papers: dict[str, set[str]] = {}
         self._active_count = 0
         self._total_len = 0
         self._avg_len = 0.0
@@ -162,18 +196,25 @@ class BM25Index:
         for doc in docs:
             idx = len(self.documents)
             self.documents.append(doc)
+            self._key_to_idx[doc.key] = idx
             tf = Counter(tokenize(doc.content))
+            self._term_freqs.append(tf)
             doc_len = sum(tf.values())
             self._doc_lens.append(doc_len)
-            self._paper_ids.append(
+            pid = (
                 str(doc.metadata["paper_id"])
                 if isinstance(doc.metadata, dict) and doc.metadata.get("paper_id") is not None
                 else None
             )
+            self._paper_ids.append(pid)
             self._active_count += 1
             self._total_len += doc_len
+            self._doc_freq.update(tf.keys())
+            self._corpus_tf.update(tf)
             for term, freq in tf.items():
                 self._postings[term].append((idx, freq))
+                if pid:
+                    self._term_papers.setdefault(term, set()).add(pid)
         self._recompute_stats()
 
     def remove_paper(self, paper_id: str) -> int:
@@ -184,6 +225,14 @@ class BM25Index:
                 self._deleted.add(idx)
                 self._active_count -= 1
                 self._total_len -= self._doc_lens[idx]
+                tf = self._term_freqs[idx]
+                for term, freq in tf.items():
+                    self._doc_freq[term] = max(0, self._doc_freq[term] - 1)
+                    if self._doc_freq[term] == 0:
+                        self._doc_freq.pop(term, None)
+                    self._corpus_tf[term] = max(0, self._corpus_tf[term] - freq)
+                    if self._corpus_tf[term] == 0:
+                        self._corpus_tf.pop(term, None)
                 removed += 1
         if removed:
             self._recompute_stats()
@@ -191,6 +240,102 @@ class BM25Index:
 
     def __len__(self) -> int:
         return self._active_count
+
+    def analyze_query(self, query: str) -> dict[str, Any]:
+        """Inspect how BM25 tokenizes and weights a query against the current corpus."""
+        details = tokenize_detailed(query)
+        unique_tokens: list[str] = details["unique_tokens"]
+        matched_terms: list[dict[str, Any]] = []
+        oov_terms: list[str] = []
+        for term in unique_tokens:
+            if term in self._idf:
+                matched_terms.append(
+                    {
+                        "term": term,
+                        "df": self._doc_freq.get(term, 0),
+                        "corpus_tf": self._corpus_tf.get(term, 0),
+                        "idf": round(self._idf[term], 4),
+                    }
+                )
+            else:
+                oov_terms.append(term)
+        return {
+            "raw_query": query,
+            "tokens": details["tokens"],
+            "unique_tokens": unique_tokens,
+            "removed_stopwords": details["removed_stopwords"],
+            "expanded_sub_tokens": details["expanded_sub_tokens"],
+            "matched_terms": matched_terms,
+            "oov_terms": oov_terms,
+        }
+
+    def search_explained(
+        self,
+        query: str,
+        *,
+        top_k: int = 20,
+        allowed_paper_ids: set[str] | None = None,
+        excluded_paper_ids: set[str] | None = None,
+    ) -> tuple[dict[str, Any], list[tuple[LexicalDocument, float, dict[str, Any]]]]:
+        """Return query analysis plus ``top_k`` hits with per-term BM25 score contributions."""
+        query_analysis = self.analyze_query(query)
+        query_terms = [item["term"] for item in query_analysis["matched_terms"]]
+        if not query_terms or self._active_count <= 0:
+            return query_analysis, []
+
+        avg_len = self._avg_len or 1.0
+        candidate_indices: set[int] = set()
+        for term in query_terms:
+            for doc_idx, _ in self._postings.get(term, ()):
+                if self._deleted and doc_idx in self._deleted:
+                    continue
+                pid = self._paper_ids[doc_idx]
+                if allowed_paper_ids is not None and pid not in allowed_paper_ids:
+                    continue
+                if excluded_paper_ids is not None and pid in excluded_paper_ids:
+                    continue
+                candidate_indices.add(doc_idx)
+
+        scored: list[tuple[int, float, dict[str, Any]]] = []
+        for idx in candidate_indices:
+            tf = self._term_freqs[idx]
+            score = 0.0
+            doc_len = self._doc_lens[idx]
+            norm = self.k1 * (1.0 - self.b + self.b * doc_len / avg_len)
+            term_breakdown: list[dict[str, Any]] = []
+            for term in query_terms:
+                freq = tf.get(term)
+                if freq:
+                    idf = self._idf[term]
+                    contrib = idf * (freq * (self.k1 + 1.0)) / (freq + norm)
+                    score += contrib
+                    term_breakdown.append(
+                        {
+                            "term": term,
+                            "tf": freq,
+                            "df": self._doc_freq.get(term, 0),
+                            "idf": round(idf, 4),
+                            "score": round(contrib, 6),
+                        }
+                    )
+            if score > 0.0:
+                term_breakdown.sort(key=lambda item: item["score"], reverse=True)
+                scored.append(
+                    (
+                        idx,
+                        score,
+                        {
+                            "doc_len": doc_len,
+                            "avg_doc_len": round(self._avg_len, 2),
+                            "length_norm": round(norm, 4),
+                            "matched_terms": term_breakdown,
+                        },
+                    )
+                )
+        scored.sort(key=lambda item: item[1], reverse=True)
+        return query_analysis, [
+            (self.documents[idx], score, explanation) for idx, score, explanation in scored[: max(1, top_k)]
+        ]
 
     def search(
         self,
@@ -237,6 +382,89 @@ class BM25Index:
         else:
             ranked = heapq.nlargest(k, scores.items(), key=lambda item: item[1])
         return [(self.documents[idx], score) for idx, score in ranked]
+
+    def inspect_document(self, key: str, *, top_terms_limit: int = 25) -> dict[str, Any] | None:
+        """Return BM25 indexing diagnostics for a single indexed passage key."""
+        idx = self._key_to_idx.get(key)
+        if idx is None or idx in self._deleted:
+            return None
+        doc = self.documents[idx]
+        tf = self._term_freqs[idx]
+        doc_len = self._doc_lens[idx]
+        avg_len = self._avg_len or 1.0
+        norm = self.k1 * (1.0 - self.b + self.b * doc_len / avg_len)
+        details = tokenize_detailed(doc.content)
+        ranked_terms: list[dict[str, Any]] = []
+        for term, freq in tf.items():
+            idf = self._idf.get(term, 0.0)
+            bm25_weight = idf * (freq * (self.k1 + 1.0)) / (freq + norm) if (freq + norm) > 0 else 0.0
+            ranked_terms.append(
+                {
+                    "term": term,
+                    "tf": freq,
+                    "df": self._doc_freq.get(term, 0),
+                    "idf": round(idf, 4),
+                    "bm25_weight": round(bm25_weight, 4),
+                }
+            )
+        ranked_terms.sort(key=lambda item: (item["bm25_weight"], item["tf"]), reverse=True)
+        return {
+            "doc_len": doc_len,
+            "unique_terms": len(tf),
+            "avg_doc_len": round(self._avg_len, 2),
+            "length_ratio": round(doc_len / avg_len, 3) if self._avg_len > 0 else 0.0,
+            "length_norm": round(norm, 4),
+            "raw_token_count": details["raw_token_count"],
+            "removed_stopwords_count": len(details["removed_stopwords"]),
+            "expanded_sub_tokens_count": len(details["expanded_sub_tokens"]),
+            "top_terms": ranked_terms[:top_terms_limit],
+            "tokens_preview": details["tokens"][:80],
+        }
+
+    def inspect_index(self, *, top_terms_limit: int = 100) -> dict[str, Any]:
+        """Return BM25 parameters, corpus statistics, and top vocabulary terms."""
+        n_docs = self._active_count
+        active_lens = [
+            length for idx, length in enumerate(self._doc_lens) if idx not in self._deleted
+        ]
+        total_tokens = sum(active_lens)
+        top_terms: list[dict[str, Any]] = []
+        for term, corpus_tf in self._corpus_tf.most_common(top_terms_limit):
+            df = self._doc_freq.get(term, 0)
+            if df <= 0:
+                continue
+            top_terms.append(
+                {
+                    "term": term,
+                    "df": df,
+                    "doc_pct": round((df / n_docs) * 100, 1) if n_docs else 0.0,
+                    "corpus_tf": corpus_tf,
+                    "idf": round(self._idf.get(term, 0.0), 4),
+                    "paper_ids": sorted(self._term_papers.get(term, set()))[:10],
+                }
+            )
+        return {
+            "algorithm": "Okapi BM25 (BM25+ non-negative IDF)",
+            "parameters": {
+                "k1": self.k1,
+                "b": self.b,
+                "idf_formula": "ln(1 + (N - df + 0.5) / (df + 0.5))",
+                "score_formula": "sum(IDF(t) * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * |D| / avgdl)))",
+                "tokenizer_regex": _TOKEN_RE.pattern,
+                "sub_token_splitting": "Hyphen/dot compounds also emit sub-parts (e.g. 'covid-19' -> 'covid-19', 'covid', '19')",
+                "stopword_count": len(_STOPWORDS),
+                "stopwords_sample": sorted(_STOPWORDS)[:30],
+            },
+            "corpus_stats": {
+                "doc_count": n_docs,
+                "vocab_size": len(self._doc_freq),
+                "total_tokens": total_tokens,
+                "avg_doc_len": round(self._avg_len, 2),
+                "min_doc_len": min(active_lens) if active_lens else 0,
+                "max_doc_len": max(active_lens) if active_lens else 0,
+            },
+            "top_terms": top_terms,
+        }
 
 
 def reciprocal_rank_fusion(rankings: list[list[str]], *, k: int = 60) -> dict[str, float]:
