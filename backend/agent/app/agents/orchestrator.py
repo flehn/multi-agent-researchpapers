@@ -1107,6 +1107,8 @@ class AgentSystemFactory:
                 allowed_paper_ids=paper_ids,
                 max_search_results=self.settings.memory_top_k,
                 enable_injection=True,
+                session_id=session_id,
+                trace_id=trace_id,
             )
 
             active_sandbox = self._resolve_sandbox(session_id)
@@ -1353,6 +1355,8 @@ class AgentSystemFactory:
                 allowed_paper_ids=paper_ids,
                 max_search_results=self.settings.memory_top_k,
                 enable_injection=True,
+                session_id=session_id,
+                trace_id=trace_id,
             )
 
             active_sandbox = self._resolve_sandbox(session_id)

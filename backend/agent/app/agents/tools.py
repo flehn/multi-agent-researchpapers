@@ -316,6 +316,9 @@ def build_paper_search_tools(
             allowed_paper_ids=allowed_paper_ids,
             mode=mode,
             excluded_paper_ids=excluded or None,
+            trace_source="search_papers_tool",
+            session_id=str(tool_context.invocation_state.get("session_id") or ""),
+            trace_id=str(tool_context.invocation_state.get("request_id") or ""),
         )
 
         seen: list[str] = list(wm.get("seen_paper_ids") or [])

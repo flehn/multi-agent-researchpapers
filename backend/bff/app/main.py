@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -27,6 +27,7 @@ from paper_core.embedder import (
     build_embedder,
 )
 from paper_core.models import PaperMetadata
+from paper_core.rag_evals import RagSearchTrace
 from paper_core.reranker import (
     DEFAULT_OPENROUTER_RERANK_MODEL,
     DEFAULT_OPENROUTER_RERANK_URL,
@@ -86,6 +87,19 @@ class IngestStagedRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
     content_type: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=300)
+
+
+class RagEvalSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
+    mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
+    top_k: int = Field(default=8, ge=1, le=30)
+    paper_ids: list[str] | None = None
+    excluded_paper_ids: list[str] | None = None
+    record: bool = True
+
+
+class Bm25TokenizeRequest(BaseModel):
+    text: str = Field(default="", max_length=8000)
 
 
 def _normalize_runtime_session_id(session_id: str | None) -> str:
@@ -563,6 +577,74 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return record
+
+    def _require_dynamodb_store() -> DynamoDBPaperStore:
+        if not isinstance(store, DynamoDBPaperStore):
+            raise HTTPException(
+                status_code=501,
+                detail="RAG evals inspection requires DynamoDBPaperStore (strands-dynamodb-storage).",
+            )
+        return store
+
+    @app.get("/api/rag-evals/overview")
+    @app.get("/rag-evals/overview")
+    def get_rag_evals_overview(
+        paper_id: str | None = None,
+        search_limit: int = 40,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        _check_auth(authorization)
+        ddb_store = _require_dynamodb_store()
+        return ddb_store.build_rag_evals_overview(
+            paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
+            search_limit=max(1, min(search_limit, 100)),
+        )
+
+    @app.get("/api/rag-evals/searches", response_model=list[RagSearchTrace])
+    @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])
+    def list_rag_eval_searches(
+        limit: int = 50,
+        authorization: str | None = Header(default=None),
+    ) -> list[RagSearchTrace]:
+        """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
+        _check_auth(authorization)
+        ddb_store = _require_dynamodb_store()
+        return ddb_store.list_rag_searches(limit=max(1, min(limit, 100)))
+
+    @app.post("/api/rag-evals/search", response_model=RagSearchTrace)
+    @app.post("/rag-evals/search", response_model=RagSearchTrace)
+    def run_rag_eval_search(
+        payload: RagEvalSearchRequest,
+        authorization: str | None = Header(default=None),
+    ) -> RagSearchTrace:
+        """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
+        _check_auth(authorization)
+        ddb_store = _require_dynamodb_store()
+        cleaned = payload.query.strip()
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="query must not be empty.")
+        _, trace = ddb_store.search_memory_with_trace(
+            cleaned,
+            max_search_results=payload.top_k,
+            allowed_paper_ids=payload.paper_ids or None,
+            excluded_paper_ids=payload.excluded_paper_ids or None,
+            mode=payload.mode,
+            trace_source="rag_eval_playground",
+            record_trace=payload.record,
+        )
+        return trace
+
+    @app.post("/api/rag-evals/bm25/tokenize")
+    @app.post("/rag-evals/bm25/tokenize")
+    def tokenize_bm25_query(
+        payload: Bm25TokenizeRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
+        _check_auth(authorization)
+        ddb_store = _require_dynamodb_store()
+        return ddb_store.analyze_bm25_query(payload.text)
 
     @app.get("/api/config")
     @app.get("/config")

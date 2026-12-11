@@ -872,3 +872,333 @@ export async function getRuntimeConfig(token: string | null): Promise<RuntimeCon
     headers: authHeaders(token),
   });
 }
+
+export interface RagSearchLatency {
+  vector_ms: number;
+  bm25_ms: number;
+  bm25_index_load_ms: number;
+  bm25_score_ms: number;
+  rrf_ms: number;
+  rerank_ms: number;
+  total_ms: number;
+}
+
+export interface Bm25TermContribution {
+  term: string;
+  tf: number;
+  df: number;
+  idf: number;
+  score: number;
+}
+
+export interface Bm25HitExplanation {
+  doc_len: number;
+  avg_doc_len: number;
+  length_norm: number;
+  matched_terms: Bm25TermContribution[];
+}
+
+export interface RagSearchHit {
+  rank: number;
+  key: string;
+  paper_id: string;
+  title: string;
+  chunk_type: string;
+  page_number?: number | null;
+  chunk_index?: number | null;
+  content: string;
+  char_count: number;
+  metadata: Record<string, unknown>;
+  vector_distance?: number | null;
+  vector_similarity?: number | null;
+  bm25_score?: number | null;
+  bm25_explanation?: Bm25HitExplanation | null;
+  rrf_score?: number | null;
+  rerank_score?: number | null;
+  retrieval_sources: string[];
+  vector_rank?: number | null;
+  bm25_rank?: number | null;
+  rrf_rank?: number | null;
+  rank_delta_from_rrf?: number | null;
+}
+
+export interface Bm25QueryAnalysis {
+  raw_query?: string;
+  tokens?: string[];
+  unique_tokens?: string[];
+  removed_stopwords?: string[];
+  expanded_sub_tokens?: string[];
+  matched_terms?: { term: string; df: number; corpus_tf: number; idf: number }[];
+  oov_terms?: string[];
+  corpus_doc_count?: number;
+  load_ms?: number;
+  analyze_ms?: number;
+}
+
+export interface RagSearchTrace {
+  search_id: string;
+  timestamp_ms: number;
+  source:
+    | "memory_injection"
+    | "search_papers_tool"
+    | "ui_search"
+    | "rag_eval_playground"
+    | "direct";
+  query: string;
+  mode: string;
+  top_k: number;
+  allowed_paper_ids?: string[] | null;
+  excluded_paper_ids?: string[] | null;
+  session_id: string;
+  trace_id: string;
+  embedding_model: string;
+  embedding_dimensions?: number | null;
+  reranker_model: string;
+  reranker_used: boolean;
+  rrf_k: number;
+  bm25_query_analysis: Bm25QueryAnalysis;
+  latency: RagSearchLatency;
+  counts: {
+    vector_hits?: number;
+    bm25_hits?: number;
+    rrf_candidates?: number;
+    overlap_count?: number;
+    vector_only_count?: number;
+    bm25_only_count?: number;
+    reranked_hits?: number;
+  };
+  vector_results: RagSearchHit[];
+  bm25_results: RagSearchHit[];
+  rrf_results: RagSearchHit[];
+  reranked_results: RagSearchHit[];
+}
+
+export interface RagEvalDocument extends PaperMetadata {
+  raw_size_bytes?: number;
+  has_raw_image?: boolean;
+  raw_storage_key?: string | null;
+  document_storage_key?: string | null;
+  vector_chunk_count: number;
+  lexical_chunk_count: number;
+  total_chunk_chars: number;
+  in_sync: boolean;
+}
+
+export interface RagEvalChunkBm25 {
+  doc_len: number;
+  unique_terms: number;
+  avg_doc_len: number;
+  length_ratio: number;
+  length_norm: number;
+  raw_token_count: number;
+  removed_stopwords_count: number;
+  expanded_sub_tokens_count: number;
+  top_terms: { term: string; tf: number; df: number; idf: number; bm25_weight: number }[];
+  tokens_preview: string[];
+}
+
+export interface RagEvalChunk {
+  key: string;
+  full_key: string;
+  pk: string;
+  sk: string;
+  paper_id: string;
+  title: string;
+  chunk_type: string;
+  page_number?: number | null;
+  chunk_index?: number | null;
+  content: string;
+  char_count: number;
+  word_count: number;
+  metadata: Record<string, unknown>;
+  vector_indexed: boolean;
+  vector_dimensions: number;
+  vector_l2_norm?: number | null;
+  vector_preview: number[];
+  stored_bytes: number;
+  compressed: boolean;
+  s3_offloaded: boolean;
+  lexical_indexed: boolean;
+  bm25?: RagEvalChunkBm25 | null;
+}
+
+export interface RagEvalDatabaseStructure {
+  storage_engine: string;
+  table_name: string;
+  vector_index: {
+    index_name: string;
+    vector_attribute: string;
+    distance_function: string;
+    dimensions?: number | null;
+    partition_key: string;
+    projection: string;
+  };
+  s3_offload: {
+    bucket: string;
+    prefix: string;
+    threshold_bytes: number;
+    compression: string;
+  };
+  retrieval_pipeline: {
+    retrieval_mode: string;
+    default_search_results: number;
+    rerank_candidates: number;
+    bm25_candidates: number;
+    rrf_k: number;
+    text_chunk_chars: number;
+    max_text_chunks_per_paper: number;
+    embedder: {
+      class: string;
+      model_id: string;
+      dimensions?: number | null;
+      endpoint_url: string;
+      api_format: string;
+      supports_multimodal: boolean;
+    };
+    reranker: {
+      enabled: boolean;
+      class: string;
+      model_id: string;
+      endpoint_url: string;
+    };
+  };
+  item_attributes: { name: string; type: string; description: string }[];
+  namespaces: {
+    namespace: string;
+    pk: string;
+    prefix: string;
+    purpose: string;
+    item_count: number;
+    sample_keys: string[];
+  }[];
+}
+
+export interface RagEvalBm25Index {
+  algorithm: string;
+  lexical_version: string;
+  load_latency_ms: number;
+  parameters: {
+    k1: number;
+    b: number;
+    idf_formula: string;
+    score_formula: string;
+    tokenizer_regex: string;
+    sub_token_splitting: string;
+    stopword_count: number;
+    stopwords_sample: string[];
+  };
+  corpus_stats: {
+    doc_count: number;
+    vocab_size: number;
+    total_tokens: number;
+    avg_doc_len: number;
+    min_doc_len: number;
+    max_doc_len: number;
+  };
+  top_terms: {
+    term: string;
+    df: number;
+    doc_pct: number;
+    corpus_tf: number;
+    idf: number;
+    paper_ids: string[];
+  }[];
+}
+
+export interface RagEvalOverview {
+  measured_at_ms: number;
+  filter_paper_id?: string | null;
+  latency_ms: {
+    catalog_list_ms: number;
+    memory_inspect_ms: number;
+    bm25_load_ms: number;
+    searches_load_ms: number;
+    total_ms: number;
+  };
+  database_structure: RagEvalDatabaseStructure;
+  documents: RagEvalDocument[];
+  chunks: RagEvalChunk[];
+  bm25_index: RagEvalBm25Index;
+  search_latency_summary: {
+    total_searches: number;
+    avg_total_ms: number;
+    p50_total_ms: number;
+    p95_total_ms: number;
+    avg_vector_ms: number;
+    avg_bm25_ms: number;
+    avg_rrf_ms: number;
+    avg_rerank_ms: number;
+    by_mode: Record<string, number>;
+    by_source: Record<string, number>;
+  };
+  recent_searches: RagSearchTrace[];
+}
+
+export async function getRagEvalsOverview(
+  token: string | null,
+  opts?: { paperId?: string; searchLimit?: number }
+): Promise<RagEvalOverview> {
+  const params = new URLSearchParams();
+  if (opts?.paperId) params.set("paper_id", opts.paperId);
+  if (opts?.searchLimit) params.set("search_limit", String(opts.searchLimit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return tracedFetch<RagEvalOverview>(`/rag-evals/overview${qs}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function listRagEvalSearches(
+  token: string | null,
+  limit = 50
+): Promise<RagSearchTrace[]> {
+  return tracedFetch<RagSearchTrace[]>(`/rag-evals/searches?limit=${limit}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function runRagEvalSearch(params: {
+  query: string;
+  mode?: "hybrid" | "semantic" | "keyword";
+  topK?: number;
+  paperIds?: string[];
+  excludedPaperIds?: string[];
+  record?: boolean;
+  token: string | null;
+}): Promise<RagSearchTrace> {
+  const body = JSON.stringify({
+    query: params.query.trim(),
+    mode: params.mode ?? "hybrid",
+    top_k: params.topK ?? 8,
+    paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
+    excluded_paper_ids:
+      params.excludedPaperIds && params.excludedPaperIds.length > 0
+        ? params.excludedPaperIds
+        : undefined,
+    record: params.record ?? true,
+  });
+  return tracedFetch<RagSearchTrace>(
+    "/rag-evals/search",
+    {
+      method: "POST",
+      headers: authHeaders(params.token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
+export async function tokenizeBm25Query(
+  text: string,
+  token: string | null
+): Promise<Bm25QueryAnalysis> {
+  const body = JSON.stringify({ text });
+  return tracedFetch<Bm25QueryAnalysis>(
+    "/rag-evals/bm25/tokenize",
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
