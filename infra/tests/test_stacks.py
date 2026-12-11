@@ -293,3 +293,48 @@ def test_hardened_defaults_and_async_sqs_ingestion() -> None:
             )
         },
     )
+
+
+def test_cdk_json_preserves_prod_cloudfront_auth_and_cors_origins() -> None:
+    """Ensure infra/cdk.json keeps the production CloudFront origin in Cognito & S3 CORS."""
+    import json
+
+    cdk_json = json.loads((INFRA_DIR / "cdk.json").read_text(encoding="utf-8"))
+    context = {
+        **cdk_json["context"],
+        "environment": "prod",
+        "agent_image_uri": TEST_AGENT_IMAGE,
+        "bff_image_uri": TEST_BFF_IMAGE,
+    }
+    app = build_app(context=context, env=TEST_ENV)
+    stacks = {stack.stack_name: stack for stack in app.node.children}
+
+    auth_tpl = Template.from_stack(stacks["paper-qa-prod-auth"])
+    auth_tpl.has_resource_properties(
+        "AWS::Cognito::UserPoolClient",
+        {
+            "CallbackURLs": Match.array_with(["https://d2ul6zs0y8ad0a.cloudfront.net"]),
+            "LogoutURLs": Match.array_with(["https://d2ul6zs0y8ad0a.cloudfront.net"]),
+        },
+    )
+
+    data_tpl = Template.from_stack(stacks["paper-qa-prod-data"])
+    data_tpl.has_resource_properties(
+        "AWS::S3::Bucket",
+        {
+            "CorsConfiguration": {
+                "CorsRules": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "AllowedOrigins": Match.array_with(
+                                    ["https://d2ul6zs0y8ad0a.cloudfront.net"]
+                                )
+                            }
+                        )
+                    ]
+                )
+            }
+        },
+    )
+

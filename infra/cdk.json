@@ -16,7 +16,7 @@
     "gemini_thinking_level": "low",
     "bedrock_model_id": "us.anthropic.claude-sonnet-4-6",
     "search_engine_backend": "dynamodb",
-    "auth_callback_urls": ["https://localhost:5173"],
-    "auth_logout_urls": ["https://localhost:5173"]
+    "auth_callback_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"],
+    "auth_logout_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"]
   }
 }
