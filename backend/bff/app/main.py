@@ -334,55 +334,18 @@ def create_app(
             raise HTTPException(status_code=502, detail=str(resp["error"]))
         return resp
 
-    @app.post("/api/invocations/stream")
-    @app.post("/invocations/stream")
-    def invoke_agent_stream(
-        payload: BffInvocationRequest,
-        authorization: str | None = Header(default=None),
-        x_origin_verify: str | None = Header(default=None),
+    def _invoke_runtime_stream(
+        payload_dict: dict[str, Any],
+        session_id: str | None = None,
     ) -> StreamingResponse:
-        """Stream live agent thinking, tool calls, structured UI answer, and text tokens via SSE."""
-        user = _authenticate(authorization, x_origin_verify)
-        if not payload.prompt.strip() and not payload.images:
-            raise HTTPException(
-                status_code=400, detail="Either prompt or at least one image attachment is required."
-            )
-        normalized_images: list[dict[str, str]] = []
-        for img in payload.images:
-            ct = img.content_type.split(";")[0].strip().lower()
-            if ct == "image/jpg":
-                ct = "image/jpeg"
-            if ct not in {"image/png", "image/jpeg"}:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Unsupported image type '{img.content_type}'. Allowed: image/png, image/jpeg.",
-                )
-            normalized_images.append(
-                {
-                    "filename": img.filename,
-                    "content_type": ct,
-                    "data_b64": img.data_b64,
-                }
-            )
-        session_id = _normalize_runtime_session_id(payload.session_id)
-        request_body = json.dumps(
-            {
-                "action": "ask",
-                "prompt": payload.prompt,
-                "user_id": user.user_id,
-                "stream": True,
-                "session_id": session_id,
-                "paper_ids": payload.paper_ids,
-                "images": normalized_images,
-                "metadata": payload.metadata,
-            }
-        ).encode("utf-8")
+        runtime_session_id = _normalize_runtime_session_id(session_id)
+        request_body = json.dumps({**payload_dict, "stream": True}).encode("utf-8")
 
         def _stream_gen() -> Iterator[bytes]:
             try:
                 result = client.invoke_agent_runtime(
                     agentRuntimeArn=runtime_arn,
-                    runtimeSessionId=session_id,
+                    runtimeSessionId=runtime_session_id,
                     contentType="application/json",
                     accept="text/event-stream",
                     payload=request_body,
@@ -391,7 +354,7 @@ def create_app(
                 err = {
                     "type": "error",
                     "error": f"AgentCore Runtime streaming failed: {exc}",
-                    "session_id": session_id,
+                    "session_id": runtime_session_id,
                     "timestamp_ms": int(time.time() * 1000),
                 }
                 yield f"event: error\ndata: {json.dumps(err)}\n\n".encode()
@@ -445,6 +408,50 @@ def create_app(
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+        )
+
+    @app.post("/api/invocations/stream")
+    @app.post("/invocations/stream")
+    def invoke_agent_stream(
+        payload: BffInvocationRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        """Stream live agent thinking, tool calls, structured UI answer, and text tokens via SSE."""
+        user = _authenticate(authorization, x_origin_verify)
+        if not payload.prompt.strip() and not payload.images:
+            raise HTTPException(
+                status_code=400, detail="Either prompt or at least one image attachment is required."
+            )
+        normalized_images: list[dict[str, str]] = []
+        for img in payload.images:
+            ct = img.content_type.split(";")[0].strip().lower()
+            if ct == "image/jpg":
+                ct = "image/jpeg"
+            if ct not in {"image/png", "image/jpeg"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported image type '{img.content_type}'. Allowed: image/png, image/jpeg.",
+                )
+            normalized_images.append(
+                {
+                    "filename": img.filename,
+                    "content_type": ct,
+                    "data_b64": img.data_b64,
+                }
+            )
+        session_id = _normalize_runtime_session_id(payload.session_id)
+        return _invoke_runtime_stream(
+            {
+                "action": "ask",
+                "prompt": payload.prompt,
+                "user_id": user.user_id,
+                "session_id": session_id,
+                "paper_ids": payload.paper_ids,
+                "images": normalized_images,
+                "metadata": payload.metadata,
+            },
+            session_id=session_id,
         )
 
     @app.post("/api/papers/upload-url", response_model=PresignedUploadResponse)
@@ -532,6 +539,29 @@ def create_app(
             raise HTTPException(status_code=422, detail=detail)
         return PaperMetadata.model_validate(resp["paper"])
 
+    @app.post("/api/papers/ingest-staged/stream")
+    @app.post("/papers/ingest-staged/stream")
+    def ingest_staged_paper_stream(
+        payload: IngestStagedRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        """Stream live ingestion progress for a staged S3 upload via SSE."""
+        user = _authenticate(authorization, x_origin_verify)
+        if not payload.s3_key.startswith("staging/"):
+            raise HTTPException(status_code=400, detail="Invalid staged S3 key.")
+        return _invoke_runtime_stream(
+            {
+                "action": "ingest_s3",
+                "user_id": user.user_id,
+                "s3_key": payload.s3_key,
+                "filename": payload.filename,
+                "content_type": payload.content_type,
+                "title": payload.title,
+            },
+            session_id=f"ingest-{uuid.uuid4()}",
+        )
+
     @app.post("/api/papers/upload", response_model=PaperMetadata)
     @app.post("/papers/upload", response_model=PaperMetadata)
     async def upload_paper(
@@ -561,6 +591,31 @@ def create_app(
             raise HTTPException(status_code=422, detail=detail)
         return PaperMetadata.model_validate(resp["paper"])
 
+    @app.post("/api/papers/upload/stream")
+    @app.post("/papers/upload/stream")
+    async def upload_paper_stream(
+        file: Annotated[UploadFile, File(...)],
+        title: Annotated[str | None, Form()] = None,
+        authorization: Annotated[str | None, Header()] = None,
+        x_origin_verify: Annotated[str | None, Header()] = None,
+    ) -> StreamingResponse:
+        """Stream live ingestion progress for a multipart uploaded file via SSE."""
+        user = _authenticate(authorization, x_origin_verify)
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
+        return _invoke_runtime_stream(
+            {
+                "action": "ingest_upload",
+                "user_id": user.user_id,
+                "filename": file.filename or "paper.pdf",
+                "content_type": file.content_type,
+                "title": title,
+                "file_b64": base64.b64encode(raw_bytes).decode("ascii"),
+            },
+            session_id=f"upload-{uuid.uuid4()}",
+        )
+
     @app.post("/api/papers/link", response_model=PaperMetadata)
     @app.post("/papers/link", response_model=PaperMetadata)
     async def add_paper_link(
@@ -583,6 +638,25 @@ def create_app(
             detail = ingestion.get("message") or resp.get("response") or "Link ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
         return PaperMetadata.model_validate(resp["paper"])
+
+    @app.post("/api/papers/link/stream")
+    @app.post("/papers/link/stream")
+    def add_paper_link_stream(
+        payload: BffPaperLinkRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> StreamingResponse:
+        """Stream live ingestion progress for a paper URL via SSE."""
+        user = _authenticate(authorization, x_origin_verify)
+        return _invoke_runtime_stream(
+            {
+                "action": "ingest_link",
+                "user_id": user.user_id,
+                "url": payload.url,
+                "title": payload.title,
+            },
+            session_id=f"link-{uuid.uuid4()}",
+        )
 
     @app.get("/api/papers", response_model=list[PaperMetadata])
     @app.get("/papers", response_model=list[PaperMetadata])

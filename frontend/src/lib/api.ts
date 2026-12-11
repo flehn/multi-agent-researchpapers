@@ -372,19 +372,362 @@ function inferUploadContentType(file: File): string {
   return "application/pdf";
 }
 
-export async function uploadPaper(
-  file: File,
-  token: string | null,
-  title?: string
-): Promise<PaperMetadata> {
-  const contentType = inferUploadContentType(file);
+export type IngestionStreamEvent =
+  | {
+      type: "upload_progress";
+      loaded: number;
+      total: number;
+      percent: number;
+      message: string;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "stage";
+      stage: string;
+      progress?: number | null;
+      message: string;
+      detail?: string;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "gate_result";
+      verdict: string;
+      image_kind?: string;
+      reason: string;
+      latency_ms?: number;
+      timestamp_ms?: number;
+    }
+  | { type: "thinking"; cycle?: number; message: string; timestamp_ms?: number }
+  | { type: "thinking_delta"; delta: string; timestamp_ms?: number }
+  | {
+      type: "tool_start";
+      tool_use_id: string;
+      tool_name: string;
+      label: string;
+      detail?: string;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "tool_update";
+      tool_use_id: string;
+      tool_name: string;
+      detail: string;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "tool_end";
+      tool_use_id: string;
+      tool_name: string;
+      status: "ok" | "error";
+      timestamp_ms?: number;
+    }
+  | { type: "warning"; message: string; timestamp_ms?: number }
+  | { type: "paper_saved"; paper: PaperMetadata; count: number; timestamp_ms?: number }
+  | {
+      type: "done";
+      status: "ingested" | "rejected" | "paywalled" | "failed";
+      paper?: PaperMetadata | null;
+      papers?: PaperMetadata[];
+      resolved_url?: string | null;
+      method?: string;
+      message?: string;
+      warnings?: string[];
+      duration_ms?: number;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "error";
+      status?: "rejected" | "paywalled" | "failed";
+      error: string;
+      timestamp_ms?: number;
+    };
 
-  // 1. Try direct S3 presigned upload (handles large 25MB+ PDFs cleanly on AWS)
+export interface IngestionStreamResult {
+  status: "ingested" | "rejected" | "paywalled" | "failed";
+  paper: PaperMetadata | null;
+  papers: PaperMetadata[];
+  message: string;
+  warnings: string[];
+  durationMs?: number;
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function putFileWithProgress(
+  uploadUrl: string,
+  file: File,
+  contentType: string,
+  opts: {
+    onProgress?: (loaded: number, total: number, percent: number) => void;
+    signal?: AbortSignal;
+  }
+): Promise<{ status: number; responseText: string }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const onAbort = () => {
+      xhr.abort();
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        reject(new DOMException("Upload cancelled", "AbortError"));
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    xhr.upload.onprogress = (ev) => {
+      const total = ev.lengthComputable && ev.total > 0 ? ev.total : file.size;
+      const loaded = Math.min(ev.loaded, total);
+      const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      opts.onProgress?.(loaded, total, percent);
+    };
+
+    xhr.onload = () => {
+      opts.signal?.removeEventListener("abort", onAbort);
+      resolve({ status: xhr.status, responseText: xhr.responseText ?? "" });
+    };
+    xhr.onerror = () => {
+      opts.signal?.removeEventListener("abort", onAbort);
+      reject(new TypeError("Network error while uploading file to S3."));
+    };
+    xhr.onabort = () => {
+      opts.signal?.removeEventListener("abort", onAbort);
+      reject(new DOMException("Upload cancelled", "AbortError"));
+    };
+
+    xhr.open("PUT", uploadUrl, true);
+    xhr.setRequestHeader("Content-Type", contentType);
+    xhr.send(file);
+  });
+}
+
+async function consumeIngestionSseStream(params: {
+  res: Response;
+  path: string;
+  started: number;
+  timestampMs: number;
+  requestPreview: string;
+  onEvent: (event: IngestionStreamEvent) => void;
+}): Promise<IngestionStreamResult> {
+  const { res, path, started, timestampMs, requestPreview, onEvent } = params;
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+
+  if (!contentType.includes("text/event-stream") || !res.body) {
+    const raw = (await res.json()) as PaperMetadata & {
+      status?: string;
+      paper?: PaperMetadata | null;
+      papers?: PaperMetadata[];
+      ingestion?: { status?: string; message?: string; warnings?: string[] };
+      message?: string;
+      warnings?: string[];
+    };
+    const isMeta = typeof raw.paper_id === "string" && raw.paper_id.length > 0;
+    const paper = isMeta ? (raw as PaperMetadata) : (raw.paper ?? null);
+    const papers = raw.papers && raw.papers.length > 0 ? raw.papers : paper ? [paper] : [];
+    const status = (
+      isMeta ? "ingested" : (raw.ingestion?.status ?? raw.status ?? (paper ? "ingested" : "failed"))
+    ) as IngestionStreamResult["status"];
+    const message = raw.ingestion?.message ?? raw.message ?? (paper ? `Saved '${paper.title}'` : "");
+    const warnings = raw.ingestion?.warnings ?? raw.warnings ?? [];
+    const result: IngestionStreamResult = { status, paper, papers, message, warnings };
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
+      method: "POST",
+      path,
+      status: res.status,
+      ok: status === "ingested",
+      durationMs: Math.round(performance.now() - started),
+      requestPreview,
+      responsePreview: JSON.stringify(raw).slice(0, 1500),
+      error: status === "ingested" ? undefined : message,
+    });
+    onEvent({
+      type: "done",
+      status,
+      paper,
+      papers,
+      message,
+      warnings,
+      timestamp_ms: Date.now(),
+    });
+    return result;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let eventCount = 0;
+  let finalResult: IngestionStreamResult | null = null;
+  let streamError: { message: string; status: IngestionStreamResult["status"] } | null = null;
+  const collectedPapers: PaperMetadata[] = [];
+  const collectedWarnings: string[] = [];
+
+  const processFrame = (rawFrame: string) => {
+    const lines = rawFrame.split("\n");
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith(":")) continue;
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const payloadStr = dataLines.join("\n").trim();
+    if (!payloadStr) return;
+
+    let parsed: IngestionStreamEvent;
+    try {
+      parsed = JSON.parse(payloadStr) as IngestionStreamEvent;
+    } catch {
+      return;
+    }
+    eventCount += 1;
+
+    if (parsed.type === "paper_saved" && parsed.paper) {
+      if (!collectedPapers.some((p) => p.paper_id === parsed.paper.paper_id)) {
+        collectedPapers.push(parsed.paper);
+      }
+    } else if (parsed.type === "warning" && parsed.message) {
+      if (!collectedWarnings.includes(parsed.message)) {
+        collectedWarnings.push(parsed.message);
+      }
+    } else if (parsed.type === "done") {
+      const donePapers =
+        parsed.papers && parsed.papers.length > 0
+          ? parsed.papers
+          : parsed.paper
+            ? [parsed.paper]
+            : collectedPapers;
+      const donePaper = parsed.paper ?? donePapers[0] ?? null;
+      const doneWarnings =
+        parsed.warnings && parsed.warnings.length > 0 ? parsed.warnings : collectedWarnings;
+      finalResult = {
+        status: parsed.status ?? (donePaper ? "ingested" : "failed"),
+        paper: donePaper,
+        papers: donePapers,
+        message: parsed.message ?? "",
+        warnings: doneWarnings,
+        durationMs: parsed.duration_ms,
+      };
+    } else if (parsed.type === "error") {
+      streamError = {
+        message: parsed.error || "Ingestion stream failed",
+        status: parsed.status ?? "failed",
+      };
+    }
+    onEvent(parsed);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let sepIndex = buffer.indexOf("\n\n");
+      while (sepIndex !== -1) {
+        const frame = buffer.slice(0, sepIndex);
+        buffer = buffer.slice(sepIndex + 2);
+        if (frame.trim()) processFrame(frame);
+        sepIndex = buffer.indexOf("\n\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) processFrame(buffer);
+  } catch (err) {
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
+      method: "POST",
+      path,
+      status: res.status,
+      ok: false,
+      durationMs: Math.round(performance.now() - started),
+      requestPreview,
+      error: err instanceof Error ? err.message : "Ingestion SSE stream interrupted",
+    });
+    throw err;
+  }
+
+  if (streamError) {
+    const errObj = streamError as { message: string; status: IngestionStreamResult["status"] };
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
+      method: "POST",
+      path,
+      status: res.status,
+      ok: false,
+      durationMs: Math.round(performance.now() - started),
+      requestPreview,
+      error: errObj.message,
+    });
+    return {
+      status: errObj.status,
+      paper: null,
+      papers: [],
+      message: errObj.message,
+      warnings: collectedWarnings,
+    };
+  }
+
+  const resolved: IngestionStreamResult = finalResult ?? {
+    status: collectedPapers.length > 0 ? "ingested" : "failed",
+    paper: collectedPapers[0] ?? null,
+    papers: collectedPapers,
+    message:
+      collectedPapers.length > 0
+        ? `Saved '${collectedPapers[0].title}'`
+        : "Ingestion stream ended without a completion event.",
+    warnings: collectedWarnings,
+  };
+
+  recordApiLog({
+    id: crypto.randomUUID(),
+    timestampMs,
+    method: "POST",
+    path,
+    status: res.status,
+    ok: resolved.status === "ingested",
+    durationMs: Math.round(performance.now() - started),
+    requestPreview,
+    responsePreview: `SSE ingestion (${eventCount} events, status=${resolved.status}): ${resolved.message.slice(0, 300)}`,
+    error: resolved.status === "ingested" ? undefined : resolved.message,
+  });
+
+  return resolved;
+}
+
+export async function uploadPaperStream(params: {
+  file: File;
+  token: string | null;
+  title?: string;
+  onEvent: (event: IngestionStreamEvent) => void;
+  signal?: AbortSignal;
+}): Promise<IngestionStreamResult> {
+  const { file, token, title, onEvent, signal } = params;
+  const contentType = inferUploadContentType(file);
+  const sizeLabel = formatByteSize(file.size);
+
+  onEvent({
+    type: "stage",
+    stage: "uploading",
+    progress: 4,
+    message: `Preparing upload for ${file.name} (${sizeLabel})...`,
+    timestamp_ms: Date.now(),
+  });
+
+  // 1. Try direct S3 presigned upload (AWS mode)
   const presignStarted = performance.now();
   const presignRes = await fetch(`${API_BASE}/papers/upload-url`, {
     method: "POST",
     headers: authHeaders(token, { "Content-Type": "application/json" }),
     body: JSON.stringify({ filename: file.name, content_type: contentType }),
+    signal,
   });
 
   const presignContentType = presignRes.headers.get("content-type") ?? "";
@@ -406,17 +749,33 @@ export async function uploadPaper(
       responsePreview: `s3_key=${presignData.s3_key}`,
     });
 
-    // 2. PUT raw PDF bytes directly to S3 PapersBucket
+    // 2. PUT bytes directly to S3 with live XHR upload progress
     const putStarted = performance.now();
     try {
-      const s3Res = await fetch(presignData.upload_url, {
-        method: "PUT",
-        headers: { "Content-Type": presignData.content_type },
-        body: file,
+      const s3Res = await putFileWithProgress(presignData.upload_url, file, presignData.content_type, {
+        signal,
+        onProgress: (loaded, total, pct) => {
+          const mappedProgress = Math.min(25, 5 + Math.round((pct / 100) * 20));
+          onEvent({
+            type: "upload_progress",
+            loaded,
+            total,
+            percent: pct,
+            message: `Uploading to cloud storage (${formatByteSize(loaded)} / ${formatByteSize(total)} · ${pct}%)`,
+            timestamp_ms: Date.now(),
+          });
+          onEvent({
+            type: "stage",
+            stage: "uploading",
+            progress: mappedProgress,
+            message: `Uploading file (${pct}%)...`,
+            detail: `${formatByteSize(loaded)} / ${formatByteSize(total)}`,
+            timestamp_ms: Date.now(),
+          });
+        },
       });
       const putDuration = Math.round(performance.now() - putStarted);
-      if (!s3Res.ok) {
-        const errText = await s3Res.text();
+      if (s3Res.status < 200 || s3Res.status >= 300) {
         recordApiLog({
           id: crypto.randomUUID(),
           timestampMs: Date.now(),
@@ -426,7 +785,7 @@ export async function uploadPaper(
           ok: false,
           durationMs: putDuration,
           requestPreview: `${file.name} (${file.size} bytes)`,
-          responsePreview: errText.slice(0, 1000),
+          responsePreview: s3Res.responseText.slice(0, 1000),
           error: `S3 upload failed (${s3Res.status})`,
         });
         throw new Error(`Direct S3 upload failed (${s3Res.status}).`);
@@ -458,22 +817,84 @@ export async function uploadPaper(
       throw err;
     }
 
-    // 3. Invoke AgentCore Runtime to verify, analyze, and persist paper from S3 staging
+    onEvent({
+      type: "stage",
+      stage: "downloading_staged",
+      progress: 26,
+      message: "Upload complete — handing off to ingestion agent...",
+      timestamp_ms: Date.now(),
+    });
+
+    // 3. Stream live ingestion progress from /papers/ingest-staged/stream
     const ingestBody = JSON.stringify({
       s3_key: presignData.s3_key,
       filename: file.name,
       content_type: presignData.content_type,
       title: title?.trim() || undefined,
     });
-    return tracedFetch<PaperMetadata>(
-      "/papers/ingest-staged",
-      {
+    const streamPath = "/papers/ingest-staged/stream";
+    const started = performance.now();
+    const timestampMs = Date.now();
+    const streamRes = await fetch(`${API_BASE}${streamPath}`, {
+      method: "POST",
+      headers: authHeaders(token, {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      }),
+      body: ingestBody,
+      signal,
+    });
+
+    if (streamRes.status === 404 || streamRes.status === 405) {
+      const paper = await tracedFetch<PaperMetadata>(
+        "/papers/ingest-staged",
+        {
+          method: "POST",
+          headers: authHeaders(token, { "Content-Type": "application/json" }),
+          body: ingestBody,
+          signal,
+        },
+        ingestBody
+      );
+      onEvent({ type: "paper_saved", paper, count: 1, timestamp_ms: Date.now() });
+      onEvent({
+        type: "done",
+        status: "ingested",
+        paper,
+        papers: [paper],
+        message: `Saved '${paper.title}'`,
+        warnings: [],
+        timestamp_ms: Date.now(),
+      });
+      return { status: "ingested", paper, papers: [paper], message: `Saved '${paper.title}'`, warnings: [] };
+    }
+
+    if (!streamRes.ok) {
+      const rawText = await streamRes.text();
+      const errMsg = extractErrorMessage(rawText, streamRes.status);
+      recordApiLog({
+        id: crypto.randomUUID(),
+        timestampMs,
         method: "POST",
-        headers: authHeaders(token, { "Content-Type": "application/json" }),
-        body: ingestBody,
-      },
-      ingestBody
-    );
+        path: streamPath,
+        status: streamRes.status,
+        ok: false,
+        durationMs: Math.round(performance.now() - started),
+        requestPreview: ingestBody,
+        responsePreview: rawText.slice(0, 1500),
+        error: errMsg,
+      });
+      throw new Error(errMsg);
+    }
+
+    return consumeIngestionSseStream({
+      res: streamRes,
+      path: streamPath,
+      started,
+      timestampMs,
+      requestPreview: ingestBody,
+      onEvent,
+    });
   }
 
   // Fallback for local dev without S3 (501/404)
@@ -494,19 +915,174 @@ export async function uploadPaper(
     throw new Error(errMsg);
   }
 
+  onEvent({
+    type: "stage",
+    stage: "uploading",
+    progress: 18,
+    message: `Uploading ${file.name} (${sizeLabel})...`,
+    timestamp_ms: Date.now(),
+  });
+
   const form = new FormData();
   form.append("file", file);
   if (title?.trim()) form.append("title", title.trim());
 
-  return tracedFetch<PaperMetadata>(
-    "/papers/upload",
-    {
+  const streamPath = "/papers/upload/stream";
+  const started = performance.now();
+  const timestampMs = Date.now();
+  const reqPreview = `file=${file.name} (${file.size} bytes)`;
+  const streamRes = await fetch(`${API_BASE}${streamPath}`, {
+    method: "POST",
+    headers: authHeaders(token, { Accept: "text/event-stream" }),
+    body: form,
+    signal,
+  });
+
+  if (streamRes.status === 404 || streamRes.status === 405) {
+    const fallbackForm = new FormData();
+    fallbackForm.append("file", file);
+    if (title?.trim()) fallbackForm.append("title", title.trim());
+    const paper = await tracedFetch<PaperMetadata>(
+      "/papers/upload",
+      {
+        method: "POST",
+        headers: authHeaders(token),
+        body: fallbackForm,
+        signal,
+      },
+      reqPreview
+    );
+    onEvent({ type: "paper_saved", paper, count: 1, timestamp_ms: Date.now() });
+    onEvent({
+      type: "done",
+      status: "ingested",
+      paper,
+      papers: [paper],
+      message: `Saved '${paper.title}'`,
+      warnings: [],
+      timestamp_ms: Date.now(),
+    });
+    return { status: "ingested", paper, papers: [paper], message: `Saved '${paper.title}'`, warnings: [] };
+  }
+
+  if (!streamRes.ok) {
+    const rawText = await streamRes.text();
+    const errMsg = extractErrorMessage(rawText, streamRes.status);
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
       method: "POST",
-      headers: authHeaders(token),
-      body: form,
-    },
-    `file=${file.name} (${file.size} bytes)`
-  );
+      path: streamPath,
+      status: streamRes.status,
+      ok: false,
+      durationMs: Math.round(performance.now() - started),
+      requestPreview: reqPreview,
+      responsePreview: rawText.slice(0, 1500),
+      error: errMsg,
+    });
+    throw new Error(errMsg);
+  }
+
+  return consumeIngestionSseStream({
+    res: streamRes,
+    path: streamPath,
+    started,
+    timestampMs,
+    requestPreview: reqPreview,
+    onEvent,
+  });
+}
+
+export async function addPaperLinkStream(params: {
+  url: string;
+  token: string | null;
+  title?: string;
+  onEvent: (event: IngestionStreamEvent) => void;
+  signal?: AbortSignal;
+}): Promise<IngestionStreamResult> {
+  const { url, token, title, onEvent, signal } = params;
+  const body = JSON.stringify({ url: url.trim(), title: title?.trim() || undefined });
+  const streamPath = "/papers/link/stream";
+  const started = performance.now();
+  const timestampMs = Date.now();
+
+  onEvent({
+    type: "stage",
+    stage: "parsing",
+    progress: 10,
+    message: "Connecting to paper link...",
+    detail: url.trim(),
+    timestamp_ms: Date.now(),
+  });
+
+  const streamRes = await fetch(`${API_BASE}${streamPath}`, {
+    method: "POST",
+    headers: authHeaders(token, {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    }),
+    body,
+    signal,
+  });
+
+  if (streamRes.status === 404 || streamRes.status === 405) {
+    const paper = await addPaperLink(url, token, title);
+    onEvent({ type: "paper_saved", paper, count: 1, timestamp_ms: Date.now() });
+    onEvent({
+      type: "done",
+      status: "ingested",
+      paper,
+      papers: [paper],
+      message: `Saved '${paper.title}'`,
+      warnings: [],
+      timestamp_ms: Date.now(),
+    });
+    return { status: "ingested", paper, papers: [paper], message: `Saved '${paper.title}'`, warnings: [] };
+  }
+
+  if (!streamRes.ok) {
+    const rawText = await streamRes.text();
+    const errMsg = extractErrorMessage(rawText, streamRes.status);
+    recordApiLog({
+      id: crypto.randomUUID(),
+      timestampMs,
+      method: "POST",
+      path: streamPath,
+      status: streamRes.status,
+      ok: false,
+      durationMs: Math.round(performance.now() - started),
+      requestPreview: body,
+      responsePreview: rawText.slice(0, 1500),
+      error: errMsg,
+    });
+    throw new Error(errMsg);
+  }
+
+  return consumeIngestionSseStream({
+    res: streamRes,
+    path: streamPath,
+    started,
+    timestampMs,
+    requestPreview: body,
+    onEvent,
+  });
+}
+
+export async function uploadPaper(
+  file: File,
+  token: string | null,
+  title?: string
+): Promise<PaperMetadata> {
+  const result = await uploadPaperStream({
+    file,
+    token,
+    title,
+    onEvent: () => {},
+  });
+  if (result.status !== "ingested" || !result.paper) {
+    throw new Error(result.message || "Upload failed");
+  }
+  return result.paper;
 }
 
 export async function addPaperLink(

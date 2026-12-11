@@ -1192,12 +1192,30 @@ class DynamoDBPaperStore(PaperStore):
     def get_visual_bytes(self, paper_id: str, asset_id: str) -> tuple[bytes, str] | None:
         return _run_sync(self.aget_visual_bytes(paper_id, asset_id))
 
+    @staticmethod
+    async def _notify_progress(
+        on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None,
+        stage: str,
+        message: str,
+        progress: int | None = None,
+    ) -> None:
+        if on_progress is None:
+            return
+        try:
+            maybe_coro = on_progress(stage, message, progress)
+            if maybe_coro is not None:
+                await maybe_coro
+        except Exception:
+            logger.debug("Progress callback failed; ignoring.", exc_info=True)
+
     async def _index_paper_vectors(
         self,
         document: PaperDocument,
         *,
         raw_bytes: bytes | None = None,
         visual_bytes_by_id: dict[str, tuple[PaperVisualAsset, bytes]] | None = None,
+        on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None = None,
+        warnings_out: list[str] | None = None,
     ) -> list[str]:
         """Embed (in batches + multimodal for figures/graphs) and index into the search backend."""
         meta = document.metadata
@@ -1212,21 +1230,66 @@ class DynamoDBPaperStore(PaperStore):
 
         multimodal_fn = getattr(self.embedder, "embed_multimodal", None)
         use_multimodal_profile = bool(meta.has_raw_image and raw_bytes and callable(multimodal_fn))
+        multimodal_unavailable = False
+
+        def _record_multimodal_warning() -> None:
+            warn_msg = (
+                "Multimodal image embedding is temporarily unavailable on the embedding provider; "
+                "indexed using extracted text and visual analysis instead."
+            )
+            if warnings_out is not None and warn_msg not in warnings_out:
+                warnings_out.append(warn_msg)
 
         vectors_by_key: dict[str, list[float]] = {}
         if use_multimodal_profile:
             assert multimodal_fn is not None
-            vectors_by_key[profile_key] = await multimodal_fn(
-                text=profile_text,
-                image_bytes=raw_bytes,
-                image_mime_type=meta.content_type,
-                purpose="document",
+            await self._notify_progress(
+                on_progress,
+                "embedding",
+                "Generating multimodal image + text embedding...",
+                80,
             )
+            try:
+                vectors_by_key[profile_key] = await multimodal_fn(
+                    text=profile_text,
+                    image_bytes=raw_bytes,
+                    image_mime_type=meta.content_type,
+                    purpose="document",
+                )
+            except Exception:
+                multimodal_unavailable = True
+                logger.warning(
+                    "Multimodal profile embedding failed for paper '%s'; falling back to text-only embedding.",
+                    meta.paper_id,
+                    exc_info=True,
+                )
+                _record_multimodal_warning()
+                await self._notify_progress(
+                    on_progress,
+                    "embedding_fallback",
+                    "Image embedding provider unavailable — falling back to text-only embedding...",
+                    83,
+                )
+                vectors_by_key[profile_key] = await self.embedder.embed(
+                    profile_text, purpose="document"
+                )
             if body_passages:
+                await self._notify_progress(
+                    on_progress,
+                    "embedding",
+                    f"Embedding {len(body_passages)} text chunks...",
+                    85,
+                )
                 body_vecs = await self._embed_passages([t for _, t, _ in body_passages])
                 for (key, _, _), vec in zip(body_passages, body_vecs, strict=True):
                     vectors_by_key[key] = vec
         else:
+            await self._notify_progress(
+                on_progress,
+                "embedding",
+                f"Embedding {len(passages)} text {'passage' if len(passages) == 1 else 'passages'}...",
+                82,
+            )
             all_vecs = await self._embed_passages([t for _, t, _ in passages])
             for (key, _, _), vec in zip(passages, all_vecs, strict=True):
                 vectors_by_key[key] = vec
@@ -1243,6 +1306,13 @@ class DynamoDBPaperStore(PaperStore):
                 visual_items.append((asset, loaded[0] if loaded else None))
 
         seen_keys = {k for k, _, _ in passages}
+        if visual_items:
+            await self._notify_progress(
+                on_progress,
+                "embedding",
+                f"Embedding {len(visual_items)} visual {'asset' if len(visual_items) == 1 else 'assets'}...",
+                88,
+            )
         for asset, img_bytes in visual_items:
             vtext = self._visual_passage_text(document, asset)
             vkey = self._memory_key_for(vtext)
@@ -1260,7 +1330,7 @@ class DynamoDBPaperStore(PaperStore):
                 "width": asset.width,
                 "height": asset.height,
             }
-            if img_bytes and callable(multimodal_fn):
+            if img_bytes and callable(multimodal_fn) and not multimodal_unavailable:
                 try:
                     vec = await multimodal_fn(
                         text=vtext,
@@ -1269,11 +1339,13 @@ class DynamoDBPaperStore(PaperStore):
                         purpose="document",
                     )
                 except Exception:
+                    multimodal_unavailable = True
                     logger.warning(
                         "Multimodal embedding failed for visual '%s'; falling back to caption text.",
                         asset.asset_id,
                         exc_info=True,
                     )
+                    _record_multimodal_warning()
                     vec = await self.embedder.embed(vtext, purpose="document")
             else:
                 vec = await self.embedder.embed(vtext, purpose="document")
@@ -1282,6 +1354,13 @@ class DynamoDBPaperStore(PaperStore):
 
         all_indexed = [*passages, *visual_passages]
         written_keys: list[str] = [key for key, _, _ in all_indexed]
+
+        await self._notify_progress(
+            on_progress,
+            "indexing",
+            f"Writing {len(all_indexed)} indexed {'entry' if len(all_indexed) == 1 else 'entries'} to vector & keyword search...",
+            93,
+        )
 
         if self.search_engine is not None:
             search_chunks = [
@@ -1346,9 +1425,19 @@ class DynamoDBPaperStore(PaperStore):
         *,
         raw_bytes: bytes | None = None,
         raw_filename: str | None = None,
+        on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None = None,
+        warnings_out: list[str] | None = None,
     ) -> PaperDocument:
         meta = document.metadata
         meta.document_storage_key = f"{PAPERS_CATALOG_NAMESPACE}/{self._doc_key(meta.paper_id)}"
+        already_existed = await self.catalog_storage.read(self._meta_key(meta.paper_id)) is not None
+
+        await self._notify_progress(
+            on_progress,
+            "saving",
+            f"Storing '{meta.title}' & extracting visual assets...",
+            76,
+        )
 
         if raw_bytes is not None:
             if not meta.content_sha256:
@@ -1372,6 +1461,24 @@ class DynamoDBPaperStore(PaperStore):
 
         visual_bytes_by_id = await self._persist_visual_assets(document, raw_bytes=raw_bytes)
 
+        try:
+            await self._index_paper_vectors(
+                document,
+                raw_bytes=raw_bytes,
+                visual_bytes_by_id=visual_bytes_by_id,
+                on_progress=on_progress,
+                warnings_out=warnings_out,
+            )
+        except Exception:
+            # Avoid leaving orphaned raw/visual blobs when indexing fails for a brand-new paper.
+            if not already_existed:
+                with contextlib.suppress(Exception):
+                    await self.catalog_storage.delete(self._raw_key(meta.paper_id))
+                for asset_id in visual_bytes_by_id:
+                    with contextlib.suppress(Exception):
+                        await self.catalog_storage.delete(self._visual_key(meta.paper_id, asset_id))
+            raise
+
         await self.catalog_storage.write(
             self._doc_key(meta.paper_id),
             document.model_dump_json().encode("utf-8"),
@@ -1385,10 +1492,11 @@ class DynamoDBPaperStore(PaperStore):
                 self._hash_key(meta.content_sha256),
                 meta.paper_id.encode("utf-8"),
             )
-        await self._index_paper_vectors(
-            document,
-            raw_bytes=raw_bytes,
-            visual_bytes_by_id=visual_bytes_by_id,
+        await self._notify_progress(
+            on_progress,
+            "indexed",
+            f"Saved & indexed '{meta.title}'",
+            96,
         )
         return document
 

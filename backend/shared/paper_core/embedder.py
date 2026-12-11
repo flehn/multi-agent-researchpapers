@@ -115,6 +115,8 @@ class NemotronEmbedder:
         aws_region: str = "us-east-1",
         api_format: NemotronApiFormat = "auto",
         timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 0.5,
         query_cache_size: int = 1024,
         query_cache_ttl_seconds: float = 600.0,
         http_client: httpx.AsyncClient | None = None,
@@ -135,6 +137,8 @@ class NemotronEmbedder:
         self._aws_region = aws_region
         self._api_format = api_format
         self._timeout = timeout_seconds
+        self._max_retries = max(0, int(max_retries))
+        self._retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
         self._external_http_client = http_client is not None
         self._http_client = http_client
         self._sagemaker_client = sagemaker_client
@@ -426,6 +430,34 @@ class NemotronEmbedder:
             "truncate": "END",
         }
 
+    @staticmethod
+    def _payload_has_image(payload: dict[str, Any]) -> bool:
+        raw_inputs = payload.get("input") or payload.get("inputs")
+        if isinstance(raw_inputs, list):
+            for item in raw_inputs:
+                if isinstance(item, str) and "<img " in item:
+                    return True
+                if isinstance(item, dict):
+                    content = item.get("content")
+                    if isinstance(content, list) and any(
+                        isinstance(part, dict) and part.get("type") == "image_url"
+                        for part in content
+                    ):
+                        return True
+        return False
+
+    @staticmethod
+    def _parse_retry_after(header_value: str | None) -> float | None:
+        if not header_value:
+            return None
+        try:
+            seconds = float(header_value.strip())
+            if math.isfinite(seconds) and seconds > 0:
+                return min(seconds, 4.0)
+        except ValueError:
+            pass
+        return None
+
     async def _post_json(self, payload: dict[str, Any]) -> dict[str, Any]:
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -444,23 +476,68 @@ class NemotronEmbedder:
             )
 
         client = self._get_http_client()
-        try:
-            resp = await client.post(self.endpoint_url, json=payload, headers=headers)
-            if resp.status_code >= 400:
-                detail = resp.text[:400]
-                raise StorageError(
-                    f"Nemotron embedding request failed (HTTP {resp.status_code}): {detail}"
+        retryable_statuses = {429, 500, 502, 503, 504}
+        has_image = self._payload_has_image(payload)
+        max_attempts = 1 + self._max_retries
+        last_error: StorageError | None = None
+
+        for attempt in range(max_attempts):
+            try:
+                resp = await client.post(self.endpoint_url, json=payload, headers=headers)
+                if resp.status_code >= 400:
+                    detail = resp.text[:400]
+                    err = StorageError(
+                        f"Nemotron embedding request failed (HTTP {resp.status_code}): {detail}"
+                    )
+                    if resp.status_code in retryable_statuses and attempt < max_attempts - 1:
+                        # If image content-safety screening is down upstream, retry at most once
+                        # briefly so multimodal -> text fallback kicks in without stalling the user.
+                        is_image_safety_503 = (
+                            has_image
+                            and resp.status_code == 503
+                            and "content safety screening" in detail.lower()
+                        )
+                        if is_image_safety_503 and attempt >= 1:
+                            raise err
+                        retry_after = self._parse_retry_after(resp.headers.get("retry-after"))
+                        delay = (
+                            min(0.35, self._retry_backoff_seconds)
+                            if is_image_safety_503
+                            else (
+                                retry_after
+                                if retry_after is not None
+                                else self._retry_backoff_seconds * (2**attempt)
+                            )
+                        )
+                        last_error = err
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    raise err
+                parsed = resp.json()
+                if not isinstance(parsed, dict):
+                    raise StorageError("Nemotron embedding endpoint returned non-object JSON.")
+                return parsed
+            except StorageError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                err = StorageError(
+                    f"Nemotron embedding request to '{self.endpoint_url}' failed ({type(exc).__name__}): {exc}"
                 )
-            parsed = resp.json()
-            if not isinstance(parsed, dict):
-                raise StorageError("Nemotron embedding endpoint returned non-object JSON.")
-            return parsed
-        except StorageError:
-            raise
-        except Exception as exc:
-            raise StorageError(
-                f"Nemotron embedding request to '{self.endpoint_url}' failed ({type(exc).__name__}): {exc}"
-            ) from exc
+                if attempt < max_attempts - 1:
+                    last_error = err
+                    delay = self._retry_backoff_seconds * (2**attempt)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                raise err from exc
+            except Exception as exc:
+                raise StorageError(
+                    f"Nemotron embedding request to '{self.endpoint_url}' failed ({type(exc).__name__}): {exc}"
+                ) from exc
+
+        assert last_error is not None
+        raise last_error
 
     async def _invoke_sagemaker(self, payload: dict[str, Any]) -> dict[str, Any]:
         def _call() -> dict[str, Any]:

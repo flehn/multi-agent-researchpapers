@@ -1,6 +1,12 @@
 import { ClipboardEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
 import { AnswerView } from "./components/AnswerView";
+import {
+  IngestionJobState,
+  IngestionPanel,
+  applyIngestionStreamEvent,
+  createInitialIngestionJob,
+} from "./components/IngestionPanel";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
 import { RagEvalsPage } from "./components/RagEvalsPage";
@@ -13,14 +19,14 @@ import {
   PaperSearchHit,
   StructuredAnswer,
   VisualEvidence,
-  addPaperLink,
+  addPaperLinkStream,
   askPapersStream,
   deletePaper,
   getApiCallLogs,
   listPapers,
   searchPapers,
   subscribeApiCallLogs,
-  uploadPaper,
+  uploadPaperStream,
 } from "./lib/api";
 import {
   getStoredAccessToken,
@@ -312,7 +318,8 @@ export function App() {
   const [viewingPaperId, setViewingPaperId] = useState<string | null>(null);
 
   const [linkUrl, setLinkUrl] = useState("");
-  const [ingesting, setIngesting] = useState(false);
+  const [ingestionJob, setIngestionJob] = useState<IngestionJobState | null>(null);
+  const ingesting = ingestionJob?.status === "running";
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [prompt, setPrompt] = useState("");
@@ -327,6 +334,8 @@ export function App() {
   const questionInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const ingestionAbortRef = useRef<AbortController | null>(null);
+  const ingestionPreviewUrlRef = useRef<string | null>(null);
   const cognitoReady = isCognitoConfigured();
 
   useEffect(() => {
@@ -436,40 +445,166 @@ export function App() {
     }
   }
 
+  const clearIngestionPreviewUrl = useCallback(() => {
+    if (ingestionPreviewUrlRef.current) {
+      URL.revokeObjectURL(ingestionPreviewUrlRef.current);
+      ingestionPreviewUrlRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      ingestionAbortRef.current?.abort();
+      clearIngestionPreviewUrl();
+    };
+  }, [clearIngestionPreviewUrl]);
+
   async function handleFileUpload(file: File | undefined) {
     if (!file || ingesting) return;
     setError(null);
-    setIngesting(true);
+    clearIngestionPreviewUrl();
+
+    const lower = file.name.toLowerCase();
+    const isImage = file.type.startsWith("image/") || /\.(png|jpe?g)$/.test(lower);
+    const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+    if (previewUrl) ingestionPreviewUrlRef.current = previewUrl;
+
+    const initialJob = createInitialIngestionJob({ kind: "file", file, previewUrl });
+    setIngestionJob(initialJob);
+
+    const controller = new AbortController();
+    ingestionAbortRef.current = controller;
+
     try {
-      const created = await uploadPaper(file, accessToken);
-      setPapers((prev) => [created, ...prev.filter((p) => p.paper_id !== created.paper_id)]);
-      setExpandedPaperId(created.paper_id);
-      // Refresh catalog so multi-paper extractions (e.g. from a screenshot of URLs) all appear
-      await refreshPapers(accessToken);
+      const outcome = await uploadPaperStream({
+        file,
+        token: accessToken,
+        signal: controller.signal,
+        onEvent: (ev) => {
+          setIngestionJob((prev) =>
+            prev && prev.id === initialJob.id ? applyIngestionStreamEvent(prev, ev) : prev
+          );
+          if (ev.type === "paper_saved" && ev.paper) {
+            const saved = ev.paper;
+            setPapers((prev) => [saved, ...prev.filter((p) => p.paper_id !== saved.paper_id)]);
+            setExpandedPaperId(saved.paper_id);
+          }
+        },
+      });
+      if (outcome.status === "ingested" && outcome.paper) {
+        const primary = outcome.paper;
+        setPapers((prev) => [primary, ...prev.filter((p) => p.paper_id !== primary.paper_id)]);
+        setExpandedPaperId(primary.paper_id);
+        // Refresh catalog so multi-paper extractions (e.g. from a screenshot of URLs) all appear
+        await refreshPapers(accessToken);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
+      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      setIngestionJob((prev) => {
+        if (!prev || prev.id !== initialJob.id) return prev;
+        if (isAbort) {
+          return {
+            ...prev,
+            status: "cancelled",
+            finishedAtMs: Date.now(),
+            headline: "Upload cancelled",
+            message: "You cancelled this upload before it finished.",
+          };
+        }
+        return applyIngestionStreamEvent(prev, {
+          type: "error",
+          status: "failed",
+          error: err instanceof Error ? err.message : "Upload failed",
+          timestamp_ms: Date.now(),
+        });
+      });
     } finally {
-      setIngesting(false);
+      ingestionAbortRef.current = null;
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  async function submitLinkIngestion(rawUrl: string) {
+    const url = rawUrl.trim();
+    if (!url || ingesting) return;
+    setError(null);
+    clearIngestionPreviewUrl();
+
+    const initialJob = createInitialIngestionJob({ kind: "link", url });
+    setIngestionJob(initialJob);
+
+    const controller = new AbortController();
+    ingestionAbortRef.current = controller;
+
+    try {
+      const outcome = await addPaperLinkStream({
+        url,
+        token: accessToken,
+        signal: controller.signal,
+        onEvent: (ev) => {
+          setIngestionJob((prev) =>
+            prev && prev.id === initialJob.id ? applyIngestionStreamEvent(prev, ev) : prev
+          );
+          if (ev.type === "paper_saved" && ev.paper) {
+            const saved = ev.paper;
+            setPapers((prev) => [saved, ...prev.filter((p) => p.paper_id !== saved.paper_id)]);
+            setExpandedPaperId(saved.paper_id);
+          }
+        },
+      });
+      if (outcome.status === "ingested" && outcome.paper) {
+        setLinkUrl("");
+        const primary = outcome.paper;
+        setPapers((prev) => [primary, ...prev.filter((p) => p.paper_id !== primary.paper_id)]);
+        setExpandedPaperId(primary.paper_id);
+      }
+    } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      setIngestionJob((prev) => {
+        if (!prev || prev.id !== initialJob.id) return prev;
+        if (isAbort) {
+          return {
+            ...prev,
+            status: "cancelled",
+            finishedAtMs: Date.now(),
+            headline: "Link import cancelled",
+            message: "You cancelled this link import before it finished.",
+          };
+        }
+        return applyIngestionStreamEvent(prev, {
+          type: "error",
+          status: "failed",
+          error: err instanceof Error ? err.message : "Adding paper link failed",
+          timestamp_ms: Date.now(),
+        });
+      });
+    } finally {
+      ingestionAbortRef.current = null;
     }
   }
 
   async function handleLinkSubmit(event: FormEvent) {
     event.preventDefault();
-    const url = linkUrl.trim();
-    if (!url || ingesting) return;
-    setError(null);
-    setIngesting(true);
-    try {
-      const created = await addPaperLink(url, accessToken);
-      setLinkUrl("");
-      setPapers((prev) => [created, ...prev.filter((p) => p.paper_id !== created.paper_id)]);
-      setExpandedPaperId(created.paper_id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Adding paper link failed");
-    } finally {
-      setIngesting(false);
+    await submitLinkIngestion(linkUrl);
+  }
+
+  function handleCancelIngestion() {
+    ingestionAbortRef.current?.abort();
+  }
+
+  function handleRetryIngestion() {
+    if (!ingestionJob || ingesting) return;
+    if (ingestionJob.kind === "file" && ingestionJob.file) {
+      void handleFileUpload(ingestionJob.file);
+    } else if (ingestionJob.kind === "link" && ingestionJob.url) {
+      void submitLinkIngestion(ingestionJob.url);
     }
+  }
+
+  function handleDismissIngestion() {
+    if (ingesting) return;
+    clearIngestionPreviewUrl();
+    setIngestionJob(null);
   }
 
   async function handleDeletePaper(paperId: string) {
@@ -736,7 +871,20 @@ export function App() {
         </div>
       </header>
 
-      {error && view === "workspace" && <div className="banner-error">{error}</div>}
+      {error && view === "workspace" && (
+        <div className="banner-error" role="alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            className="banner-error-close"
+            onClick={() => setError(null)}
+            aria-label="Dismiss error"
+            title="Dismiss"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       {view === "observability" ? (
         <ObservabilityDashboard accessToken={accessToken} cognitoReady={cognitoReady} />
@@ -796,50 +944,22 @@ export function App() {
               )}
             </div>
 
-            <div className="ingest-box">
-              <label className="upload-label">
-                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" aria-hidden="true">
-                  <path
-                    d="M9 12V3.5M9 3.5L5.75 6.75M9 3.5L12.25 6.75M3 13.5V14.25C3 14.94 3.56 15.5 4.25 15.5H13.75C14.44 15.5 15 14.94 15 14.25V13.5"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span>
-                  {ingesting ? "Inspecting & saving paper..." : "Upload PDF / Image / MD / TXT"}
-                </span>
-                <input
-                  id="input-paper-file"
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".pdf,.png,.jpg,.jpeg,.txt,.md,.html,.htm"
-                  disabled={ingesting}
-                  onChange={(e) => void handleFileUpload(e.target.files?.[0])}
-                />
-              </label>
-
-              <form className="link-form" onSubmit={handleLinkSubmit}>
-                <input
-                  id="input-paper-url"
-                  type="url"
-                  placeholder="Paste any paper URL..."
-                  value={linkUrl}
-                  onChange={(e) => setLinkUrl(e.target.value)}
-                  disabled={ingesting}
-                  required
-                />
-                <button
-                  id="btn-add-link"
-                  type="submit"
-                  className="btn primary"
-                  disabled={ingesting || !linkUrl.trim()}
-                >
-                  Add
-                </button>
-              </form>
-            </div>
+            <IngestionPanel
+              job={ingestionJob}
+              linkUrl={linkUrl}
+              onLinkUrlChange={setLinkUrl}
+              fileInputRef={fileInputRef}
+              onFileSelected={(file) => void handleFileUpload(file)}
+              onLinkSubmit={handleLinkSubmit}
+              onCancel={handleCancelIngestion}
+              onRetry={handleRetryIngestion}
+              onDismiss={handleDismissIngestion}
+              onOpenPaper={(pid) => setViewingPaperId(pid)}
+              onAskPaper={(pid) => {
+                setSelectedPaperIds([pid]);
+                setTimeout(() => questionInputRef.current?.focus(), 60);
+              }}
+            />
 
             <div className="paper-list">
               {papers.length === 0 ? (

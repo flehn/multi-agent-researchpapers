@@ -652,6 +652,7 @@ class AgentSystemFactory:
                         resolved_url=wm.get("resolved_url") or cleaned_url,
                         method=str(wm.get("ingest_method") or "pdf"),
                         message=message or "Paper verified and saved to DynamoDBStorage.",
+                        warnings=list(wm.get("indexing_warnings") or []),
                     )
 
             outcome_status = _classify_uncommitted_outcome(message)
@@ -911,6 +912,7 @@ class AgentSystemFactory:
                     resolved_url=None,
                     method="image" if is_image else "upload",
                     message=message or summary_text,
+                    warnings=list(wm.get("indexing_warnings") or []),
                 )
 
             outcome_status = _classify_uncommitted_outcome(message)
@@ -947,6 +949,949 @@ class AgentSystemFactory:
                 )
             )
             raise
+
+    @staticmethod
+    async def _iter_agent_with_progress(
+        stream: AsyncIterator[dict[str, Any]],
+        progress_queue: asyncio.Queue[dict[str, Any]],
+    ) -> AsyncIterator[tuple[Literal["agent", "progress"], Any]]:
+        """Multiplex Strands stream_async events with real-time storage/indexing progress events.
+
+        Runs ``stream`` inside a single producer task so Python contextvars (such as
+        OpenTelemetry spans created inside Strands) attach and detach in the same task.
+        """
+        merged: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+        async def _pump_agent() -> None:
+            try:
+                async for item in stream:
+                    await merged.put(("agent", item))
+            except BaseException as exc:
+                await merged.put(("error", exc))
+            else:
+                await merged.put(("end", None))
+
+        async def _pump_progress() -> None:
+            while True:
+                ev = await progress_queue.get()
+                await merged.put(("progress", ev))
+
+        agent_task = asyncio.create_task(_pump_agent())
+        progress_task = asyncio.create_task(_pump_progress())
+        try:
+            while True:
+                kind, payload = await merged.get()
+                if kind == "end":
+                    break
+                if kind == "error":
+                    raise payload
+                if kind == "agent":
+                    yield ("agent", payload)
+                elif kind == "progress":
+                    yield ("progress", payload)
+            while not progress_queue.empty():
+                yield ("progress", progress_queue.get_nowait())
+        finally:
+            progress_task.cancel()
+            if not agent_task.done():
+                agent_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await progress_task
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await agent_task
+
+    @staticmethod
+    def _format_size_label(num_bytes: int) -> str:
+        if num_bytes >= 1024 * 1024:
+            return f"{num_bytes / (1024 * 1024):.1f} MB"
+        if num_bytes >= 1024:
+            return f"{num_bytes / 1024:.0f} KB"
+        return f"{num_bytes} B"
+
+    async def _stream_ingestion_agent(
+        self,
+        *,
+        agent: Agent,
+        prompt_input: Any,
+        invocation_state: dict[str, Any],
+        limits: Limits,
+        wm: SharedWorkingMemory,
+        progress_queue: asyncio.Queue[dict[str, Any]],
+        deadline: float,
+        cancel_signal: threading.Event,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream live thinking, tool calls, indexing sub-steps, and saved papers from an ingestion agent."""
+        tool_names_by_id: dict[str, str] = {}
+        started_tool_ids: set[str] = set()
+        emitted_saved_ids: set[str] = set()
+        emitted_warnings: set[str] = set()
+        seen_reasoning_via_top_level = False
+        cycle_num = 0
+        final_result: Any = None
+
+        raw_stream = agent.stream_async(
+            prompt_input,
+            invocation_state=invocation_state,
+            cancel_signal=cancel_signal,
+            limits=limits,
+        )
+        async for source, ev in self._iter_agent_with_progress(raw_stream, progress_queue):
+            if time.monotonic() > deadline:
+                cancel_signal.set()
+                raise TimeoutError("Paper ingestion timed out.")
+
+            if source == "progress":
+                yield ev
+                continue
+
+            if not isinstance(ev, dict):
+                continue
+
+            if ev.get("start_event_loop"):
+                cycle_num += 1
+                yield {
+                    "type": "thinking",
+                    "cycle": cycle_num,
+                    "message": (
+                        "Examining document content & metadata..."
+                        if cycle_num == 1
+                        else "Verifying & saving extracted paper details..."
+                    ),
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+
+            top_reasoning = ev.get("reasoningText")
+            if isinstance(top_reasoning, str) and top_reasoning:
+                seen_reasoning_via_top_level = True
+                yield {
+                    "type": "thinking_delta",
+                    "delta": top_reasoning,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+
+            raw_ev = ev.get("event")
+            if isinstance(raw_ev, dict):
+                cb_start = raw_ev.get("contentBlockStart")
+                if isinstance(cb_start, dict):
+                    tool_use = cb_start.get("start", {}).get("toolUse")
+                    if isinstance(tool_use, dict):
+                        tu_id = str(tool_use.get("toolUseId") or uuid.uuid4().hex[:8])
+                        tu_name = str(tool_use.get("name") or "tool")
+                        tool_names_by_id[tu_id] = tu_name
+                        if tu_id not in started_tool_ids:
+                            started_tool_ids.add(tu_id)
+                            yield {
+                                "type": "tool_start",
+                                "tool_use_id": tu_id,
+                                "tool_name": tu_name,
+                                "label": self._friendly_tool_label(tu_name),
+                                "timestamp_ms": int(time.time() * 1000),
+                            }
+                            if tu_name == "save_paper":
+                                yield {
+                                    "type": "stage",
+                                    "stage": "saving",
+                                    "progress": 72,
+                                    "message": "Saving & indexing paper in Knowledge Base...",
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+
+                if not seen_reasoning_via_top_level:
+                    cb_delta = raw_ev.get("contentBlockDelta")
+                    if isinstance(cb_delta, dict):
+                        rc = cb_delta.get("delta", {}).get("reasoningContent")
+                        if isinstance(rc, dict):
+                            r_text = rc.get("text") or (
+                                rc.get("reasoningText", {}).get("text")
+                                if isinstance(rc.get("reasoningText"), dict)
+                                else ""
+                            )
+                            if isinstance(r_text, str) and r_text:
+                                yield {
+                                    "type": "thinking_delta",
+                                    "delta": r_text,
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+
+            msg = ev.get("message")
+            if isinstance(msg, dict):
+                role = msg.get("role")
+                blocks = msg.get("content", [])
+                if role == "assistant" and isinstance(blocks, list):
+                    for block in blocks:
+                        if isinstance(block, dict) and "toolUse" in block:
+                            tu = block["toolUse"]
+                            tu_id = str(tu.get("toolUseId") or "")
+                            tu_name = str(tu.get("name") or tool_names_by_id.get(tu_id, "tool"))
+                            tool_names_by_id[tu_id] = tu_name
+                            detail = self._friendly_tool_input(tu_name, tu.get("input"))
+                            if tu_id and tu_id not in started_tool_ids:
+                                started_tool_ids.add(tu_id)
+                                yield {
+                                    "type": "tool_start",
+                                    "tool_use_id": tu_id,
+                                    "tool_name": tu_name,
+                                    "label": self._friendly_tool_label(tu_name),
+                                    "detail": detail,
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+                                if tu_name == "save_paper":
+                                    yield {
+                                        "type": "stage",
+                                        "stage": "saving",
+                                        "progress": 74,
+                                        "message": detail or "Saving & indexing paper...",
+                                        "timestamp_ms": int(time.time() * 1000),
+                                    }
+                            elif detail:
+                                yield {
+                                    "type": "tool_update",
+                                    "tool_use_id": tu_id,
+                                    "tool_name": tu_name,
+                                    "detail": detail,
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+                elif role == "user" and isinstance(blocks, list):
+                    for block in blocks:
+                        if isinstance(block, dict) and "toolResult" in block:
+                            tr = block["toolResult"]
+                            tu_id = str(tr.get("toolUseId") or "")
+                            tu_name = tool_names_by_id.get(tu_id, "tool")
+                            status = str(tr.get("status") or "success")
+                            yield {
+                                "type": "tool_end",
+                                "tool_use_id": tu_id,
+                                "tool_name": tu_name,
+                                "status": "error" if status == "error" else "ok",
+                                "timestamp_ms": int(time.time() * 1000),
+                            }
+                    for warn in list(wm.get("indexing_warnings") or []):
+                        if warn not in emitted_warnings:
+                            emitted_warnings.add(warn)
+                            yield {
+                                "type": "warning",
+                                "message": warn,
+                                "timestamp_ms": int(time.time() * 1000),
+                            }
+                    for sid in list(wm.get("saved_paper_ids") or []):
+                        sid_str = str(sid)
+                        if sid_str and sid_str not in emitted_saved_ids:
+                            loaded = await self.paper_store.aget(sid_str)
+                            if loaded is not None:
+                                emitted_saved_ids.add(sid_str)
+                                yield {
+                                    "type": "paper_saved",
+                                    "paper": loaded.metadata.model_dump(),
+                                    "count": len(emitted_saved_ids),
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+
+            if "result" in ev:
+                final_result = ev["result"]
+
+        # Store final_result on working memory so caller can read message + metrics cleanly
+        wm.put("_stream_final_result", final_result, author="orchestrator")
+
+    async def ingest_s3_stream(
+        self,
+        *,
+        s3_key: str,
+        filename: str,
+        content_type: str | None = None,
+        title: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream live ingestion progress while reading from S3 staging, analyzing, and saving."""
+        if not self.paper_store.supports_staged_s3_upload:
+            yield {
+                "type": "error",
+                "status": "failed",
+                "error": "S3 staged ingestion requires PAPERS_S3_BUCKET to be configured.",
+                "timestamp_ms": int(time.time() * 1000),
+            }
+            return
+        yield {
+            "type": "stage",
+            "stage": "downloading_staged",
+            "progress": 28,
+            "message": f"Loading '{filename}' from S3 staging...",
+            "timestamp_ms": int(time.time() * 1000),
+        }
+        try:
+            raw_bytes = await asyncio.to_thread(self.paper_store.get_staged_bytes, s3_key)
+            async for ev in self.ingest_upload_stream(
+                raw_bytes,
+                filename=filename,
+                content_type=content_type,
+                title=title,
+                http_client=http_client,
+            ):
+                yield ev
+        except Exception as exc:
+            yield {
+                "type": "error",
+                "status": "failed",
+                "error": f"S3 upload ingestion failed ({type(exc).__name__}): {exc}",
+                "timestamp_ms": int(time.time() * 1000),
+            }
+        finally:
+            await asyncio.to_thread(self.paper_store.delete_staged_object, s3_key)
+
+    async def ingest_upload_stream(
+        self,
+        raw_bytes: bytes,
+        *,
+        filename: str,
+        content_type: str | None = None,
+        title: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream live progress stages, gatekeeper verdicts, VLM activity, and indexing status for an upload."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        signal = threading.Event()
+        deadline = time.monotonic() + self.settings.request_timeout_seconds
+        progress_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def _on_progress(stage: str, message: str, progress: int | None = None) -> None:
+            progress_queue.put_nowait(
+                {
+                    "type": "stage",
+                    "stage": stage,
+                    "progress": progress,
+                    "message": message,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+            )
+
+        try:
+            size_label = self._format_size_label(len(raw_bytes))
+            yield {
+                "type": "stage",
+                "stage": "parsing",
+                "progress": 32,
+                "message": f"Parsing {filename} ({size_label})...",
+                "timestamp_ms": int(time.time() * 1000),
+            }
+            doc = parse_paper_bytes(
+                raw_bytes,
+                filename=filename,
+                source_type="upload",
+                source_ref=filename,
+                content_type=content_type,
+                title_override=title,
+            )
+
+            is_pdf = doc.metadata.has_raw_pdf
+            is_image = doc.metadata.has_raw_image
+            if is_image:
+                kind_summary = f"Detected {doc.metadata.content_type.split('/')[-1].upper()} image ({size_label})"
+            elif is_pdf:
+                kind_summary = f"Parsed {doc.metadata.page_count}-page PDF ({size_label})"
+            else:
+                kind_summary = f"Parsed text document ({doc.metadata.char_count:,} chars)"
+
+            yield {
+                "type": "stage",
+                "stage": "screening",
+                "progress": 42,
+                "message": "Screening file with Decision 1 gatekeeper...",
+                "detail": kind_summary,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+
+            gate_decision = await self._run_ingestion_gate(
+                wm,
+                source_label=filename,
+                pdf_bytes=raw_bytes if is_pdf else None,
+                image_bytes=raw_bytes if is_image else None,
+                image_mime_type=doc.metadata.content_type if is_image else None,
+                text_content="" if (is_pdf or is_image) else doc.full_text,
+            )
+            if gate_decision is not None:
+                yield {
+                    "type": "gate_result",
+                    "verdict": gate_decision.verdict,
+                    "image_kind": gate_decision.image_kind,
+                    "reason": gate_decision.reason,
+                    "latency_ms": gate_decision.latency_ms,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+
+            if gate_decision is not None and gate_decision.verdict in {
+                "reject_not_paper",
+                "reject_prompt_injection",
+            }:
+                self._save_trace(
+                    self._build_trace_record(
+                        wm,
+                        trace_id=trace_id,
+                        action="ingest_upload",
+                        status="rejected",
+                        started_at_ms=started_ms,
+                        input_summary=filename,
+                        output_summary=gate_decision.reason,
+                        error=gate_decision.reason,
+                        metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
+                    )
+                )
+                yield {
+                    "type": "done",
+                    "status": "rejected",
+                    "paper": None,
+                    "papers": [],
+                    "resolved_url": None,
+                    "method": "none",
+                    "message": gate_decision.reason,
+                    "warnings": [],
+                    "duration_ms": int(time.time() * 1000) - started_ms,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                return
+
+            tools = build_ingestion_tools(
+                self.paper_store,
+                staged_doc=doc,
+                staged_raw=raw_bytes,
+                staged_filename=filename,
+                allow_url_tools=is_image,
+                http_client=http_client,
+                on_progress=_on_progress,
+            )
+            agent = self._build_paper_agent(
+                tools=tools,
+                working_memory=wm,
+                enable_web_search=self.settings.enable_web_search if is_image else False,
+            )
+
+            prompt_input: Any
+            if is_pdf:
+                if len(raw_bytes) > MAX_VLM_PDF_BYTES:
+                    raise ValueError(
+                        f"PDF size ({len(raw_bytes)} bytes) exceeds the 50 MB inline Gemini limit."
+                    )
+                safe_name = (
+                    re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48] or doc.metadata.paper_id
+                )
+                prompt_input = [
+                    {
+                        "text": (
+                            f"Evaluate this uploaded PDF (filename: {filename}, "
+                            f"size: {len(raw_bytes)} bytes) directly with your native document "
+                            "understanding. If it is a valid research/technical paper, call "
+                            "`save_paper` with its title, authors, summary, key_findings, topics, "
+                            "sections, and page_count covering the full paper; otherwise explain "
+                            "why it was rejected."
+                        )
+                    },
+                    {
+                        "document": {
+                            "format": "pdf",
+                            "name": safe_name,
+                            "source": {"bytes": raw_bytes},
+                        }
+                    },
+                ]
+            elif is_image:
+                img_fmt = "png" if doc.metadata.content_type == "image/png" else "jpeg"
+                kind_hint = (
+                    f" (Gemini Decision 1 classification: {gate_decision.image_kind})"
+                    if gate_decision and gate_decision.image_kind
+                    else ""
+                )
+                prompt_input = [
+                    {
+                        "text": (
+                            f"Evaluate this uploaded image (filename: {filename}, format: {img_fmt}, "
+                            f"size: {len(raw_bytes)} bytes){kind_hint}.\n"
+                            "- If the image shows one or more research paper URLs, arXiv IDs, DOIs, "
+                            "or paper titles/reading lists: extract EACH distinct paper (up to 8), "
+                            "resolve/download its full PDF via `inspect_webpage` / "
+                            "`lookup_open_access_pdf` / `download_and_preview_paper`, and call "
+                            "`save_paper` for EACH valid research paper.\n"
+                            "- If the image itself is a single research paper page, scientific "
+                            "figure, table, or poster (not a list of external URLs): call "
+                            "`save_paper` directly with its title, summary, key_findings, and topics.\n"
+                            "- If the image is NOT a research paper or paper reference list: do NOT "
+                            "save it and explain why it was rejected."
+                        )
+                    },
+                    {
+                        "image": {
+                            "format": img_fmt,
+                            "source": {"bytes": raw_bytes},
+                        }
+                    },
+                ]
+            else:
+                excerpt = doc.full_text[:48000]
+                prompt_input = (
+                    f"Evaluate this uploaded file (filename: {filename}). If it is a valid "
+                    "research/technical paper, call `save_paper` with its metadata and summary; "
+                    f"otherwise explain why it was rejected.\n\n{excerpt}"
+                )
+
+            yield {
+                "type": "stage",
+                "stage": "analyzing",
+                "progress": 52,
+                "message": (
+                    "Analyzing poster / image with VLM agent..."
+                    if is_image
+                    else ("Reading full PDF with VLM agent..." if is_pdf else "Analyzing document with VLM agent...")
+                ),
+                "timestamp_ms": int(time.time() * 1000),
+            }
+
+            limits: Limits = {
+                "turns": self.settings.orchestrator_max_turns if is_image else 4,
+                "total_tokens": self.settings.max_total_tokens,
+            }
+            async for ev in self._stream_ingestion_agent(
+                agent=agent,
+                prompt_input=prompt_input,
+                invocation_state={WORKING_MEMORY_STATE_KEY: wm, "filename": filename},
+                limits=limits,
+                wm=wm,
+                progress_queue=progress_queue,
+                deadline=deadline,
+                cancel_signal=signal,
+            ):
+                yield ev
+
+            final_result = wm.get("_stream_final_result")
+            message = str(final_result).strip() if final_result is not None else ""
+            metrics_summary = _extract_compact_metrics(final_result)
+            if gate_decision is not None:
+                metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
+
+            saved_ids = list(wm.get("saved_paper_ids") or [])
+            last_saved_id = wm.get("saved_paper_id")
+            if last_saved_id and str(last_saved_id) not in saved_ids:
+                saved_ids.append(str(last_saved_id))
+
+            saved_papers: list[PaperMetadata] = []
+            for sid in saved_ids:
+                loaded = await self.paper_store.aget(str(sid))
+                if loaded is not None:
+                    saved_papers.append(loaded.metadata)
+
+            warnings = list(wm.get("indexing_warnings") or [])
+            if saved_papers:
+                primary = saved_papers[0]
+                summary_text = (
+                    f"Saved {len(saved_papers)} papers: "
+                    + ", ".join(f"'{p.title}' ({p.paper_id})" for p in saved_papers)
+                    if len(saved_papers) > 1
+                    else f"Saved paper '{primary.title}' ({primary.paper_id})"
+                )
+                self._save_trace(
+                    self._build_trace_record(
+                        wm,
+                        trace_id=trace_id,
+                        action="ingest_upload",
+                        status="ok",
+                        started_at_ms=started_ms,
+                        input_summary=filename,
+                        output_summary=summary_text,
+                        metrics=metrics_summary,
+                    )
+                )
+                yield {
+                    "type": "stage",
+                    "stage": "complete",
+                    "progress": 100,
+                    "message": summary_text,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                yield {
+                    "type": "done",
+                    "status": "ingested",
+                    "paper": primary.model_dump(),
+                    "papers": [p.model_dump() for p in saved_papers],
+                    "resolved_url": None,
+                    "method": "image" if is_image else "upload",
+                    "message": message or summary_text,
+                    "warnings": warnings,
+                    "duration_ms": int(time.time() * 1000) - started_ms,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                return
+
+            outcome_status = _classify_uncommitted_outcome(message)
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="ingest_upload",
+                    status="rejected" if outcome_status == "rejected" else "error",
+                    started_at_ms=started_ms,
+                    input_summary=filename,
+                    output_summary=message,
+                    error=message or "Uploaded file was not saved.",
+                    metrics=metrics_summary,
+                )
+            )
+            yield {
+                "type": "done",
+                "status": outcome_status,
+                "paper": None,
+                "papers": [],
+                "resolved_url": None,
+                "method": "none",
+                "message": message or "Uploaded file was not saved.",
+                "warnings": warnings,
+                "duration_ms": int(time.time() * 1000) - started_ms,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+        except ValueError as exc:
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="ingest_upload",
+                    status="rejected",
+                    started_at_ms=started_ms,
+                    input_summary=filename,
+                    error=str(exc),
+                )
+            )
+            yield {
+                "type": "error",
+                "status": "rejected",
+                "error": str(exc),
+                "timestamp_ms": int(time.time() * 1000),
+            }
+        except Exception as exc:
+            err_msg = (
+                "Paper ingestion timed out."
+                if isinstance(exc, TimeoutError)
+                else f"Upload ingestion failed ({type(exc).__name__}): {exc}"
+            )
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="ingest_upload",
+                    status="error",
+                    started_at_ms=started_ms,
+                    input_summary=filename,
+                    error=err_msg,
+                )
+            )
+            yield {
+                "type": "error",
+                "status": "failed",
+                "error": err_msg,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+
+    async def ingest_link_stream(
+        self,
+        url: str,
+        *,
+        title: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream live progress stages, gatekeeper verdicts, VLM activity, and indexing status for a URL."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        signal = threading.Event()
+        deadline = time.monotonic() + self.settings.request_timeout_seconds
+        progress_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def _on_progress(stage: str, message: str, progress: int | None = None) -> None:
+            progress_queue.put_nowait(
+                {
+                    "type": "stage",
+                    "stage": stage,
+                    "progress": progress,
+                    "message": message,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+            )
+
+        try:
+            cleaned_url = validate_http_url(url)
+            yield {
+                "type": "stage",
+                "stage": "parsing",
+                "progress": 20,
+                "message": "Inspecting webpage & PDF candidates...",
+                "detail": cleaned_url,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+
+            gate_decision: IngestionGateDecision | None = None
+            pre_info: dict[str, Any] | None = None
+            oa_hint_url: str | None = None
+            try:
+                pre_info = await inspect_url_metadata(cleaned_url, http_client=http_client)
+            except Exception:
+                pre_info = None
+
+            if pre_info is not None and not pre_info.get("is_pdf"):
+                yield {
+                    "type": "stage",
+                    "stage": "screening",
+                    "progress": 35,
+                    "message": "Screening webpage with Decision 1 gatekeeper...",
+                    "detail": str(pre_info.get("title") or cleaned_url)[:120],
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                preview_blob = (
+                    f"URL: {cleaned_url}\n"
+                    f"Title: {pre_info.get('title') or ''}\n"
+                    f"DOI: {pre_info.get('doi') or ''}\n"
+                    f"Paywall signals: {pre_info.get('paywall_detected')}\n"
+                    f"PDF candidates: {pre_info.get('pdf_candidates') or []}\n\n"
+                    f"{pre_info.get('text_preview') or ''}"
+                )
+                gate_decision = await self._run_ingestion_gate(
+                    wm,
+                    source_label=cleaned_url,
+                    text_content=preview_blob,
+                    has_pdf_candidates=bool(pre_info.get("pdf_candidates")),
+                )
+                if gate_decision is not None:
+                    yield {
+                        "type": "gate_result",
+                        "verdict": gate_decision.verdict,
+                        "reason": gate_decision.reason,
+                        "latency_ms": gate_decision.latency_ms,
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+
+                if gate_decision is not None and gate_decision.verdict in {
+                    "reject_not_paper",
+                    "reject_prompt_injection",
+                }:
+                    self._save_trace(
+                        self._build_trace_record(
+                            wm,
+                            trace_id=trace_id,
+                            action="ingest_link",
+                            status="rejected",
+                            started_at_ms=started_ms,
+                            input_summary=cleaned_url,
+                            output_summary=gate_decision.reason,
+                            error=gate_decision.reason,
+                            metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
+                        )
+                    )
+                    yield {
+                        "type": "done",
+                        "status": "rejected",
+                        "paper": None,
+                        "papers": [],
+                        "resolved_url": cleaned_url,
+                        "method": "none",
+                        "message": gate_decision.reason,
+                        "warnings": [],
+                        "duration_ms": int(time.time() * 1000) - started_ms,
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+                    return
+
+                if gate_decision is not None and gate_decision.verdict == "reject_paywalled":
+                    yield {
+                        "type": "stage",
+                        "stage": "screening",
+                        "progress": 42,
+                        "message": "Checking OpenAlex & arXiv for open-access PDF...",
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+                    oa_hits = await search_open_access_pdf(
+                        query=str(pre_info.get("title") or "").strip() or None,
+                        doi=str(pre_info.get("doi") or "").strip() or None,
+                        http_client=http_client,
+                    )
+                    if not oa_hits:
+                        msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/arXiv."
+                        self._save_trace(
+                            self._build_trace_record(
+                                wm,
+                                trace_id=trace_id,
+                                action="ingest_link",
+                                status="paywalled",
+                                started_at_ms=started_ms,
+                                input_summary=cleaned_url,
+                                output_summary=msg,
+                                error=msg,
+                                metrics={"decisions": {"ingestion_gate": gate_decision.to_dict()}},
+                            )
+                        )
+                        yield {
+                            "type": "done",
+                            "status": "paywalled",
+                            "paper": None,
+                            "papers": [],
+                            "resolved_url": cleaned_url,
+                            "method": "none",
+                            "message": msg,
+                            "warnings": [],
+                            "duration_ms": int(time.time() * 1000) - started_ms,
+                            "timestamp_ms": int(time.time() * 1000),
+                        }
+                        return
+                    oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+
+            tools = build_ingestion_tools(
+                self.paper_store,
+                original_url=cleaned_url,
+                http_client=http_client,
+                on_progress=_on_progress,
+            )
+            agent = self._build_paper_agent(tools=tools, working_memory=wm)
+
+            prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
+            if title:
+                prompt += f"\nOptional title hint: {title}"
+            if oa_hint_url:
+                prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
+
+            yield {
+                "type": "stage",
+                "stage": "analyzing",
+                "progress": 50,
+                "message": "Downloading & analyzing paper with VLM agent...",
+                "timestamp_ms": int(time.time() * 1000),
+            }
+
+            limits: Limits = {
+                "turns": self.settings.orchestrator_max_turns,
+                "total_tokens": self.settings.max_total_tokens,
+            }
+            async for ev in self._stream_ingestion_agent(
+                agent=agent,
+                prompt_input=prompt,
+                invocation_state={WORKING_MEMORY_STATE_KEY: wm, "url": cleaned_url},
+                limits=limits,
+                wm=wm,
+                progress_queue=progress_queue,
+                deadline=deadline,
+                cancel_signal=signal,
+            ):
+                yield ev
+
+            final_result = wm.get("_stream_final_result")
+            message = str(final_result).strip() if final_result is not None else ""
+            metrics_summary = _extract_compact_metrics(final_result)
+            if gate_decision is not None:
+                metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
+
+            warnings = list(wm.get("indexing_warnings") or [])
+            saved_id = wm.get("saved_paper_id")
+            if saved_id:
+                doc = await self.paper_store.aget(str(saved_id))
+                if doc is not None:
+                    self._save_trace(
+                        self._build_trace_record(
+                            wm,
+                            trace_id=trace_id,
+                            action="ingest_link",
+                            status="ok",
+                            started_at_ms=started_ms,
+                            input_summary=cleaned_url,
+                            output_summary=f"Saved paper '{doc.metadata.title}' ({doc.metadata.paper_id})",
+                            metrics=metrics_summary,
+                        )
+                    )
+                    yield {
+                        "type": "stage",
+                        "stage": "complete",
+                        "progress": 100,
+                        "message": f"Saved '{doc.metadata.title}'",
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+                    yield {
+                        "type": "done",
+                        "status": "ingested",
+                        "paper": doc.metadata.model_dump(),
+                        "papers": [doc.metadata.model_dump()],
+                        "resolved_url": wm.get("resolved_url") or cleaned_url,
+                        "method": str(wm.get("ingest_method") or "pdf"),
+                        "message": message or "Paper verified and saved to DynamoDBStorage.",
+                        "warnings": warnings,
+                        "duration_ms": int(time.time() * 1000) - started_ms,
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+                    return
+
+            outcome_status = _classify_uncommitted_outcome(message)
+            trace_status: Literal["rejected", "paywalled", "error"] = (
+                "paywalled"
+                if outcome_status == "paywalled"
+                else ("rejected" if outcome_status == "rejected" else "error")
+            )
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="ingest_link",
+                    status=trace_status,
+                    started_at_ms=started_ms,
+                    input_summary=cleaned_url,
+                    output_summary=message,
+                    error=message or "Paper was not saved.",
+                    metrics=metrics_summary,
+                )
+            )
+            yield {
+                "type": "done",
+                "status": outcome_status,
+                "paper": None,
+                "papers": [],
+                "resolved_url": cleaned_url,
+                "method": "none",
+                "message": message or "Paper was not saved.",
+                "warnings": warnings,
+                "duration_ms": int(time.time() * 1000) - started_ms,
+                "timestamp_ms": int(time.time() * 1000),
+            }
+        except ValueError as exc:
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="ingest_link",
+                    status="rejected",
+                    started_at_ms=started_ms,
+                    input_summary=url,
+                    error=str(exc),
+                )
+            )
+            yield {
+                "type": "error",
+                "status": "rejected",
+                "error": str(exc),
+                "timestamp_ms": int(time.time() * 1000),
+            }
+        except Exception as exc:
+            err_msg = (
+                "Link ingestion timed out."
+                if isinstance(exc, TimeoutError)
+                else f"Link ingestion failed ({type(exc).__name__}): {exc}"
+            )
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="ingest_link",
+                    status="error",
+                    started_at_ms=started_ms,
+                    input_summary=url,
+                    error=err_msg,
+                )
+            )
+            yield {
+                "type": "error",
+                "status": "failed",
+                "error": err_msg,
+                "timestamp_ms": int(time.time() * 1000),
+            }
 
     async def _run_query_router(
         self,
@@ -1521,6 +2466,12 @@ class AgentSystemFactory:
         if tool_name in {"inspect_webpage", "download_and_preview_paper", "web_fetch"}:
             url = str(tool_input.get("url") or "").strip()
             return url[:120] if url else ""
+        if tool_name == "save_paper":
+            title = str(tool_input.get("title") or "").strip()
+            return f"Saving '{title[:90]}'" if title else "Saving extracted paper"
+        if tool_name == "lookup_open_access_pdf":
+            query = str(tool_input.get("query") or tool_input.get("doi") or "").strip()
+            return f"Searching OA PDF: {query[:90]}" if query else "Searching open-access PDFs"
         return ""
 
     async def invoke_stream(

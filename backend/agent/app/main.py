@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import time
 import uuid
@@ -245,46 +246,39 @@ def create_app(
             )
         return decoded
 
-    def _sse_stream_response(
-        *,
-        prompt: str,
-        user_id: str,
-        session_id: str,
-        paper_ids: list[str] | None,
-        images: list[dict[str, Any]] | None = None,
-    ) -> StreamingResponse:
+    def _sse_from_event_stream(stream: AsyncIterator[dict[str, Any]]) -> StreamingResponse:
         async def event_generator() -> AsyncIterator[bytes]:
-            stream = system.invoke_stream(
-                prompt,
-                user_id=user_id,
-                session_id=session_id,
-                paper_ids=paper_ids,
-                images=images,
-                request_id=str(uuid.uuid4()),
-                http_client=http_client,
-            )
-            ait = stream.__aiter__()
-            pending_next: asyncio.Task[dict[str, Any]] | None = None
+            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+            async def _pump() -> None:
+                try:
+                    async for ev in stream:
+                        await queue.put(("event", ev))
+                except BaseException as exc:
+                    await queue.put(("error", exc))
+                else:
+                    await queue.put(("end", None))
+
+            pump_task = asyncio.create_task(_pump())
             try:
                 while True:
-                    if pending_next is None:
-                        pending_next = asyncio.create_task(ait.__anext__())
-                    done, _ = await asyncio.wait({pending_next}, timeout=12.0)
-                    if not done:
+                    try:
+                        kind, item = await asyncio.wait_for(queue.get(), timeout=12.0)
+                    except TimeoutError:
                         yield b": keepalive\n\n"
                         continue
-                    try:
-                        event = pending_next.result()
-                    except StopAsyncIteration:
-                        pending_next = None
+                    if kind == "end":
                         break
-                    pending_next = None
-                    ev_type = str(event.get("type") or "message")
-                    frame = f"event: {ev_type}\ndata: {json.dumps(event, default=str)}\n\n"
+                    if kind == "error":
+                        raise item
+                    ev_type = str(item.get("type") or "message")
+                    frame = f"event: {ev_type}\ndata: {json.dumps(item, default=str)}\n\n"
                     yield frame.encode("utf-8")
             finally:
-                if pending_next is not None and not pending_next.done():
-                    pending_next.cancel()
+                if not pump_task.done():
+                    pump_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await pump_task
 
         return StreamingResponse(
             event_generator(),
@@ -294,6 +288,26 @@ def create_app(
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+        )
+
+    def _sse_stream_response(
+        *,
+        prompt: str,
+        user_id: str,
+        session_id: str,
+        paper_ids: list[str] | None,
+        images: list[dict[str, Any]] | None = None,
+    ) -> StreamingResponse:
+        return _sse_from_event_stream(
+            system.invoke_stream(
+                prompt,
+                user_id=user_id,
+                session_id=session_id,
+                paper_ids=paper_ids,
+                images=images,
+                request_id=str(uuid.uuid4()),
+                http_client=http_client,
+            )
         )
 
     @app.post("/invocations", response_model=None)
@@ -309,10 +323,19 @@ def create_app(
             or str(uuid.uuid4())
         )
         user_id = payload.user_id or "anonymous"
+        wants_stream = payload.stream or bool(accept and "text/event-stream" in accept.lower())
 
         if payload.action == "ingest_link":
             if not payload.url:
                 raise HTTPException(status_code=400, detail="url is required for ingest_link.")
+            if wants_stream:
+                return _sse_from_event_stream(
+                    system.ingest_link_stream(
+                        payload.url,
+                        title=payload.title,
+                        http_client=http_client,
+                    )
+                )
             try:
                 outcome = await system.ingest_link(
                     payload.url,
@@ -350,6 +373,16 @@ def create_app(
         if payload.action == "ingest_s3":
             if not payload.s3_key:
                 raise HTTPException(status_code=400, detail="s3_key is required for ingest_s3.")
+            if wants_stream:
+                return _sse_from_event_stream(
+                    system.ingest_s3_stream(
+                        s3_key=payload.s3_key,
+                        filename=payload.filename or "paper.pdf",
+                        content_type=payload.content_type,
+                        title=payload.title,
+                        http_client=http_client,
+                    )
+                )
             try:
                 outcome = await system.ingest_s3(
                     s3_key=payload.s3_key,
@@ -390,6 +423,20 @@ def create_app(
         if payload.action == "ingest_upload":
             if not payload.file_b64:
                 raise HTTPException(status_code=400, detail="file_b64 is required for ingest_upload.")
+            if wants_stream:
+                try:
+                    raw_bytes = base64.b64decode(payload.file_b64)
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail="Invalid base64 file_b64.") from exc
+                return _sse_from_event_stream(
+                    system.ingest_upload_stream(
+                        raw_bytes,
+                        filename=payload.filename or "paper.pdf",
+                        content_type=payload.content_type,
+                        title=payload.title,
+                        http_client=http_client,
+                    )
+                )
             try:
                 raw_bytes = base64.b64decode(payload.file_b64)
                 outcome = await system.ingest_upload(
@@ -441,7 +488,7 @@ def create_app(
 
         paper_ids = payload.paper_ids or payload.metadata.get("paper_ids")
 
-        if payload.stream or (accept and "text/event-stream" in accept.lower()):
+        if wants_stream:
             return _sse_stream_response(
                 prompt=prompt,
                 user_id=user_id,
@@ -550,6 +597,26 @@ def create_app(
             raise HTTPException(status_code=422, detail=outcome.message)
         return outcome.paper
 
+    @app.post("/papers/upload/stream")
+    async def upload_paper_stream(
+        file: Annotated[UploadFile, File(...)],
+        title: Annotated[str | None, Form()] = None,
+    ) -> StreamingResponse:
+        """Stream live ingestion stages, VLM activity, and indexing updates for an uploaded file."""
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
+        filename = file.filename or "paper.txt"
+        return _sse_from_event_stream(
+            system.ingest_upload_stream(
+                raw_bytes,
+                filename=filename,
+                content_type=file.content_type,
+                title=title,
+                http_client=http_client,
+            )
+        )
+
     @app.post("/papers/link", response_model=PaperMetadata)
     async def add_paper_link(payload: PaperLinkRequest) -> PaperMetadata:
         """Hand a URL directly to the ingestion agent to inspect, validate, download, and save."""
@@ -567,6 +634,17 @@ def create_app(
         if outcome.status != "ingested" or outcome.paper is None:
             raise HTTPException(status_code=422, detail=outcome.message)
         return outcome.paper
+
+    @app.post("/papers/link/stream")
+    async def add_paper_link_stream(payload: PaperLinkRequest) -> StreamingResponse:
+        """Stream live ingestion stages, VLM activity, and indexing updates for a paper URL."""
+        return _sse_from_event_stream(
+            system.ingest_link_stream(
+                payload.url,
+                title=payload.title,
+                http_client=http_client,
+            )
+        )
 
     @app.get("/papers", response_model=list[PaperMetadata])
     async def list_papers(

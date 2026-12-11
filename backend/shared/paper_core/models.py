@@ -292,3 +292,4 @@ class IngestionResult(BaseModel):
     resolved_url: str | None = None
     method: str = ""
     message: str = ""
+    warnings: list[str] = Field(default_factory=list)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any, Literal
 
 import httpx
@@ -616,6 +617,7 @@ def build_ingestion_tools(
     staged_filename: str | None = None,
     allow_url_tools: bool = False,
     http_client: httpx.AsyncClient | None = None,
+    on_progress: Callable[[str, str, int | None], Any] | None = None,
 ) -> list[Any]:
     """Tools for the unified Paper Agent (inspect, download raw PDF directly to VLM, then save)."""
     pending: dict[str, Any] = {
@@ -781,11 +783,21 @@ def build_ingestion_tools(
             doc.metadata.page_count = page_count
         doc.metadata.status = "processed"
 
+        indexing_warnings: list[str] = []
         await store.asave(
             doc,
             raw_bytes=pending.get("raw_bytes"),
             raw_filename=pending.get("filename"),
+            on_progress=on_progress,
+            warnings_out=indexing_warnings,
         )
+
+        if indexing_warnings:
+            existing_warnings = list(wm.get("indexing_warnings") or [])
+            for w in indexing_warnings:
+                if w not in existing_warnings:
+                    existing_warnings.append(w)
+            wm.put("indexing_warnings", existing_warnings, author="paper_agent")
 
         saved_ids = list(wm.get("saved_paper_ids") or [])
         if doc.metadata.paper_id not in saved_ids:
@@ -801,19 +813,21 @@ def build_ingestion_tools(
             paper_id=doc.metadata.paper_id,
             title=doc.metadata.title,
             visual_assets=doc.metadata.visual_asset_count,
+            warnings=len(indexing_warnings),
             storage="strands-dynamodb-storage",
         )
-        return json.dumps(
-            {
-                "saved": True,
-                "paper_id": doc.metadata.paper_id,
-                "title": doc.metadata.title,
-                "page_count": doc.metadata.page_count,
-                "visual_asset_count": doc.metadata.visual_asset_count,
-                "raw_storage_key": doc.metadata.raw_storage_key,
-                "document_storage_key": doc.metadata.document_storage_key,
-            }
-        )
+        result_payload: dict[str, Any] = {
+            "saved": True,
+            "paper_id": doc.metadata.paper_id,
+            "title": doc.metadata.title,
+            "page_count": doc.metadata.page_count,
+            "visual_asset_count": doc.metadata.visual_asset_count,
+            "raw_storage_key": doc.metadata.raw_storage_key,
+            "document_storage_key": doc.metadata.document_storage_key,
+        }
+        if indexing_warnings:
+            result_payload["warnings"] = indexing_warnings
+        return json.dumps(result_payload)
 
     if original_url is not None or allow_url_tools:
         return [inspect_webpage, lookup_open_access_pdf, download_and_preview_paper, save_paper]
