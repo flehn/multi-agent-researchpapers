@@ -428,6 +428,14 @@ async def test_gemini_decision_service_builds_valid_sdk_payloads() -> None:
     assert verify.claims[0].supported_probability == 0.92
 
 
+def test_gemini_decision_service_uses_v1beta_api_version() -> None:
+    """Verify GeminiDecisionService configures google-genai with api_version='v1beta' (avoids 404)."""
+    cfg = Settings(gemini_api_key="test-key-for-unit-validation")
+    svc = GeminiDecisionService(cfg, ModelProviderFactory(cfg))
+    client = svc._get_client()
+    assert client.aio.decisions.sdk_configuration.globals.api_version == "v1beta"
+
+
 def test_native_strands_web_search_gemini_model_configuration() -> None:
     """Verify ModelProviderFactory wires Strands native GeminiModel GoogleSearch + tool combination."""
     cfg = Settings(

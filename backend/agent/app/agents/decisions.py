@@ -295,7 +295,12 @@ class GeminiDecisionService:
         from google import genai
 
         api_key = self.model_factory.resolve_gemini_api_key()
-        self._client = genai.Client(api_key=api_key)
+        # Gemini Decisions API is served exclusively under /v1beta/decisions;
+        # google-genai defaults to v1, which returns 404 NotFoundError.
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options={"api_version": "v1beta"},
+        )
         return self._client
 
     def _is_enabled(self) -> bool:
