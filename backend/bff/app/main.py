@@ -9,16 +9,33 @@ import re
 import time
 import uuid
 from collections.abc import Iterator
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 import boto3
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
+from paper_core.auth import AuthenticatedUser, CognitoJwtVerifier, verify_origin_secret
+from paper_core.dynamodb_store import (
+    DynamoDBPaperStore,
+    create_aws_dynamodb_paper_store,
+    create_local_dynamodb_paper_store,
+)
+from paper_core.embedder import (
+    DEFAULT_NEMOTRON_DIMENSIONS,
+    DEFAULT_NEMOTRON_MODEL,
+    DEFAULT_NEMOTRON_URL,
+    build_embedder,
+)
 from paper_core.models import PaperMetadata
+from paper_core.rag_evals import RagSearchTrace
+from paper_core.reranker import (
+    DEFAULT_OPENROUTER_RERANK_MODEL,
+    DEFAULT_OPENROUTER_RERANK_URL,
+    build_reranker,
+)
+from paper_core.search_engine import build_search_engine
 from paper_core.store import (
-    AwsPaperStore,
-    LocalPaperStore,
     PaperStore,
     build_document_view_payload,
     resolve_paper_file_bytes,
@@ -73,6 +90,27 @@ class IngestStagedRequest(BaseModel):
     title: str | None = Field(default=None, max_length=300)
 
 
+class AsyncIngestRequest(BaseModel):
+    s3_key: str | None = Field(default=None, max_length=512)
+    url: str | None = Field(default=None, max_length=2048)
+    filename: str = Field(default="paper.pdf", max_length=255)
+    content_type: str | None = Field(default=None, max_length=120)
+    title: str | None = Field(default=None, max_length=300)
+
+
+class RagEvalSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
+    mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
+    top_k: int = Field(default=8, ge=1, le=30)
+    paper_ids: list[str] | None = None
+    excluded_paper_ids: list[str] | None = None
+    record: bool = True
+
+
+class Bm25TokenizeRequest(BaseModel):
+    text: str = Field(default="", max_length=8000)
+
+
 def _normalize_runtime_session_id(session_id: str | None) -> str:
     """Bedrock AgentCore requires runtimeSessionId length between 33 and 256 characters."""
     sid = (session_id or "").strip()
@@ -103,9 +141,14 @@ def create_app(
     aws_region: str | None = None,
     agent_runtime_arn: str | None = None,
     require_auth: bool | None = None,
+    cognito_user_pool_id: str | None = None,
+    cognito_client_id: str | None = None,
+    origin_verify_secret: str | None = None,
+    jwt_verifier: CognitoJwtVerifier | None = None,
     agentcore_client: AgentCoreClient | None = None,
     paper_store: PaperStore | None = None,
     trace_store: TraceStore | None = None,
+    sqs_client: Any | None = None,
 ) -> FastAPI:
     region = aws_region or os.getenv("AWS_REGION", "us-east-1")
     runtime_arn = (
@@ -118,6 +161,25 @@ def create_app(
         if require_auth is not None
         else os.getenv("REQUIRE_AUTH_HEADER", "true").lower() == "true"
     )
+    expected_origin_secret = (
+        origin_verify_secret
+        if origin_verify_secret is not None
+        else os.getenv("ORIGIN_VERIFY_SECRET", "")
+    )
+    verifier = jwt_verifier or CognitoJwtVerifier(
+        region=region,
+        user_pool_id=(
+            cognito_user_pool_id
+            if cognito_user_pool_id is not None
+            else os.getenv("COGNITO_USER_POOL_ID", "")
+        ),
+        client_id=(
+            cognito_client_id
+            if cognito_client_id is not None
+            else os.getenv("COGNITO_CLIENT_ID", "")
+        ),
+        enforce_auth=enforce_auth,
+    )
     if not runtime_arn:
         raise ValueError("AGENT_RUNTIME_ARN must be configured for the Edge BFF service.")
 
@@ -126,17 +188,62 @@ def create_app(
         region_name=region,
         config=BotoConfig(read_timeout=180, connect_timeout=10),
     )
+    ingestion_queue_url = os.getenv("INGESTION_QUEUE_URL", "").strip()
+    sqs = sqs_client or (boto3.client("sqs", region_name=region) if ingestion_queue_url else None)
 
     if paper_store is not None:
         store = paper_store
-    elif os.getenv("PAPERS_S3_BUCKET") and os.getenv("DYNAMODB_TABLE_NAME"):
-        store = AwsPaperStore(
-            table_name=os.environ["DYNAMODB_TABLE_NAME"],
-            bucket_name=os.environ["PAPERS_S3_BUCKET"],
+    elif os.getenv("AGENT_STORAGE_TABLE_NAME") and os.getenv("PAPERS_S3_BUCKET"):
+        dims = int(os.getenv("EMBEDDING_DIMENSIONS", str(DEFAULT_NEMOTRON_DIMENSIONS)))
+        api_key = os.getenv("OPENROUTER_API_KEY", "") or os.getenv("NEMOTRON_API_KEY", "")
+        secret_arn = os.getenv("NEMOTRON_API_KEY_SECRET_ARN", "")
+        embedder = build_embedder(
+            provider=os.getenv("EMBEDDING_PROVIDER", "nemotron"),
+            dimensions=dims,
+            aws_region=region,
+            nemotron_url=os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
+            nemotron_model=os.getenv("NEMOTRON_EMBED_MODEL", DEFAULT_NEMOTRON_MODEL),
+            nemotron_api_key=api_key,
+            nemotron_api_key_secret_arn=secret_arn,
+            nemotron_sagemaker_endpoint=os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT", ""),
+            allow_local_fallback=False,
+        )
+        reranker = build_reranker(
+            provider=os.getenv("RERANKER_PROVIDER", "openrouter"),
+            endpoint_url=os.getenv("RERANKER_URL", DEFAULT_OPENROUTER_RERANK_URL),
+            model_id=os.getenv("RERANKER_MODEL_ID", DEFAULT_OPENROUTER_RERANK_MODEL),
+            api_key=api_key,
+            api_key_secret_arn=secret_arn,
+            aws_region=region,
+            allow_disabled_without_credentials=False,
+        )
+        search_engine = build_search_engine(
+            backend=os.getenv("SEARCH_ENGINE_BACKEND", "dynamodb"),
+            url=os.getenv("SEARCH_ENGINE_URL", ""),
+            collection_name=os.getenv("SEARCH_ENGINE_COLLECTION", "research_papers"),
+            dimensions=dims,
+            api_key=os.getenv("SEARCH_ENGINE_API_KEY", ""),
+        )
+        store = create_aws_dynamodb_paper_store(
+            table_name=os.environ["AGENT_STORAGE_TABLE_NAME"],
+            s3_bucket=os.environ["PAPERS_S3_BUCKET"],
             region_name=region,
+            embedder=embedder,
+            reranker=reranker,
+            rerank_candidates=int(os.getenv("RERANKER_CANDIDATES", "20")),
+            rerank_budget_ms=float(os.getenv("RERANKER_BUDGET_MS", "0")),
+            rerank_skip_margin=float(os.getenv("RERANKER_SKIP_MARGIN", "0")),
+            retrieval_mode=os.getenv("RETRIEVAL_MODE", "hybrid"),
+            bm25_candidates=int(os.getenv("BM25_CANDIDATES", "20")),
+            search_engine=search_engine,
+            index_name=os.getenv("VECTOR_INDEX_NAME", "vector_index"),
         )
     else:
-        store = LocalPaperStore(os.getenv("DATA_DIR", "./data"))
+        store = create_local_dynamodb_paper_store(
+            os.getenv("DATA_DIR", "./data"),
+            retrieval_mode=os.getenv("RETRIEVAL_MODE", "hybrid"),
+            bm25_candidates=int(os.getenv("BM25_CANDIDATES", "20")),
+        )
 
     if trace_store is not None:
         traces = trace_store
@@ -154,9 +261,12 @@ def create_app(
         description="Authenticated API edge for paper ingestion and Bedrock AgentCore invocation.",
     )
 
-    def _check_auth(authorization: str | None) -> None:
-        if enforce_auth and (not authorization or not authorization.startswith("Bearer ")):
-            raise HTTPException(status_code=401, detail="Missing Bearer access token.")
+    def _authenticate(
+        authorization: str | None,
+        x_origin_verify: str | None = None,
+    ) -> AuthenticatedUser:
+        verify_origin_secret(x_origin_verify, expected_origin_secret)
+        return verifier.authenticate(authorization)
 
     def _invoke_runtime(payload_dict: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
         runtime_session_id = _normalize_runtime_session_id(session_id)
@@ -183,8 +293,9 @@ def create_app(
     def invoke_agent(
         payload: BffInvocationRequest,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        user = _authenticate(authorization, x_origin_verify)
         if not payload.prompt.strip() and not payload.images:
             raise HTTPException(
                 status_code=400, detail="Either prompt or at least one image attachment is required."
@@ -211,6 +322,7 @@ def create_app(
             {
                 "action": "ask",
                 "prompt": payload.prompt,
+                "user_id": user.user_id,
                 "session_id": session_id,
                 "paper_ids": payload.paper_ids,
                 "images": normalized_images,
@@ -227,9 +339,10 @@ def create_app(
     def invoke_agent_stream(
         payload: BffInvocationRequest,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> StreamingResponse:
         """Stream live agent thinking, tool calls, structured UI answer, and text tokens via SSE."""
-        _check_auth(authorization)
+        user = _authenticate(authorization, x_origin_verify)
         if not payload.prompt.strip() and not payload.images:
             raise HTTPException(
                 status_code=400, detail="Either prompt or at least one image attachment is required."
@@ -256,6 +369,7 @@ def create_app(
             {
                 "action": "ask",
                 "prompt": payload.prompt,
+                "user_id": user.user_id,
                 "stream": True,
                 "session_id": session_id,
                 "paper_ids": payload.paper_ids,
@@ -338,10 +452,12 @@ def create_app(
     def create_upload_url(
         payload: PresignedUploadRequest,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> PresignedUploadResponse:
         """Issue a presigned S3 PUT URL so large PDFs upload directly to S3 bypassing WAF/ALB."""
-        _check_auth(authorization)
-        if not isinstance(store, AwsPaperStore):
+        _authenticate(authorization, x_origin_verify)
+        can_stage = isinstance(store, DynamoDBPaperStore) and store.supports_staged_s3_upload
+        if not can_stage:
             raise HTTPException(
                 status_code=501,
                 detail="Direct S3 presigned upload is only enabled on AWS storage.",
@@ -349,26 +465,60 @@ def create_app(
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", payload.filename.rsplit("/", 1)[-1]) or "paper.pdf"
         s3_key = f"staging/{uuid.uuid4().hex}/{safe_name}"
         content_type = payload.content_type or "application/pdf"
-        upload_url = store.create_presigned_upload_url(s3_key=s3_key, content_type=content_type)
+        upload_url = store.create_presigned_upload_url(s3_key=s3_key, content_type=content_type)  # type: ignore[union-attr]
         return PresignedUploadResponse(
             upload_url=upload_url,
             s3_key=s3_key,
             content_type=content_type,
         )
 
+    @app.post("/api/papers/ingest-async", status_code=202)
+    @app.post("/papers/ingest-async", status_code=202)
+    def enqueue_async_ingestion(
+        payload: AsyncIngestRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Enqueue a staged S3 paper or URL to SQS for high-throughput async ingestion (100k+ scale)."""
+        user = _authenticate(authorization, x_origin_verify)
+        if not payload.s3_key and not payload.url:
+            raise HTTPException(status_code=400, detail="Either s3_key or url is required.")
+        if sqs is None or not ingestion_queue_url:
+            raise HTTPException(
+                status_code=501,
+                detail="Async ingestion queue (INGESTION_QUEUE_URL) is not enabled in this environment.",
+            )
+        job_id = uuid.uuid4().hex
+        message_body = json.dumps(
+            {
+                "job_id": job_id,
+                "user_id": user.user_id,
+                "s3_key": payload.s3_key,
+                "url": payload.url,
+                "filename": payload.filename,
+                "content_type": payload.content_type,
+                "title": payload.title,
+                "enqueued_at_ms": int(time.time() * 1000),
+            }
+        )
+        sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=message_body)
+        return {"status": "queued", "job_id": job_id}
+
     @app.post("/api/papers/ingest-staged", response_model=PaperMetadata)
     @app.post("/papers/ingest-staged", response_model=PaperMetadata)
     def ingest_staged_paper(
         payload: IngestStagedRequest,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> PaperMetadata:
         """Tell AgentCore Runtime to read a staged S3 upload, verify via VLM agent, and save."""
-        _check_auth(authorization)
+        user = _authenticate(authorization, x_origin_verify)
         if not payload.s3_key.startswith("staging/"):
             raise HTTPException(status_code=400, detail="Invalid staged S3 key.")
         resp = _invoke_runtime(
             {
                 "action": "ingest_s3",
+                "user_id": user.user_id,
                 "s3_key": payload.s3_key,
                 "filename": payload.filename,
                 "content_type": payload.content_type,
@@ -388,14 +538,16 @@ def create_app(
         file: Annotated[UploadFile, File(...)],
         title: Annotated[str | None, Form()] = None,
         authorization: Annotated[str | None, Header()] = None,
+        x_origin_verify: Annotated[str | None, Header()] = None,
     ) -> PaperMetadata:
-        _check_auth(authorization)
+        user = _authenticate(authorization, x_origin_verify)
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
         resp = _invoke_runtime(
             {
                 "action": "ingest_upload",
+                "user_id": user.user_id,
                 "filename": file.filename or "paper.pdf",
                 "content_type": file.content_type,
                 "title": title,
@@ -414,11 +566,13 @@ def create_app(
     async def add_paper_link(
         payload: BffPaperLinkRequest,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> PaperMetadata:
-        _check_auth(authorization)
+        user = _authenticate(authorization, x_origin_verify)
         resp = _invoke_runtime(
             {
                 "action": "ingest_link",
+                "user_id": user.user_id,
                 "url": payload.url,
                 "title": payload.title,
             },
@@ -432,18 +586,33 @@ def create_app(
 
     @app.get("/api/papers", response_model=list[PaperMetadata])
     @app.get("/papers", response_model=list[PaperMetadata])
-    def list_papers(authorization: str | None = Header(default=None)) -> list[PaperMetadata]:
-        _check_auth(authorization)
+    async def list_papers(
+        response: Response,
+        limit: int = 100,
+        cursor: str | None = None,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> list[PaperMetadata]:
+        _authenticate(authorization, x_origin_verify)
+        if isinstance(store, DynamoDBPaperStore):
+            items, next_cursor = await store.alist_papers_page(limit=limit, cursor=cursor)
+            if next_cursor:
+                response.headers["X-Next-Cursor"] = next_cursor
+            return items
         return store.list_papers()
 
     @app.get("/api/papers/search")
     @app.get("/papers/search")
-    def search_papers(
+    async def search_papers(
         q: str = "",
+        limit: int = 10,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> list[dict[str, Any]]:
-        """Text search across paper metadata, study profiles, and parsed document text."""
-        _check_auth(authorization)
+        """Hybrid vector + BM25 search hydrating only matched paper metadata (zero N+1 scans)."""
+        _authenticate(authorization, x_origin_verify)
+        if isinstance(store, DynamoDBPaperStore):
+            return await store.asearch_papers(q, max_results=max(1, min(limit, 50)))
         return store.search_papers(q)
 
     @app.get("/api/papers/{paper_id}/document")
@@ -451,9 +620,10 @@ def create_app(
     def get_paper_document(
         paper_id: str,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Return paper metadata, parsed pages/text, and short-lived presigned inline view URL."""
-        _check_auth(authorization)
+        _authenticate(authorization, x_origin_verify)
         payload = build_document_view_payload(store, paper_id)
         if payload is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
@@ -464,9 +634,10 @@ def create_app(
     def get_paper_file(
         paper_id: str,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> Response:
         """Serve the actual stored PDF or text document inline."""
-        _check_auth(authorization)
+        _authenticate(authorization, x_origin_verify)
         resolved = resolve_paper_file_bytes(store, paper_id)
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
@@ -481,13 +652,39 @@ def create_app(
             },
         )
 
+    @app.get("/api/papers/{paper_id}/visuals/{asset_id}")
+    @app.get("/papers/{paper_id}/visuals/{asset_id}")
+    async def get_paper_visual(
+        paper_id: str,
+        asset_id: str,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> Response:
+        """Serve an extracted PDF figure, graph, chart, or uploaded image inline."""
+        _authenticate(authorization, x_origin_verify)
+        if not isinstance(store, DynamoDBPaperStore):
+            raise HTTPException(status_code=404, detail="Visual asset not found.")
+        resolved = await store.aget_visual_bytes(paper_id, asset_id)
+        if resolved is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Visual asset '{asset_id}' for paper '{paper_id}' not found.",
+            )
+        img_bytes, mime_type = resolved
+        return Response(
+            content=img_bytes,
+            media_type=mime_type,
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
+
     @app.delete("/api/papers/{paper_id}")
     @app.delete("/papers/{paper_id}")
     def delete_paper(
         paper_id: str,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _check_auth(authorization)
+        _authenticate(authorization, x_origin_verify)
         if not store.delete(paper_id):
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {"deleted": True, "paper_id": paper_id}
@@ -497,8 +694,9 @@ def create_app(
     def list_traces(
         limit: int = 50,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> list[ExecutionTraceRecord]:
-        _check_auth(authorization)
+        _authenticate(authorization, x_origin_verify)
         return traces.list_traces(limit=max(1, min(limit, 100)))
 
     @app.get("/api/traces/{trace_id}", response_model=ExecutionTraceRecord)
@@ -506,23 +704,97 @@ def create_app(
     def get_trace(
         trace_id: str,
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> ExecutionTraceRecord:
-        _check_auth(authorization)
+        _authenticate(authorization, x_origin_verify)
         record = traces.get(trace_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return record
 
+    def _require_dynamodb_store() -> DynamoDBPaperStore:
+        if not isinstance(store, DynamoDBPaperStore):
+            raise HTTPException(
+                status_code=501,
+                detail="RAG evals inspection requires DynamoDBPaperStore (strands-dynamodb-storage).",
+            )
+        return store
+
+    @app.get("/api/rag-evals/overview")
+    @app.get("/rag-evals/overview")
+    def get_rag_evals_overview(
+        paper_id: str | None = None,
+        search_limit: int = 40,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        _authenticate(authorization, x_origin_verify)
+        ddb_store = _require_dynamodb_store()
+        return ddb_store.build_rag_evals_overview(
+            paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
+            search_limit=max(1, min(search_limit, 100)),
+        )
+
+    @app.get("/api/rag-evals/searches", response_model=list[RagSearchTrace])
+    @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])
+    def list_rag_eval_searches(
+        limit: int = 50,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> list[RagSearchTrace]:
+        """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
+        _authenticate(authorization, x_origin_verify)
+        ddb_store = _require_dynamodb_store()
+        return ddb_store.list_rag_searches(limit=max(1, min(limit, 100)))
+
+    @app.post("/api/rag-evals/search", response_model=RagSearchTrace)
+    @app.post("/rag-evals/search", response_model=RagSearchTrace)
+    def run_rag_eval_search(
+        payload: RagEvalSearchRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> RagSearchTrace:
+        """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
+        _authenticate(authorization, x_origin_verify)
+        ddb_store = _require_dynamodb_store()
+        cleaned = payload.query.strip()
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="query must not be empty.")
+        _, trace = ddb_store.search_memory_with_trace(
+            cleaned,
+            max_search_results=payload.top_k,
+            allowed_paper_ids=payload.paper_ids or None,
+            excluded_paper_ids=payload.excluded_paper_ids or None,
+            mode=payload.mode,
+            trace_source="rag_eval_playground",
+            record_trace=payload.record,
+        )
+        return trace
+
+    @app.post("/api/rag-evals/bm25/tokenize")
+    @app.post("/rag-evals/bm25/tokenize")
+    def tokenize_bm25_query(
+        payload: Bm25TokenizeRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
+        _authenticate(authorization, x_origin_verify)
+        ddb_store = _require_dynamodb_store()
+        return ddb_store.analyze_bm25_query(payload.text)
+
     @app.get("/api/config")
     @app.get("/config")
     def get_runtime_config(
         authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, dict[str, Any]]:
         """Return all non-secret infrastructure and runtime variables for observability."""
-        _check_auth(authorization)
+        _authenticate(authorization, x_origin_verify)
         provider = os.getenv("MODEL_PROVIDER", "gemini")
         gemini_model = os.getenv("GEMINI_MODEL_ID", "gemini-4-neon")
-        bedrock_model = os.getenv("BEDROCK_MODEL_ID", "eu.anthropic.claude-sonnet-4-6")
+        bedrock_model = os.getenv("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-4-6")
         active_model = gemini_model if provider == "gemini" else bedrock_model
         return {
             "model_and_agent": {
@@ -532,7 +804,7 @@ def create_app(
                 "gemini_thinking_level": os.getenv("GEMINI_THINKING_LEVEL", "low (dynamic: low/high)"),
                 "gemini_decision_model_id": os.getenv("GEMINI_DECISION_MODEL_ID", "gemini-decision-1"),
                 "decision_model_enabled": os.getenv("ENABLE_DECISION_MODEL", "true"),
-                "decision_capabilities": "ingestion_gatekeeper, query_router, paper_selector, multimodal_claim_verifier",
+                "decision_capabilities": "ingestion_gatekeeper, query_router, multimodal_claim_verifier",
                 "web_search": (
                     "native Strands GeminiModel GoogleSearch"
                     if os.getenv("ENABLE_WEB_SEARCH", "true").lower() == "true"
@@ -555,11 +827,12 @@ def create_app(
                     else "disabled"
                 ),
                 "sandbox_backend": os.getenv("SANDBOX_BACKEND", "agentcore"),
-                "agent_skills_dirs": os.getenv("AGENT_SKILLS_DIRS", "") or "(none)",
+                "agent_skills_dirs": os.getenv("AGENT_SKILLS_DIRS", "") or "(bundled default)",
                 "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
                 "bedrock_model_id": bedrock_model,
-                "agent_architecture": "single-agent (paper_agent) + gemini-decision-1 control plane",
-                "pdf_ingestion_mode": "raw-bytes-direct-vlm (no pypdf)",
+                "agent_architecture": "single-agent (paper_agent) + bundled AgentSkills + hybrid retrieval + gemini-decision-1",
+                "paper_retrieval": f"search_engine={os.getenv('SEARCH_ENGINE_BACKEND', 'dynamodb')} + DynamoDBStorage S3 offload",
+                "pdf_ingestion_mode": "pymupdf-text-chunks + raw-bytes-direct-vlm",
                 "conversation_manager": "SummarizingConversationManager (proactive_threshold=0.15, preserve_recent=6)",
                 "agent_runtime_arn": runtime_arn,
             },
@@ -569,23 +842,35 @@ def create_app(
                 "agentcore_network_mode": os.getenv("AGENTCORE_NETWORK_MODE", "VPC"),
                 "enable_waf": os.getenv("ENABLE_WAF", "true"),
                 "enable_frontend": os.getenv("ENABLE_FRONTEND", "true"),
-                "enable_agentcore_memory": os.getenv("ENABLE_AGENTCORE_MEMORY", "true"),
+                "async_ingestion_queue": "enabled" if ingestion_queue_url else "disabled",
                 "bff_read_timeout_s": 180,
                 "alb_idle_timeout_s": 300,
                 "cloudfront_read_timeout_s": 60,
             },
             "storage_and_sessions": {
-                "paper_store_backend": os.getenv(
-                    "PAPER_STORE_BACKEND",
-                    "aws" if isinstance(store, AwsPaperStore) else "local",
+                "paper_store_backend": os.getenv("PAPER_STORE_BACKEND", "aws"),
+                "search_engine_backend": os.getenv("SEARCH_ENGINE_BACKEND", "dynamodb"),
+                "agent_storage_table_name": os.getenv("AGENT_STORAGE_TABLE_NAME", "(local)"),
+                "vector_index_name": os.getenv("VECTOR_INDEX_NAME", "vector_index"),
+                "embedding_provider": os.getenv("EMBEDDING_PROVIDER", "nemotron"),
+                "embedding_model": os.getenv("NEMOTRON_EMBED_MODEL", DEFAULT_NEMOTRON_MODEL),
+                "embedding_dimensions": int(
+                    os.getenv("EMBEDDING_DIMENSIONS", str(DEFAULT_NEMOTRON_DIMENSIONS))
                 ),
+                "nemotron_endpoint": os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT")
+                or os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
+                "reranker_provider": os.getenv("RERANKER_PROVIDER", "openrouter"),
+                "reranker_budget_ms": float(os.getenv("RERANKER_BUDGET_MS", "0")),
+                "retrieval_mode": os.getenv("RETRIEVAL_MODE", "hybrid"),
+                "reranker_model": os.getenv("RERANKER_MODEL_ID", DEFAULT_OPENROUTER_RERANK_MODEL),
                 "papers_s3_bucket": os.getenv("PAPERS_S3_BUCKET", "(local)"),
-                "dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),
-                "session_storage_backend": os.getenv("SESSION_STORAGE_BACKEND", "s3"),
-                "s3_session_prefix": os.getenv("S3_SESSION_PREFIX", "sessions/"),
+                "traces_dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),
+                "session_storage_backend": os.getenv("SESSION_STORAGE_BACKEND", "dynamodb"),
             },
             "auth_and_edge": {
                 "require_auth_header": enforce_auth,
+                "jwt_cryptographic_verification": verifier.verifies_cryptographically,
+                "origin_header_verification": bool(expected_origin_secret),
                 "cognito_user_pool_id": os.getenv("COGNITO_USER_POOL_ID", "(frontend-configured)"),
                 "cognito_client_id": os.getenv("COGNITO_CLIENT_ID", "(frontend-configured)"),
                 "cognito_domain": os.getenv("COGNITO_DOMAIN", "(frontend-configured)"),

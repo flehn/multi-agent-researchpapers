@@ -443,6 +443,29 @@ class AwsPaperStore(PaperStore):
             self._s3.delete_object(Bucket=self._bucket_name, Key=s3_key)
 
 
+def _resolve_presigned_download_url(
+    store: Any,
+    meta: PaperMetadata,
+    filename: str,
+) -> str | None:
+    """Resolve a short-lived S3 presigned GET URL on any store that supports it."""
+    if not meta.raw_storage_key:
+        return None
+    presign_fn = getattr(store, "create_presigned_download_url", None)
+    if not callable(presign_fn):
+        return None
+    if getattr(store, "supports_presigned_download", isinstance(store, AwsPaperStore)):
+        with contextlib.suppress(Exception):
+            return str(
+                presign_fn(
+                    s3_key=meta.raw_storage_key,
+                    content_type=meta.content_type or "application/pdf",
+                    filename=filename,
+                )
+            )
+    return None
+
+
 def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, Any] | None:
     """Return full paper metadata, parsed pages/text, and inline view URL (if S3-backed)."""
     doc = store.get(paper_id)
@@ -450,13 +473,7 @@ def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, A
         return None
     meta = doc.metadata
     filename = safe_download_filename(meta)
-    download_url: str | None = None
-    if isinstance(store, AwsPaperStore) and meta.raw_storage_key:
-        download_url = store.create_presigned_download_url(
-            s3_key=meta.raw_storage_key,
-            content_type=meta.content_type or "application/pdf",
-            filename=filename,
-        )
+    download_url = _resolve_presigned_download_url(store, meta, filename)
     has_raw_file = bool(meta.raw_storage_key) or meta.has_raw_pdf
     return {
         "metadata": meta.model_dump(),
@@ -478,6 +495,47 @@ def resolve_paper_file_bytes(store: PaperStore, paper_id: str) -> tuple[bytes, s
     meta = doc.metadata
     filename = safe_download_filename(meta)
     raw = store.get_raw_bytes(paper_id)
+    if raw is not None:
+        media_type = meta.content_type or (
+            "application/pdf" if meta.has_raw_pdf else "text/plain; charset=utf-8"
+        )
+        return raw, media_type, filename
+    return doc.full_text.encode("utf-8"), "text/plain; charset=utf-8", filename
+
+
+async def abuild_document_view_payload(store: Any, paper_id: str) -> dict[str, Any] | None:
+    """Async variant of build_document_view_payload for async DynamoDBStorage-backed stores."""
+    doc = await store.aget(paper_id) if hasattr(store, "aget") else store.get(paper_id)
+    if doc is None:
+        return None
+    meta = doc.metadata
+    filename = safe_download_filename(meta)
+    download_url = _resolve_presigned_download_url(store, meta, filename)
+    has_raw_file = bool(meta.raw_storage_key) or meta.has_raw_pdf
+    return {
+        "metadata": meta.model_dump(),
+        "filename": filename,
+        "content_type": meta.content_type,
+        "has_raw_file": has_raw_file,
+        "has_raw_pdf": meta.has_raw_pdf,
+        "download_url": download_url,
+        "pages": [{"page_number": p.page_number, "text": p.text} for p in doc.pages],
+        "full_text": doc.full_text,
+    }
+
+
+async def aresolve_paper_file_bytes(store: Any, paper_id: str) -> tuple[bytes, str, str] | None:
+    """Async variant of resolve_paper_file_bytes for async DynamoDBStorage-backed stores."""
+    doc = await store.aget(paper_id) if hasattr(store, "aget") else store.get(paper_id)
+    if doc is None:
+        return None
+    meta = doc.metadata
+    filename = safe_download_filename(meta)
+    raw = (
+        await store.aget_raw_bytes(paper_id)
+        if hasattr(store, "aget_raw_bytes")
+        else store.get_raw_bytes(paper_id)
+    )
     if raw is not None:
         media_type = meta.content_type or (
             "application/pdf" if meta.has_raw_pdf else "text/plain; charset=utf-8"

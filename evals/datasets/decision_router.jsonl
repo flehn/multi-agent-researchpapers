@@ -1,0 +1,6 @@
+{"id": "route-01", "prompt": "How many papers are currently in my library?", "expected_route": "metadata_only", "expected_thinking": "low"}
+{"id": "route-02", "prompt": "Summarize the main finding of the magnesium sleep paper.", "expected_route": "single_paper_low_thinking", "expected_thinking": "low"}
+{"id": "route-03", "prompt": "Compare the statistical power, sample bias, and Figure 2 latency curves across all 4 papers and test whether the effect sizes are consistent.", "expected_route": "deep_multimodal_high_thinking", "expected_thinking": "high"}
+{"id": "route-04", "prompt": "Find the latest 2026 arXiv papers on sparse attention kernels on the web.", "expected_route": "web_research", "expected_thinking": "low"}
+{"id": "route-05", "prompt": "Inspect Figure 1 and Table 3 in this PDF to check if the error bars overlap and verify the p-value.", "expected_route": "deep_multimodal_high_thinking", "expected_thinking": "high"}
+{"id": "route-06", "prompt": "What are the titles and publication years of the papers I uploaded?", "expected_route": "metadata_only", "expected_thinking": "low"}

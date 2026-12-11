@@ -17,7 +17,7 @@ from app.sandbox import (
 )
 from conftest import StubModelFactory, latest_turn_prompt_and_results
 from fastapi.testclient import TestClient
-from paper_core.store import LocalPaperStore
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.traces import LocalTraceStore
 from strands.sandbox.docker import DockerSandbox
 from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvironment
@@ -168,7 +168,7 @@ def test_notebook_persists_across_turns_and_python_repl_disabled_without_sandbox
         enable_python_repl=True,
         sandbox_backend="none",
     )
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
 
     def responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
@@ -243,7 +243,7 @@ def test_python_repl_runs_in_agentcore_sandbox_with_lazy_start_and_cleanup(
         enable_python_repl=True,
         sandbox_backend="agentcore",
     )
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
 
     def responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
@@ -388,7 +388,7 @@ def test_sandbox_factory_backends_and_host_rejection(tmp_path: Path) -> None:
     cfg = Settings(data_dir=str(tmp_path), enable_decision_model=False)
     system = AgentSystemFactory(
         cfg,
-        paper_store=LocalPaperStore(tmp_path),
+        paper_store=create_local_dynamodb_paper_store(tmp_path),
         sandbox_factory=lambda _sid: NotASandboxLocalEnvironment(),
     )
     with pytest.raises(ValueError, match="NotASandboxLocalEnvironment"):

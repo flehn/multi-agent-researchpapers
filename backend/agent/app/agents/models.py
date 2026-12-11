@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import json
-import os
 from typing import Any, Literal
 
-import boto3
+from paper_core.secrets import PLACEHOLDER_KEY, resolve_api_key
 from strands.models import BedrockModel, Model
 
 from app.config import Settings
-
-PLACEHOLDER_KEY = "PLACEHOLDER_SET_IN_SECRETS_MANAGER"
 
 
 class ModelProviderFactory:
@@ -25,38 +21,19 @@ class ModelProviderFactory:
         if self._cached_gemini_key:
             return self._cached_gemini_key
 
-        env_key = (self.settings.gemini_api_key or os.getenv("GEMINI_API_KEY", "")).strip()
-        if env_key and env_key != PLACEHOLDER_KEY:
-            self._cached_gemini_key = env_key
-            return env_key
+        resolved, found_keys = resolve_api_key(
+            direct_value=self.settings.gemini_api_key,
+            env_vars=("GEMINI_API_KEY",),
+            secret_arn=self.settings.gemini_api_key_secret_arn,
+            json_keys=("gemini_api_key", "api_key", "google_api_key", "key"),
+            aws_region=self.settings.aws_region,
+        )
+        if resolved:
+            self._cached_gemini_key = resolved
+            return resolved
 
         secret_id = self.settings.gemini_api_key_secret_arn.strip()
         if secret_id:
-            sm = boto3.client("secretsmanager", region_name=self.settings.aws_region)
-            resp = sm.get_secret_value(SecretId=secret_id)
-            raw_secret = (resp.get("SecretString") or "").strip()
-            found_keys: list[str] = []
-            if raw_secret.startswith("{"):
-                parsed = json.loads(raw_secret)
-                if isinstance(parsed, dict):
-                    found_keys = [str(k) for k in parsed]
-                    normalized = {
-                        str(k).strip().lower(): str(v).strip()
-                        for k, v in parsed.items()
-                        if v is not None and str(v).strip()
-                    }
-                    candidate = (
-                        normalized.get("gemini_api_key")
-                        or normalized.get("api_key")
-                        or normalized.get("google_api_key")
-                        or normalized.get("key")
-                    )
-                    if not candidate and len(normalized) == 1:
-                        candidate = next(iter(normalized.values()))
-                    raw_secret = (candidate or "").strip()
-            if raw_secret and raw_secret != PLACEHOLDER_KEY:
-                self._cached_gemini_key = raw_secret
-                return raw_secret
             raise RuntimeError(
                 f"AWS Secrets Manager secret '{secret_id}' was read successfully "
                 f"(JSON keys: {found_keys}), but no non-empty API key value was found. "
@@ -74,12 +51,13 @@ class ModelProviderFactory:
 
     def build(
         self,
-        role: Literal["orchestrator", "specialist"] = "orchestrator",
+        role: Literal["orchestrator"] = "orchestrator",
         *,
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,
     ) -> Model:
-        temperature = 0.2 if role == "orchestrator" else 0.1
+        del role  # Single unified paper_agent architecture
+        temperature = 0.2
 
         if self.settings.model_provider == "gemini":
             from google import genai
@@ -114,13 +92,11 @@ class ModelProviderFactory:
                 ]
             return GeminiModel(**kwargs)
 
-        model_id = (
-            self.settings.bedrock_model_id
-            if role == "orchestrator"
-            else self.settings.subagent_model_id
-        )
         return BedrockModel(
-            model_id=model_id,
+            model_id=self.settings.bedrock_model_id,
             region_name=self.settings.aws_region,
             temperature=temperature,
         )
+
+
+__all__ = ["PLACEHOLDER_KEY", "ModelProviderFactory"]

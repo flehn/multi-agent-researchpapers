@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 import xml.etree.ElementTree as ET
@@ -11,10 +12,18 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from paper_core.models import PaperDocument, PaperMetadata, PaperPage
+from paper_core.models import PaperDocument, PaperMetadata, PaperPage, PaperVisualAsset
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB (Gemini API PDF limit)
 LOGICAL_PAGE_CHARS = 3500
+MAX_VISUAL_ASSETS_PER_PAPER = 12
+MIN_EXTRACTED_IMAGE_WIDTH = 120
+MIN_EXTRACTED_IMAGE_HEIGHT = 100
+MAX_VISUAL_ASSET_BYTES = 3 * 1024 * 1024  # 3 MB per extracted visual asset
+_FIGURE_CAPTION_RE = re.compile(
+    r"(?:Figure|Fig\.?|Chart|Graph|Diagram|Table)\s*\d+[A-Za-z]?\s*[:.\-–—]\s*[^\n]{5,240}",
+    re.IGNORECASE,
+)
 PAYWALL_KEYWORDS = (
     "subscribe to read",
     "purchase pdf",
@@ -67,9 +76,174 @@ def _split_into_logical_pages(text: str, page_chars: int = LOGICAL_PAGE_CHARS) -
 
 
 def _estimate_pdf_pages(raw_bytes: bytes) -> int:
-    """Estimate PDF page count without pypdf by scanning PDF page dictionary markers."""
+    """Fallback PDF page estimator when PyMuPDF cannot open a malformed/minimal PDF."""
     matches = re.findall(rb"/Type\s*/Page(?![A-Za-z])", raw_bytes)
     return len(matches)
+
+
+def _extract_page_captions(page_text: str) -> list[str]:
+    return [re.sub(r"\s+", " ", m.group(0)).strip() for m in _FIGURE_CAPTION_RE.finditer(page_text or "")]
+
+
+def extract_pdf_visual_assets(
+    raw_bytes: bytes,
+    *,
+    paper_id: str = "",
+    pages: list[PaperPage] | None = None,
+    max_assets: int = MAX_VISUAL_ASSETS_PER_PAPER,
+    min_width: int = MIN_EXTRACTED_IMAGE_WIDTH,
+    min_height: int = MIN_EXTRACTED_IMAGE_HEIGHT,
+) -> list[tuple[PaperVisualAsset, bytes]]:
+    """Extract embedded raster figures AND vector-drawn graph/chart page snapshots from a PDF.
+
+    Returns ``(PaperVisualAsset, image_bytes)`` pairs ready to be stored in ``DynamoDBStorage``
+    and embedded via Nemotron-3.5-Embed-1B multimodal (``embed_multimodal``).
+    """
+    if not raw_bytes or not raw_bytes[:1024].lstrip().startswith(b"%PDF"):
+        return []
+    try:
+        import pymupdf
+    except Exception:
+        return []
+
+    page_text_map = {p.page_number: p.text for p in (pages or [])}
+    extracted: list[tuple[PaperVisualAsset, bytes]] = []
+    seen_hashes: set[str] = set()
+    cap = max(1, int(max_assets))
+
+    try:
+        with pymupdf.open(stream=raw_bytes, filetype="pdf") as pdf_doc:
+            for page_idx in range(pdf_doc.page_count):
+                if len(extracted) >= cap:
+                    break
+                page_num = page_idx + 1
+                page = pdf_doc.load_page(page_idx)
+                page_text = page_text_map.get(page_num) or _normalize_whitespace(page.get_text("text") or "")
+                captions = _extract_page_captions(page_text)
+                page_had_image = False
+
+                # Pass 1: Embedded raster images (photos, architecture figures, rasterized plots).
+                for img_idx, img_info in enumerate(page.get_images(full=True)):
+                    if len(extracted) >= cap:
+                        break
+                    xref = img_info[0]
+                    try:
+                        img_dict = pdf_doc.extract_image(xref)
+                    except Exception:
+                        continue
+                    if not img_dict:
+                        continue
+                    width = int(img_dict.get("width") or 0)
+                    height = int(img_dict.get("height") or 0)
+                    img_bytes = img_dict.get("image")
+                    if not isinstance(img_bytes, (bytes, bytearray)) or not img_bytes:
+                        continue
+                    if width < min_width or height < min_height:
+                        continue
+                    ext = str(img_dict.get("ext") or "png").lower()
+                    if ext in {"jpg", "jpeg"}:
+                        mime: str = "image/jpeg"
+                        final_bytes = bytes(img_bytes)
+                    elif ext == "png":
+                        mime = "image/png"
+                        final_bytes = bytes(img_bytes)
+                    else:
+                        # Convert non-PNG/JPEG formats (e.g. JP2, JBIG2, CMYK) to PNG via Pixmap.
+                        try:
+                            pix = pymupdf.Pixmap(pdf_doc, xref)
+                            if pix.n - pix.alpha > 3:
+                                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+                            final_bytes = pix.tobytes("png")
+                            mime = "image/png"
+                        except Exception:
+                            continue
+
+                    if len(final_bytes) > MAX_VISUAL_ASSET_BYTES:
+                        continue
+                    digest = hashlib.sha256(final_bytes).hexdigest()[:16]
+                    if digest in seen_hashes:
+                        continue
+                    seen_hashes.add(digest)
+
+                    caption = captions[img_idx] if img_idx < len(captions) else (captions[0] if captions else "")
+                    asset = PaperVisualAsset(
+                        asset_id=f"p{page_num}_img{img_idx + 1}_{digest[:8]}",
+                        paper_id=paper_id,
+                        page_number=page_num,
+                        kind="embedded_image",
+                        mime_type="image/jpeg" if mime == "image/jpeg" else "image/png",
+                        width=width,
+                        height=height,
+                        caption=caption or f"Embedded figure on page {page_num}",
+                    )
+                    extracted.append((asset, final_bytes))
+                    page_had_image = True
+
+                # Pass 2: Vector-drawn graphs/charts (Matplotlib/TikZ/SVG drawings in PDFs) or
+                # figure-captioned pages that did not contain a raster image xref.
+                if not page_had_image and len(extracted) < cap:
+                    try:
+                        drawing_count = len(page.get_drawings())
+                    except Exception:
+                        drawing_count = 0
+                    has_vector_graph = drawing_count >= 15
+                    has_figure_caption = bool(captions)
+                    if has_figure_caption or has_vector_graph:
+                        try:
+                            # Render at 130 DPI (crisp graphs, compact PNG size).
+                            rect = page.rect
+                            scale = min(130.0 / 72.0, 1024.0 / max(rect.width, rect.height, 1.0))
+                            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                            png_bytes = pix.tobytes("png")
+                            if png_bytes and len(png_bytes) <= MAX_VISUAL_ASSET_BYTES:
+                                digest = hashlib.sha256(png_bytes).hexdigest()[:16]
+                                if digest not in seen_hashes:
+                                    seen_hashes.add(digest)
+                                    asset = PaperVisualAsset(
+                                        asset_id=f"p{page_num}_fig_{digest[:8]}",
+                                        paper_id=paper_id,
+                                        page_number=page_num,
+                                        kind="figure_page",
+                                        mime_type="image/png",
+                                        width=int(pix.width),
+                                        height=int(pix.height),
+                                        caption=captions[0] if captions else f"Figure/graph page {page_num}",
+                                    )
+                                    extracted.append((asset, png_bytes))
+                        except Exception:
+                            pass
+    except Exception:
+        return extracted
+
+    return extracted
+
+
+def _extract_pdf_pages(raw_bytes: bytes) -> tuple[str | None, int, list[PaperPage]]:
+    """Extract page-numbered text and metadata from a PDF via PyMuPDF.
+
+    Raw PDF bytes are ALWAYS preserved separately for native VLM visual reading
+    (figures, tables, equations). Scanned / image-only PDFs gracefully return an
+    empty page list without requiring OCR.
+    """
+    try:
+        import pymupdf
+    except Exception:
+        return None, _estimate_pdf_pages(raw_bytes), []
+
+    try:
+        with pymupdf.open(stream=raw_bytes, filetype="pdf") as pdf_doc:
+            page_count = int(pdf_doc.page_count)
+            meta = pdf_doc.metadata or {}
+            detected_title = str(meta.get("title") or "").strip() or None
+            pages: list[PaperPage] = []
+            for idx in range(page_count):
+                raw_text = pdf_doc.load_page(idx).get_text("text") or ""
+                cleaned = _normalize_whitespace(raw_text)
+                if cleaned:
+                    pages.append(PaperPage(page_number=idx + 1, text=cleaned))
+            return detected_title, page_count, pages
+    except Exception:
+        return None, _estimate_pdf_pages(raw_bytes), []
 
 
 def _extract_html(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
@@ -149,11 +323,12 @@ def parse_paper_bytes(
     content_type: str | None = None,
     title_override: str | None = None,
     paper_id: str | None = None,
+    tenant_id: str = "default",
 ) -> PaperDocument:
     """Prepare raw PDF, PNG/JPEG image, HTML, Markdown, or plain-text bytes as a PaperDocument.
 
-    PDFs and images are passed as raw bytes directly to Gemini 4 Neon's native multimodal encoder
-    (preserving figures, tables, equations, screenshots, and paper URLs).
+    PDFs extract page-numbered text via PyMuPDF for full-body chunked RAG indexing AND preserve
+    raw PDF bytes for Gemini 4 Neon's native multimodal encoder (figures, tables, equations).
     """
     if not raw_bytes:
         raise ValueError("Paper content is empty.")
@@ -171,7 +346,7 @@ def parse_paper_bytes(
             raise ValueError(
                 f"PDF exceeds the {MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB inline Gemini limit."
             )
-        page_count = _estimate_pdf_pages(raw_bytes)
+        detected_title, page_count, pages = _extract_pdf_pages(raw_bytes)
     elif is_image:
         if len(raw_bytes) > MAX_IMAGE_BYTES:
             raise ValueError(
@@ -193,6 +368,7 @@ def parse_paper_bytes(
     fallback_title = filename.rsplit("/", 1)[-1].rsplit(".", 1)[0] or f"Paper {pid}"
     title = (title_override or "").strip() or detected_title or fallback_title
     char_count = sum(len(p.text) for p in pages)
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
     metadata = PaperMetadata(
         paper_id=pid,
@@ -205,6 +381,8 @@ def parse_paper_bytes(
         has_raw_pdf=is_pdf,
         has_raw_image=is_image,
         raw_size_bytes=len(raw_bytes),
+        content_sha256=content_sha256,
+        tenant_id=tenant_id or "default",
         status="parsed",
     )
     return PaperDocument(metadata=metadata, pages=pages)

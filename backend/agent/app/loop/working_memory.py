@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import copy
-import json
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
-
-from strands import ToolContext, tool
 
 WORKING_MEMORY_STATE_KEY = "working_memory"
 
@@ -170,33 +167,3 @@ def get_or_create_working_memory(invocation_state: dict[str, Any] | None) -> Sha
     wm = SharedWorkingMemory()
     invocation_state[WORKING_MEMORY_STATE_KEY] = wm
     return wm
-
-
-@tool(context=True)
-def write_working_memory(
-    tool_context: ToolContext,
-    key: str,
-    value: str,
-    author: str = "agent",
-) -> str:
-    """Write a structured note or intermediate finding to shared working memory."""
-    wm = get_or_create_working_memory(tool_context.invocation_state)
-    parsed: Any
-    try:
-        parsed = json.loads(value)
-    except (json.JSONDecodeError, TypeError):
-        parsed = value
-    wm.put(key, parsed, author=author)
-    wm.record_trace(author, "tool", "write_working_memory", key=key)
-    return json.dumps({"status": "stored", "key": key, "author": author})
-
-
-@tool(context=True)
-def read_working_memory(tool_context: ToolContext, key: str | None = None) -> str:
-    """Read entries from shared working memory written by peer agents in this request."""
-    wm = get_or_create_working_memory(tool_context.invocation_state)
-    wm.record_trace("agent", "tool", "read_working_memory", key=key or "*")
-    if key:
-        val = wm.get(key)
-        return json.dumps({"key": key, "found": val is not None, "value": val}, default=str)
-    return json.dumps({"entries": wm.snapshot()}, default=str)

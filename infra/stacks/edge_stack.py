@@ -12,6 +12,8 @@ from aws_cdk import aws_elasticloadbalancingv2 as elbv2
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_secretsmanager as secretsmanager
+from aws_cdk import aws_sqs as sqs
 from aws_cdk import aws_wafv2 as wafv2
 from config import PlatformConfig
 from constructs import Construct
@@ -32,8 +34,13 @@ class EdgeStack(Stack):
         vpc: ec2.IVpc,
         alb_sg: ec2.ISecurityGroup,
         sessions_table: dynamodb.ITable,
+        agent_storage_table_name: str,
+        agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         agent_runtime_arn: str,
+        cognito_user_pool_id: str = "",
+        cognito_client_id: str = "",
+        ingestion_queue: sqs.IQueue | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -49,8 +56,13 @@ class EdgeStack(Stack):
                 vpc=vpc,
                 alb_sg=alb_sg,
                 sessions_table=sessions_table,
+                agent_storage_table_name=agent_storage_table_name,
+                agent_storage_table_arn=agent_storage_table_arn,
                 papers_bucket=papers_bucket,
                 agent_runtime_arn=agent_runtime_arn,
+                cognito_user_pool_id=cognito_user_pool_id,
+                cognito_client_id=cognito_client_id,
+                ingestion_queue=ingestion_queue,
             )
 
         if config.enable_frontend:
@@ -63,8 +75,13 @@ class EdgeStack(Stack):
         vpc: ec2.IVpc,
         alb_sg: ec2.ISecurityGroup,
         sessions_table: dynamodb.ITable,
+        agent_storage_table_name: str,
+        agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         agent_runtime_arn: str,
+        cognito_user_pool_id: str = "",
+        cognito_client_id: str = "",
+        ingestion_queue: sqs.IQueue | None = None,
     ) -> None:
         self.alb = elbv2.ApplicationLoadBalancer(
             self,
@@ -100,6 +117,48 @@ class EdgeStack(Stack):
 
         sessions_table.grant_read_write_data(task_def.task_role)
         papers_bucket.grant_read_write(task_def.task_role)
+        if ingestion_queue is not None:
+            ingestion_queue.grant_send_messages(task_def.task_role)
+        task_def.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="BffAgentStorageTableAccess",
+                actions=[
+                    "dynamodb:PutItem",
+                    "dynamodb:GetItem",
+                    "dynamodb:DeleteItem",
+                    "dynamodb:Query",
+                    "dynamodb:UpdateItem",
+                ],
+                resources=[agent_storage_table_arn],
+            )
+        )
+        task_def.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="BffAgentStorageVectorSearch",
+                actions=["dynamodb:SearchVectors"],
+                resources=[
+                    agent_storage_table_arn,
+                    f"{agent_storage_table_arn}/index/*",
+                ],
+            )
+        )
+        if config.nemotron_secret_name:
+            nemotron_secret = secretsmanager.Secret.from_secret_name_v2(
+                self,
+                "BffNemotronApiKeySecret",
+                config.nemotron_secret_name,
+            )
+            nemotron_secret.grant_read(task_def.task_role)
+        if config.nemotron_sagemaker_endpoint:
+            task_def.task_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BffNemotronSageMakerInvoke",
+                    actions=["sagemaker:InvokeEndpoint"],
+                    resources=[
+                        f"arn:{self.partition}:sagemaker:{self.region}:{self.account}:endpoint/{config.nemotron_sagemaker_endpoint}"
+                    ],
+                )
+            )
         task_def.task_role.add_to_policy(
             iam.PolicyStatement(
                 sid="InvokeAgentCoreRuntime",
@@ -124,30 +183,67 @@ class EdgeStack(Stack):
             removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
         )
 
+        bff_env: dict[str, str] = {
+            "AWS_REGION": self.region,
+            "AGENT_RUNTIME_ARN": agent_runtime_arn,
+            "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
+            "DYNAMODB_TABLE_NAME": sessions_table.table_name,
+            "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
+            "REQUIRE_AUTH_HEADER": "true",
+            "COGNITO_USER_POOL_ID": cognito_user_pool_id,
+            "COGNITO_CLIENT_ID": cognito_client_id,
+            "ENVIRONMENT": config.environment,
+            "MODEL_PROVIDER": config.model_provider,
+            "GEMINI_MODEL_ID": config.gemini_model_id,
+            "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
+            "GEMINI_API_KEY_SECRET_NAME": config.gemini_secret_name,
+            "BEDROCK_MODEL_ID": config.bedrock_model_id,
+            "AGENTCORE_NETWORK_MODE": config.agentcore_network_mode,
+            "PAPER_STORE_BACKEND": "aws",
+            "SESSION_STORAGE_BACKEND": "dynamodb",
+            "EMBEDDING_PROVIDER": config.embedding_provider,
+            "EMBEDDING_DIMENSIONS": str(config.embedding_dimensions),
+            "VECTOR_INDEX_NAME": config.vector_index_name,
+            "NEMOTRON_EMBED_URL": config.nemotron_embed_url,
+            "NEMOTRON_EMBED_MODEL": config.nemotron_embed_model,
+            "RERANKER_PROVIDER": config.reranker_provider,
+            "RERANKER_URL": config.reranker_url,
+            "RERANKER_MODEL_ID": config.reranker_model_id,
+            "RERANKER_CANDIDATES": str(config.reranker_candidates),
+            "RERANKER_BUDGET_MS": str(config.reranker_budget_ms),
+            "RERANKER_SKIP_MARGIN": str(config.reranker_skip_margin),
+            "RETRIEVAL_MODE": config.retrieval_mode,
+            "BM25_CANDIDATES": str(config.bm25_candidates),
+            "SEARCH_ENGINE_BACKEND": config.search_engine_backend,
+            "SEARCH_ENGINE_COLLECTION": config.search_engine_collection,
+            "ENABLE_WAF": str(config.enable_waf).lower(),
+            "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
+            "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
+        }
+        if config.search_engine_url:
+            bff_env["SEARCH_ENGINE_URL"] = config.search_engine_url
+        if config.origin_verify_secret:
+            bff_env["ORIGIN_VERIFY_SECRET"] = config.origin_verify_secret
+        if ingestion_queue is not None:
+            bff_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
+        if config.nemotron_secret_name:
+            bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
+        if config.nemotron_sagemaker_endpoint:
+            bff_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if config.reranker_provider == "bedrock":
+            task_def.task_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BffBedrockRerankAccess",
+                    actions=["bedrock:Rerank", "bedrock:InvokeModel"],
+                    resources=["*"],
+                )
+            )
+
         container = task_def.add_container(
             "BffContainer",
             image=container_image,
             logging=ecs.LogDrivers.aws_logs(stream_prefix="bff", log_group=log_group),
-            environment={
-                "AWS_REGION": self.region,
-                "AGENT_RUNTIME_ARN": agent_runtime_arn,
-                "DYNAMODB_TABLE_NAME": sessions_table.table_name,
-                "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
-                "REQUIRE_AUTH_HEADER": "true",
-                "ENVIRONMENT": config.environment,
-                "MODEL_PROVIDER": config.model_provider,
-                "GEMINI_MODEL_ID": config.gemini_model_id,
-                "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
-                "GEMINI_API_KEY_SECRET_NAME": config.gemini_secret_name,
-                "BEDROCK_MODEL_ID": config.bedrock_model_id,
-                "AGENTCORE_NETWORK_MODE": config.agentcore_network_mode,
-                "PAPER_STORE_BACKEND": "aws",
-                "SESSION_STORAGE_BACKEND": "s3",
-                "S3_SESSION_PREFIX": "sessions/",
-                "ENABLE_WAF": str(config.enable_waf).lower(),
-                "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
-                "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
-            },
+            environment=bff_env,
         )
         container.add_port_mappings(ecs.PortMapping(container_port=8080))
 
@@ -279,11 +375,18 @@ class EdgeStack(Stack):
 
         additional_behaviors: dict[str, cloudfront.BehaviorOptions] = {}
         if self.alb is not None:
+            origin_kwargs: dict = {
+                "protocol_policy": cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+                "read_timeout": Duration.seconds(60),
+            }
+            if config.origin_verify_secret:
+                origin_kwargs["custom_headers"] = {
+                    "X-Origin-Verify": config.origin_verify_secret
+                }
             additional_behaviors["/api/*"] = cloudfront.BehaviorOptions(
                 origin=origins.LoadBalancerV2Origin(
                     self.alb,
-                    protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
-                    read_timeout=Duration.seconds(60),
+                    **origin_kwargs,
                 ),
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,

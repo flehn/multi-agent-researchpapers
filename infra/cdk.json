@@ -6,15 +6,17 @@
     "enable_frontend": true,
     "enable_alb": true,
     "enable_waf": true,
-    "enable_agentcore_memory": true,
+    "enable_agentcore_memory": false,
     "enable_agentcore_gateway": false,
+    "enable_async_ingestion": false,
     "enable_vpc_endpoints": false,
     "agentcore_network_mode": "VPC",
     "model_provider": "gemini",
     "gemini_model_id": "gemini-4-neon",
     "gemini_thinking_level": "low",
     "bedrock_model_id": "us.anthropic.claude-sonnet-4-6",
-    "auth_callback_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"],
-    "auth_logout_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"]
+    "search_engine_backend": "dynamodb",
+    "auth_callback_urls": ["https://localhost:5173"],
+    "auth_logout_urls": ["https://localhost:5173"]
   }
 }

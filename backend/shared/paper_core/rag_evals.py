@@ -1,0 +1,616 @@
+"""RAG evaluation telemetry, search trace persistence, and live database/index inspection."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gzip
+import logging
+import math
+import time
+import uuid
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, Field
+
+from paper_core.bm25 import BM25Index
+
+if TYPE_CHECKING:
+    from strands_dynamodb_storage import DynamoDBStorage
+
+    from paper_core.dynamodb_store import DynamoDBPaperStore
+
+logger = logging.getLogger(__name__)
+
+RAG_SEARCHES_NAMESPACE = "rag/searches"
+RAG_SEARCH_PREFIX = "run/"
+MAX_STORED_SEARCH_TRACES = 100
+_INVERTED_TS_CEILING = 9_999_999_999_999
+
+
+class RagSearchLatency(BaseModel):
+    """Per-stage retrieval latency breakdown in milliseconds."""
+
+    vector_ms: float = 0.0
+    bm25_ms: float = 0.0
+    bm25_index_load_ms: float = 0.0
+    bm25_score_ms: float = 0.0
+    rrf_ms: float = 0.0
+    rerank_ms: float = 0.0
+    total_ms: float = 0.0
+
+
+class RagSearchHit(BaseModel):
+    """Single passage hit at any stage of the hybrid retrieval pipeline."""
+
+    rank: int
+    key: str
+    paper_id: str = ""
+    title: str = ""
+    chunk_type: str = ""
+    page_number: int | None = None
+    chunk_index: int | None = None
+    content: str = ""
+    char_count: int = 0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    vector_distance: float | None = None
+    vector_similarity: float | None = None
+    bm25_score: float | None = None
+    bm25_explanation: dict[str, Any] | None = None
+    rrf_score: float | None = None
+    rerank_score: float | None = None
+    retrieval_sources: list[str] = Field(default_factory=list)
+    vector_rank: int | None = None
+    bm25_rank: int | None = None
+    rrf_rank: int | None = None
+    rank_delta_from_rrf: int | None = None
+
+
+class RagSearchTrace(BaseModel):
+    """Complete trace of a single RAG search showing vector, BM25, RRF, and reranked lists."""
+
+    search_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
+    timestamp_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+    source: Literal[
+        "memory_injection",
+        "search_papers_tool",
+        "ui_search",
+        "rag_eval_playground",
+        "direct",
+    ] = "direct"
+    query: str
+    mode: str = "hybrid"
+    top_k: int = 5
+    allowed_paper_ids: list[str] | None = None
+    excluded_paper_ids: list[str] | None = None
+    session_id: str = ""
+    trace_id: str = ""
+    embedding_model: str = ""
+    embedding_dimensions: int | None = None
+    reranker_model: str = ""
+    reranker_used: bool = False
+    rrf_k: int = 60
+    bm25_query_analysis: dict[str, Any] = Field(default_factory=dict)
+    latency: RagSearchLatency = Field(default_factory=RagSearchLatency)
+    counts: dict[str, int] = Field(default_factory=dict)
+    vector_results: list[RagSearchHit] = Field(default_factory=list)
+    bm25_results: list[RagSearchHit] = Field(default_factory=list)
+    rrf_results: list[RagSearchHit] = Field(default_factory=list)
+    reranked_results: list[RagSearchHit] = Field(default_factory=list)
+
+
+class RagEvalSearchStore:
+    """Persists recent RAG search traces in the shared DynamoDBStorage table (newest first)."""
+
+    def __init__(self, base_storage: DynamoDBStorage, *, max_entries: int = MAX_STORED_SEARCH_TRACES) -> None:
+        self._storage: DynamoDBStorage = base_storage.namespace(RAG_SEARCHES_NAMESPACE)
+        self._max_entries = max(10, int(max_entries))
+
+    @staticmethod
+    def _key_for(timestamp_ms: int, search_id: str) -> str:
+        inv = max(0, _INVERTED_TS_CEILING - int(timestamp_ms))
+        safe_id = "".join(ch for ch in search_id if ch.isalnum() or ch in ("-", "_"))[:24]
+        return f"{RAG_SEARCH_PREFIX}{inv:013d}_{safe_id}.json"
+
+    async def asave(self, record: RagSearchTrace) -> RagSearchTrace:
+        key = self._key_for(record.timestamp_ms, record.search_id)
+        await self._storage.write(key, record.model_dump_json().encode("utf-8"))
+        # Best-effort trim so the inspection partition stays small and fast.
+        with contextlib.suppress(Exception):
+            keys = await self._storage.list(RAG_SEARCH_PREFIX)
+            if len(keys) > self._max_entries:
+                for stale_key in keys[self._max_entries :]:
+                    with contextlib.suppress(Exception):
+                        await self._storage.delete(stale_key)
+        return record
+
+    async def alist(self, *, limit: int = 50) -> list[RagSearchTrace]:
+        capped = max(1, min(int(limit), self._max_entries))
+        keys = await self._storage.list(RAG_SEARCH_PREFIX)
+        if not keys:
+            return []
+        selected = keys[:capped]
+        payloads = await asyncio.gather(*(self._storage.read(k) for k in selected))
+        items: list[RagSearchTrace] = []
+        for raw in payloads:
+            if not raw:
+                continue
+            with contextlib.suppress(Exception):
+                items.append(RagSearchTrace.model_validate_json(raw.decode("utf-8")))
+        items.sort(key=lambda r: r.timestamp_ms, reverse=True)
+        return items
+
+
+def _unmarshal_ddb_meta(attr: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(attr, dict) or "M" not in attr:
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in attr["M"].items():
+        if not isinstance(value, dict):
+            continue
+        if "BOOL" in value:
+            out[key] = value["BOOL"]
+        elif "N" in value:
+            raw = value["N"]
+            num = float(raw)
+            out[key] = int(num) if num.is_integer() and "." not in raw and "e" not in raw.lower() else num
+        elif "S" in value:
+            out[key] = value["S"]
+    return out
+
+
+async def _inspect_raw_memory_items(store: DynamoDBPaperStore) -> dict[str, dict[str, Any]]:
+    """Query the ``library/papers`` partition directly to extract vector metadata, dimensions, and storage flags.
+
+    Falls back gracefully to ``memory_storage.list()`` + ``read()`` if raw DynamoDB Query inspection fails.
+    """
+    mem_storage = store.memory_storage
+    table_name = getattr(mem_storage, "_table_name", "")
+    vector_attr = getattr(mem_storage, "_vector_attribute", "vector")
+    key_prefix = f"memory/{store.memory_store.name}/"
+    partition = mem_storage.partition_key(f"{key_prefix}0")
+    full_prefix = f"{mem_storage.prefix}{key_prefix}"
+
+    inspected: dict[str, dict[str, Any]] = {}
+    try:
+        client = mem_storage._get_client()
+
+        def _query_all() -> list[dict[str, Any]]:
+            rows: list[dict[str, Any]] = []
+            kwargs: dict[str, Any] = {
+                "TableName": table_name,
+                "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+                "ExpressionAttributeNames": {"#pk": "pk", "#sk": "sk"},
+                "ExpressionAttributeValues": {
+                    ":pk": {"S": partition},
+                    ":sk": {"S": key_prefix},
+                },
+            }
+            while True:
+                resp = client.query(**kwargs)
+                rows.extend(resp.get("Items", []))
+                last_key = resp.get("LastEvaluatedKey")
+                if not last_key:
+                    break
+                kwargs["ExclusiveStartKey"] = last_key
+            return rows
+
+        raw_items = await asyncio.to_thread(_query_all)
+        for item in raw_items:
+            full_key = item.get("k", {}).get("S") or f"{item.get('pk', {}).get('S', '')}/{item.get('sk', {}).get('S', '')}"
+            rel_key = full_key[len(mem_storage.prefix) :] if full_key.startswith(mem_storage.prefix) else item.get("sk", {}).get("S", "")
+            if not rel_key.startswith(key_prefix):
+                continue
+
+            vec_list = item.get(vector_attr, {}).get("L")
+            vector_dims = len(vec_list) if isinstance(vec_list, list) else 0
+            vector_preview: list[float] = []
+            vector_l2_norm: float | None = None
+            if isinstance(vec_list, list) and vec_list:
+                nums = [float(elem["N"]) for elem in vec_list if isinstance(elem, dict) and "N" in elem]
+                if nums:
+                    vector_preview = [round(v, 5) for v in nums[:8]]
+                    vector_l2_norm = round(math.sqrt(sum(v * v for v in nums)), 5)
+
+            compressed = item.get("z", {}).get("BOOL") is True
+            s3_offloaded = item.get("s3", {}).get("BOOL") is True
+            raw_data = item.get("data", {}).get("B")
+            stored_bytes = len(raw_data) if isinstance(raw_data, (bytes, bytearray, memoryview)) else 0
+            text_content: str | None = None
+            if isinstance(raw_data, (bytes, bytearray, memoryview)):
+                with contextlib.suppress(Exception):
+                    plain = gzip.decompress(bytes(raw_data)) if compressed else bytes(raw_data)
+                    text_content = plain.decode("utf-8", errors="replace")
+
+            inspected[rel_key] = {
+                "key": rel_key,
+                "full_key": full_key,
+                "pk": item.get("pk", {}).get("S", partition),
+                "sk": item.get("sk", {}).get("S", rel_key),
+                "metadata": _unmarshal_ddb_meta(item.get("meta")),
+                "has_vector": vector_dims > 0,
+                "vector_dimensions": vector_dims,
+                "vector_l2_norm": vector_l2_norm,
+                "vector_preview": vector_preview,
+                "stored_bytes": stored_bytes,
+                "compressed": compressed,
+                "s3_offloaded": s3_offloaded,
+                "content": text_content,
+            }
+        if inspected or raw_items == []:
+            return inspected
+    except Exception:
+        logger.warning("Direct DynamoDB memory partition inspection failed; falling back to list/read.", exc_info=True)
+
+    # Fallback via public DynamoDBStorage list/read API
+    keys = await mem_storage.list(key_prefix)
+    payloads = await asyncio.gather(*(mem_storage.read(k) for k in keys))
+    for rel_key, raw in zip(keys, payloads, strict=True):
+        text_content = raw.decode("utf-8", errors="replace") if raw else ""
+        inspected[rel_key] = {
+            "key": rel_key,
+            "full_key": f"{full_prefix}{rel_key[len(key_prefix):]}",
+            "pk": partition,
+            "sk": rel_key,
+            "metadata": {},
+            "has_vector": True,
+            "vector_dimensions": getattr(store.embedder, "dimensions", None) or 0,
+            "vector_l2_norm": None,
+            "vector_preview": [],
+            "stored_bytes": len(raw) if raw else 0,
+            "compressed": bool(getattr(mem_storage, "_compress", False)),
+            "s3_offloaded": False,
+            "content": text_content,
+        }
+    return inspected
+
+
+def _describe_embedder(embedder: Any) -> dict[str, Any]:
+    return {
+        "class": type(embedder).__name__,
+        "model_id": getattr(embedder, "model_id", type(embedder).__name__),
+        "dimensions": getattr(embedder, "dimensions", None),
+        "endpoint_url": getattr(embedder, "endpoint_url", ""),
+        "api_format": getattr(embedder, "resolved_format", ""),
+        "supports_multimodal": callable(getattr(embedder, "embed_multimodal", None)),
+    }
+
+
+def _describe_reranker(reranker: Any | None) -> dict[str, Any]:
+    if reranker is None:
+        return {
+            "enabled": False,
+            "class": "None",
+            "model_id": "(disabled)",
+            "endpoint_url": "",
+        }
+    return {
+        "enabled": True,
+        "class": type(reranker).__name__,
+        "model_id": getattr(reranker, "model_id", type(reranker).__name__),
+        "endpoint_url": getattr(reranker, "endpoint_url", ""),
+    }
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(ordered[idx], 2)
+
+
+def summarize_search_latencies(searches: list[RagSearchTrace]) -> dict[str, Any]:
+    """Compute aggregate retrieval latency statistics across recorded RAG searches."""
+    if not searches:
+        return {
+            "total_searches": 0,
+            "avg_total_ms": 0.0,
+            "p50_total_ms": 0.0,
+            "p95_total_ms": 0.0,
+            "avg_vector_ms": 0.0,
+            "avg_bm25_ms": 0.0,
+            "avg_rrf_ms": 0.0,
+            "avg_rerank_ms": 0.0,
+            "by_mode": {},
+            "by_source": {},
+        }
+
+    totals = [s.latency.total_ms for s in searches]
+    vectors = [s.latency.vector_ms for s in searches]
+    bm25s = [s.latency.bm25_ms for s in searches]
+    rrfs = [s.latency.rrf_ms for s in searches]
+    reranks = [s.latency.rerank_ms for s in searches if s.reranker_used]
+
+    by_mode: dict[str, int] = {}
+    by_source: dict[str, int] = {}
+    for s in searches:
+        by_mode[s.mode] = by_mode.get(s.mode, 0) + 1
+        by_source[s.source] = by_source.get(s.source, 0) + 1
+
+    return {
+        "total_searches": len(searches),
+        "avg_total_ms": round(sum(totals) / len(totals), 2),
+        "p50_total_ms": _percentile(totals, 50),
+        "p95_total_ms": _percentile(totals, 95),
+        "avg_vector_ms": round(sum(vectors) / len(vectors), 2),
+        "avg_bm25_ms": round(sum(bm25s) / len(bm25s), 2),
+        "avg_rrf_ms": round(sum(rrfs) / len(rrfs), 2),
+        "avg_rerank_ms": round(sum(reranks) / len(reranks), 2) if reranks else 0.0,
+        "by_mode": by_mode,
+        "by_source": by_source,
+    }
+
+
+async def build_rag_evals_overview(
+    store: DynamoDBPaperStore,
+    *,
+    paper_id: str | None = None,
+    search_limit: int = 40,
+) -> dict[str, Any]:
+    """Collect live database structure, documents, embedding chunks, BM25 index, latency, and searches."""
+    from paper_core.dynamodb_store import (
+        LEXICAL_PREFIX,
+        LEXICAL_VERSION_KEY,
+        MAX_TEXT_CHUNKS_PER_PAPER,
+        PAPERS_CATALOG_NAMESPACE,
+        PAPERS_MEMORY_NAMESPACE,
+        PAPERS_MEMORY_STORE_NAME,
+        TEXT_CHUNK_CHARS,
+    )
+
+    t_total = time.perf_counter()
+
+    # 1. Documents + catalog prefix listing
+    t_cat = time.perf_counter()
+    papers, meta_keys, doc_keys, raw_keys, memkeys_keys, lexical_keys, lexical_ver_raw = (
+        await asyncio.gather(
+            store.alist_papers(),
+            store.catalog_storage.list("meta/"),
+            store.catalog_storage.list("doc/"),
+            store.catalog_storage.list("raw/"),
+            store.catalog_storage.list("memkeys/"),
+            store.catalog_storage.list(LEXICAL_PREFIX),
+            store.catalog_storage.read(LEXICAL_VERSION_KEY),
+        )
+    )
+    catalog_list_ms = round((time.perf_counter() - t_cat) * 1000, 2)
+
+    # 2. Raw vector memory items in DynamoDB
+    t_mem = time.perf_counter()
+    memory_items = await _inspect_raw_memory_items(store)
+    memory_inspect_ms = round((time.perf_counter() - t_mem) * 1000, 2)
+
+    # 3. BM25 index load & corpus stats
+    t_bm25 = time.perf_counter()
+    bm25_index: BM25Index = await store._load_bm25_index()
+    bm25_load_ms = round((time.perf_counter() - t_bm25) * 1000, 2)
+
+    # 4. Recent RAG search traces
+    t_searches = time.perf_counter()
+    recent_searches = await store.alist_rag_searches(limit=search_limit)
+    searches_load_ms = round((time.perf_counter() - t_searches) * 1000, 2)
+
+    # Index lexical documents by key so we can unify vector + BM25 views of every chunk
+    lexical_by_key = {doc.key: doc for doc in bm25_index.documents}
+    all_chunk_keys = list(dict.fromkeys([*memory_items.keys(), *lexical_by_key.keys()]))
+
+    papers_by_id = {p.paper_id: p for p in papers}
+    per_paper_vector_counts: dict[str, int] = {}
+    per_paper_lexical_counts: dict[str, int] = {}
+    per_paper_chunk_chars: dict[str, int] = {}
+
+    chunks: list[dict[str, Any]] = []
+    for key in all_chunk_keys:
+        mem_info = memory_items.get(key)
+        lex_doc = lexical_by_key.get(key)
+
+        merged_meta: dict[str, Any] = {}
+        if lex_doc and lex_doc.metadata:
+            merged_meta.update(lex_doc.metadata)
+        if mem_info and mem_info.get("metadata"):
+            merged_meta.update(mem_info["metadata"])
+
+        pid = str(merged_meta.get("paper_id") or "")
+        if mem_info is not None and pid:
+            per_paper_vector_counts[pid] = per_paper_vector_counts.get(pid, 0) + 1
+        if lex_doc is not None and pid:
+            per_paper_lexical_counts[pid] = per_paper_lexical_counts.get(pid, 0) + 1
+
+        content = (
+            (mem_info.get("content") if mem_info else None)
+            or (lex_doc.content if lex_doc else "")
+            or ""
+        )
+        if pid:
+            per_paper_chunk_chars[pid] = per_paper_chunk_chars.get(pid, 0) + len(content)
+
+        if paper_id and pid != paper_id:
+            continue
+
+        bm25_doc_stats = bm25_index.inspect_document(key, top_terms_limit=20) if lex_doc else None
+        paper_meta = papers_by_id.get(pid)
+
+        chunks.append(
+            {
+                "key": key,
+                "full_key": (mem_info or {}).get("full_key") or f"{PAPERS_MEMORY_NAMESPACE}/{key}",
+                "pk": (mem_info or {}).get("pk") or PAPERS_MEMORY_NAMESPACE,
+                "sk": (mem_info or {}).get("sk") or key,
+                "paper_id": pid,
+                "title": str(merged_meta.get("title") or (paper_meta.title if paper_meta else "")),
+                "chunk_type": str(merged_meta.get("chunk_type") or "unknown"),
+                "page_number": merged_meta.get("page_number"),
+                "chunk_index": merged_meta.get("chunk_index"),
+                "content": content,
+                "char_count": len(content),
+                "word_count": len(content.split()),
+                "metadata": merged_meta,
+                "vector_indexed": bool(mem_info and mem_info.get("has_vector")),
+                "vector_dimensions": (mem_info or {}).get("vector_dimensions", 0),
+                "vector_l2_norm": (mem_info or {}).get("vector_l2_norm"),
+                "vector_preview": (mem_info or {}).get("vector_preview", []),
+                "stored_bytes": (mem_info or {}).get("stored_bytes", 0),
+                "compressed": bool((mem_info or {}).get("compressed", False)),
+                "s3_offloaded": bool((mem_info or {}).get("s3_offloaded", False)),
+                "lexical_indexed": lex_doc is not None,
+                "bm25": bm25_doc_stats,
+            }
+        )
+
+    chunks.sort(
+        key=lambda c: (
+            c["paper_id"],
+            0 if "profile" in str(c["chunk_type"]) else 1,
+            c["chunk_index"] if isinstance(c["chunk_index"], int) else -1,
+            c["key"],
+        )
+    )
+
+    documents_payload: list[dict[str, Any]] = []
+    for paper in papers:
+        vec_cnt = per_paper_vector_counts.get(paper.paper_id, 0)
+        lex_cnt = per_paper_lexical_counts.get(paper.paper_id, 0)
+        documents_payload.append(
+            {
+                **paper.model_dump(),
+                "vector_chunk_count": vec_cnt,
+                "lexical_chunk_count": lex_cnt,
+                "total_chunk_chars": per_paper_chunk_chars.get(paper.paper_id, 0),
+                "in_sync": vec_cnt == lex_cnt and vec_cnt > 0,
+            }
+        )
+
+    base_storage = store.base_storage
+    table_name = getattr(base_storage, "_table_name", "(unknown)")
+    index_name = getattr(base_storage, "_index_name", "vector_index")
+    s3_bucket = getattr(base_storage, "_s3_bucket", None) or "(local-offload)"
+    s3_prefix = getattr(base_storage, "_s3_prefix", "agent-storage/")
+    compressed_enabled = bool(getattr(base_storage, "_compress", False))
+    ttl_attr = getattr(base_storage, "_ttl_attribute", "expireAt")
+    search_keys = await store.rag_search_store._storage.list(RAG_SEARCH_PREFIX)
+
+    database_structure = {
+        "storage_engine": "strands-dynamodb-storage (DynamoDBStorage + DynamoDBMemoryStore)",
+        "table_name": table_name,
+        "vector_index": {
+            "index_name": index_name,
+            "vector_attribute": getattr(base_storage, "_vector_attribute", "vector"),
+            "distance_function": "COSINE",
+            "dimensions": getattr(store.embedder, "dimensions", None),
+            "partition_key": "pk",
+            "projection": "ALL",
+        },
+        "s3_offload": {
+            "bucket": s3_bucket,
+            "prefix": s3_prefix,
+            "threshold_bytes": 380_000,
+            "compression": "gzip" if compressed_enabled else "none",
+        },
+        "retrieval_pipeline": {
+            "retrieval_mode": store.retrieval_mode,
+            "default_search_results": store._default_search_results,
+            "rerank_candidates": store._rerank_candidates,
+            "bm25_candidates": store._bm25_candidates,
+            "rrf_k": 60,
+            "text_chunk_chars": TEXT_CHUNK_CHARS,
+            "max_text_chunks_per_paper": MAX_TEXT_CHUNKS_PER_PAPER,
+            "embedder": _describe_embedder(store.embedder),
+            "reranker": _describe_reranker(store.reranker),
+        },
+        "item_attributes": [
+            {"name": "pk", "type": "S (HASH)", "description": "Partition key (first 2 key path segments, e.g. 'papers/catalog', 'library/papers')"},
+            {"name": "sk", "type": "S (RANGE)", "description": "Sort key (remainder of key path, e.g. 'memory/papers/<sha256[:32]>')"},
+            {"name": "k", "type": "S", "description": "Full normalized storage key"},
+            {"name": "data", "type": "B", "description": "Inline payload bytes (gzip-compressed when smaller)"},
+            {"name": "s3", "type": "BOOL", "description": "True when payload > 380 KB and offloaded to S3"},
+            {"name": "z", "type": "BOOL", "description": "True when payload is gzip-compressed"},
+            {"name": "vector", "type": "L<N>", "description": "Inline embedding vector indexed by DynamoDB native vector_index"},
+            {"name": "meta", "type": "M", "description": "Flat chunk metadata map (paper_id, title, chunk_type, page_number, ...)"},
+            {"name": ttl_attr, "type": "N", "description": "Optional epoch-seconds TTL attribute"},
+        ],
+        "namespaces": [
+            {
+                "namespace": PAPERS_CATALOG_NAMESPACE,
+                "pk": PAPERS_CATALOG_NAMESPACE,
+                "prefix": "meta/",
+                "purpose": "Lightweight PaperMetadata JSON catalog records",
+                "item_count": len(meta_keys),
+                "sample_keys": meta_keys[:5],
+            },
+            {
+                "namespace": PAPERS_CATALOG_NAMESPACE,
+                "pk": PAPERS_CATALOG_NAMESPACE,
+                "prefix": "doc/",
+                "purpose": "Full PaperDocument JSON (metadata + extracted logical pages)",
+                "item_count": len(doc_keys),
+                "sample_keys": doc_keys[:5],
+            },
+            {
+                "namespace": PAPERS_CATALOG_NAMESPACE,
+                "pk": PAPERS_CATALOG_NAMESPACE,
+                "prefix": "raw/",
+                "purpose": "Raw uploaded PDF / image / text bytes (S3-offloaded if >380 KB)",
+                "item_count": len(raw_keys),
+                "sample_keys": raw_keys[:5],
+            },
+            {
+                "namespace": PAPERS_CATALOG_NAMESPACE,
+                "pk": PAPERS_CATALOG_NAMESPACE,
+                "prefix": "memkeys/",
+                "purpose": "Per-paper manifest of vector memory keys for atomic re-indexing & delete",
+                "item_count": len(memkeys_keys),
+                "sample_keys": memkeys_keys[:5],
+            },
+            {
+                "namespace": PAPERS_CATALOG_NAMESPACE,
+                "pk": PAPERS_CATALOG_NAMESPACE,
+                "prefix": LEXICAL_PREFIX,
+                "purpose": "Per-paper lexical passage payloads used to build the in-memory BM25 index",
+                "item_count": len(lexical_keys),
+                "sample_keys": lexical_keys[:5],
+            },
+            {
+                "namespace": PAPERS_MEMORY_NAMESPACE,
+                "pk": PAPERS_MEMORY_NAMESPACE,
+                "prefix": f"memory/{PAPERS_MEMORY_STORE_NAME}/",
+                "purpose": "Embedded vector chunks + inline metadata indexed by DynamoDB vector_index",
+                "item_count": len(memory_items),
+                "sample_keys": list(memory_items.keys())[:5],
+            },
+            {
+                "namespace": RAG_SEARCHES_NAMESPACE,
+                "pk": RAG_SEARCHES_NAMESPACE,
+                "prefix": RAG_SEARCH_PREFIX,
+                "purpose": "Persisted RAG search evaluation traces (vector, BM25, RRF, rerank, latencies)",
+                "item_count": len(search_keys),
+                "sample_keys": search_keys[:5],
+            },
+        ],
+    }
+
+    bm25_payload = bm25_index.inspect_index(top_terms_limit=120)
+    bm25_payload["lexical_version"] = (
+        lexical_ver_raw.decode("utf-8", errors="replace") if lexical_ver_raw else "(unset)"
+    )
+    bm25_payload["load_latency_ms"] = bm25_load_ms
+
+    total_ms = round((time.perf_counter() - t_total) * 1000, 2)
+
+    return {
+        "measured_at_ms": int(time.time() * 1000),
+        "filter_paper_id": paper_id,
+        "latency_ms": {
+            "catalog_list_ms": catalog_list_ms,
+            "memory_inspect_ms": memory_inspect_ms,
+            "bm25_load_ms": bm25_load_ms,
+            "searches_load_ms": searches_load_ms,
+            "total_ms": total_ms,
+        },
+        "database_structure": database_structure,
+        "documents": documents_payload,
+        "chunks": chunks,
+        "bm25_index": bm25_payload,
+        "search_latency_summary": summarize_search_latencies(recent_searches),
+        "recent_searches": [s.model_dump() for s in recent_searches],
+    }

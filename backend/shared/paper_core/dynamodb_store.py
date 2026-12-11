@@ -1,0 +1,1959 @@
+"""Paper storage & scalable hybrid retrieval backed by strands-dynamodb-storage + optional Qdrant/OpenSearch.
+
+Architecture:
+- ``DynamoDBStorage`` (lowercase ``pk`` / ``sk`` + gzip + auto S3 offload >380 KB) stores paper
+  catalog metadata, parsed documents, raw files, and Strands ``SnapshotSessionManager`` sessions.
+- Hybrid retrieval supports TWO tiers behind one interface:
+  1. **Production 100k+ docs / sub-100 ms**: Pluggable in-VPC ``HybridSearchEngine`` (Qdrant HNSW
+     INT8 + IDF sparse, or Amazon OpenSearch hybrid) with single-RPC native pre-filtering.
+  2. **Zero-extra-infra / dev**: ``DynamoDBMemoryStore`` (native ``SearchVectors``) + upgraded
+     postings-list inverted-index Okapi ``BM25Index`` (off-event-loop) + RRF + budgeted reranker.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine
+from pathlib import Path
+from typing import Any
+
+import boto3
+from botocore.config import Config as BotoConfig
+from strands.memory import (
+    MemoryEntry,
+    MemoryInjectionConfig,
+    MemoryManager,
+    MemoryStore,
+    SearchOptions,
+)
+from strands_dynamodb_storage import DynamoDBMemoryStore, DynamoDBStorage, Embedder
+
+from paper_core.bm25 import BM25Index, LexicalDocument, reciprocal_rank_fusion
+from paper_core.chunker import (
+    DEFAULT_CHUNK_CHARS,
+    DEFAULT_CHUNK_OVERLAP_CHARS,
+    DEFAULT_MAX_CHUNKS_PER_PAPER,
+    chunk_paper_document,
+)
+from paper_core.embedder import DEFAULT_NEMOTRON_DIMENSIONS, LocalHashEmbedder
+from paper_core.local_adapters import (
+    LocalDynamoDBClient,
+    LocalS3Client,
+    make_local_vector_search_adapter,
+)
+from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata, PaperVisualAsset
+from paper_core.parser import extract_pdf_visual_assets
+from paper_core.rag_evals import (
+    RagEvalSearchStore,
+    RagSearchHit,
+    RagSearchLatency,
+    RagSearchTrace,
+    build_rag_evals_overview,
+)
+from paper_core.search_engine import HybridSearchEngine, RetrievalTelemetry, SearchChunk
+from paper_core.store import PaperStore
+
+logger = logging.getLogger(__name__)
+
+PAPERS_CATALOG_NAMESPACE = "papers/catalog"
+LEXICAL_PREFIX = "lexical/"
+LEXICAL_VERSION_KEY = "lexical_version"
+HASH_INDEX_PREFIX = "sha256/"
+RETRIEVAL_MODES = ("hybrid", "vector")
+# Per-search modes the agent can pick when refining a query.
+SEARCH_MODES = ("hybrid", "semantic", "keyword")
+PAPERS_MEMORY_NAMESPACE = "library/papers"
+PAPERS_MEMORY_STORE_NAME = "papers"
+MAX_TEXT_CHUNKS_PER_PAPER = DEFAULT_MAX_CHUNKS_PER_PAPER
+TEXT_CHUNK_CHARS = DEFAULT_CHUNK_CHARS
+TEXT_CHUNK_OVERLAP_CHARS = DEFAULT_CHUNK_OVERLAP_CHARS
+
+
+def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Safely execute a coroutine from synchronous code, even if an event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+# ---------------------------------------------------------------------------
+# Scoped hybrid retriever (in-VPC Qdrant/OpenSearch OR DynamoDBMemoryStore + BM25)
+# with RRF, latency-budgeted reranking, RetrievalTelemetry, and RagSearchTrace.
+# ---------------------------------------------------------------------------
+
+LexicalSearchFn = Callable[
+    [str, int, "set[str] | None", "set[str] | None"],
+    Awaitable[list[tuple[LexicalDocument, float]]],
+]
+LexicalSearchExplainedFn = Callable[
+    [str, int, "set[str] | None", "set[str] | None"],
+    Awaitable[tuple[dict[str, Any], list[tuple[LexicalDocument, float, dict[str, Any]]], float, float]],
+]
+SearchTraceHook = Callable[[RagSearchTrace], Awaitable[None]]
+
+
+def _entry_key(entry: MemoryEntry) -> str:
+    meta = entry.metadata or {}
+    key = meta.get("_key")
+    if isinstance(key, str) and key:
+        return key
+    return f"memory/{PAPERS_MEMORY_STORE_NAME}/{_content_hash(entry.content)}"
+
+
+def _content_hash(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:32]
+
+
+def _public_metadata(meta: dict[str, Any] | None) -> dict[str, Any]:
+    return {k: v for k, v in (meta or {}).items() if not str(k).startswith("_")}
+
+
+def _opt_float(value: Any, digits: int = 6) -> float | None:
+    try:
+        return None if value is None else round(float(value), digits)
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_int(value: Any) -> int | None:
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _cosine_similarity_from_distance(dist: float | None) -> float | None:
+    if dist is None:
+        return None
+    return round(1.0 - dist, 6)
+
+
+class ScopedDynamoDBMemoryStore(MemoryStore):
+    """Read-only hybrid retriever with paper/tenant scoping, budgeted reranking, telemetry, and RAG tracing."""
+
+    def __init__(
+        self,
+        inner: DynamoDBMemoryStore,
+        *,
+        allowed_paper_ids: list[str] | None = None,
+        max_search_results: int = 5,
+        reranker: Any | None = None,
+        rerank_candidates: int = 20,
+        rerank_budget_ms: float = 0.0,
+        rerank_skip_margin: float = 0.0,
+        lexical_search: LexicalSearchFn | None = None,
+        lexical_search_explained: LexicalSearchExplainedFn | None = None,
+        bm25_candidates: int | None = None,
+        rrf_k: int = 60,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+        search_engine: HybridSearchEngine | None = None,
+        embedder: Any | None = None,
+        telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
+        visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
+        trace_source: str = "direct",
+        session_id: str = "",
+        trace_id: str = "",
+        on_search_trace: SearchTraceHook | None = None,
+    ) -> None:
+        self.name = inner.name
+        self.description = inner.description
+        self.max_search_results = max_search_results
+        self.writable = False
+        self.extraction = None
+        self._inner = inner
+        self._allowed = set(allowed_paper_ids) if allowed_paper_ids else None
+        self._allowed_list = list(allowed_paper_ids) if allowed_paper_ids else None
+        self._reranker = reranker
+        self._rerank_candidates = max(1, int(rerank_candidates))
+        self._rerank_budget_ms = max(0.0, float(rerank_budget_ms))
+        self._rerank_skip_margin = max(0.0, float(rerank_skip_margin))
+        self._lexical_search = lexical_search
+        self._lexical_search_explained = lexical_search_explained
+        self._bm25_candidates = max(1, int(bm25_candidates or rerank_candidates))
+        self._rrf_k = rrf_k
+        self._excluded = set(excluded_paper_ids) if excluded_paper_ids else None
+        self._excluded_list = list(excluded_paper_ids) if excluded_paper_ids else None
+        self._tenant_id = tenant_id.strip() if tenant_id and tenant_id.strip() else None
+        self._search_engine = search_engine
+        self._embedder = embedder
+        self._telemetry_sink = telemetry_sink
+        self._visual_hit_sink = visual_hit_sink
+        self._trace_source = trace_source
+        self._session_id = session_id
+        self._trace_id = trace_id
+        self._on_search_trace = on_search_trace
+        self.last_telemetry: RetrievalTelemetry | None = None
+
+        has_lexical = (
+            lexical_search is not None
+            or lexical_search_explained is not None
+            or search_engine is not None
+        )
+        default_mode = "hybrid" if has_lexical else "semantic"
+        resolved = (mode or default_mode).strip().lower()
+        if resolved not in SEARCH_MODES:
+            raise ValueError(f"search mode must be one of {SEARCH_MODES}; got {mode!r}")
+        if resolved in ("hybrid", "keyword") and not has_lexical:
+            resolved = "semantic"
+        self.mode = resolved
+
+    def _passes(self, meta: dict[str, Any] | None) -> bool:
+        m = meta or {}
+        if self._tenant_id is not None:
+            item_tenant = m.get("tenant_id")
+            if item_tenant and item_tenant != self._tenant_id:
+                return False
+        pid = m.get("paper_id")
+        if self._allowed is not None and pid not in self._allowed:
+            return False
+        return not (self._excluded is not None and pid in self._excluded)
+
+    async def _vector_search(self, query: str, target: int) -> tuple[list[MemoryEntry], float]:
+        t0 = time.perf_counter()
+        if self._allowed is None and self._excluded is None and self._tenant_id is None:
+            entries = await self._inner.search(query, {"max_search_results": min(100, target)})
+            return entries, round((time.perf_counter() - t0) * 1000.0, 2)
+        overfetch = min(100, max(target * 5, 25))
+        entries = await self._inner.search(query, {"max_search_results": overfetch})
+        filtered = [e for e in entries if self._passes(e.metadata)][:target]
+        return filtered, round((time.perf_counter() - t0) * 1000.0, 2)
+
+    async def _bm25_search_explained(
+        self, query: str
+    ) -> tuple[dict[str, Any], list[tuple[LexicalDocument, float, dict[str, Any]]], float, float, float]:
+        t0 = time.perf_counter()
+        if self._lexical_search_explained is not None:
+            try:
+                query_analysis, hits, load_ms, score_ms = await self._lexical_search_explained(
+                    query,
+                    self._bm25_candidates,
+                    self._allowed,
+                    self._excluded,
+                )
+                filtered = [
+                    (d, sc, exp) for d, sc, exp in hits if self._passes(d.metadata)
+                ][: self._bm25_candidates]
+                return query_analysis, filtered, round((time.perf_counter() - t0) * 1000.0, 2), load_ms, score_ms
+            except Exception:
+                logger.warning("BM25 lexical search failed; continuing with vector results only.", exc_info=True)
+                return {}, [], round((time.perf_counter() - t0) * 1000.0, 2), 0.0, 0.0
+        if self._lexical_search is None:
+            return {}, [], 0.0, 0.0, 0.0
+        try:
+            hits_simple = await self._lexical_search(
+                query,
+                self._bm25_candidates,
+                self._allowed,
+                self._excluded,
+            )
+            filtered_simple = [
+                (d, sc, {}) for d, sc in hits_simple if self._passes(d.metadata)
+            ][: self._bm25_candidates]
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
+            return {}, filtered_simple, elapsed, 0.0, elapsed
+        except Exception:
+            logger.warning("BM25 lexical search failed; continuing with vector results only.", exc_info=True)
+            return {}, [], round((time.perf_counter() - t0) * 1000.0, 2), 0.0, 0.0
+
+    def _fuse(
+        self,
+        vector_entries: list[MemoryEntry],
+        lexical_hits: list[tuple[LexicalDocument, float]] | list[tuple[LexicalDocument, float, dict[str, Any]]],
+    ) -> list[MemoryEntry]:
+        """Union dense + sparse hits, dedupe by key, and order by RRF."""
+        merged: dict[str, dict[str, Any]] = {}
+        vector_keys: list[str] = []
+        for entry in vector_entries:
+            key = _entry_key(entry)
+            if key in merged:
+                continue
+            meta = dict(entry.metadata or {})
+            meta["_key"] = key
+            meta["_retrieval_sources"] = ["vector"]
+            if "_score" in meta:
+                meta["_vector_score"] = meta["_score"]
+            merged[key] = {"content": entry.content, "store_name": entry.store_name, "metadata": meta}
+            vector_keys.append(key)
+
+        lexical_keys: list[str] = []
+        for item in lexical_hits:
+            doc, score = item[0], item[1]
+            if doc.key in lexical_keys:
+                continue
+            lexical_keys.append(doc.key)
+            if doc.key in merged:
+                meta = merged[doc.key]["metadata"]
+                meta["_retrieval_sources"] = [*meta["_retrieval_sources"], "bm25"]
+            else:
+                meta = dict(doc.metadata or {})
+                meta["_key"] = doc.key
+                meta["_retrieval_sources"] = ["bm25"]
+                merged[doc.key] = {"content": doc.content, "store_name": self.name, "metadata": meta}
+            meta["_bm25_score"] = round(float(score), 6)
+
+        fused = reciprocal_rank_fusion([vector_keys, lexical_keys], k=self._rrf_k)
+        ordered = sorted(merged, key=lambda key: fused.get(key, 0.0), reverse=True)
+        results: list[MemoryEntry] = []
+        for key in ordered:
+            item = merged[key]
+            item["metadata"]["_rrf_score"] = round(fused.get(key, 0.0), 6)
+            results.append(
+                MemoryEntry(content=item["content"], store_name=item["store_name"], metadata=item["metadata"])
+            )
+        return results
+
+    async def _search_via_engine(
+        self,
+        query: str,
+        target: int,
+        telemetry: RetrievalTelemetry,
+    ) -> list[MemoryEntry]:
+        assert self._search_engine is not None
+        telemetry.backend = self._search_engine.backend_name
+        query_vec: list[float] | None = None
+        if self.mode != "keyword" and self._embedder is not None:
+            t_emb = time.perf_counter()
+            query_vec = await self._embedder.embed(query, purpose="query")
+            telemetry.embed_ms = (time.perf_counter() - t_emb) * 1000.0
+            telemetry.embed_cache_hit = bool(getattr(self._embedder, "last_cache_hit", False))
+
+        hits, engine_ms = await self._search_engine.search(
+            query=query,
+            query_vector=query_vec,
+            top_k=target,
+            mode=self.mode,
+            allowed_paper_ids=self._allowed_list,
+            excluded_paper_ids=self._excluded_list,
+            tenant_id=self._tenant_id,
+        )
+        if self.mode == "keyword":
+            telemetry.sparse_ms = engine_ms
+        else:
+            telemetry.dense_ms = engine_ms
+
+        entries: list[MemoryEntry] = []
+        for hit in hits:
+            meta = dict(hit.metadata)
+            meta["_key"] = hit.key
+            meta["_score"] = round(float(hit.score), 6)
+            meta["_rrf_score"] = round(float(hit.score), 6)
+            meta["_retrieval_sources"] = list(hit.retrieval_sources)
+            entries.append(MemoryEntry(content=hit.content, store_name=self.name, metadata=meta))
+        return entries
+
+    def _should_skip_rerank(self, candidates: list[MemoryEntry]) -> str:
+        if self._reranker is None:
+            return "disabled"
+        if len(candidates) <= 1:
+            return "single_candidate"
+        if self._rerank_skip_margin > 0.0 and len(candidates) >= 2:
+            s0 = float((candidates[0].metadata or {}).get("_rrf_score") or 0.0)
+            s1 = float((candidates[1].metadata or {}).get("_rrf_score") or 0.0)
+            if s0 > 0.0 and (s0 - s1) / s0 >= self._rerank_skip_margin:
+                return "high_margin"
+        return ""
+
+    async def search_with_trace(
+        self,
+        query: str,
+        options: SearchOptions | None = None,
+        *,
+        record_trace: bool = True,
+    ) -> tuple[list[MemoryEntry], RagSearchTrace]:
+        """Run retrieval and return both hits and a complete ``RagSearchTrace``."""
+        t_start = time.perf_counter()
+        requested = int((options or {}).get("max_search_results") or self.max_search_results or 5)
+        mode = self.mode
+        telemetry = RetrievalTelemetry(
+            backend=self._search_engine.backend_name if self._search_engine else "dynamodb",
+            mode=mode,
+        )
+
+        vector_target = (
+            max(requested, self._rerank_candidates)
+            if (mode != "semantic" or self._reranker)
+            else requested
+        )
+
+        vector_entries: list[MemoryEntry] = []
+        lexical_hits: list[tuple[LexicalDocument, float, dict[str, Any]]] = []
+        bm25_query_analysis: dict[str, Any] = {}
+        bm25_load_ms = 0.0
+        bm25_score_ms = 0.0
+
+        if self._search_engine is not None:
+            candidates = await self._search_via_engine(query, vector_target, telemetry)
+            vector_entries = list(candidates)
+        elif mode == "hybrid":
+            (vector_entries, dense_ms), (
+                bm25_query_analysis,
+                lexical_hits,
+                sparse_ms,
+                bm25_load_ms,
+                bm25_score_ms,
+            ) = await asyncio.gather(
+                self._vector_search(query, vector_target),
+                self._bm25_search_explained(query),
+            )
+            telemetry.dense_ms = dense_ms
+            telemetry.sparse_ms = sparse_ms
+            telemetry.embed_cache_hit = bool(getattr(self._embedder, "last_cache_hit", False))
+            t_fuse = time.perf_counter()
+            candidates = self._fuse(vector_entries, lexical_hits)
+            telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
+        elif mode == "keyword":
+            (
+                bm25_query_analysis,
+                lexical_hits,
+                telemetry.sparse_ms,
+                bm25_load_ms,
+                bm25_score_ms,
+            ) = await self._bm25_search_explained(query)
+            t_fuse = time.perf_counter()
+            candidates = self._fuse([], lexical_hits)
+            telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
+        else:
+            vector_entries, telemetry.dense_ms = await self._vector_search(query, vector_target)
+            telemetry.embed_cache_hit = bool(getattr(self._embedder, "last_cache_hit", False))
+            candidates = list(vector_entries)
+
+        telemetry.candidate_count = len(candidates)
+
+        skip_reason = self._should_skip_rerank(candidates)
+        final_entries: list[MemoryEntry] = candidates[:requested]
+        reranker_used = False
+        if skip_reason:
+            telemetry.rerank_skipped = True
+            telemetry.rerank_skip_reason = skip_reason
+        elif self._reranker is not None:
+            t_rr = time.perf_counter()
+            try:
+                coro = self._reranker.rerank(
+                    query,
+                    [entry.content for entry in candidates],
+                    top_n=requested,
+                )
+                ranked = (
+                    await asyncio.wait_for(coro, timeout=self._rerank_budget_ms / 1000.0)
+                    if self._rerank_budget_ms > 0.0
+                    else await coro
+                )
+                reranked_entries: list[MemoryEntry] = []
+                for idx, score in ranked:
+                    if 0 <= idx < len(candidates):
+                        entry = candidates[idx]
+                        meta = dict(entry.metadata or {})
+                        meta["_rerank_score"] = score
+                        reranked_entries.append(
+                            MemoryEntry(
+                                content=entry.content,
+                                store_name=entry.store_name,
+                                metadata=meta,
+                            )
+                        )
+                if reranked_entries:
+                    final_entries = reranked_entries[:requested]
+                    reranker_used = True
+            except TimeoutError:
+                telemetry.rerank_skipped = True
+                telemetry.rerank_skip_reason = "budget_timeout"
+                logger.warning(
+                    "Reranker exceeded %.1f ms latency budget; falling back to RRF order.",
+                    self._rerank_budget_ms,
+                )
+            telemetry.rerank_ms = round((time.perf_counter() - t_rr) * 1000.0, 2)
+
+        telemetry.result_count = len(final_entries)
+        telemetry.total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        self.last_telemetry = telemetry
+        if self._telemetry_sink is not None:
+            self._telemetry_sink(telemetry)
+        if self._visual_hit_sink is not None:
+            for entry in final_entries:
+                meta = entry.metadata or {}
+                if (
+                    (meta.get("chunk_type") == "visual_figure" and meta.get("asset_id"))
+                    or (meta.get("chunk_type") == "multimodal_profile" and meta.get("paper_id"))
+                ):
+                    self._visual_hit_sink(dict(meta))
+
+        # Build RagSearchTrace with per-stage hits and cross-stage rank attribution
+        vector_rank_by_key: dict[str, int] = {}
+        vector_dist_by_key: dict[str, float | None] = {}
+        vector_hits_out: list[RagSearchHit] = []
+        for rank_idx, entry in enumerate(vector_entries, start=1):
+            key = _entry_key(entry)
+            if key in vector_rank_by_key:
+                continue
+            vector_rank_by_key[key] = rank_idx
+            meta = entry.metadata or {}
+            dist = _opt_float(meta.get("_score"))
+            vector_dist_by_key[key] = dist
+            vector_hits_out.append(
+                RagSearchHit(
+                    rank=rank_idx,
+                    key=key,
+                    paper_id=str(meta.get("paper_id") or ""),
+                    title=str(meta.get("title") or ""),
+                    chunk_type=str(meta.get("chunk_type") or ""),
+                    page_number=_opt_int(meta.get("page_number")),
+                    chunk_index=_opt_int(meta.get("chunk_index")),
+                    content=entry.content,
+                    char_count=len(entry.content),
+                    metadata=_public_metadata(meta),
+                    vector_distance=dist,
+                    vector_similarity=_cosine_similarity_from_distance(dist),
+                    retrieval_sources=["vector"],
+                    vector_rank=rank_idx,
+                )
+            )
+
+        bm25_rank_by_key: dict[str, int] = {}
+        bm25_score_by_key: dict[str, float] = {}
+        bm25_exp_by_key: dict[str, dict[str, Any] | None] = {}
+        bm25_hits_out: list[RagSearchHit] = []
+        for rank_idx, (doc, score, explanation) in enumerate(lexical_hits, start=1):
+            if doc.key in bm25_rank_by_key:
+                continue
+            bm25_rank_by_key[doc.key] = rank_idx
+            rounded_score = round(float(score), 6)
+            bm25_score_by_key[doc.key] = rounded_score
+            bm25_exp_by_key[doc.key] = explanation
+            meta = doc.metadata or {}
+            bm25_hits_out.append(
+                RagSearchHit(
+                    rank=rank_idx,
+                    key=doc.key,
+                    paper_id=str(meta.get("paper_id") or ""),
+                    title=str(meta.get("title") or ""),
+                    chunk_type=str(meta.get("chunk_type") or ""),
+                    page_number=_opt_int(meta.get("page_number")),
+                    chunk_index=_opt_int(meta.get("chunk_index")),
+                    content=doc.content,
+                    char_count=len(doc.content),
+                    metadata=_public_metadata(meta),
+                    bm25_score=rounded_score,
+                    bm25_explanation=explanation,
+                    retrieval_sources=["bm25"],
+                    bm25_rank=rank_idx,
+                )
+            )
+
+        rrf_rank_by_key: dict[str, int] = {}
+        rrf_hits_out: list[RagSearchHit] = []
+        for rank_idx, entry in enumerate(candidates, start=1):
+            key = _entry_key(entry)
+            rrf_rank_by_key[key] = rank_idx
+            meta = entry.metadata or {}
+            dist = _opt_float(meta.get("_vector_score", meta.get("_score")))
+            if dist is None:
+                dist = vector_dist_by_key.get(key)
+            rrf_hits_out.append(
+                RagSearchHit(
+                    rank=rank_idx,
+                    key=key,
+                    paper_id=str(meta.get("paper_id") or ""),
+                    title=str(meta.get("title") or ""),
+                    chunk_type=str(meta.get("chunk_type") or ""),
+                    page_number=_opt_int(meta.get("page_number")),
+                    chunk_index=_opt_int(meta.get("chunk_index")),
+                    content=entry.content,
+                    char_count=len(entry.content),
+                    metadata=_public_metadata(meta),
+                    vector_distance=dist,
+                    vector_similarity=_cosine_similarity_from_distance(dist),
+                    bm25_score=_opt_float(meta.get("_bm25_score")) or bm25_score_by_key.get(key),
+                    bm25_explanation=bm25_exp_by_key.get(key),
+                    rrf_score=_opt_float(meta.get("_rrf_score")),
+                    retrieval_sources=list(
+                        meta.get("_retrieval_sources")
+                        or (["vector"] if key in vector_rank_by_key else [])
+                    ),
+                    vector_rank=vector_rank_by_key.get(key),
+                    bm25_rank=bm25_rank_by_key.get(key),
+                    rrf_rank=rank_idx,
+                )
+            )
+
+        reranked_hits_out: list[RagSearchHit] = []
+        for rank_idx, entry in enumerate(final_entries, start=1):
+            key = _entry_key(entry)
+            meta = entry.metadata or {}
+            dist = _opt_float(meta.get("_vector_score", meta.get("_score")))
+            if dist is None:
+                dist = vector_dist_by_key.get(key)
+            prev_rrf = rrf_rank_by_key.get(key)
+            reranked_hits_out.append(
+                RagSearchHit(
+                    rank=rank_idx,
+                    key=key,
+                    paper_id=str(meta.get("paper_id") or ""),
+                    title=str(meta.get("title") or ""),
+                    chunk_type=str(meta.get("chunk_type") or ""),
+                    page_number=_opt_int(meta.get("page_number")),
+                    chunk_index=_opt_int(meta.get("chunk_index")),
+                    content=entry.content,
+                    char_count=len(entry.content),
+                    metadata=_public_metadata(meta),
+                    vector_distance=dist,
+                    vector_similarity=_cosine_similarity_from_distance(dist),
+                    bm25_score=_opt_float(meta.get("_bm25_score")) or bm25_score_by_key.get(key),
+                    bm25_explanation=bm25_exp_by_key.get(key),
+                    rrf_score=_opt_float(meta.get("_rrf_score")),
+                    rerank_score=_opt_float(meta.get("_rerank_score")),
+                    retrieval_sources=list(
+                        meta.get("_retrieval_sources")
+                        or (["vector"] if key in vector_rank_by_key else [])
+                    ),
+                    vector_rank=vector_rank_by_key.get(key),
+                    bm25_rank=bm25_rank_by_key.get(key),
+                    rrf_rank=prev_rrf,
+                    rank_delta_from_rrf=(prev_rrf - rank_idx) if prev_rrf is not None else None,
+                )
+            )
+
+        vec_key_set = set(vector_rank_by_key)
+        bm25_key_set = set(bm25_rank_by_key)
+        overlap_count = len(vec_key_set & bm25_key_set)
+        embedder_obj = self._embedder or getattr(self._inner, "_embedder", None)
+
+        trace = RagSearchTrace(
+            source=self._trace_source,  # type: ignore[arg-type]
+            query=query,
+            mode=mode,
+            top_k=requested,
+            allowed_paper_ids=sorted(self._allowed) if self._allowed is not None else None,
+            excluded_paper_ids=sorted(self._excluded) if self._excluded is not None else None,
+            session_id=self._session_id,
+            trace_id=self._trace_id,
+            embedding_model=str(
+                getattr(embedder_obj, "model_id", type(embedder_obj).__name__ if embedder_obj else "")
+            ),
+            embedding_dimensions=_opt_int(getattr(embedder_obj, "dimensions", None)),
+            reranker_model=(
+                str(getattr(self._reranker, "model_id", type(self._reranker).__name__))
+                if self._reranker is not None
+                else ""
+            ),
+            reranker_used=reranker_used,
+            rrf_k=self._rrf_k,
+            bm25_query_analysis=bm25_query_analysis,
+            latency=RagSearchLatency(
+                vector_ms=round(telemetry.dense_ms, 2),
+                bm25_ms=round(telemetry.sparse_ms, 2),
+                bm25_index_load_ms=bm25_load_ms,
+                bm25_score_ms=bm25_score_ms,
+                rrf_ms=round(telemetry.fuse_ms, 2),
+                rerank_ms=round(telemetry.rerank_ms, 2),
+                total_ms=round(telemetry.total_ms, 2),
+            ),
+            counts={
+                "vector_hits": len(vector_hits_out),
+                "bm25_hits": len(bm25_hits_out),
+                "rrf_candidates": len(rrf_hits_out),
+                "overlap_count": overlap_count,
+                "vector_only_count": len(vec_key_set - bm25_key_set),
+                "bm25_only_count": len(bm25_key_set - vec_key_set),
+                "reranked_hits": len(reranked_hits_out),
+            },
+            vector_results=vector_hits_out,
+            bm25_results=bm25_hits_out,
+            rrf_results=rrf_hits_out,
+            reranked_results=reranked_hits_out,
+        )
+
+        if record_trace and self._on_search_trace is not None and query.strip():
+            try:
+                await self._on_search_trace(trace)
+            except Exception:
+                logger.warning("Failed to persist RAG search trace; continuing.", exc_info=True)
+
+        return final_entries, trace
+
+    async def search(self, query: str, options: SearchOptions | None = None) -> list[MemoryEntry]:
+        entries, _ = await self.search_with_trace(query, options)
+        return entries
+
+
+# ---------------------------------------------------------------------------
+# PaperStore backed by strands-dynamodb-storage + optional in-VPC hybrid search
+# ---------------------------------------------------------------------------
+
+
+def _build_paper_profile_text(doc: PaperDocument) -> str:
+    """Build the semantic retrieval profile text indexed into vector & lexical search."""
+    meta = doc.metadata
+    analysis = meta.analysis
+    lines = [
+        f"Paper ID: {meta.paper_id}",
+        f"Title: {meta.title}",
+        f"Source: {meta.source_type} ({meta.source_ref})",
+        f"Pages: {meta.page_count} | Format: {meta.content_type}",
+    ]
+    if analysis:
+        if analysis.authors:
+            lines.append(f"Authors: {', '.join(analysis.authors)}")
+        if analysis.study_type:
+            lines.append(f"Study Type: {analysis.study_type}")
+        if analysis.sample_size:
+            lines.append(f"Sample Size: {analysis.sample_size}")
+        if analysis.topics:
+            lines.append(f"Topics: {', '.join(analysis.topics)}")
+        if analysis.summary:
+            lines.append(f"Summary: {analysis.summary}")
+        if analysis.main_approach:
+            lines.append(f"Main Approach: {analysis.main_approach}")
+        if analysis.key_findings:
+            lines.append("Key Findings:\n- " + "\n- ".join(analysis.key_findings))
+        if analysis.limitations:
+            lines.append("Limitations:\n- " + "\n- ".join(analysis.limitations))
+        if analysis.sections:
+            lines.append(f"Sections: {', '.join(analysis.sections)}")
+    elif doc.pages:
+        excerpt = doc.full_text[:3000].strip()
+        if excerpt:
+            lines.append(f"Excerpt:\n{excerpt}")
+    return "\n".join(lines)
+
+
+class DynamoDBPaperStore(PaperStore):
+    """Unified PaperStore backed by ``strands-dynamodb-storage`` + optional Qdrant/OpenSearch.
+
+    - ``DynamoDBStorage`` (with gzip + S3 offload >380 KB) stores paper metadata, parsed documents,
+      raw PDF/image bytes, and Strands ``SnapshotSessionManager`` sessions.
+    - When ``search_engine`` is configured (Qdrant or OpenSearch), hybrid dense + sparse retrieval
+      and native pre-filtering execute in a single sub-100 ms in-VPC RPC.
+    - Otherwise, ``DynamoDBMemoryStore`` + inverted-index ``BM25Index`` serve local/small libraries.
+    """
+
+    def __init__(
+        self,
+        *,
+        storage: DynamoDBStorage,
+        embedder: Embedder | Any,
+        reranker: Any | None = None,
+        rerank_candidates: int = 20,
+        rerank_budget_ms: float = 0.0,
+        rerank_skip_margin: float = 0.0,
+        retrieval_mode: str = "hybrid",
+        bm25_candidates: int = 20,
+        chunk_chars: int = DEFAULT_CHUNK_CHARS,
+        chunk_overlap_chars: int = DEFAULT_CHUNK_OVERLAP_CHARS,
+        max_chunks_per_paper: int = DEFAULT_MAX_CHUNKS_PER_PAPER,
+        search_engine: HybridSearchEngine | None = None,
+        s3_bucket: str = "",
+        region_name: str = "us-east-1",
+        staging_s3_client: Any | None = None,
+        default_search_results: int = 5,
+    ) -> None:
+        mode = (retrieval_mode or "hybrid").strip().lower()
+        if mode not in RETRIEVAL_MODES:
+            raise ValueError(f"retrieval_mode must be one of {RETRIEVAL_MODES}; got {retrieval_mode!r}")
+        self.retrieval_mode = mode
+        self._bm25_candidates = max(1, int(bm25_candidates))
+        self._chunk_chars = max(200, int(chunk_chars))
+        self._chunk_overlap_chars = max(0, int(chunk_overlap_chars))
+        self._max_chunks_per_paper = max(1, int(max_chunks_per_paper))
+        self.search_engine: HybridSearchEngine | None = search_engine
+        self._bm25_cache: tuple[bytes, BM25Index] | None = None
+        self._bm25_lock = threading.Lock()
+        self.base_storage: DynamoDBStorage = storage
+        self.catalog_storage: DynamoDBStorage = storage.namespace(PAPERS_CATALOG_NAMESPACE)
+        self.memory_storage: DynamoDBStorage = storage.namespace(PAPERS_MEMORY_NAMESPACE)
+        self.rag_search_store: RagEvalSearchStore = RagEvalSearchStore(storage)
+        self.embedder = embedder
+        self.reranker = reranker
+        self._rerank_candidates = max(1, int(rerank_candidates))
+        self._rerank_budget_ms = max(0.0, float(rerank_budget_ms))
+        self._rerank_skip_margin = max(0.0, float(rerank_skip_margin))
+        self.last_telemetry: RetrievalTelemetry | None = None
+        self.memory_store: DynamoDBMemoryStore = DynamoDBMemoryStore(
+            self.memory_storage,
+            embedder=embedder,
+            name=PAPERS_MEMORY_STORE_NAME,
+            description=(
+                "Semantic research paper library stored in Amazon DynamoDB vector storage. "
+                "Each entry contains a paper's paper_id, title, summary, key findings, "
+                "study design, sample size, and passages."
+            ),
+            max_search_results=default_search_results,
+            writable=False,
+        )
+        self._s3_bucket = s3_bucket.strip()
+        self._region_name = region_name
+        self._staging_s3 = staging_s3_client
+        self._default_search_results = default_search_results
+
+    def _record_telemetry(self, telemetry: RetrievalTelemetry) -> None:
+        self.last_telemetry = telemetry
+
+    async def _persist_search_trace(self, trace: RagSearchTrace) -> None:
+        await self.rag_search_store.asave(trace)
+
+    def _scoped_store(
+        self,
+        *,
+        allowed_paper_ids: list[str] | None,
+        max_search_results: int,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+        telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
+        visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
+        trace_source: str = "direct",
+        session_id: str = "",
+        trace_id: str = "",
+        record_traces: bool = True,
+    ) -> ScopedDynamoDBMemoryStore:
+        def _sink(tel: RetrievalTelemetry) -> None:
+            self._record_telemetry(tel)
+            if telemetry_sink is not None:
+                telemetry_sink(tel)
+
+        use_local_lexical = self.retrieval_mode == "hybrid" and self.search_engine is None
+        return ScopedDynamoDBMemoryStore(
+            self.memory_store,
+            allowed_paper_ids=allowed_paper_ids,
+            max_search_results=max_search_results,
+            reranker=self.reranker,
+            rerank_candidates=self._rerank_candidates,
+            rerank_budget_ms=self._rerank_budget_ms,
+            rerank_skip_margin=self._rerank_skip_margin,
+            lexical_search=self._lexical_search if use_local_lexical else None,
+            lexical_search_explained=self._lexical_search_explained if use_local_lexical else None,
+            bm25_candidates=self._bm25_candidates,
+            mode=mode,
+            excluded_paper_ids=excluded_paper_ids,
+            tenant_id=tenant_id,
+            search_engine=self.search_engine,
+            embedder=self.embedder,
+            telemetry_sink=_sink,
+            visual_hit_sink=visual_hit_sink,
+            trace_source=trace_source,
+            session_id=session_id,
+            trace_id=trace_id,
+            on_search_trace=self._persist_search_trace if record_traces else None,
+        )
+
+    def build_memory_manager(
+        self,
+        *,
+        allowed_paper_ids: list[str] | None = None,
+        max_search_results: int | None = None,
+        enable_injection: bool = True,
+        tenant_id: str | None = None,
+        telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
+        visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
+        session_id: str = "",
+        trace_id: str = "",
+    ) -> MemoryManager:
+        """Build the Strands ``MemoryManager`` that pre-selects papers via automatic injection."""
+        top_k = max_search_results or self._default_search_results
+        store: MemoryStore = self._scoped_store(
+            allowed_paper_ids=allowed_paper_ids,
+            max_search_results=top_k,
+            tenant_id=tenant_id,
+            telemetry_sink=telemetry_sink,
+            visual_hit_sink=visual_hit_sink,
+            trace_source="memory_injection",
+            session_id=session_id,
+            trace_id=trace_id,
+        )
+        return MemoryManager(
+            stores=[store],
+            search_tool_config=False,
+            add_tool_config=False,
+            injection=(MemoryInjectionConfig(max_entries=top_k) if enable_injection else False),
+        )
+
+    @staticmethod
+    def _meta_key(paper_id: str) -> str:
+        return f"meta/{paper_id}.json"
+
+    @staticmethod
+    def _doc_key(paper_id: str) -> str:
+        return f"doc/{paper_id}.json"
+
+    @staticmethod
+    def _raw_key(paper_id: str) -> str:
+        return f"raw/{paper_id}"
+
+    @staticmethod
+    def _memkeys_key(paper_id: str) -> str:
+        return f"memkeys/{paper_id}.json"
+
+    @staticmethod
+    def _lexical_key(paper_id: str) -> str:
+        return f"{LEXICAL_PREFIX}{paper_id}.json"
+
+    @staticmethod
+    def _hash_key(sha256_hex: str) -> str:
+        return f"{HASH_INDEX_PREFIX}{sha256_hex}"
+
+    # --- Inverted-index BM25 (used when search_engine is None) ---
+
+    def _memory_key_for(self, content: str) -> str:
+        return f"memory/{self.memory_store.name}/{_content_hash(content)}"
+
+    def _build_index_passages(self, document: PaperDocument) -> list[tuple[str, str, dict[str, Any]]]:
+        """Build ``(storage_key, text, metadata)`` entries for profile + structural overlapping chunks."""
+        meta = document.metadata
+        base_meta = self._base_memory_metadata(document)
+        profile_text = _build_paper_profile_text(document)
+        profile_type = "multimodal_profile" if meta.has_raw_image else "profile"
+        entries: list[tuple[str, str, dict[str, Any]]] = [
+            (
+                self._memory_key_for(profile_text),
+                profile_text,
+                {**base_meta, "chunk_type": profile_type},
+            )
+        ]
+        seen_keys = {entries[0][0]}
+        chunks = chunk_paper_document(
+            document,
+            chunk_chars=self._chunk_chars,
+            overlap_chars=self._chunk_overlap_chars,
+            max_chunks=self._max_chunks_per_paper,
+        )
+        for chunk in chunks:
+            key = self._memory_key_for(chunk.formatted_text)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            chunk_meta = {
+                **base_meta,
+                "chunk_type": "page",
+                "page_number": chunk.page_number,
+                "chunk_index": chunk.chunk_index,
+            }
+            if chunk.section:
+                chunk_meta["section"] = chunk.section
+            entries.append((key, chunk.formatted_text, chunk_meta))
+        return entries
+
+    def _lexical_documents_for(self, document: PaperDocument) -> list[LexicalDocument]:
+        return [
+            LexicalDocument(key=key, content=text, metadata=meta)
+            for key, text, meta in self._build_index_passages(document)
+        ]
+
+    async def _write_lexical_documents(self, paper_id: str, docs: list[LexicalDocument]) -> None:
+        payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in docs]
+        await self.catalog_storage.write(self._lexical_key(paper_id), json.dumps(payload).encode("utf-8"))
+        new_version = uuid.uuid4().hex.encode("utf-8")
+        await self.catalog_storage.write(LEXICAL_VERSION_KEY, new_version)
+        # Incrementally update in-process inverted index instead of forcing a full reload.
+        with self._bm25_lock:
+            if self._bm25_cache is not None:
+                _, idx = self._bm25_cache
+                idx.remove_paper(paper_id)
+                idx.add_documents(docs)
+                self._bm25_cache = (new_version, idx)
+
+    async def _bump_lexical_version(self, *, removed_paper_id: str | None = None) -> None:
+        new_version = uuid.uuid4().hex.encode("utf-8")
+        await self.catalog_storage.write(LEXICAL_VERSION_KEY, new_version)
+        with self._bm25_lock:
+            if removed_paper_id and self._bm25_cache is not None:
+                _, idx = self._bm25_cache
+                idx.remove_paper(removed_paper_id)
+                self._bm25_cache = (new_version, idx)
+            else:
+                self._bm25_cache = None
+
+    async def _load_bm25_index(self) -> BM25Index:
+        version = await self.catalog_storage.read(LEXICAL_VERSION_KEY) or b""
+        with self._bm25_lock:
+            cached = self._bm25_cache
+        if cached is not None and cached[0] == version:
+            return cached[1]
+
+        lexical_keys = await self.catalog_storage.list(LEXICAL_PREFIX)
+        indexed_ids = {k[len(LEXICAL_PREFIX) : -len(".json")] for k in lexical_keys if k.endswith(".json")}
+        payloads = await asyncio.gather(*(self.catalog_storage.read(k) for k in lexical_keys))
+        documents: list[LexicalDocument] = []
+        for raw in payloads:
+            if not raw:
+                continue
+            try:
+                items = json.loads(raw.decode("utf-8"))
+            except Exception:
+                continue
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and item.get("key") and item.get("content"):
+                    documents.append(
+                        LexicalDocument(
+                            key=str(item["key"]),
+                            content=str(item["content"]),
+                            metadata=dict(item.get("metadata") or {}),
+                        )
+                    )
+
+        # Backfill papers that were vector-indexed before BM25 was introduced.
+        backfilled = False
+        for meta_key in await self.catalog_storage.list("meta/"):
+            paper_id = meta_key[len("meta/") : -len(".json")] if meta_key.endswith(".json") else ""
+            if not paper_id or paper_id in indexed_ids:
+                continue
+            doc = await self.aget(paper_id)
+            if doc is None:
+                continue
+            new_docs = self._lexical_documents_for(doc)
+            payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in new_docs]
+            await self.catalog_storage.write(
+                self._lexical_key(paper_id), json.dumps(payload).encode("utf-8")
+            )
+            documents.extend(new_docs)
+            backfilled = True
+        if backfilled:
+            version = uuid.uuid4().hex.encode("utf-8")
+            await self.catalog_storage.write(LEXICAL_VERSION_KEY, version)
+
+        index = await asyncio.to_thread(BM25Index, documents)
+        with self._bm25_lock:
+            self._bm25_cache = (version, index)
+        return index
+
+    async def _lexical_search(
+        self,
+        query: str,
+        top_k: int,
+        allowed_paper_ids: set[str] | None,
+        excluded_paper_ids: set[str] | None = None,
+    ) -> list[tuple[LexicalDocument, float]]:
+        index = await self._load_bm25_index()
+        return await asyncio.to_thread(
+            index.search,
+            query,
+            top_k=top_k,
+            allowed_paper_ids=allowed_paper_ids,
+            excluded_paper_ids=excluded_paper_ids,
+        )
+
+    async def _lexical_search_explained(
+        self,
+        query: str,
+        top_k: int,
+        allowed_paper_ids: set[str] | None,
+        excluded_paper_ids: set[str] | None = None,
+    ) -> tuple[dict[str, Any], list[tuple[LexicalDocument, float, dict[str, Any]]], float, float]:
+        # Honor monkeypatched `_lexical_search` overrides in tests/callers.
+        if getattr(self._lexical_search, "__func__", None) is not DynamoDBPaperStore._lexical_search:
+            t_score = time.perf_counter()
+            try:
+                hits = await self._lexical_search(query, top_k, allowed_paper_ids, excluded_paper_ids)
+            except TypeError:
+                hits = await self._lexical_search(query, top_k, allowed_paper_ids)
+            score_ms = round((time.perf_counter() - t_score) * 1000, 2)
+            return {}, [(doc, score, {}) for doc, score in hits], 0.0, score_ms
+
+        t_load = time.perf_counter()
+        index = await self._load_bm25_index()
+        load_ms = round((time.perf_counter() - t_load) * 1000, 2)
+
+        t_score = time.perf_counter()
+        query_analysis, explained = await asyncio.to_thread(
+            index.search_explained,
+            query,
+            top_k=top_k,
+            allowed_paper_ids=allowed_paper_ids,
+            excluded_paper_ids=excluded_paper_ids,
+        )
+        score_ms = round((time.perf_counter() - t_score) * 1000, 2)
+        return query_analysis, explained, load_ms, score_ms
+
+    @staticmethod
+    def _base_memory_metadata(document: PaperDocument) -> dict[str, Any]:
+        meta = document.metadata
+        return {
+            "paper_id": meta.paper_id,
+            "tenant_id": meta.tenant_id or "default",
+            "title": meta.title,
+            "source_type": meta.source_type,
+            "content_type": meta.content_type,
+            "page_count": meta.page_count,
+            "has_raw_pdf": meta.has_raw_pdf,
+            "has_raw_image": meta.has_raw_image,
+        }
+
+    async def _delete_paper_memories(self, paper_id: str) -> None:
+        if self.search_engine is not None:
+            with contextlib.suppress(Exception):
+                await self.search_engine.delete_paper(paper_id)
+
+        raw_keys = await self.catalog_storage.read(self._memkeys_key(paper_id))
+        if raw_keys:
+            try:
+                keys = json.loads(raw_keys.decode("utf-8"))
+            except Exception:
+                keys = []
+            if isinstance(keys, list):
+                for key in keys:
+                    if isinstance(key, str) and key:
+                        with contextlib.suppress(Exception):
+                            await self.memory_storage.delete(key)
+        with contextlib.suppress(Exception):
+            await self.catalog_storage.delete(self._memkeys_key(paper_id))
+        if self.search_engine is None:
+            with contextlib.suppress(Exception):
+                await self.catalog_storage.delete(self._lexical_key(paper_id))
+            with contextlib.suppress(Exception):
+                await self._bump_lexical_version(removed_paper_id=paper_id)
+
+    async def _embed_passages(self, texts: list[str]) -> list[list[float]]:
+        batch_fn = getattr(self.embedder, "embed_batch", None)
+        if callable(batch_fn):
+            return await batch_fn(texts, purpose="document")
+        return [await self.embedder.embed(t, purpose="document") for t in texts]
+
+    @staticmethod
+    def _visual_key(paper_id: str, asset_id: str) -> str:
+        return f"visual/{paper_id}/{asset_id}"
+
+    @staticmethod
+    def _visual_passage_text(document: PaperDocument, asset: PaperVisualAsset) -> str:
+        meta = document.metadata
+        cap = asset.caption.strip() or f"{asset.kind.replace('_', ' ')} on page {asset.page_number}"
+        return (
+            f"Paper ID: {meta.paper_id} | Title: {meta.title} | Page {asset.page_number} | "
+            f"Visual ({asset.kind}, asset_id={asset.asset_id}): {cap}"
+        )
+
+    async def _persist_visual_assets(
+        self,
+        document: PaperDocument,
+        *,
+        raw_bytes: bytes | None = None,
+    ) -> dict[str, tuple[PaperVisualAsset, bytes]]:
+        """Extract and store visual figures/graphs from PDFs or uploaded images."""
+        meta = document.metadata
+        extracted: list[tuple[PaperVisualAsset, bytes]] = []
+        if meta.has_raw_pdf and raw_bytes:
+            extracted = await asyncio.to_thread(
+                extract_pdf_visual_assets,
+                raw_bytes,
+                paper_id=meta.paper_id,
+                pages=document.pages,
+            )
+        elif meta.has_raw_image and raw_bytes:
+            mime: str = "image/jpeg" if meta.content_type == "image/jpeg" else "image/png"
+            digest = hashlib.sha256(raw_bytes).hexdigest()[:8]
+            caption = (
+                meta.analysis.summary[:240]
+                if meta.analysis and meta.analysis.summary
+                else f"Uploaded scientific image: {meta.title}"
+            )
+            asset = PaperVisualAsset(
+                asset_id=f"img_{digest}",
+                paper_id=meta.paper_id,
+                page_number=1,
+                kind="uploaded_image",
+                mime_type="image/jpeg" if mime == "image/jpeg" else "image/png",
+                caption=caption,
+            )
+            extracted = [(asset, raw_bytes)]
+
+        stored_assets: list[PaperVisualAsset] = []
+        by_id: dict[str, tuple[PaperVisualAsset, bytes]] = {}
+        for asset, img_bytes in extracted:
+            vkey = self._visual_key(meta.paper_id, asset.asset_id)
+            asset.paper_id = meta.paper_id
+            asset.storage_key = vkey
+            await self.catalog_storage.write(vkey, img_bytes)
+            stored_assets.append(asset)
+            by_id[asset.asset_id] = (asset, img_bytes)
+
+        if stored_assets:
+            document.visual_assets = stored_assets
+            meta.visual_asset_count = len(stored_assets)
+        return by_id
+
+    async def aget_visual_bytes(self, paper_id: str, asset_id: str) -> tuple[bytes, str] | None:
+        """Retrieve raw PNG/JPEG bytes and MIME type for an extracted paper figure/graph."""
+        data = await self.catalog_storage.read(self._visual_key(paper_id, asset_id))
+        if not data:
+            return None
+        mime = "image/jpeg" if data.startswith(b"\xff\xd8\xff") else "image/png"
+        return data, mime
+
+    def get_visual_bytes(self, paper_id: str, asset_id: str) -> tuple[bytes, str] | None:
+        return _run_sync(self.aget_visual_bytes(paper_id, asset_id))
+
+    async def _index_paper_vectors(
+        self,
+        document: PaperDocument,
+        *,
+        raw_bytes: bytes | None = None,
+        visual_bytes_by_id: dict[str, tuple[PaperVisualAsset, bytes]] | None = None,
+    ) -> list[str]:
+        """Embed (in batches + multimodal for figures/graphs) and index into the search backend."""
+        meta = document.metadata
+        await self._delete_paper_memories(meta.paper_id)
+
+        passages = self._build_index_passages(document)
+        if not passages:
+            return []
+
+        profile_key, profile_text, profile_meta = passages[0]
+        body_passages = passages[1:]
+
+        multimodal_fn = getattr(self.embedder, "embed_multimodal", None)
+        use_multimodal_profile = bool(meta.has_raw_image and raw_bytes and callable(multimodal_fn))
+
+        vectors_by_key: dict[str, list[float]] = {}
+        if use_multimodal_profile:
+            assert multimodal_fn is not None
+            vectors_by_key[profile_key] = await multimodal_fn(
+                text=profile_text,
+                image_bytes=raw_bytes,
+                image_mime_type=meta.content_type,
+                purpose="document",
+            )
+            if body_passages:
+                body_vecs = await self._embed_passages([t for _, t, _ in body_passages])
+                for (key, _, _), vec in zip(body_passages, body_vecs, strict=True):
+                    vectors_by_key[key] = vec
+        else:
+            all_vecs = await self._embed_passages([t for _, t, _ in passages])
+            for (key, _, _), vec in zip(passages, all_vecs, strict=True):
+                vectors_by_key[key] = vec
+
+        # Embed every extracted PDF figure/graph/chart (and uploaded image) via multimodal embeddings!
+        base_meta = self._base_memory_metadata(document)
+        visual_passages: list[tuple[str, str, dict[str, Any]]] = []
+        visual_items: list[tuple[PaperVisualAsset, bytes | None]] = []
+        if visual_bytes_by_id:
+            visual_items = [(asset, img_bytes) for asset, img_bytes in visual_bytes_by_id.values()]
+        elif document.visual_assets:
+            for asset in document.visual_assets:
+                loaded = await self.aget_visual_bytes(meta.paper_id, asset.asset_id)
+                visual_items.append((asset, loaded[0] if loaded else None))
+
+        seen_keys = {k for k, _, _ in passages}
+        for asset, img_bytes in visual_items:
+            vtext = self._visual_passage_text(document, asset)
+            vkey = self._memory_key_for(vtext)
+            if vkey in seen_keys:
+                continue
+            seen_keys.add(vkey)
+            vmeta = {
+                **base_meta,
+                "chunk_type": "visual_figure",
+                "asset_id": asset.asset_id,
+                "page_number": asset.page_number,
+                "visual_kind": asset.kind,
+                "mime_type": asset.mime_type,
+                "caption": asset.caption,
+                "width": asset.width,
+                "height": asset.height,
+            }
+            if img_bytes and callable(multimodal_fn):
+                try:
+                    vec = await multimodal_fn(
+                        text=vtext,
+                        image_bytes=img_bytes,
+                        image_mime_type=asset.mime_type,
+                        purpose="document",
+                    )
+                except Exception:
+                    logger.warning(
+                        "Multimodal embedding failed for visual '%s'; falling back to caption text.",
+                        asset.asset_id,
+                        exc_info=True,
+                    )
+                    vec = await self.embedder.embed(vtext, purpose="document")
+            else:
+                vec = await self.embedder.embed(vtext, purpose="document")
+            vectors_by_key[vkey] = vec
+            visual_passages.append((vkey, vtext, vmeta))
+
+        all_indexed = [*passages, *visual_passages]
+        written_keys: list[str] = [key for key, _, _ in all_indexed]
+
+        if self.search_engine is not None:
+            search_chunks = [
+                SearchChunk(
+                    key=key,
+                    paper_id=meta.paper_id,
+                    content=text,
+                    vector=vectors_by_key[key],
+                    metadata=entry_meta,
+                )
+                for key, text, entry_meta in all_indexed
+            ]
+            await self.search_engine.upsert_chunks(search_chunks)
+        else:
+            await asyncio.gather(
+                *(
+                    self.memory_storage.write(
+                        key,
+                        text.encode("utf-8"),
+                        vector=vectors_by_key[key],
+                        metadata=entry_meta,
+                    )
+                    for key, text, entry_meta in all_indexed
+                )
+            )
+            await self.catalog_storage.write(
+                self._memkeys_key(meta.paper_id),
+                json.dumps(written_keys).encode("utf-8"),
+            )
+            await self._write_lexical_documents(
+                meta.paper_id,
+                [
+                    LexicalDocument(key=key, content=text, metadata=entry_meta)
+                    for key, text, entry_meta in all_indexed
+                ],
+            )
+        return written_keys
+
+    async def afind_by_content_hash(self, content_sha256: str) -> PaperMetadata | None:
+        """Check whether identical raw content has already been ingested (deduplication)."""
+        cleaned = (content_sha256 or "").strip().lower()
+        if not cleaned:
+            return None
+        raw_pid = await self.catalog_storage.read(self._hash_key(cleaned))
+        if not raw_pid:
+            return None
+        pid = raw_pid.decode("utf-8", errors="ignore").strip()
+        if not pid:
+            return None
+        return await self.aget_meta(pid)
+
+    async def aget_meta(self, paper_id: str) -> PaperMetadata | None:
+        """Read ONLY lightweight metadata JSON (avoids loading full pages/text)."""
+        raw = await self.catalog_storage.read(self._meta_key(paper_id))
+        if raw is None:
+            return None
+        return PaperMetadata.model_validate_json(raw.decode("utf-8"))
+
+    async def asave(
+        self,
+        document: PaperDocument,
+        *,
+        raw_bytes: bytes | None = None,
+        raw_filename: str | None = None,
+    ) -> PaperDocument:
+        meta = document.metadata
+        meta.document_storage_key = f"{PAPERS_CATALOG_NAMESPACE}/{self._doc_key(meta.paper_id)}"
+
+        if raw_bytes is not None:
+            if not meta.content_sha256:
+                meta.content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            await self.catalog_storage.write(self._raw_key(meta.paper_id), raw_bytes)
+            safe_suffix = Path(raw_filename).name if raw_filename else meta.paper_id
+            if self._s3_bucket:
+                # Also mirror clean raw file object in S3 so PaperViewer streams via presigned GET URL.
+                s3_raw_key = f"raw_files/{meta.paper_id}/{safe_suffix}"
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        self._get_staging_s3().put_object,
+                        Bucket=self._s3_bucket,
+                        Key=s3_raw_key,
+                        Body=raw_bytes,
+                        ContentType=meta.content_type or "application/pdf",
+                    )
+                    meta.raw_storage_key = s3_raw_key
+            if not meta.raw_storage_key:
+                meta.raw_storage_key = f"{PAPERS_CATALOG_NAMESPACE}/{self._raw_key(meta.paper_id)}/{safe_suffix}"
+
+        visual_bytes_by_id = await self._persist_visual_assets(document, raw_bytes=raw_bytes)
+
+        await self.catalog_storage.write(
+            self._doc_key(meta.paper_id),
+            document.model_dump_json().encode("utf-8"),
+        )
+        await self.catalog_storage.write(
+            self._meta_key(meta.paper_id),
+            meta.model_dump_json().encode("utf-8"),
+        )
+        if meta.content_sha256:
+            await self.catalog_storage.write(
+                self._hash_key(meta.content_sha256),
+                meta.paper_id.encode("utf-8"),
+            )
+        await self._index_paper_vectors(
+            document,
+            raw_bytes=raw_bytes,
+            visual_bytes_by_id=visual_bytes_by_id,
+        )
+        return document
+
+    async def aget(self, paper_id: str) -> PaperDocument | None:
+        raw = await self.catalog_storage.read(self._doc_key(paper_id))
+        if raw is None:
+            return None
+        return PaperDocument.model_validate_json(raw.decode("utf-8"))
+
+    async def aget_raw_bytes(self, paper_id: str) -> bytes | None:
+        return await self.catalog_storage.read(self._raw_key(paper_id))
+
+    async def alist_papers_page(
+        self,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+        tenant_id: str | None = None,
+    ) -> tuple[list[PaperMetadata], str | None]:
+        """Paginated paper catalog listing (avoids unbounded reads at 100k+ scale)."""
+        page_size = max(1, min(int(limit), 200))
+        keys = await self.catalog_storage.list("meta/")
+        if not keys:
+            return [], None
+
+        keys = sorted(keys)
+        start_idx = 0
+        if cursor:
+            with contextlib.suppress(ValueError):
+                start_idx = max(0, int(cursor))
+
+        items: list[PaperMetadata] = []
+        idx = start_idx
+        batch_size = min(page_size * 2, 100)
+        while idx < len(keys) and len(items) < page_size:
+            batch_keys = keys[idx : idx + batch_size]
+            payloads = await asyncio.gather(*(self.catalog_storage.read(k) for k in batch_keys))
+            for raw in payloads:
+                idx += 1
+                if raw is None:
+                    continue
+                meta = PaperMetadata.model_validate_json(raw.decode("utf-8"))
+                if tenant_id and meta.tenant_id and meta.tenant_id != tenant_id:
+                    continue
+                items.append(meta)
+                if len(items) >= page_size:
+                    break
+
+        items.sort(key=lambda m: m.created_at_ms, reverse=True)
+        next_cursor = str(idx) if idx < len(keys) else None
+        return items, next_cursor
+
+    async def alist_papers(
+        self,
+        *,
+        limit: int | None = None,
+        tenant_id: str | None = None,
+    ) -> list[PaperMetadata]:
+        if limit is not None:
+            items, _ = await self.alist_papers_page(limit=limit, tenant_id=tenant_id)
+            return items
+        keys = await self.catalog_storage.list("meta/")
+        if not keys:
+            return []
+        payloads = await asyncio.gather(*(self.catalog_storage.read(key) for key in keys))
+        items: list[PaperMetadata] = []
+        for raw in payloads:
+            if raw is not None:
+                meta = PaperMetadata.model_validate_json(raw.decode("utf-8"))
+                if tenant_id and meta.tenant_id and meta.tenant_id != tenant_id:
+                    continue
+                items.append(meta)
+        items.sort(key=lambda m: m.created_at_ms, reverse=True)
+        return items
+
+    async def aupdate_analysis(self, paper_id: str, analysis: PaperAnalysis) -> PaperDocument | None:
+        doc = await self.aget(paper_id)
+        if doc is None:
+            return None
+        doc.metadata.analysis = analysis
+        if analysis.title and analysis.title.strip():
+            doc.metadata.title = analysis.title.strip()
+        doc.metadata.status = "processed"
+        raw_bytes = await self.aget_raw_bytes(paper_id) if doc.metadata.has_raw_image else None
+        await self.catalog_storage.write(
+            self._doc_key(paper_id),
+            doc.model_dump_json().encode("utf-8"),
+        )
+        await self.catalog_storage.write(
+            self._meta_key(paper_id),
+            doc.metadata.model_dump_json().encode("utf-8"),
+        )
+        await self._index_paper_vectors(doc, raw_bytes=raw_bytes)
+        return doc
+
+    async def adelete(self, paper_id: str) -> bool:
+        existing = await self.catalog_storage.read(self._meta_key(paper_id))
+        if existing is None:
+            return False
+        existing_meta: PaperMetadata | None = None
+        with contextlib.suppress(Exception):
+            existing_meta = PaperMetadata.model_validate_json(existing.decode("utf-8"))
+
+        await self._delete_paper_memories(paper_id)
+        with contextlib.suppress(Exception):
+            visual_keys = await self.catalog_storage.list(f"visual/{paper_id}/")
+            for vkey in visual_keys:
+                with contextlib.suppress(Exception):
+                    await self.catalog_storage.delete(vkey)
+        await self.catalog_storage.delete(self._meta_key(paper_id))
+        await self.catalog_storage.delete(self._doc_key(paper_id))
+        with contextlib.suppress(Exception):
+            await self.catalog_storage.delete(self._raw_key(paper_id))
+        if existing_meta is not None:
+            if existing_meta.content_sha256:
+                with contextlib.suppress(Exception):
+                    await self.catalog_storage.delete(self._hash_key(existing_meta.content_sha256))
+            if (
+                self._s3_bucket
+                and existing_meta.raw_storage_key
+                and existing_meta.raw_storage_key.startswith("raw_files/")
+            ):
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        self._get_staging_s3().delete_object,
+                        Bucket=self._s3_bucket,
+                        Key=existing_meta.raw_storage_key,
+                    )
+        return True
+
+    async def asearch_memory(
+        self,
+        query: str,
+        *,
+        max_search_results: int | None = None,
+        allowed_paper_ids: list[str] | None = None,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+        telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
+        trace_source: str = "direct",
+        session_id: str = "",
+        trace_id: str = "",
+        record_trace: bool = True,
+    ) -> list[MemoryEntry]:
+        """Hybrid/semantic/keyword search with optional scoping, exclusion, reranking, and telemetry."""
+        entries, _ = await self.asearch_memory_with_trace(
+            query,
+            max_search_results=max_search_results,
+            allowed_paper_ids=allowed_paper_ids,
+            mode=mode,
+            excluded_paper_ids=excluded_paper_ids,
+            tenant_id=tenant_id,
+            telemetry_sink=telemetry_sink,
+            trace_source=trace_source,
+            session_id=session_id,
+            trace_id=trace_id,
+            record_trace=record_trace,
+        )
+        return entries
+
+    async def asearch_memory_with_trace(
+        self,
+        query: str,
+        *,
+        max_search_results: int | None = None,
+        allowed_paper_ids: list[str] | None = None,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+        telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
+        trace_source: str = "direct",
+        session_id: str = "",
+        trace_id: str = "",
+        record_trace: bool = True,
+    ) -> tuple[list[MemoryEntry], RagSearchTrace]:
+        """Run hybrid/semantic/keyword retrieval and return both hits and full ``RagSearchTrace``."""
+        top_k = max_search_results or self._default_search_results
+        scoped = self._scoped_store(
+            allowed_paper_ids=allowed_paper_ids,
+            max_search_results=top_k,
+            mode=mode,
+            excluded_paper_ids=excluded_paper_ids,
+            tenant_id=tenant_id,
+            telemetry_sink=telemetry_sink,
+            trace_source=trace_source,
+            session_id=session_id,
+            trace_id=trace_id,
+            record_traces=record_trace,
+        )
+        return await scoped.search_with_trace(
+            query,
+            {"max_search_results": top_k},
+            record_trace=record_trace,
+        )
+
+    async def alist_rag_searches(self, *, limit: int = 50) -> list[RagSearchTrace]:
+        """List recent persisted RAG search evaluation traces, newest first."""
+        return await self.rag_search_store.alist(limit=limit)
+
+    async def aanalyze_bm25_query(self, text: str) -> dict[str, Any]:
+        """Tokenize and score-inspect an arbitrary query against the live BM25 index."""
+        t0 = time.perf_counter()
+        index = await self._load_bm25_index()
+        load_ms = round((time.perf_counter() - t0) * 1000, 2)
+        t1 = time.perf_counter()
+        analysis = index.analyze_query(text)
+        analyze_ms = round((time.perf_counter() - t1) * 1000, 2)
+        return {
+            **analysis,
+            "corpus_doc_count": len(index),
+            "load_ms": load_ms,
+            "analyze_ms": analyze_ms,
+        }
+
+    async def abuild_rag_evals_overview(
+        self,
+        *,
+        paper_id: str | None = None,
+        search_limit: int = 40,
+    ) -> dict[str, Any]:
+        """Return full live RAG evaluation snapshot (DB structure, docs, chunks, BM25, latencies, searches)."""
+        return await build_rag_evals_overview(
+            self,
+            paper_id=paper_id,
+            search_limit=search_limit,
+        )
+
+    async def asearch_papers(
+        self,
+        query: str,
+        *,
+        max_results: int = 10,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search papers for UI/BFF hydrating ONLY matched paper_ids (zero N+1 full catalog scan)."""
+        cleaned = query.strip()
+        if not cleaned:
+            papers, _ = await self.alist_papers_page(limit=max_results, tenant_id=tenant_id)
+            return [{"paper": p.model_dump(), "match_field": "", "snippet": ""} for p in papers]
+
+        entries = await self.asearch_memory(
+            cleaned,
+            max_search_results=max_results,
+            tenant_id=tenant_id,
+            trace_source="ui_search",
+        )
+        ordered_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for entry in entries:
+            pid = str((entry.metadata or {}).get("paper_id") or "")
+            if pid and pid not in seen_ids:
+                seen_ids.add(pid)
+                ordered_ids.append(pid)
+
+        if not ordered_ids:
+            return []
+
+        metas = await asyncio.gather(*(self.aget_meta(pid) for pid in ordered_ids))
+        by_id = {m.paper_id: m for m in metas if m is not None}
+
+        results: list[dict[str, Any]] = []
+        emitted: set[str] = set()
+        for entry in entries:
+            meta_map = entry.metadata or {}
+            pid = str(meta_map.get("paper_id") or "")
+            paper = by_id.get(pid)
+            if paper is None or pid in emitted:
+                continue
+            emitted.add(pid)
+            snippet = " ".join(entry.content.split())[:220]
+            if len(entry.content) > 220:
+                snippet += "..."
+            results.append(
+                {
+                    "paper": paper.model_dump(),
+                    "match_field": str(meta_map.get("chunk_type") or "semantic_vector"),
+                    "retrieval_sources": list(meta_map.get("_retrieval_sources") or ["vector"]),
+                    "snippet": snippet,
+                    "score": (
+                        meta_map.get("_rerank_score")
+                        if meta_map.get("_rerank_score") is not None
+                        else meta_map.get("_score")
+                    ),
+                }
+            )
+        return results
+
+    # --- Sync PaperStore contract wrappers ---
+
+    def save(
+        self,
+        document: PaperDocument,
+        *,
+        raw_bytes: bytes | None = None,
+        raw_filename: str | None = None,
+    ) -> PaperDocument:
+        return _run_sync(
+            self.asave(document, raw_bytes=raw_bytes, raw_filename=raw_filename)
+        )
+
+    def get(self, paper_id: str) -> PaperDocument | None:
+        return _run_sync(self.aget(paper_id))
+
+    def get_raw_bytes(self, paper_id: str) -> bytes | None:
+        return _run_sync(self.aget_raw_bytes(paper_id))
+
+    def list_papers(self) -> list[PaperMetadata]:
+        return _run_sync(self.alist_papers())
+
+    def update_analysis(self, paper_id: str, analysis: PaperAnalysis) -> PaperDocument | None:
+        return _run_sync(self.aupdate_analysis(paper_id, analysis))
+
+    def delete(self, paper_id: str) -> bool:
+        return _run_sync(self.adelete(paper_id))
+
+    def search_papers(self, query: str) -> list[dict[str, Any]]:
+        return _run_sync(self.asearch_papers(query))
+
+    def list_rag_searches(self, *, limit: int = 50) -> list[RagSearchTrace]:
+        return _run_sync(self.alist_rag_searches(limit=limit))
+
+    def search_memory_with_trace(
+        self,
+        query: str,
+        *,
+        max_search_results: int | None = None,
+        allowed_paper_ids: list[str] | None = None,
+        mode: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        trace_source: str = "rag_eval_playground",
+        record_trace: bool = True,
+    ) -> tuple[list[MemoryEntry], RagSearchTrace]:
+        return _run_sync(
+            self.asearch_memory_with_trace(
+                query,
+                max_search_results=max_search_results,
+                allowed_paper_ids=allowed_paper_ids,
+                mode=mode,
+                excluded_paper_ids=excluded_paper_ids,
+                trace_source=trace_source,
+                record_trace=record_trace,
+            )
+        )
+
+    def analyze_bm25_query(self, text: str) -> dict[str, Any]:
+        return _run_sync(self.aanalyze_bm25_query(text))
+
+    def build_rag_evals_overview(
+        self,
+        *,
+        paper_id: str | None = None,
+        search_limit: int = 40,
+    ) -> dict[str, Any]:
+        return _run_sync(
+            self.abuild_rag_evals_overview(paper_id=paper_id, search_limit=search_limit)
+        )
+
+    # --- Presigned S3 staging & direct download URL helpers ---
+
+    @property
+    def supports_staged_s3_upload(self) -> bool:
+        return bool(self._s3_bucket)
+
+    @property
+    def supports_presigned_download(self) -> bool:
+        return bool(self._s3_bucket)
+
+    def _get_staging_s3(self) -> Any:
+        if not self._s3_bucket:
+            raise ValueError("PAPERS_S3_BUCKET is required for S3 presigned operations.")
+        if self._staging_s3 is None:
+            self._staging_s3 = boto3.client(
+                "s3",
+                region_name=self._region_name,
+                endpoint_url=f"https://s3.{self._region_name}.amazonaws.com",
+                config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+            )
+        return self._staging_s3
+
+    def create_presigned_upload_url(
+        self,
+        *,
+        s3_key: str,
+        content_type: str = "application/pdf",
+        expires_in: int = 900,
+    ) -> str:
+        return str(
+            self._get_staging_s3().generate_presigned_url(
+                ClientMethod="put_object",
+                Params={
+                    "Bucket": self._s3_bucket,
+                    "Key": s3_key,
+                    "ContentType": content_type,
+                },
+                ExpiresIn=expires_in,
+            )
+        )
+
+    def create_presigned_download_url(
+        self,
+        *,
+        s3_key: str,
+        content_type: str = "application/pdf",
+        filename: str = "paper.pdf",
+        expires_in: int = 900,
+    ) -> str:
+        """Generate a short-lived S3 presigned GET URL for direct browser viewing."""
+        if not s3_key.startswith("raw_files/"):
+            raise ValueError("Only S3 raw_files/ objects support presigned download URLs.")
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        return str(
+            self._get_staging_s3().generate_presigned_url(
+                ClientMethod="get_object",
+                Params={
+                    "Bucket": self._s3_bucket,
+                    "Key": s3_key,
+                    "ResponseContentType": content_type,
+                    "ResponseContentDisposition": f'inline; filename="{safe_name}"',
+                },
+                ExpiresIn=expires_in,
+            )
+        )
+
+    def get_staged_bytes(self, s3_key: str) -> bytes:
+        obj = self._get_staging_s3().get_object(Bucket=self._s3_bucket, Key=s3_key)
+        data = obj["Body"].read()
+        return data if isinstance(data, bytes) else bytes(data)
+
+    def delete_staged_object(self, s3_key: str) -> None:
+        with contextlib.suppress(Exception):
+            self._get_staging_s3().delete_object(Bucket=self._s3_bucket, Key=s3_key)
+
+
+# ---------------------------------------------------------------------------
+# Factory helpers
+# ---------------------------------------------------------------------------
+
+
+def create_aws_dynamodb_paper_store(
+    *,
+    table_name: str,
+    s3_bucket: str,
+    region_name: str = "us-east-1",
+    embedder: Embedder | Any,
+    reranker: Any | None = None,
+    rerank_candidates: int = 20,
+    rerank_budget_ms: float = 0.0,
+    rerank_skip_margin: float = 0.0,
+    retrieval_mode: str = "hybrid",
+    bm25_candidates: int = 20,
+    chunk_chars: int = DEFAULT_CHUNK_CHARS,
+    chunk_overlap_chars: int = DEFAULT_CHUNK_OVERLAP_CHARS,
+    max_chunks_per_paper: int = DEFAULT_MAX_CHUNKS_PER_PAPER,
+    search_engine: HybridSearchEngine | None = None,
+    index_name: str = "vector_index",
+    s3_prefix: str = "agent-storage/",
+    default_search_results: int = 5,
+    dynamodb_client: Any | None = None,
+    s3_client: Any | None = None,
+) -> DynamoDBPaperStore:
+    """Create a production AWS ``DynamoDBPaperStore`` backed by DynamoDB + S3 + optional Qdrant/OpenSearch."""
+    kwargs: dict[str, Any] = {
+        "index_name": index_name,
+        "compression": "gzip",
+    }
+    if dynamodb_client is not None:
+        kwargs["client"] = dynamodb_client
+    else:
+        kwargs["region_name"] = region_name
+    if s3_bucket:
+        kwargs["s3_bucket"] = s3_bucket
+        kwargs["s3_prefix"] = s3_prefix
+    if s3_client is not None:
+        kwargs["s3_client"] = s3_client
+
+    storage = DynamoDBStorage(table_name, **kwargs)
+    return DynamoDBPaperStore(
+        storage=storage,
+        embedder=embedder,
+        reranker=reranker,
+        rerank_candidates=rerank_candidates,
+        rerank_budget_ms=rerank_budget_ms,
+        rerank_skip_margin=rerank_skip_margin,
+        retrieval_mode=retrieval_mode,
+        bm25_candidates=bm25_candidates,
+        chunk_chars=chunk_chars,
+        chunk_overlap_chars=chunk_overlap_chars,
+        max_chunks_per_paper=max_chunks_per_paper,
+        search_engine=search_engine,
+        s3_bucket=s3_bucket,
+        region_name=region_name,
+        staging_s3_client=s3_client,
+        default_search_results=default_search_results,
+    )
+
+
+def create_local_dynamodb_paper_store(
+    data_dir: str | Path | None = None,
+    *,
+    table_name: str = "paper-qa-local-agent-storage",
+    embedder: Embedder | Any | None = None,
+    reranker: Any | None = None,
+    rerank_candidates: int = 20,
+    rerank_budget_ms: float = 0.0,
+    rerank_skip_margin: float = 0.0,
+    retrieval_mode: str = "hybrid",
+    bm25_candidates: int = 20,
+    chunk_chars: int = DEFAULT_CHUNK_CHARS,
+    chunk_overlap_chars: int = DEFAULT_CHUNK_OVERLAP_CHARS,
+    max_chunks_per_paper: int = DEFAULT_MAX_CHUNKS_PER_PAPER,
+    search_engine: HybridSearchEngine | None = None,
+    dimensions: int = DEFAULT_NEMOTRON_DIMENSIONS,
+    index_name: str = "vector_index",
+    default_search_results: int = 5,
+) -> DynamoDBPaperStore:
+    """Create a local offline ``DynamoDBPaperStore`` running real ``strands-dynamodb-storage``."""
+    root = Path(data_dir) / "ddb_storage" if data_dir is not None else None
+    ddb_client = LocalDynamoDBClient(persist_path=(root / "table.json") if root else None)
+    s3_client = LocalS3Client(root_dir=(root / "s3_offload") if root else None)
+    storage = DynamoDBStorage(
+        table_name,
+        client=ddb_client,
+        s3_bucket="local-offload-bucket",
+        s3_prefix="agent-storage/",
+        s3_client=s3_client,
+        compression="gzip",
+        index_name=index_name,
+        vector_search=make_local_vector_search_adapter(ddb_client),
+    )
+    resolved_embedder = embedder or LocalHashEmbedder(dimensions=dimensions)
+    return DynamoDBPaperStore(
+        storage=storage,
+        embedder=resolved_embedder,
+        reranker=reranker,
+        rerank_candidates=rerank_candidates,
+        rerank_budget_ms=rerank_budget_ms,
+        rerank_skip_margin=rerank_skip_margin,
+        retrieval_mode=retrieval_mode,
+        bm25_candidates=bm25_candidates,
+        chunk_chars=chunk_chars,
+        chunk_overlap_chars=chunk_overlap_chars,
+        max_chunks_per_paper=max_chunks_per_paper,
+        search_engine=search_engine,
+        s3_bucket="",
+        default_search_results=default_search_results,
+    )
+
+
+__all__ = [
+    "LEXICAL_PREFIX",
+    "LEXICAL_VERSION_KEY",
+    "MAX_TEXT_CHUNKS_PER_PAPER",
+    "PAPERS_CATALOG_NAMESPACE",
+    "PAPERS_MEMORY_NAMESPACE",
+    "PAPERS_MEMORY_STORE_NAME",
+    "RETRIEVAL_MODES",
+    "SEARCH_MODES",
+    "TEXT_CHUNK_CHARS",
+    "TEXT_CHUNK_OVERLAP_CHARS",
+    "DynamoDBPaperStore",
+    "LocalDynamoDBClient",
+    "LocalS3Client",
+    "ScopedDynamoDBMemoryStore",
+    "create_aws_dynamodb_paper_store",
+    "create_local_dynamodb_paper_store",
+    "make_local_vector_search_adapter",
+]

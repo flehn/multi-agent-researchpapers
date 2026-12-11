@@ -1,8 +1,9 @@
-"""Single unified VLM Paper Agent handling links, file uploads (S3), and Q&A."""
+"""Single unified VLM Paper Agent backed exclusively by strands-dynamodb-storage for paper retrieval."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import re
 import threading
@@ -10,26 +11,29 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer
+from paper_core.dynamodb_store import DynamoDBPaperStore
+from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer, VisualEvidence
 from paper_core.parser import (
     inspect_url_metadata,
     parse_paper_bytes,
     search_open_access_pdf,
     validate_http_url,
 )
-from paper_core.store import AwsPaperStore, PaperStore
+from paper_core.search_engine import RetrievalTelemetry
 from paper_core.traces import ExecutionTraceRecord, TraceStore
 from strands import Agent
 from strands.agent.conversation_manager import SummarizingConversationManager
+from strands.memory import MemoryManager
 from strands.sandbox.base import Sandbox
 from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvironment
 from strands.session import SnapshotSessionManager
 from strands.storage import InMemoryStorage, S3Storage, Storage
 from strands.types.agent import Limits
-from strands.vended_plugins.skills import AgentSkills
+from strands.vended_plugins.skills import AgentSkills, Skill
 from strands.vended_tools.notebook import make_notebook
 from strands.vended_tools.python_repl import make_python_repl
 from strands.vended_tools.web_fetch import make_web_fetch
@@ -39,13 +43,17 @@ from app.agents.decisions import (
     GeminiDecisionService,
     IngestionGateDecision,
     QueryRoutingDecision,
+    extract_verifiable_claims_from_structured_answer,
 )
 from app.agents.models import ModelProviderFactory
+from app.agents.tool_names import (
+    assert_unique_tool_names,
+)
 from app.agents.tools import (
     build_answer_tools,
-    build_catalog_tools,
     build_ingestion_tools,
     build_paper_reader_tools,
+    build_paper_search_tools,
 )
 from app.config import Settings
 from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook, extract_loaded_skills
@@ -58,6 +66,7 @@ from app.loop.working_memory import (
 from app.sandbox import close_sandbox, create_sandbox
 
 MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
+MAX_RETURNED_VISUALS = 6
 
 
 @dataclass(slots=True)
@@ -69,15 +78,21 @@ class InvocationOutput:
     session_id: str
     user_id: str
     structured_answer: StructuredAnswer | None = None
+    visuals: list[VisualEvidence] = field(default_factory=list)
     loop_trace: list[TraceEntry] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     decisions: dict[str, Any] = field(default_factory=dict)
     ingested_papers: list[PaperMetadata] = field(default_factory=list)
 
 
-def create_session_storage(settings: Settings) -> Storage[Any, Any]:
-    """Build the configured Strands session Storage backend (s3 or memory)."""
+def create_session_storage(
+    settings: Settings,
+    paper_store: DynamoDBPaperStore | None = None,
+) -> Storage[Any, Any]:
+    """Build the configured Strands session Storage backend (dynamodb, s3, or memory)."""
     backend = settings.session_storage_backend
+    if backend == "dynamodb" and paper_store is not None:
+        return paper_store.base_storage
     if backend == "s3" and settings.papers_s3_bucket:
         return S3Storage(
             bucket=settings.papers_s3_bucket,
@@ -124,13 +139,13 @@ def _classify_uncommitted_outcome(agent_message: str) -> Literal["rejected", "pa
 
 
 class AgentSystemFactory:
-    """Single-agent factory: one unified Strands VLM agent (`paper_agent`) + Gemini Decision 1."""
+    """Single-agent factory: unified Strands VLM agent + strands-dynamodb-storage retrieval."""
 
     def __init__(
         self,
         settings: Settings,
         *,
-        paper_store: PaperStore,
+        paper_store: DynamoDBPaperStore,
         trace_store: TraceStore | None = None,
         session_storage: Storage[Any, Any] | None = None,
         model_factory: ModelProviderFactory | None = None,
@@ -138,18 +153,53 @@ class AgentSystemFactory:
         skills: list[Any] | None = None,
         sandbox_factory: Callable[[str], Sandbox | None] | None = None,
     ) -> None:
+        if not isinstance(paper_store, DynamoDBPaperStore):
+            raise TypeError(
+                "AgentSystemFactory requires DynamoDBPaperStore (strands-dynamodb-storage) "
+                "as the sole paper retrieval backend."
+            )
         self.settings = settings
         self.paper_store = paper_store
         self.trace_store = trace_store
-        self.session_storage = session_storage or create_session_storage(settings)
+        self.session_storage = session_storage or create_session_storage(settings, paper_store)
         self.model_factory = model_factory or ModelProviderFactory(settings)
         self.decision_service: DecisionService = decision_service or GeminiDecisionService(
             settings, self.model_factory
         )
-        self._skills: list[Any] = (
+        raw_skills = (
             list(skills) if skills is not None else list(settings.agent_skills_dirs_list)
         )
+        self._skills: list[Any] = self._preload_skill_sources(raw_skills)
         self._sandbox_factory = sandbox_factory
+
+    @staticmethod
+    def _preload_skill_sources(raw_sources: list[Any]) -> list[Any]:
+        """Load local filesystem SKILL.md entries eagerly into Skill objects.
+
+        Prevents Strands AgentSkills from deferring host paths into remote sandboxes
+        (like Bedrock AgentCore Code Interpreter), which both avoids eager sandbox startup
+        on non-Python turns and guarantees bundled skills load inside isolated sandboxes.
+        """
+        resolved: list[Any] = []
+        for source in raw_sources:
+            if isinstance(source, (str, Path)):
+                path = Path(source)
+                if path.is_file() and path.name.lower() == "skill.md":
+                    with contextlib.suppress(Exception):
+                        resolved.append(Skill.from_file(path))
+                    continue
+                if path.is_dir():
+                    if (path / "SKILL.md").is_file() or (path / "skill.md").is_file():
+                        with contextlib.suppress(Exception):
+                            resolved.append(Skill.from_file(path))
+                        continue
+                    with contextlib.suppress(Exception):
+                        loaded = Skill.from_directory(path)
+                        if loaded:
+                            resolved.extend(loaded)
+                            continue
+            resolved.append(source)
+        return resolved
 
     def _resolve_sandbox(self, session_id: str) -> Sandbox | None:
         """Create an isolated per-request Sandbox backend (or None if disabled)."""
@@ -174,7 +224,12 @@ class AgentSystemFactory:
     ) -> list[Any]:
         """Assemble Q&A tools including Strands notebook and strictly sandboxed python_repl."""
         tools: list[Any] = [
-            *build_catalog_tools(self.paper_store, allowed_paper_ids=paper_ids),
+            *build_paper_search_tools(
+                self.paper_store,
+                allowed_paper_ids=paper_ids,
+                max_searches=self.settings.max_paper_searches_per_turn,
+                default_max_results=self.settings.memory_top_k,
+            ),
             *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
             *build_answer_tools(),
             *build_ingestion_tools(
@@ -249,13 +304,14 @@ class AgentSystemFactory:
         *,
         tools: list[Any],
         working_memory: SharedWorkingMemory,
+        memory_manager: MemoryManager | None = None,
         session_id: str | None = None,
         user_id: str = "anonymous",
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,
         sandbox: Sandbox | None = None,
     ) -> Agent:
-        """Build the single unified `paper_agent` with Strands auto-summary context compaction."""
+        """Build the unified `paper_agent` with DynamoDBStorage sessions and DynamoDBMemoryStore."""
         system_prompt = (
             "You are the Paper Research Agent (multimodal VLM) for a plain-English science and "
             "research paper knowledge base. You handle evaluating & ingesting URLs/uploads, "
@@ -273,23 +329,37 @@ class AgentSystemFactory:
             "`title`, `authors`, `summary` (in plain English), `key_findings`, `topics`, `sections`, "
             "`page_count`, plus `study_type` (e.g., Randomized Controlled Trial, Correlational Study, "
             "Meta-Analysis, Empirical Benchmark), `sample_size`, `main_approach`, and `limitations` "
-            "covering the ENTIRE paper to persist it to S3 and DynamoDB.\n\n"
+            "covering the ENTIRE paper to persist and vector-index it in DynamoDBStorage.\n\n"
             "=== WHEN ANSWERING USER KNOWLEDGE QUESTIONS ===\n"
-            "1. For stored papers: if pre-selected paper IDs or catalog metadata are already "
-            "provided in the prompt context, use them directly (skip `list_papers`) and call "
-            "`read_paper(paper_id)` directly when you need full raw PDF details. Otherwise call "
-            "`list_papers` first, then read relevant papers with `read_paper(paper_id)` (and "
-            "`get_paper_overview` if helpful). For external facts or explicit web research "
-            "requests, use your built-in web search and `web_fetch(url)` and clearly distinguish "
-            "between stored papers and web sources. If the library does not cover the question, "
-            "say so clearly (set `confidence_level='insufficient'`).\n"
-            "2. SIMPLE, CRYSTAL-CLEAR ENGLISH IS EXTREMELY IMPORTANT:\n"
-            "   - Your #1 priority is that the user genuinely understands the topic on the first read.\n"
-            "   - NEVER assume previous background knowledge, scientific training, or statistics knowledge.\n"
-            "   - Write in warm, plain, everyday English. Break ideas into short, digestible steps.\n"
-            "   - Avoid academic jargon whenever possible; whenever a technical term is necessary, "
-            "explain it immediately in plain words AND add it to `glossary`.\n"
-            "   - Include an `everyday_analogy` whenever a real-world comparison makes the concept click.\n"
+            "1. PAPER RETRIEVAL (EXCLUSIVELY VIA strands-dynamodb-storage):\n"
+            "   - Relevant papers are PRE-SELECTED for you automatically: hybrid BM25 keyword + "
+            "semantic vector search over DynamoDBMemoryStore, merged by a reranker, is run on the "
+            "user's question and the top passages are injected into your context.\n"
+            "   - CRITICALLY REVIEW the pre-selected papers first. If they are off-topic, cover only "
+            "part of the question, lack the needed evidence (e.g. no causal study or sample size), "
+            "or you need more papers to compare, call `search_papers(query, mode, exclude_paper_ids)` "
+            "with a REWRITTEN query: use synonyms or the technical term, narrow or broaden it, split "
+            "multi-part questions into separate searches, use mode='keyword' for exact names "
+            "(genes, drugs, acronyms, datasets) and mode='semantic' for differently phrased "
+            "concepts, and exclude papers you already have to discover new ones. Never repeat an "
+            "identical query; stop searching once you have enough evidence or the budget runs out.\n"
+            "   - Each search hit includes a `paper_id`, title, section/page, and (for figures/graphs) "
+            "an `asset_id` and `visual_url`. To inspect a specific figure, chart, or graph image "
+            "directly, call `read_paper(paper_id, asset_id=...)`. To read only specific pages of a "
+            "long paper without loading the entire PDF, call `read_paper(paper_id, pages='2-4')`. "
+            "When you need the full PDF with all figures, tables, charts, and equations, call "
+            "`read_paper(paper_id)` to hydrate raw bytes directly from DynamoDBStorage.\n"
+            "   - For external facts or explicit web research requests, use your built-in web search "
+            "and `web_fetch(url)` and clearly distinguish between stored papers and web sources. "
+            "If the library does not cover the question, say so clearly (set "
+            "`confidence_level='insufficient'`).\n"
+            "2. SIMPLE, CRYSTAL-CLEAR ENGLISH & VERSATILE TASK MODES:\n"
+            "   - For general knowledge questions, your #1 priority is that the user genuinely "
+            "understands the topic on the first read (zero assumed prior knowledge, plain everyday "
+            "English, digestible steps, glossary, and an everyday analogy).\n"
+            "   - For specialized research tasks (literature reviews, BibTeX/LaTeX, CSV/JSON data "
+            "extraction, or statistical analysis/plotting), activate the matching skill via `skills` "
+            "and return the exact structured format or computed plots the user asked for.\n"
             "3. SCIENTIFIC RIGOR & STUDY-QUALITY RATING FOR EVERY BACKING PAPER:\n"
             "   In addition to answering simply, rigorously and honestly rate how well EACH paper "
             "actually analyzed the claim:\n"
@@ -310,17 +380,18 @@ class AgentSystemFactory:
             "3 = useful moderate evidence (e.g., large correlational study or small/caveated experiment); "
             "2 = weak/preliminary (small sample, confounded correlation, pilot); "
             "1 = very weak/theoretical/tangential. Always explain why in `rating_rationale`.\n"
-            "4. PLANNING NOTEBOOK & SANDBOXED PYTHON COMPUTATION:\n"
-            "   - For multi-step research synthesis or cross-paper comparisons, you may use `notebook` "
+            "4. PLANNING NOTEBOOK, SANDBOXED PYTHON & VISUAL EVIDENCE:\n"
+            "   - For multi-step research synthesis or cross-paper comparisons, use `notebook` "
             "(a session-persisted scratchpad) to outline steps, compare numbers across papers, and track progress.\n"
             "   - When `python_repl` is available (running in an isolated sandbox), use it to double-check "
-            "numerical calculations, effect sizes, percentages, confidence intervals, or unit conversions "
-            "rather than doing arithmetic mentally.\n"
-            "5. ALWAYS RENDER USING UI ELEMENTS (`present_answer`):\n"
-            "   - Before finishing your reply to any knowledge question, ALWAYS call `present_answer(...)` "
+            "numerical calculations, effect sizes, percentages, confidence intervals, or generate charts.\n"
+            "   - Whenever retrieved paper figures, graphs, or charts help explain the answer, attach "
+            "them in `present_answer(visuals=[...])` with their `paper_id`, `asset_id`, `caption`, and `relevance_note`.\n"
+            "5. ALWAYS RENDER KNOWLEDGE ANSWERS USING UI ELEMENTS (`present_answer`):\n"
+            "   - Before finishing your reply to a knowledge question, call `present_answer(...)` "
             "with the complete structured fields (`short_answer`, `confidence_level`, `confidence_summary`, "
             "`simple_explanation`, `everyday_analogy`, `key_takeaways`, `glossary`, `paper_evaluations`, "
-            "and `follow_up_questions`).\n"
+            "`visuals`, and `follow_up_questions`).\n"
             "   - After `present_answer` succeeds, keep your final text message to a single concise "
             "plain-English sentence summarizing the answer, since the UI displays all cards directly."
         )
@@ -368,6 +439,7 @@ class AgentSystemFactory:
             "tools": tools,
             "storage": self.session_storage if session_manager is not None else None,
             "session_manager": session_manager,
+            "memory_manager": memory_manager,
             "conversation_manager": conversation_manager,
             "plugins": plugins,
             "hooks": [
@@ -380,6 +452,13 @@ class AgentSystemFactory:
         }
         if sandbox is not None:
             agent_kwargs["sandbox"] = sandbox
+
+        # Fail fast on tool-name collisions (e.g. a MemoryManager or Strands Stash tool
+        # shadowing `search_papers`). Our tools may never use Stash's `search`/`status`.
+        assert_unique_tool_names(
+            tools,
+            external_tools=list(memory_manager.tools) if memory_manager is not None else [],
+        )
 
         agent = Agent(**agent_kwargs)
         initial_skills = extract_loaded_skills(agent)
@@ -553,7 +632,7 @@ class AgentSystemFactory:
 
             saved_id = wm.get("saved_paper_id")
             if saved_id:
-                doc = self.paper_store.get(str(saved_id))
+                doc = await self.paper_store.aget(str(saved_id))
                 if doc is not None:
                     self._save_trace(
                         self._build_trace_record(
@@ -572,7 +651,7 @@ class AgentSystemFactory:
                         paper=doc.metadata,
                         resolved_url=wm.get("resolved_url") or cleaned_url,
                         method=str(wm.get("ingest_method") or "pdf"),
-                        message=message or "Paper verified and saved to S3.",
+                        message=message or "Paper verified and saved to DynamoDBStorage.",
                     )
 
             outcome_status = _classify_uncommitted_outcome(message)
@@ -625,10 +704,10 @@ class AgentSystemFactory:
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
         """Read a browser-uploaded file from S3 staging, evaluate via `paper_agent`, and clean up staging."""
-        if not isinstance(self.paper_store, AwsPaperStore):
-            raise ValueError("S3 staged ingestion requires AwsPaperStore.")
+        if not self.paper_store.supports_staged_s3_upload:
+            raise ValueError("S3 staged ingestion requires PAPERS_S3_BUCKET to be configured.")
         try:
-            raw_bytes = self.paper_store.get_object_bytes(s3_key)
+            raw_bytes = await asyncio.to_thread(self.paper_store.get_staged_bytes, s3_key)
             return await self.ingest_upload(
                 raw_bytes,
                 filename=filename,
@@ -637,7 +716,7 @@ class AgentSystemFactory:
                 http_client=http_client,
             )
         finally:
-            self.paper_store.delete_object(s3_key)
+            await asyncio.to_thread(self.paper_store.delete_staged_object, s3_key)
 
     async def ingest_upload(
         self,
@@ -800,11 +879,11 @@ class AgentSystemFactory:
             if last_saved_id and str(last_saved_id) not in saved_ids:
                 saved_ids.append(str(last_saved_id))
 
-            saved_papers = [
-                loaded.metadata
-                for sid in saved_ids
-                if (loaded := self.paper_store.get(str(sid))) is not None
-            ]
+            saved_papers: list[PaperMetadata] = []
+            for sid in saved_ids:
+                loaded = await self.paper_store.aget(str(sid))
+                if loaded is not None:
+                    saved_papers.append(loaded.metadata)
             if saved_papers:
                 primary = saved_papers[0]
                 summary_text = (
@@ -874,16 +953,18 @@ class AgentSystemFactory:
         wm: SharedWorkingMemory,
         *,
         prompt: str,
-        papers: list[Any],
-        explicit_paper_ids: list[str] | None,
         images: list[dict[str, Any]] | None = None,
     ) -> QueryRoutingDecision | None:
-        """Fail-open wrapper for Gemini Decision 1 dynamic query routing + instant paper selection."""
+        """Fail-open wrapper for Gemini Decision 1 query routing (thinking level / web vs library).
+
+        Deliberately passes NO paper catalog so paper discovery happens exclusively via
+        ``strands-dynamodb-storage`` (``DynamoDBMemoryStore`` vector search).
+        """
         try:
             routing = await self.decision_service.route_and_select_papers(
                 prompt=prompt,
-                papers=papers,
-                explicit_paper_ids=explicit_paper_ids,
+                papers=[],
+                explicit_paper_ids=None,
                 images=images,
             )
         except Exception as exc:
@@ -895,6 +976,9 @@ class AgentSystemFactory:
             )
             return None
         if routing is not None:
+            # Ensure Decision 1 never pre-selects or bypasses DynamoDBMemoryStore retrieval.
+            routing.selected_paper_ids = []
+            routing.paper_scores = {}
             wm.record_trace(
                 "decision_model",
                 "middleware",
@@ -902,14 +986,8 @@ class AgentSystemFactory:
                 route=routing.route,
                 route_confidence=round(routing.route_confidence, 4),
                 thinking_level=routing.thinking_level,
-                selected_paper_ids=routing.selected_paper_ids,
                 attached_images=len(images or []),
                 latency_ms=routing.latency_ms,
-            )
-            selected_summary = (
-                f"; pre-selected papers: {', '.join(routing.selected_paper_ids)}"
-                if routing.selected_paper_ids
-                else ""
             )
             wm.record_thinking_step(
                 agent_name="decision_model",
@@ -918,8 +996,7 @@ class AgentSystemFactory:
                 text=(
                     f"Selected route '{routing.route}' "
                     f"(confidence {routing.route_confidence:.0%}, "
-                    f"thinking_level={routing.thinking_level})"
-                    f"{selected_summary}."
+                    f"thinking_level={routing.thinking_level})."
                 ),
             )
         return routing
@@ -930,17 +1007,30 @@ class AgentSystemFactory:
         *,
         answer: str,
         read_paper_ids: list[str],
+        structured_answer: StructuredAnswer | None = None,
     ) -> dict[str, Any] | None:
-        """Fail-open multimodal grounding verification of answer claims against the read PDFs/images."""
-        if not answer or not read_paper_ids:
+        """Fail-open multimodal grounding verification over StructuredAnswer cards and answer prose."""
+        effective_paper_ids: list[str] = list(dict.fromkeys(str(p) for p in read_paper_ids if p))
+        if not effective_paper_ids and structured_answer is not None:
+            for ev in structured_answer.paper_evaluations:
+                if ev.paper_id and ev.paper_id not in effective_paper_ids:
+                    effective_paper_ids.append(ev.paper_id)
+
+        verification_claims = extract_verifiable_claims_from_structured_answer(
+            structured_answer,
+            fallback_text=answer,
+        )
+        verification_text = "\n".join(verification_claims).strip()
+        if not verification_text or not effective_paper_ids:
             return None
+
         evidence_docs: list[dict[str, Any]] = []
-        for pid in read_paper_ids:
-            doc = self.paper_store.get(pid)
+        for pid in effective_paper_ids:
+            doc = await self.paper_store.aget(pid)
             if doc is None:
                 continue
             if doc.metadata.has_raw_pdf:
-                raw_bytes = self.paper_store.get_raw_bytes(pid)
+                raw_bytes = await self.paper_store.aget_raw_bytes(pid)
                 if raw_bytes:
                     evidence_docs.append(
                         {
@@ -951,7 +1041,7 @@ class AgentSystemFactory:
                     )
                     continue
             if doc.metadata.has_raw_image:
-                raw_bytes = self.paper_store.get_raw_bytes(pid)
+                raw_bytes = await self.paper_store.aget_raw_bytes(pid)
                 if raw_bytes:
                     evidence_docs.append(
                         {
@@ -974,7 +1064,7 @@ class AgentSystemFactory:
             return None
         try:
             summary = await self.decision_service.verify_answer_claims(
-                answer=answer,
+                answer=verification_text,
                 evidence_docs=evidence_docs,
             )
         except Exception as exc:
@@ -1002,6 +1092,190 @@ class AgentSystemFactory:
         )
         return payload
 
+    def _make_memory_sinks(
+        self,
+        wm: SharedWorkingMemory,
+    ) -> tuple[Callable[[RetrievalTelemetry], None], Callable[[dict[str, Any]], None]]:
+        """Build telemetry and visual-hit sinks for MemoryManager auto-retrieval."""
+
+        def _on_telemetry(tel: RetrievalTelemetry) -> None:
+            calls = list(wm.get("retrieval_telemetry") or [])
+            calls.append(tel.to_dict())
+            wm.put("retrieval_telemetry", calls[-20:], author="memory_manager")
+
+        def _on_visual_hit(meta: dict[str, Any]) -> None:
+            pid = str(meta.get("paper_id") or "").strip()
+            if not pid:
+                return
+            asset_id = str(meta.get("asset_id") or "").strip()
+            if not asset_id:
+                # Standalone uploaded image paper matched via multimodal_profile
+                asset_id = "raw"
+                image_url = f"/api/papers/{pid}/file"
+                kind = "uploaded_image"
+            else:
+                image_url = f"/api/papers/{pid}/visuals/{asset_id}"
+                kind = str(meta.get("visual_kind") or meta.get("kind") or "embedded_image")
+
+            matched = list(wm.get("matched_visuals") or [])
+            key = (pid, asset_id)
+            if not any((str(v.get("paper_id") or ""), str(v.get("asset_id") or "")) == key for v in matched):
+                matched.append(
+                    {
+                        "paper_id": pid,
+                        "paper_title": str(meta.get("title") or ""),
+                        "asset_id": asset_id,
+                        "page_number": int(meta.get("page_number") or 1),
+                        "caption": str(meta.get("caption") or meta.get("title") or ""),
+                        "kind": kind,
+                        "image_url": image_url,
+                        "relevance_note": "Retrieved via multimodal semantic search",
+                    }
+                )
+                wm.put("matched_visuals", matched[:12], author="memory_manager")
+
+        return _on_telemetry, _on_visual_hit
+
+    @staticmethod
+    def _summarize_retrieval_telemetry(wm: SharedWorkingMemory) -> dict[str, Any] | None:
+        calls = list(wm.get("retrieval_telemetry") or [])
+        if not calls:
+            return None
+        totals = [float(c.get("total_ms") or 0.0) for c in calls]
+        cache_hits = sum(1 for c in calls if c.get("embed_cache_hit"))
+        return {
+            "backend": str(calls[-1].get("backend") or "dynamodb"),
+            "call_count": len(calls),
+            "avg_total_ms": round(sum(totals) / len(totals), 2),
+            "max_total_ms": round(max(totals), 2),
+            "embed_cache_hits": cache_hits,
+            "calls": calls,
+        }
+
+    @staticmethod
+    def _collect_answer_visuals(
+        wm: SharedWorkingMemory,
+        *,
+        structured_answer: StructuredAnswer | None,
+        active_sandbox: Sandbox | None,
+        max_visuals: int = 6,
+    ) -> list[VisualEvidence]:
+        """Collect deduplicated visual evidence (curated, inspected, retrieved, and sandbox plots)."""
+        collected: list[VisualEvidence] = []
+        seen: set[str] = set()
+
+        def _add(item: VisualEvidence) -> None:
+            if len(collected) >= max_visuals:
+                return
+            dedup_key = (
+                f"{item.paper_id}:{item.asset_id}"
+                if (item.paper_id or item.asset_id)
+                else f"data:{item.image_data_url[:64]}:{item.caption}"
+            )
+            if dedup_key in seen:
+                return
+            seen.add(dedup_key)
+            collected.append(item)
+
+        def _coerce(raw: dict[str, Any]) -> VisualEvidence | None:
+            try:
+                pid = str(raw.get("paper_id") or "").strip()
+                aid = str(raw.get("asset_id") or "").strip()
+                image_url = str(raw.get("image_url") or "").strip()
+                kind = str(raw.get("kind") or raw.get("visual_kind") or "embedded_image").strip()
+                if not image_url and pid and aid:
+                    image_url = (
+                        f"/api/papers/{pid}/file"
+                        if aid == "raw"
+                        else f"/api/papers/{pid}/visuals/{aid}"
+                    )
+                return VisualEvidence.model_validate(
+                    {
+                        **raw,
+                        "paper_id": pid,
+                        "asset_id": aid,
+                        "kind": kind,
+                        "image_url": image_url,
+                    }
+                )
+            except Exception:
+                return None
+
+        # 1. Agent-curated visuals passed to present_answer
+        if structured_answer is not None:
+            for item in structured_answer.visuals:
+                _add(item)
+
+        # 2. Figures/graphs explicitly inspected via read_paper(paper_id, asset_id=...)
+        for raw in list(wm.get("viewed_visuals") or []):
+            if isinstance(raw, dict):
+                v = _coerce(raw)
+                if v is not None:
+                    _add(v)
+
+        # 3. Figures/graphs retrieved via multimodal search (MemoryManager or search_papers)
+        for raw in list(wm.get("matched_visuals") or []):
+            if isinstance(raw, dict):
+                v = _coerce(raw)
+                if v is not None:
+                    _add(v)
+
+        # 4. Charts/plots generated in python_repl sandbox
+        sandbox_files = getattr(active_sandbox, "collected_output_files", None) or []
+        for output_file in sandbox_files:
+            name = str(getattr(output_file, "name", "") or "plot.png")
+            content = getattr(output_file, "content", b"")
+            if not isinstance(content, (bytes, bytearray)) or not content:
+                continue
+            lower = name.lower()
+            if lower.endswith(".png"):
+                mime = "image/png"
+            elif lower.endswith((".jpg", ".jpeg")):
+                mime = "image/jpeg"
+            elif lower.endswith(".webp"):
+                mime = "image/webp"
+            elif lower.endswith(".svg"):
+                mime = "image/svg+xml"
+            else:
+                continue
+            b64 = base64.b64encode(bytes(content)).decode("ascii")
+            _add(
+                VisualEvidence(
+                    asset_id=f"plot-{len(collected) + 1}",
+                    caption=name,
+                    kind="generated_plot",
+                    mime_type=mime,
+                    image_data_url=f"data:{mime};base64,{b64}",
+                    relevance_note="Generated during quantitative analysis in Python sandbox",
+                )
+            )
+
+        return collected
+
+    def _build_effective_prompt(
+        self,
+        prompt: str,
+        *,
+        routing: QueryRoutingDecision | None,
+        paper_ids: list[str] | None,
+    ) -> str:
+        effective = prompt
+        if routing is not None and routing.route == "web_research":
+            effective = (
+                f"{effective}\n\n"
+                "[Context from Gemini Decision 1 Router (route=web_research): "
+                "Use your built-in web search and `web_fetch(url)` to look up current "
+                "information or external papers on the web, and cite the source URLs.]"
+            )
+        if paper_ids:
+            scoped_list = ", ".join(paper_ids)
+            effective = (
+                f"{effective}\n\n"
+                f"[User paper scope filter: Restrict retrieval to paper_id(s): {scoped_list}. "
+                "Retrieve them via `search_papers` and/or `read_paper(paper_id)` in DynamoDBStorage.]"
+            )
+        return effective
+
     async def invoke(
         self,
         prompt: str,
@@ -1014,69 +1288,37 @@ class AgentSystemFactory:
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> InvocationOutput:
-        """Execute a single-agent invocation with Decision 1 routing, multimodal inputs, and claim verification."""
+        """Execute a single-agent invocation using strands-dynamodb-storage as the sole paper retriever."""
         started_ms = int(time.time() * 1000)
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
         active_sandbox: Sandbox | None = None
         try:
-            all_papers = self.paper_store.list_papers()
-            allowed_set = set(paper_ids) if paper_ids else None
-            scoped_papers = (
-                [p for p in all_papers if p.paper_id in allowed_set]
-                if allowed_set is not None
-                else all_papers
-            )
-
-            # Use Cases #2 & #4: Dynamic Query Router + Instant Paper Selection in ONE forward pass
+            # Dynamic Query Router (thinking level / web research) without catalog bypass
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
-                papers=scoped_papers,
-                explicit_paper_ids=paper_ids,
                 images=images,
             )
 
             thinking_override = routing.thinking_level if routing is not None else None
-            effective_prompt = prompt
-            if routing is not None:
-                if routing.route == "web_research":
-                    effective_prompt = (
-                        f"{prompt}\n\n"
-                        "[Context from Gemini Decision 1 Router (route=web_research): "
-                        "Use your built-in web search and `web_fetch(url)` to look up current "
-                        "information or external papers on the web, and cite the source URLs.]"
-                    )
-                elif scoped_papers:
-                    by_id = {p.paper_id: p for p in scoped_papers}
-                    if routing.route == "metadata_only":
-                        catalog_brief = "\n".join(
-                            f"- {p.paper_id} | {p.title} ({p.page_count} pages, {p.source_type}): "
-                            f"{(p.analysis.summary if p.analysis else '')[:350]}"
-                            for p in scoped_papers[:30]
-                        )
-                        effective_prompt = (
-                            f"{prompt}\n\n"
-                            "[Context from Gemini Decision 1 Router (route=metadata_only): "
-                            "Answer directly from the catalog below without opening raw PDFs unless "
-                            f"full-text verification is genuinely needed.\n{catalog_brief}]"
-                        )
-                    elif routing.selected_paper_ids:
-                        selected_lines = [
-                            f"- paper_id={pid} | title={by_id[pid].title}"
-                            for pid in routing.selected_paper_ids
-                            if pid in by_id
-                        ]
-                        if selected_lines:
-                            effective_prompt = (
-                                f"{prompt}\n\n"
-                                f"[Context from Gemini Decision 1 Router (route={routing.route}, "
-                                f"thinking={routing.thinking_level}): Pre-selected relevant paper(s):\n"
-                                + "\n".join(selected_lines)
-                                + "\nYou may call `read_paper(paper_id)` directly without calling "
-                                "`list_papers` first unless you need other papers.]"
-                            )
+            effective_prompt = self._build_effective_prompt(
+                prompt,
+                routing=routing,
+                paper_ids=paper_ids,
+            )
+
+            on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
+            memory_manager = self.paper_store.build_memory_manager(
+                allowed_paper_ids=paper_ids,
+                max_search_results=self.settings.memory_top_k,
+                enable_injection=True,
+                telemetry_sink=on_telemetry,
+                visual_hit_sink=on_visual_hit,
+                session_id=session_id,
+                trace_id=trace_id,
+            )
 
             active_sandbox = self._resolve_sandbox(session_id)
             tools = self._build_qa_tools(
@@ -1087,6 +1329,7 @@ class AgentSystemFactory:
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
+                memory_manager=memory_manager,
                 session_id=session_id,
                 user_id=user_id,
                 thinking_level_override=thinking_override,
@@ -1133,6 +1376,9 @@ class AgentSystemFactory:
                 raise
 
             metrics_summary = _extract_compact_metrics(result)
+            retrieval_summary = self._summarize_retrieval_telemetry(wm)
+            if retrieval_summary is not None:
+                metrics_summary["retrieval"] = retrieval_summary
 
             raw_structured = wm.get("structured_answer")
             structured_answer = (
@@ -1141,16 +1387,25 @@ class AgentSystemFactory:
                 else None
             )
 
+            visuals = self._collect_answer_visuals(
+                wm,
+                structured_answer=structured_answer,
+                active_sandbox=active_sandbox,
+            )
+            if structured_answer is not None and visuals:
+                structured_answer = structured_answer.model_copy(update={"visuals": visuals})
+
             answer = str(result).strip()
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
 
-            # Use Case #3: Real Multimodal Claim Verification over the exact read PDF(s)/images
+            # Multimodal Claim Verification over StructuredAnswer cards + prose against read PDF(s)/images
             read_paper_ids = list(wm.get("read_paper_ids") or [])
             claim_verification = await self._run_claim_verification(
                 wm,
                 answer=answer,
                 read_paper_ids=read_paper_ids,
+                structured_answer=structured_answer,
             )
 
             decisions_payload: dict[str, Any] = {}
@@ -1162,11 +1417,11 @@ class AgentSystemFactory:
                 metrics_summary["decisions"] = decisions_payload
 
             saved_ids = list(wm.get("saved_paper_ids") or [])
-            ingested_papers = [
-                loaded.metadata
-                for sid in saved_ids
-                if (loaded := self.paper_store.get(str(sid))) is not None
-            ]
+            ingested_papers: list[PaperMetadata] = []
+            for sid in saved_ids:
+                loaded = await self.paper_store.aget(str(sid))
+                if loaded is not None:
+                    ingested_papers.append(loaded.metadata)
 
             input_summary = (
                 f"{prompt} (+{len(images)} image(s))" if images else prompt
@@ -1191,6 +1446,7 @@ class AgentSystemFactory:
                 session_id=session_id,
                 user_id=user_id,
                 structured_answer=structured_answer,
+                visuals=visuals,
                 loop_trace=wm.get_trace(),
                 metrics=metrics_summary,
                 decisions=decisions_payload,
@@ -1216,14 +1472,13 @@ class AgentSystemFactory:
 
     def _friendly_tool_label(self, tool_name: str) -> str:
         labels = {
-            "list_papers": "Checking paper library",
-            "get_paper_overview": "Inspecting paper overview",
-            "read_paper": "Reading full research paper",
-            "present_answer": "Building plain-English UI & evidence ratings",
+            "search_papers": "Searching paper library (hybrid BM25 + multimodal vector)",
+            "read_paper": "Reading research paper / figure from DynamoDBStorage",
+            "present_answer": "Building plain-English UI, figures & evidence ratings",
             "inspect_webpage": "Inspecting paper webpage",
             "lookup_open_access_pdf": "Searching open-access PDFs",
             "download_and_preview_paper": "Downloading & previewing paper",
-            "save_paper": "Saving paper to library",
+            "save_paper": "Saving & indexing paper + figures in DynamoDBStorage",
             "web_fetch": "Fetching web research page",
             "notebook": "Updating research notebook",
             "python_repl": "Running Python in isolated sandbox",
@@ -1234,13 +1489,21 @@ class AgentSystemFactory:
     def _friendly_tool_input(self, tool_name: str, tool_input: Any) -> str:
         if not isinstance(tool_input, dict):
             return ""
-        if tool_name in {"read_paper", "get_paper_overview"}:
+        if tool_name == "search_papers":
+            query = str(tool_input.get("query") or "").strip()
+            mode = str(tool_input.get("mode") or "hybrid").strip()
+            if not query:
+                return ""
+            return f"Query: '{query[:100]}'" + (f" ({mode})" if mode != "hybrid" else "")
+        if tool_name == "read_paper":
             pid = str(tool_input.get("paper_id") or "").strip()
-            if pid:
-                doc = self.paper_store.get(pid)
-                if doc is not None:
-                    return f"Reading '{doc.metadata.title}'"
-                return f"Paper ID: {pid}"
+            aid = str(tool_input.get("asset_id") or "").strip()
+            pages = str(tool_input.get("pages") or "").strip()
+            if pid and aid:
+                return f"Paper {pid} (visual {aid})"
+            if pid and pages:
+                return f"Paper {pid} (pages {pages})"
+            return f"Paper ID: {pid}" if pid else ""
         if tool_name == "present_answer":
             evals = tool_input.get("paper_evaluations")
             count = len(evals) if isinstance(evals, list) else 0
@@ -1272,7 +1535,7 @@ class AgentSystemFactory:
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Stream live agent thinking, tool calls, structured answer UI, decisions, and text tokens."""
+        """Stream live agent thinking, tool calls, structured answer UI, visuals, decisions, and text tokens."""
         started_ms = int(time.time() * 1000)
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
@@ -1282,7 +1545,7 @@ class AgentSystemFactory:
         yield {
             "type": "status",
             "phase": "thinking",
-            "message": "Routing question & checking paper library...",
+            "message": "Routing question & querying multimodal hybrid storage...",
             "session_id": session_id,
             "timestamp_ms": int(time.time() * 1000),
         }
@@ -1296,72 +1559,36 @@ class AgentSystemFactory:
         active_sandbox: Sandbox | None = None
 
         try:
-            all_papers = self.paper_store.list_papers()
-            allowed_set = set(paper_ids) if paper_ids else None
-            scoped_papers = (
-                [p for p in all_papers if p.paper_id in allowed_set]
-                if allowed_set is not None
-                else all_papers
-            )
-
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
-                papers=scoped_papers,
-                explicit_paper_ids=paper_ids,
                 images=images,
             )
 
             thinking_override = routing.thinking_level if routing is not None else None
-            effective_prompt = prompt
+            effective_prompt = self._build_effective_prompt(
+                prompt,
+                routing=routing,
+                paper_ids=paper_ids,
+            )
             if routing is not None:
                 yield {
                     "type": "thinking",
                     "cycle": 0,
-                    "message": (
-                        f"Selected route: {routing.route.replace('_', ' ')} "
-                        f"({len(routing.selected_paper_ids)} pre-selected papers)"
-                        if routing.selected_paper_ids
-                        else f"Selected route: {routing.route.replace('_', ' ')}"
-                    ),
+                    "message": f"Selected route: {routing.route.replace('_', ' ')}",
                     "timestamp_ms": int(time.time() * 1000),
                 }
-                if routing.route == "web_research":
-                    effective_prompt = (
-                        f"{prompt}\n\n"
-                        "[Context from Gemini Decision 1 Router (route=web_research): "
-                        "Use your built-in web search and `web_fetch(url)` to look up current "
-                        "information or external papers on the web, and cite the source URLs.]"
-                    )
-                elif scoped_papers:
-                    by_id = {p.paper_id: p for p in scoped_papers}
-                    if routing.route == "metadata_only":
-                        catalog_brief = "\n".join(
-                            f"- {p.paper_id} | {p.title} ({p.page_count} pages, {p.source_type}): "
-                            f"{(p.analysis.summary if p.analysis else '')[:350]}"
-                            for p in scoped_papers[:30]
-                        )
-                        effective_prompt = (
-                            f"{prompt}\n\n"
-                            "[Context from Gemini Decision 1 Router (route=metadata_only): "
-                            "Answer directly from the catalog below without opening raw PDFs unless "
-                            f"full-text verification is genuinely needed.\n{catalog_brief}]"
-                        )
-                    elif routing.selected_paper_ids:
-                        selected_lines = [
-                            f"- paper_id={pid} | title={by_id[pid].title}"
-                            for pid in routing.selected_paper_ids
-                            if pid in by_id
-                        ]
-                        if selected_lines:
-                            effective_prompt = (
-                                f"{prompt}\n\n"
-                                f"[Context from Gemini Decision 1 Router (route={routing.route}, "
-                                f"thinking={routing.thinking_level}): Pre-selected relevant paper(s):\n"
-                                + "\n".join(selected_lines)
-                                + "\nYou may call `read_paper(paper_id)` directly without calling "
-                                "`list_papers` first unless you need other papers.]"
-                            )
+
+            on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
+            memory_manager = self.paper_store.build_memory_manager(
+                allowed_paper_ids=paper_ids,
+                max_search_results=self.settings.memory_top_k,
+                enable_injection=True,
+                telemetry_sink=on_telemetry,
+                visual_hit_sink=on_visual_hit,
+                session_id=session_id,
+                trace_id=trace_id,
+            )
 
             active_sandbox = self._resolve_sandbox(session_id)
             tools = self._build_qa_tools(
@@ -1372,6 +1599,7 @@ class AgentSystemFactory:
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
+                memory_manager=memory_manager,
                 session_id=session_id,
                 user_id=user_id,
                 thinking_level_override=thinking_override,
@@ -1535,6 +1763,13 @@ class AgentSystemFactory:
                         if not emitted_structured and isinstance(raw_sa, dict):
                             emitted_structured = True
                             validated = StructuredAnswer.model_validate(raw_sa)
+                            prelim_visuals = self._collect_answer_visuals(
+                                wm,
+                                structured_answer=validated,
+                                active_sandbox=active_sandbox,
+                            )
+                            if prelim_visuals:
+                                validated = validated.model_copy(update={"visuals": prelim_visuals})
                             yield {
                                 "type": "structured_answer",
                                 "structured_answer": validated.model_dump(),
@@ -1545,18 +1780,33 @@ class AgentSystemFactory:
                     final_result = ev["result"]
 
             metrics_summary = _extract_compact_metrics(final_result)
+            retrieval_summary = self._summarize_retrieval_telemetry(wm)
+            if retrieval_summary is not None:
+                metrics_summary["retrieval"] = retrieval_summary
+
             raw_structured = wm.get("structured_answer")
             structured_answer = (
                 StructuredAnswer.model_validate(raw_structured)
                 if isinstance(raw_structured, dict)
                 else None
             )
+            visuals = self._collect_answer_visuals(
+                wm,
+                structured_answer=structured_answer,
+                active_sandbox=active_sandbox,
+            )
+            if structured_answer is not None and visuals:
+                structured_answer = structured_answer.model_copy(update={"visuals": visuals})
+
             answer = str(final_result).strip() if final_result is not None else ""
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
 
             read_paper_ids = list(wm.get("read_paper_ids") or [])
-            if read_paper_ids:
+            has_verifiable_papers = bool(read_paper_ids) or bool(
+                structured_answer is not None and structured_answer.paper_evaluations
+            )
+            if has_verifiable_papers:
                 yield {
                     "type": "status",
                     "phase": "thinking",
@@ -1568,6 +1818,7 @@ class AgentSystemFactory:
                 wm,
                 answer=answer,
                 read_paper_ids=read_paper_ids,
+                structured_answer=structured_answer,
             )
 
             decisions_payload: dict[str, Any] = {}
@@ -1579,11 +1830,11 @@ class AgentSystemFactory:
                 metrics_summary["decisions"] = decisions_payload
 
             saved_ids = list(wm.get("saved_paper_ids") or [])
-            ingested_papers = [
-                loaded.metadata.model_dump()
-                for sid in saved_ids
-                if (loaded := self.paper_store.get(str(sid))) is not None
-            ]
+            ingested_papers: list[dict[str, Any]] = []
+            for sid in saved_ids:
+                loaded = await self.paper_store.aget(str(sid))
+                if loaded is not None:
+                    ingested_papers.append(loaded.metadata.model_dump())
             input_summary = f"{prompt} (+{len(images)} image(s))" if images else prompt
 
             self._save_trace(
@@ -1608,6 +1859,7 @@ class AgentSystemFactory:
                 "structured_answer": (
                     structured_answer.model_dump() if structured_answer is not None else None
                 ),
+                "visuals": [v.model_dump() for v in visuals],
                 "sources": [],
                 "loop_trace": [entry.to_dict() for entry in wm.get_trace()],
                 "metrics": metrics_summary,

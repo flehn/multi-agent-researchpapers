@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +14,26 @@ from app.config import Settings
 from app.main import create_app
 from conftest import StubModelFactory, latest_turn_prompt_and_results
 from fastapi.testclient import TestClient
-from paper_core.store import LocalPaperStore
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.traces import LocalTraceStore
 from test_parser_and_store import _build_minimal_pdf
+
+
+def _extract_paper_id_from_search_result(raw_text: str) -> str:
+    """Extract paper_id from Strands MemoryManager search_papers toolResult text."""
+    try:
+        parsed = json.loads(raw_text)
+    except Exception:
+        parsed = ast.literal_eval(raw_text)
+    if isinstance(parsed, list) and parsed:
+        first = parsed[0]
+        if isinstance(first, dict):
+            meta = first.get("metadata") or {}
+            if meta.get("paper_id"):
+                return str(meta["paper_id"])
+    match = re.search(r"Paper ID:\s*([A-Za-z0-9_-]+)", raw_text)
+    assert match is not None, f"Could not extract paper_id from search_papers result: {raw_text}"
+    return match.group(1)
 
 
 def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
@@ -69,7 +88,7 @@ def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> 
                     }
                 ]
             }
-        return {"text": "Verified research paper and saved to S3."}
+        return {"text": "Verified research paper and saved to DynamoDBStorage."}
 
     # Uploaded file flow
     if prompt.startswith("Evaluate this uploaded"):
@@ -88,15 +107,19 @@ def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> 
             }
         return {"text": "Uploaded paper verified and saved."}
 
-    # Direct Q&A flow (single agent has raw-PDF read_paper + native Strands web_fetch + ingestion tools)
-    assert "list_papers" in tool_names and "read_paper" in tool_names
+    # Direct Q&A flow: ONLY strands-dynamodb-storage retrieval (search_papers + read_paper)
+    assert "search_papers" in tool_names and "read_paper" in tool_names
+    assert "list_papers" not in tool_names and "get_paper_overview" not in tool_names
     assert "web_fetch" in tool_names
     assert "read_paper_pages" not in tool_names and "grep_paper" not in tool_names
     assert "inspect_webpage" in tool_names
-    if "list_papers" not in results:
-        return {"tool_calls": [{"name": "list_papers", "input": {}}]}
-    papers = json.loads(results["list_papers"][-1])["papers"]
-    pid = papers[0]["paper_id"]
+    if "search_papers" not in results:
+        return {
+            "tool_calls": [
+                {"name": "search_papers", "input": {"query": "FlashAttention SRAM tiling HBM"}}
+            ]
+        }
+    pid = _extract_paper_id_from_search_result(results["search_papers"][-1])
     if "read_paper" not in results:
         return {
             "tool_calls": [
@@ -126,7 +149,7 @@ def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> 
 
 def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
     cfg = Settings(data_dir=str(tmp_path))
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
     system = AgentSystemFactory(
         cfg,
@@ -258,7 +281,7 @@ def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
 
 def test_structured_ui_answer_and_study_quality_rating(tmp_path: Path) -> None:
     cfg = Settings(data_dir=str(tmp_path))
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
 
     def structured_responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
@@ -288,10 +311,14 @@ def test_structured_ui_answer_and_study_quality_rating(tmp_path: Path) -> None:
             return {"text": "Saved study."}
 
         assert "present_answer" in tool_names
-        if "list_papers" not in results:
-            return {"tool_calls": [{"name": "list_papers", "input": {}}]}
-        papers = json.loads(results["list_papers"][-1])["papers"]
-        pid = papers[0]["paper_id"]
+        assert "search_papers" in tool_names and "list_papers" not in tool_names
+        if "search_papers" not in results:
+            return {
+                "tool_calls": [
+                    {"name": "search_papers", "input": {"query": "sleep memory consolidation"}}
+                ]
+            }
+        pid = _extract_paper_id_from_search_result(results["search_papers"][-1])
         if "read_paper" not in results:
             return {"tool_calls": [{"name": "read_paper", "input": {"paper_id": pid}}]}
         if "present_answer" not in results:
@@ -488,7 +515,7 @@ def test_traces_capture_system_prompt_loaded_skills_and_thinking_steps(tmp_path:
     )
 
     cfg = Settings(data_dir=str(tmp_path), enable_decision_model=False)
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
 
     def thinking_and_skills_responder(

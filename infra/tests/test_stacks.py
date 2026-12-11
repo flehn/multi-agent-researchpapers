@@ -48,7 +48,34 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
     }
 
     data_tpl = Template.from_stack(stacks["paper-qa-prod-data"])
-    data_tpl.resource_count_is("AWS::DynamoDB::Table", 1)
+    data_tpl.resource_count_is("AWS::DynamoDB::Table", 2)
+    data_tpl.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {
+            "TableName": "paper-qa-prod-agent-storage",
+            "BillingMode": "PAY_PER_REQUEST",
+            "KeySchema": [
+                {"AttributeName": "pk", "KeyType": "HASH"},
+                {"AttributeName": "sk", "KeyType": "RANGE"},
+            ],
+            "TimeToLiveSpecification": {
+                "AttributeName": "expireAt",
+                "Enabled": True,
+            },
+            "VectorIndexes": [
+                {
+                    "IndexName": "vector_index",
+                    "VectorAttribute": {"AttributeName": "vector"},
+                    "SearchSchema": [
+                        {"AttributeName": "pk", "SearchSchemaElementType": "HASH"}
+                    ],
+                    "Projection": {"ProjectionType": "ALL"},
+                    "Dimensions": 2048,
+                    "DistanceFunction": "COSINE",
+                }
+            ],
+        },
+    )
     data_tpl.resource_count_is("AWS::S3::Bucket", 1)
     data_tpl.has_resource_properties(
         "AWS::S3::Bucket",
@@ -72,13 +99,46 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
             "EnvironmentVariables": Match.object_like(
                 {
                     "PAPER_STORE_BACKEND": "aws",
-                    "SESSION_STORAGE_BACKEND": "s3",
+                    "SESSION_STORAGE_BACKEND": "dynamodb",
+                    "AGENT_STORAGE_TABLE_NAME": "paper-qa-prod-agent-storage",
+                    "EMBEDDING_PROVIDER": "nemotron",
+                    "EMBEDDING_DIMENSIONS": "2048",
+                    "VECTOR_INDEX_NAME": "vector_index",
+                    "NEMOTRON_EMBED_URL": "https://openrouter.ai/api/v1/embeddings",
+                    "NEMOTRON_EMBED_MODEL": "nvidia/nemotron-3.5-embed-1b:free",
+                    "NEMOTRON_API_KEY_SECRET_ARN": "prod_openrouter_api_key_research_papers",
+                    "RERANKER_PROVIDER": "openrouter",
+                    "RERANKER_URL": "https://openrouter.ai/api/v1/rerank",
+                    "RERANKER_MODEL_ID": "nvidia/nemotron-3.5-rerank-8b:free",
+                    "RETRIEVAL_MODE": "hybrid",
+                    "BM25_CANDIDATES": "20",
                     "ENABLE_NOTEBOOK": "true",
                     "ENABLE_PYTHON_REPL": "true",
                     "SANDBOX_BACKEND": "agentcore",
                     "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": "aws.codeinterpreter.v1",
                 }
             ),
+        },
+    )
+    ac_tpl.has_output(
+        "NemotronApiKeySecretName",
+        {"Value": "prod_openrouter_api_key_research_papers"},
+    )
+    ac_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "AgentStorageVectorSearch",
+                                "Action": "dynamodb:SearchVectors",
+                            }
+                        )
+                    ]
+                )
+            }
         },
     )
     ac_tpl.has_resource_properties(
@@ -111,6 +171,23 @@ def test_full_stack_synthesis_with_papers_bucket() -> None:
     edge_tpl.resource_count_is("AWS::ECS::Service", 1)
     edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 1)
     edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
+    edge_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "BffAgentStorageVectorSearch",
+                                "Action": "dynamodb:SearchVectors",
+                            }
+                        )
+                    ]
+                )
+            }
+        },
+    )
 
 
 def test_headless_mode_omits_edge_stack() -> None:
@@ -137,6 +214,82 @@ def test_headless_mode_omits_edge_stack() -> None:
         {
             "AuthorizerConfiguration": Match.object_like(
                 {"CustomJWTAuthorizer": Match.object_like({})}
+            )
+        },
+    )
+
+
+def test_hardened_defaults_and_async_sqs_ingestion() -> None:
+    """Verify default AgentCoreMemory is disabled, SQS ingestion queue is provisioned in prod,
+    and BFF receives Cognito JWT, search engine, rerank budget, and origin verify settings.
+    """
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "prod",
+            "enable_frontend": True,
+            "enable_alb": True,
+            "enable_waf": True,
+            "enable_async_ingestion": True,
+            "search_engine_backend": "qdrant",
+            "search_engine_url": "http://qdrant.internal:6333",
+            "origin_verify_secret": "cf-origin-secret-token",
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+            "auth_callback_urls": ["https://papers.example.com"],
+            "auth_logout_urls": ["https://papers.example.com"],
+        },
+        env=TEST_ENV,
+    )
+    stacks = {stack.stack_name: stack for stack in app.node.children}
+
+    # AgentCoreMemory is off by default (no unused paid resource)
+    ac_tpl = Template.from_stack(stacks["paper-qa-prod-agentcore"])
+    ac_tpl.resource_count_is("AWS::BedrockAgentCore::Memory", 0)
+    ac_tpl.has_resource_properties(
+        "AWS::BedrockAgentCore::Runtime",
+        {
+            "EnvironmentVariables": Match.object_like(
+                {
+                    "SEARCH_ENGINE_BACKEND": "qdrant",
+                    "SEARCH_ENGINE_URL": "http://qdrant.internal:6333",
+                    "RERANKER_BUDGET_MS": "35",
+                }
+            )
+        },
+    )
+
+    # DataStack creates SQS ingestion queue + DLQ and removes unused DynamoDB stream
+    data_tpl = Template.from_stack(stacks["paper-qa-prod-data"])
+    data_tpl.resource_count_is("AWS::SQS::Queue", 2)
+    data_tpl.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {
+            "TableName": "paper-qa-prod-sessions",
+            "StreamSpecification": Match.absent(),
+        },
+    )
+
+    # EdgeStack passes Cognito Pool/Client IDs, SQS queue URL, and CloudFront X-Origin-Verify
+    edge_tpl = Template.from_stack(stacks["paper-qa-prod-edge"])
+    edge_tpl.has_resource_properties(
+        "AWS::ECS::TaskDefinition",
+        {
+            "ContainerDefinitions": Match.array_with(
+                [
+                    Match.object_like(
+                        {
+                            "Environment": Match.array_with(
+                                [
+                                    Match.object_like({"Name": "COGNITO_USER_POOL_ID"}),
+                                    {"Name": "SEARCH_ENGINE_BACKEND", "Value": "qdrant"},
+                                    {"Name": "ORIGIN_VERIFY_SECRET", "Value": "cf-origin-secret-token"},
+                                    Match.object_like({"Name": "INGESTION_QUEUE_URL"}),
+                                ]
+                            )
+                        }
+                    )
+                ]
             )
         },
     )

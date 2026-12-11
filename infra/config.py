@@ -34,8 +34,9 @@ class PlatformConfig:
     enable_frontend: bool = True
     enable_alb: bool = True
     enable_waf: bool = True
-    enable_agentcore_memory: bool = True
+    enable_agentcore_memory: bool = False
     enable_agentcore_gateway: bool = False
+    enable_async_ingestion: bool = False
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
@@ -49,8 +50,31 @@ class PlatformConfig:
     gemini_secret_name: str = "prod_gemini_api_key_research_papers"
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
+    embedding_provider: str = "nemotron"
+    embedding_dimensions: int = 2048
+    vector_index_name: str = "vector_index"
+    nemotron_embed_url: str = "https://openrouter.ai/api/v1/embeddings"
+    nemotron_embed_model: str = "nvidia/nemotron-3.5-embed-1b:free"
+    nemotron_secret_name: str = "prod_openrouter_api_key_research_papers"
+    nemotron_sagemaker_endpoint: str = ""
+
+    reranker_provider: str = "openrouter"
+    reranker_url: str = "https://openrouter.ai/api/v1/rerank"
+    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
+    reranker_candidates: int = 20
+    reranker_budget_ms: int = 35
+    reranker_skip_margin: float = 0.25
+
+    retrieval_mode: str = "hybrid"
+    bm25_candidates: int = 20
+    search_engine_backend: str = "dynamodb"
+    search_engine_url: str = ""
+    search_engine_collection: str = "paper_chunks"
+
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
+    cors_allowed_origins: tuple[str, ...] = ()
+    origin_verify_secret: str = ""
 
     agent_image_uri: str = ""
     bff_image_uri: str = ""
@@ -82,10 +106,13 @@ class PlatformConfig:
             enable_alb=_as_bool(scope.node.try_get_context("enable_alb"), True),
             enable_waf=_as_bool(scope.node.try_get_context("enable_waf"), True),
             enable_agentcore_memory=_as_bool(
-                scope.node.try_get_context("enable_agentcore_memory"), True
+                scope.node.try_get_context("enable_agentcore_memory"), False
             ),
             enable_agentcore_gateway=_as_bool(
                 scope.node.try_get_context("enable_agentcore_gateway"), False
+            ),
+            enable_async_ingestion=_as_bool(
+                scope.node.try_get_context("enable_async_ingestion"), is_prod
             ),
             enable_code_interpreter=_as_bool(
                 scope.node.try_get_context("enable_code_interpreter"), True
@@ -118,6 +145,66 @@ class PlatformConfig:
                 scope.node.try_get_context("bedrock_model_id")
                 or "us.anthropic.claude-sonnet-4-6"
             ),
+            embedding_provider=str(
+                scope.node.try_get_context("embedding_provider") or "nemotron"
+            ).lower(),
+            embedding_dimensions=int(
+                scope.node.try_get_context("embedding_dimensions") or 2048
+            ),
+            vector_index_name=str(
+                scope.node.try_get_context("vector_index_name") or "vector_index"
+            ),
+            nemotron_embed_url=str(
+                scope.node.try_get_context("nemotron_embed_url")
+                or "https://openrouter.ai/api/v1/embeddings"
+            ),
+            nemotron_embed_model=str(
+                scope.node.try_get_context("nemotron_embed_model")
+                or "nvidia/nemotron-3.5-embed-1b:free"
+            ),
+            nemotron_secret_name=str(
+                scope.node.try_get_context("nemotron_secret_name")
+                if scope.node.try_get_context("nemotron_secret_name") is not None
+                else "prod_openrouter_api_key_research_papers"
+            ),
+            nemotron_sagemaker_endpoint=str(
+                scope.node.try_get_context("nemotron_sagemaker_endpoint") or ""
+            ),
+            reranker_provider=str(
+                scope.node.try_get_context("reranker_provider") or "openrouter"
+            ).lower(),
+            reranker_url=str(
+                scope.node.try_get_context("reranker_url")
+                or "https://openrouter.ai/api/v1/rerank"
+            ),
+            reranker_model_id=str(
+                scope.node.try_get_context("reranker_model_id")
+                or "nvidia/nemotron-3.5-rerank-8b:free"
+            ),
+            reranker_candidates=int(
+                scope.node.try_get_context("reranker_candidates") or 20
+            ),
+            reranker_budget_ms=int(
+                scope.node.try_get_context("reranker_budget_ms")
+                if scope.node.try_get_context("reranker_budget_ms") is not None
+                else 35
+            ),
+            reranker_skip_margin=float(
+                scope.node.try_get_context("reranker_skip_margin")
+                if scope.node.try_get_context("reranker_skip_margin") is not None
+                else 0.25
+            ),
+            retrieval_mode=str(
+                scope.node.try_get_context("retrieval_mode") or "hybrid"
+            ).lower(),
+            bm25_candidates=int(scope.node.try_get_context("bm25_candidates") or 20),
+            search_engine_backend=str(
+                scope.node.try_get_context("search_engine_backend") or "dynamodb"
+            ).lower(),
+            search_engine_url=str(scope.node.try_get_context("search_engine_url") or ""),
+            search_engine_collection=str(
+                scope.node.try_get_context("search_engine_collection") or "paper_chunks"
+            ),
             auth_callback_urls=_as_str_tuple(
                 scope.node.try_get_context("auth_callback_urls"),
                 ("https://localhost:5173",),
@@ -126,6 +213,11 @@ class PlatformConfig:
                 scope.node.try_get_context("auth_logout_urls"),
                 ("https://localhost:5173",),
             ),
+            cors_allowed_origins=_as_str_tuple(
+                scope.node.try_get_context("cors_allowed_origins"),
+                (),
+            ),
+            origin_verify_secret=str(scope.node.try_get_context("origin_verify_secret") or ""),
             agent_image_uri=str(scope.node.try_get_context("agent_image_uri") or ""),
             bff_image_uri=str(scope.node.try_get_context("bff_image_uri") or ""),
         )

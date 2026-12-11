@@ -14,13 +14,19 @@ import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer
+from paper_core.dynamodb_store import (
+    DynamoDBPaperStore,
+    create_aws_dynamodb_paper_store,
+    create_local_dynamodb_paper_store,
+)
+from paper_core.embedder import build_embedder
+from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer, VisualEvidence
+from paper_core.rag_evals import RagSearchTrace
+from paper_core.reranker import build_reranker
+from paper_core.search_engine import build_search_engine
 from paper_core.store import (
-    AwsPaperStore,
-    LocalPaperStore,
-    PaperStore,
-    build_document_view_payload,
-    resolve_paper_file_bytes,
+    abuild_document_view_payload,
+    aresolve_paper_file_bytes,
 )
 from paper_core.traces import (
     DynamoDBTraceStore,
@@ -65,6 +71,7 @@ class InvocationResponse(BaseModel):
     session_id: str
     model_id: str
     structured_answer: StructuredAnswer | None = None
+    visuals: list[VisualEvidence] = Field(default_factory=list)
     sources: list[dict[str, Any]] = Field(default_factory=list)
     loop_trace: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
@@ -81,19 +88,91 @@ class PaperLinkRequest(BaseModel):
     title: str | None = Field(default=None, max_length=300)
 
 
+class RagEvalSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
+    mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
+    top_k: int = Field(default=8, ge=1, le=30)
+    paper_ids: list[str] | None = None
+    excluded_paper_ids: list[str] | None = None
+    record: bool = True
+
+
+class Bm25TokenizeRequest(BaseModel):
+    text: str = Field(default="", max_length=8000)
+
+
 class PingResponse(BaseModel):
     status: str
     time_of_last_update: int
 
 
-def _build_paper_store(cfg: Settings) -> PaperStore:
-    if cfg.paper_store_backend == "aws":
-        return AwsPaperStore(
-            table_name=cfg.dynamodb_table_name,
-            bucket_name=cfg.papers_s3_bucket,
+def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
+    is_aws = cfg.paper_store_backend == "aws"
+    api_key = cfg.openrouter_api_key or cfg.nemotron_api_key
+    embedder = build_embedder(
+        provider=cfg.embedding_provider,
+        dimensions=cfg.embedding_dimensions,
+        aws_region=cfg.aws_region,
+        nemotron_url=cfg.nemotron_embed_url,
+        nemotron_model=cfg.nemotron_embed_model,
+        nemotron_api_key=api_key,
+        nemotron_api_key_secret_arn=cfg.nemotron_api_key_secret_arn,
+        nemotron_sagemaker_endpoint=cfg.nemotron_sagemaker_endpoint,
+        allow_local_fallback=not is_aws,
+    )
+    reranker = build_reranker(
+        provider=cfg.reranker_provider,
+        endpoint_url=cfg.reranker_url,
+        model_id=cfg.reranker_model_id,
+        api_key=api_key,
+        api_key_secret_arn=cfg.nemotron_api_key_secret_arn,
+        aws_region=cfg.aws_region,
+        allow_disabled_without_credentials=not is_aws,
+    )
+    search_engine = build_search_engine(
+        backend=cfg.search_engine_backend,
+        url=cfg.search_engine_url,
+        collection=cfg.search_engine_collection,
+        api_key=cfg.search_engine_api_key,
+        dimensions=cfg.embedding_dimensions,
+    )
+    if is_aws:
+        return create_aws_dynamodb_paper_store(
+            table_name=cfg.agent_storage_table_name,
+            s3_bucket=cfg.papers_s3_bucket,
             region_name=cfg.aws_region,
+            embedder=embedder,
+            reranker=reranker,
+            rerank_candidates=cfg.reranker_candidates,
+            rerank_budget_ms=cfg.reranker_budget_ms,
+            rerank_skip_margin=cfg.reranker_skip_margin,
+            retrieval_mode=cfg.retrieval_mode,
+            bm25_candidates=cfg.bm25_candidates,
+            chunk_chars=cfg.chunk_chars,
+            chunk_overlap_chars=cfg.chunk_overlap_chars,
+            max_chunks_per_paper=cfg.max_chunks_per_paper,
+            search_engine=search_engine,
+            index_name=cfg.vector_index_name,
+            default_search_results=cfg.memory_top_k,
         )
-    return LocalPaperStore(cfg.data_dir)
+    return create_local_dynamodb_paper_store(
+        cfg.data_dir,
+        table_name=cfg.agent_storage_table_name,
+        embedder=embedder,
+        reranker=reranker,
+        rerank_candidates=cfg.reranker_candidates,
+        rerank_budget_ms=cfg.reranker_budget_ms,
+        rerank_skip_margin=cfg.reranker_skip_margin,
+        retrieval_mode=cfg.retrieval_mode,
+        bm25_candidates=cfg.bm25_candidates,
+        chunk_chars=cfg.chunk_chars,
+        chunk_overlap_chars=cfg.chunk_overlap_chars,
+        max_chunks_per_paper=cfg.max_chunks_per_paper,
+        search_engine=search_engine,
+        dimensions=cfg.embedding_dimensions,
+        index_name=cfg.vector_index_name,
+        default_search_results=cfg.memory_top_k,
+    )
 
 
 def _build_trace_store(cfg: Settings) -> TraceStore:
@@ -108,7 +187,7 @@ def _build_trace_store(cfg: Settings) -> TraceStore:
 def create_app(
     *,
     settings: Settings | None = None,
-    paper_store: PaperStore | None = None,
+    paper_store: DynamoDBPaperStore | None = None,
     trace_store: TraceStore | None = None,
     agent_system: AgentSystemFactory | None = None,
     http_client: httpx.AsyncClient | None = None,
@@ -403,6 +482,7 @@ def create_app(
             session_id=output.session_id,
             model_id=cfg.active_model_id,
             structured_answer=output.structured_answer,
+            visuals=output.visuals,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             decisions=output.decisions,
@@ -489,27 +569,39 @@ def create_app(
         return outcome.paper
 
     @app.get("/papers", response_model=list[PaperMetadata])
-    async def list_papers() -> list[PaperMetadata]:
-        """List all verified papers stored in S3/DynamoDB."""
-        return store.list_papers()
+    async def list_papers(
+        response: Response,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> list[PaperMetadata]:
+        """List verified papers stored in strands-dynamodb-storage (supports cursor pagination)."""
+        if limit is not None or cursor is not None:
+            items, next_cursor = await store.alist_papers_page(
+                limit=limit or 50,
+                cursor=cursor,
+            )
+            if next_cursor:
+                response.headers["X-Next-Cursor"] = next_cursor
+            return items
+        return await store.alist_papers()
 
     @app.get("/papers/search")
     async def search_papers(q: str = "") -> list[dict[str, Any]]:
-        """Text search across stored paper metadata, study profiles, and parsed document text."""
-        return store.search_papers(q)
+        """Semantic vector search across papers via DynamoDBMemoryStore."""
+        return await store.asearch_papers(q)
 
     @app.get("/papers/{paper_id}/document")
     async def get_paper_document(paper_id: str) -> dict[str, Any]:
-        """Return complete paper metadata, parsed pages/text, and inline view URL if S3-backed."""
-        payload = build_document_view_payload(store, paper_id)
+        """Return complete paper metadata, parsed pages/text, and inline view URL if available."""
+        payload = await abuild_document_view_payload(store, paper_id)
         if payload is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return payload
 
     @app.get("/papers/{paper_id}/file")
     async def get_paper_file(paper_id: str) -> Response:
-        """Serve the actual stored PDF or text document inline."""
-        resolved = resolve_paper_file_bytes(store, paper_id)
+        """Serve the actual stored PDF or text document inline from DynamoDBStorage."""
+        resolved = await aresolve_paper_file_bytes(store, paper_id)
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         data, media_type, filename = resolved
@@ -523,21 +615,44 @@ def create_app(
             },
         )
 
+    @app.get("/papers/{paper_id}/visuals/{asset_id}")
+    async def get_paper_visual(paper_id: str, asset_id: str) -> Response:
+        """Serve an extracted PDF figure/graph image asset inline."""
+        doc = await store.aget(paper_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        resolved = await store.aget_visual_bytes(paper_id, asset_id)
+        if resolved is None:
+            raise HTTPException(
+                status_code=404, detail=f"Visual asset '{asset_id}' not found for paper '{paper_id}'."
+            )
+        data, media_type = resolved
+        ext = "jpg" if media_type == "image/jpeg" else "png"
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'inline; filename="{paper_id}-{asset_id}.{ext}"',
+                "Cache-Control": "private, max-age=600",
+            },
+        )
+
     @app.get("/papers/{paper_id}")
     async def get_paper(paper_id: str) -> dict[str, Any]:
-        """Return paper metadata, agent analysis, and page summary."""
-        doc = store.get(paper_id)
+        """Return paper metadata, agent analysis, page summary, and extracted visual assets."""
+        doc = await store.aget(paper_id)
         if doc is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {
             "metadata": doc.metadata.model_dump(),
             "pages": [{"page_number": p.page_number, "char_count": len(p.text)} for p in doc.pages],
+            "visual_assets": [a.model_dump() for a in doc.visual_assets],
         }
 
     @app.delete("/papers/{paper_id}")
     async def delete_paper(paper_id: str) -> dict[str, Any]:
-        """Delete a paper from S3 and DynamoDB."""
-        deleted = store.delete(paper_id)
+        """Delete a paper (and its vector index entries + offloaded S3 object) from DynamoDBStorage."""
+        deleted = await store.adelete(paper_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         return {"deleted": True, "paper_id": paper_id}
@@ -554,5 +669,43 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return record
+
+    @app.get("/rag-evals/overview")
+    async def get_rag_evals_overview(
+        paper_id: str | None = None,
+        search_limit: int = 40,
+    ) -> dict[str, Any]:
+        """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        return await store.abuild_rag_evals_overview(
+            paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
+            search_limit=max(1, min(search_limit, 100)),
+        )
+
+    @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])
+    async def list_rag_eval_searches(limit: int = 50) -> list[RagSearchTrace]:
+        """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
+        return await store.alist_rag_searches(limit=max(1, min(limit, 100)))
+
+    @app.post("/rag-evals/search", response_model=RagSearchTrace)
+    async def run_rag_eval_search(payload: RagEvalSearchRequest) -> RagSearchTrace:
+        """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
+        cleaned = payload.query.strip()
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="query must not be empty.")
+        _, trace = await store.asearch_memory_with_trace(
+            cleaned,
+            max_search_results=payload.top_k,
+            allowed_paper_ids=payload.paper_ids or None,
+            excluded_paper_ids=payload.excluded_paper_ids or None,
+            mode=payload.mode,
+            trace_source="rag_eval_playground",
+            record_trace=payload.record,
+        )
+        return trace
+
+    @app.post("/rag-evals/bm25/tokenize")
+    async def tokenize_bm25_query(payload: Bm25TokenizeRequest) -> dict[str, Any]:
+        """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
+        return await store.aanalyze_bm25_query(payload.text)
 
     return app

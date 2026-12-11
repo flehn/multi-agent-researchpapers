@@ -43,6 +43,8 @@ def build_app(
         vpc=network.vpc,
         agentcore_sg=network.agentcore_sg,
         sessions_table=data.table,
+        agent_storage_table_name=data.agent_storage_table_name,
+        agent_storage_table_arn=data.agent_storage_table_arn,
         papers_bucket=data.papers_bucket,
         oidc_discovery_url=auth.oidc_discovery_url,
         allowed_client_ids=[auth.web_client.user_pool_client_id],
@@ -57,8 +59,13 @@ def build_app(
             vpc=network.vpc,
             alb_sg=network.alb_sg,
             sessions_table=data.table,
+            agent_storage_table_name=data.agent_storage_table_name,
+            agent_storage_table_arn=data.agent_storage_table_arn,
             papers_bucket=data.papers_bucket,
             agent_runtime_arn=agentcore.runtime.attr_agent_runtime_arn,
+            cognito_user_pool_id=auth.user_pool.user_pool_id,
+            cognito_client_id=auth.web_client.user_pool_client_id,
+            ingestion_queue=data.ingestion_queue,
             env=resolved_env,
         )
 

@@ -24,15 +24,16 @@ from app.main import create_app
 from conftest import StubModelFactory, latest_turn_prompt_and_results
 from fastapi.testclient import TestClient
 from google.genai._gaos.types.decisions import CreateDecisionRequest
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.models import PaperAnalysis, PaperMetadata
 from paper_core.parser import parse_paper_bytes
-from paper_core.store import LocalPaperStore
 from paper_core.traces import LocalTraceStore
+from test_agents_and_api import _extract_paper_id_from_search_result
 from test_parser_and_store import _build_minimal_pdf
 
 
 class StubDecisionService:
-    """Deterministic test double for Gemini Decision 1 covering all 4 workflows."""
+    """Deterministic test double for Gemini Decision 1 covering gate, router, and verifier."""
 
     def __init__(self) -> None:
         self.gate_calls: list[dict[str, Any]] = []
@@ -140,14 +141,6 @@ class StubDecisionService:
                 latency_ms=155,
             )
         is_deep = bool(images) or any(k in lower for k in ("figure", "chart", "ablation", "compare"))
-        selected = list(explicit_paper_ids or [])
-        scores: dict[str, float] = {}
-        if not selected:
-            for p in papers:
-                score = 0.94 if "flash" in p.title.lower() else 0.08
-                scores[p.paper_id] = score
-                if score >= 0.55:
-                    selected.append(p.paper_id)
         return QueryRoutingDecision(
             route="deep_multimodal_high_thinking" if is_deep else "single_paper_low_thinking",
             route_confidence=0.93,
@@ -157,8 +150,8 @@ class StubDecisionService:
                 "single_paper_low_thinking": 0.06 if is_deep else 0.88,
                 "metadata_only": 0.01 if is_deep else 0.02,
             },
-            selected_paper_ids=selected,
-            paper_scores=scores,
+            selected_paper_ids=[],
+            paper_scores={},
             latency_ms=185,
         )
 
@@ -208,34 +201,42 @@ def test_extract_verifiable_claims_filters_filler_and_headers() -> None:
 
 def test_all_four_decision_capabilities_end_to_end(tmp_path: Path) -> None:
     cfg = Settings(data_dir=str(tmp_path))
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     traces = LocalTraceStore(tmp_path)
     decision_stub = StubDecisionService()
     vlm_invocations: list[str] = []
 
-    def responder(messages: Any, _tool_specs: list[Any], _sys: str) -> dict[str, Any]:
+    def responder(messages: Any, tool_specs: list[Any], _sys: str) -> dict[str, Any]:
         prompt, results = latest_turn_prompt_and_results(messages)
+        tool_names = {spec["name"] for spec in tool_specs}
         vlm_invocations.append(prompt)
 
-        # Metadata-only route: answers directly from injected catalog context (0 tool calls!)
-        if "route=metadata_only" in prompt:
-            assert "list_papers" not in results
-            return {"text": "You currently have 2 papers in your library: FlashAttention and Other."}
+        # Agent must NEVER receive list_papers or Decision 1 catalog dumps
+        assert "list_papers" not in tool_names
+        assert "search_papers" in tool_names
+        assert "Pre-selected relevant paper(s):" not in prompt
+        assert "route=metadata_only" not in prompt
 
-        # Pre-selected paper route: skips list_papers and calls read_paper directly!
-        if "Pre-selected relevant paper(s):" in prompt and "read_paper" not in results:
-            assert "list_papers" not in results
-            pid = prompt.split("paper_id=", 1)[1].split(" ", 1)[0].strip()
+        if "how many papers" in prompt.lower():
+            return {"text": "Use search_papers to query the library in DynamoDBStorage."}
+
+        # Discover relevant paper ONLY via DynamoDBMemoryStore search_papers, then read_paper
+        if "search_papers" not in results:
+            return {
+                "tool_calls": [
+                    {"name": "search_papers", "input": {"query": "FlashAttention GPU SRAM tiling"}}
+                ]
+            }
+        if "read_paper" not in results:
+            pid = _extract_paper_id_from_search_result(results["search_papers"][-1])
             return {"tool_calls": [{"name": "read_paper", "input": {"paper_id": pid}}]}
 
-        if "read_paper" in results:
-            return {
-                "text": (
-                    "Figure 1 shows FlashAttention uses GPU SRAM tiling to avoid HBM bottlenecks. "
-                    "The authors also claim it runs natively on quantum hardware."
-                )
-            }
-        return {"text": "Fallback response."}
+        return {
+            "text": (
+                "Figure 1 shows FlashAttention uses GPU SRAM tiling to avoid HBM bottlenecks. "
+                "The authors also claim it runs natively on quantum hardware."
+            )
+        }
 
     model_factory = StubModelFactory(cfg, orchestrator_responder=responder)
     system = AgentSystemFactory(
@@ -246,7 +247,7 @@ def test_all_four_decision_capabilities_end_to_end(tmp_path: Path) -> None:
         decision_service=decision_stub,
     )
 
-    # Seed two stored papers (one binary PDF, one distractor)
+    # Seed two stored papers (one binary PDF, one distractor) into strands-dynamodb-storage
     binary_pdf = (
         b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n"
         + _build_minimal_pdf("FlashAttention uses SRAM tiling.")[9:]
@@ -323,18 +324,20 @@ def test_all_four_decision_capabilities_end_to_end(tmp_path: Path) -> None:
     assert "prompt injection" in r_inj.json()["detail"].lower()
     assert len(vlm_invocations) == 0
 
-    # 2 & 4 (Metadata-only route): thinking_level="low", zero tool calls, no claim verification
+    # 2. Query router classifies low thinking WITHOUT seeing paper catalog
     r_meta = client.post("/invocations", json={"prompt": "How many papers are in my library?"})
     assert r_meta.status_code == 200
     meta_body = r_meta.json()
-    assert meta_body["decisions"]["routing"]["route"] == "metadata_only"
     assert meta_body["decisions"]["routing"]["thinking_level"] == "low"
+    assert meta_body["decisions"]["routing"]["selected_paper_ids"] == []
+    assert decision_stub.route_calls[-1]["paper_count"] == 0
     assert model_factory.requested_thinking_levels[-1] == "low"
     assert "claim_verification" not in meta_body["decisions"]
 
-    # 2, 3 & 4 (Deep multimodal figure route):
-    # - Instant paper selection picks FlashAttention (skips list_papers!)
-    # - Dynamic router bumps thinking_level to "high"
+    # 3. Deep multimodal figure route:
+    # - Decision 1 routes thinking_level="high" WITHOUT pre-selecting papers (paper_count=0)
+    # - Agent discovers FlashAttention EXCLUSIVELY via DynamoDBMemoryStore search_papers
+    # - Agent reads raw PDF via DynamoDBStorage read_paper
     # - Post-generation multimodal claim verification checks claims over raw binary PDF bytes
     r_fig = client.post(
         "/invocations",
@@ -345,10 +348,11 @@ def test_all_four_decision_capabilities_end_to_end(tmp_path: Path) -> None:
     routing = fig_body["decisions"]["routing"]
     assert routing["route"] == "deep_multimodal_high_thinking"
     assert routing["thinking_level"] == "high"
-    assert routing["selected_paper_ids"] == [doc_flash.metadata.paper_id]
+    assert routing["selected_paper_ids"] == []
+    assert decision_stub.route_calls[-1]["paper_count"] == 0
     assert model_factory.requested_thinking_levels[-1] == "high"
 
-    # Confirm list_papers was skipped completely and read_paper was called directly
+    # Confirm search_papers (DynamoDBMemoryStore) + read_paper (DynamoDBStorage) ran, no list_papers
     tool_events = [
         e["event_name"]
         for e in fig_body["loop_trace"]
@@ -468,7 +472,7 @@ def test_image_upload_multi_paper_and_chat_image_attachments(tmp_path: Path) -> 
     import base64
 
     cfg = Settings(data_dir=str(tmp_path))
-    store = LocalPaperStore(tmp_path)
+    store = create_local_dynamodb_paper_store(tmp_path)
     traces = LocalTraceStore(tmp_path)
     decision_stub = StubDecisionService()
 
