@@ -29,6 +29,9 @@ class ExecutionTraceRecord(BaseModel):
     system_prompt: str = ""
     loaded_skills: list[dict[str, Any]] = Field(default_factory=list)
     thinking_steps: list[dict[str, Any]] = Field(default_factory=list)
+    notebooks: dict[str, str] = Field(default_factory=dict)
+    session_state: dict[str, Any] = Field(default_factory=dict)
+    stash: dict[str, Any] = Field(default_factory=dict)
     sources: list[dict[str, Any]] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
@@ -114,6 +117,9 @@ class DynamoDBTraceStore(TraceStore):
             }
             for skill in record.loaded_skills[:50]
         ]
+        trimmed_notebooks = {
+            str(k)[:120]: str(v)[:16000] for k, v in list(record.notebooks.items())[:20]
+        }
         trimmed = record.model_copy(
             update={
                 "events": record.events[:200],
@@ -122,6 +128,7 @@ class DynamoDBTraceStore(TraceStore):
                 "system_prompt": record.system_prompt[:24000],
                 "loaded_skills": trimmed_skills,
                 "thinking_steps": trimmed_thinking,
+                "notebooks": trimmed_notebooks,
             }
         )
         expires_at = int(time.time()) + self._ttl_days * 86400

@@ -42,6 +42,8 @@ class SharedWorkingMemory:
         self._system_prompt: str = ""
         self._loaded_skills: list[dict[str, Any]] = []
         self._thinking_steps: list[dict[str, Any]] = []
+        self._notebooks: dict[str, str] = {}
+        self._session_state: dict[str, Any] = {}
         self._start_perf = time.perf_counter()
 
     def put(self, key: str, value: Any, *, author: str = "unknown") -> None:
@@ -80,6 +82,22 @@ class SharedWorkingMemory:
     def get_loaded_skills(self) -> list[dict[str, Any]]:
         with self._lock:
             return copy.deepcopy(self._loaded_skills)
+
+    def set_notebooks(self, notebooks: dict[str, str]) -> None:
+        with self._lock:
+            self._notebooks = {str(k): str(v) for k, v in notebooks.items()}
+
+    def get_notebooks(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._notebooks)
+
+    def set_session_state(self, state: dict[str, Any]) -> None:
+        with self._lock:
+            self._session_state = copy.deepcopy(state)
+
+    def get_session_state(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._session_state)
 
     def record_thinking_step(
         self,

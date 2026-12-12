@@ -246,6 +246,9 @@ export interface ExecutionTraceRecord {
   system_prompt?: string;
   loaded_skills?: TraceSkillRecord[];
   thinking_steps?: TraceThinkingStep[];
+  notebooks?: Record<string, string>;
+  session_state?: Record<string, unknown>;
+  stash?: Record<string, unknown>;
   sources: SourceEvidence[];
   events: LoopEvent[];
   metrics: Record<string, unknown>;

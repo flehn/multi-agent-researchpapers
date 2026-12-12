@@ -606,6 +606,15 @@ def test_traces_capture_system_prompt_loaded_skills_and_thinking_steps(tmp_path:
         assert len(thinking_events) == 2
         assert all(e["layer"] == "thinking" for e in thinking_events)
 
+        # Session state (ctx + conversation + agent_state) is captured on every trace
+        session_state = trace["session_state"]
+        assert "invocation_context" in session_state
+        assert session_state["invocation_context"]["session_id"] == trace["session_id"]
+        assert "conversation" in session_state
+        assert session_state["conversation"]["message_count"] >= 2
+        assert isinstance(trace["notebooks"], dict)
+        assert isinstance(trace["stash"], dict)
+
     # 3. Verify DynamoDBTraceStore preserves and caps the new trace fields
     saved_items: dict[str, dict[str, Any]] = {}
 
@@ -622,13 +631,22 @@ def test_traces_capture_system_prompt_loaded_skills_and_thinking_steps(tmp_path:
             return FakeTable()
 
     ddb_store = DynamoDBTraceStore(table_name="test-table", dynamodb_resource=FakeDDB())
-    raw_record = ExecutionTraceRecord.model_validate(traces[0])
+    raw_record = ExecutionTraceRecord.model_validate(traces[0]).model_copy(
+        update={
+            "notebooks": {"research_plan": "- Compare RCTs\n- Check sample size"},
+            "stash": {"custom_var": {"value": {"k": 1}, "author": "paper_agent"}},
+        }
+    )
     ddb_store.save(raw_record)
     reloaded = ddb_store.get(raw_record.trace_id)
     assert reloaded is not None
     assert reloaded.system_prompt == raw_record.system_prompt
     assert reloaded.loaded_skills == raw_record.loaded_skills
     assert reloaded.thinking_steps == raw_record.thinking_steps
+    assert reloaded.notebooks == {"research_plan": "- Compare RCTs\n- Check sample size"}
+    assert reloaded.session_state == raw_record.session_state
+    assert reloaded.stash == {"custom_var": {"value": {"k": 1}, "author": "paper_agent"}}
+
 
 
 

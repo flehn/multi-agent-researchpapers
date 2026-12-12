@@ -538,6 +538,10 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const selectedTraceSkills = selectedTrace?.loaded_skills ?? [];
   const selectedTraceThinkingSteps = selectedTrace?.thinking_steps ?? [];
   const selectedTraceSystemPrompt = selectedTrace?.system_prompt ?? "";
+  const selectedTraceNotebooks = Object.entries(selectedTrace?.notebooks ?? {});
+  const selectedTraceSessionState = selectedTrace?.session_state ?? {};
+  const selectedTraceSessionStateKeys = Object.keys(selectedTraceSessionState);
+  const selectedTraceStash = Object.entries(selectedTrace?.stash ?? {});
   const activatedSkillsCount = selectedTraceSkills.filter((s) => s.status === "activated").length;
 
   async function handleCopySystemPrompt(traceId: string, text: string) {
@@ -723,6 +727,8 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 const dCount = extractDecisionSteps(trace).length;
                 const thinkingCount = trace.thinking_steps?.length ?? 0;
                 const skillCount = trace.loaded_skills?.length ?? 0;
+                const notebookCount = Object.keys(trace.notebooks ?? {}).length;
+                const stashCount = Object.keys(trace.stash ?? {}).length;
                 return (
                   <button
                     key={trace.trace_id}
@@ -744,6 +750,12 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                         )}
                         {skillCount > 0 && (
                           <span className="layer-pill skill">Skills: {skillCount}</span>
+                        )}
+                        {notebookCount > 0 && (
+                          <span className="layer-pill tool">NB: {notebookCount}</span>
+                        )}
+                        {stashCount > 0 && (
+                          <span className="layer-pill middleware">Stash: {stashCount}</span>
                         )}
                       </span>
                       <span className="muted-sm">{trace.duration_ms} ms</span>
@@ -1112,6 +1124,150 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                             )}
                           </div>
                         ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
+
+                {/* Notebook */}
+                <details
+                  className="detail-section trace-inspector-panel"
+                  open={selectedTraceNotebooks.length > 0}
+                >
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">
+                      Notebook ({selectedTraceNotebooks.length})
+                    </span>
+                    <span className="trace-panel-meta">
+                      {selectedTraceNotebooks.length > 0 ? (
+                        <span className="layer-pill tool">
+                          {selectedTraceNotebooks.length}{" "}
+                          {selectedTraceNotebooks.length === 1 ? "notebook" : "notebooks"}
+                        </span>
+                      ) : (
+                        <span className="muted-sm">empty</span>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    {selectedTraceNotebooks.length === 0 ? (
+                      <p className="muted">
+                        No notebook entries were written in this session (the agent only uses{" "}
+                        <code>notebook</code> for multi-step plans, notes, or open questions).
+                      </p>
+                    ) : (
+                      <div className="thinking-steps-stack">
+                        {selectedTraceNotebooks.map(([nbName, nbContent]) => (
+                          <div key={nbName} className="thinking-step-card">
+                            <div className="thinking-step-head">
+                              <code className="trace-skill-name">{nbName}</code>
+                              <span className="muted-sm">
+                                {nbContent.length.toLocaleString()} chars ·{" "}
+                                {nbContent.split("\n").length} lines
+                              </span>
+                            </div>
+                            <pre className="code-block">{nbContent || "(empty)"}</pre>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
+
+                {/* Session State & Invocation Context (ctx) */}
+                <details
+                  className="detail-section trace-inspector-panel"
+                  open={selectedTraceSessionStateKeys.length > 0}
+                >
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">
+                      Session State &amp; Context (ctx)
+                    </span>
+                    <span className="trace-panel-meta">
+                      {selectedTraceSessionStateKeys.length > 0 ? (
+                        <span className="layer-pill middleware">
+                          {selectedTraceSessionStateKeys.join(" · ")}
+                        </span>
+                      ) : (
+                        <span className="muted-sm">not captured</span>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    {selectedTraceSessionStateKeys.length === 0 ? (
+                      <p className="muted">
+                        No Strands session state or invocation context (<code>ctx</code>) was
+                        recorded for this trace.
+                      </p>
+                    ) : (
+                      <div className="thinking-steps-stack">
+                        {selectedTraceSessionStateKeys.map((sectionKey) => (
+                          <div key={sectionKey} className="thinking-step-card">
+                            <div className="thinking-step-head">
+                              <span className="layer-pill middleware">
+                                {formatSectionLabel(sectionKey)}
+                              </span>
+                            </div>
+                            <pre className="code-block">
+                              {JSON.stringify(selectedTraceSessionState[sectionKey], null, 2)}
+                            </pre>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
+
+                {/* Stash / Working Memory Variables */}
+                <details
+                  className="detail-section trace-inspector-panel"
+                  open={selectedTraceStash.length > 0}
+                >
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">
+                      Stash / Working Memory ({selectedTraceStash.length})
+                    </span>
+                    <span className="trace-panel-meta">
+                      {selectedTraceStash.length > 0 ? (
+                        <span className="layer-pill">
+                          {selectedTraceStash.length}{" "}
+                          {selectedTraceStash.length === 1 ? "variable" : "variables"}
+                        </span>
+                      ) : (
+                        <span className="muted-sm">empty</span>
+                      )}
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    {selectedTraceStash.length === 0 ? (
+                      <p className="muted">
+                        No working-memory / stash variables were recorded during this invocation.
+                      </p>
+                    ) : (
+                      <div className="thinking-steps-stack">
+                        {selectedTraceStash.map(([varName, rawEntry]) => {
+                          const isWrapped =
+                            rawEntry !== null &&
+                            typeof rawEntry === "object" &&
+                            "value" in (rawEntry as Record<string, unknown>);
+                          const author = isWrapped
+                            ? String((rawEntry as { author?: unknown }).author ?? "")
+                            : "";
+                          const val = isWrapped
+                            ? (rawEntry as { value?: unknown }).value
+                            : rawEntry;
+                          return (
+                            <div key={varName} className="thinking-step-card">
+                              <div className="thinking-step-head">
+                                <code className="trace-skill-name">{varName}</code>
+                                {author && <span className="topic-tag">by {author}</span>}
+                              </div>
+                              <pre className="code-block">
+                                {typeof val === "string" ? val : JSON.stringify(val, null, 2)}
+                              </pre>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

@@ -152,8 +152,96 @@ def extract_reasoning_from_message(message: Any) -> tuple[list[str], bool]:
     return texts, has_redacted
 
 
+def extract_notebooks(agent: Any) -> dict[str, str]:
+    """Read session-persisted Strands notebook contents from ``agent.state['notebooks']``."""
+    if agent is None:
+        return {}
+    agent_state = getattr(agent, "state", None)
+    if agent_state is None or not hasattr(agent_state, "get"):
+        return {}
+    try:
+        raw = agent_state.get("notebooks")
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str)}
+
+
+def _json_safe_preview(value: Any, *, depth: int = 0) -> Any:
+    if depth > 4:
+        return str(value)[:500]
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value if len(value) <= 4000 else f"{value[:4000]}... (+{len(value) - 4000} chars)"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes:{len(value)}>"
+    if isinstance(value, dict):
+        return {
+            str(k): _json_safe_preview(v, depth=depth + 1)
+            for k, v in list(value.items())[:50]
+        }
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_preview(item, depth=depth + 1) for item in value[:50]]
+    return str(value)[:500]
+
+
+def extract_session_state(agent: Any, invocation_state: Any = None) -> dict[str, Any]:
+    """Capture Strands ``agent.state``, ``invocation_state`` (ctx), and conversation context."""
+    snapshot: dict[str, Any] = {}
+
+    if agent is not None:
+        agent_state = getattr(agent, "state", None)
+        if agent_state is not None and hasattr(agent_state, "get"):
+            try:
+                all_state = agent_state.get()
+            except Exception:
+                all_state = None
+            if isinstance(all_state, dict):
+                # Exclude `notebooks` since it has its own dedicated inspector panel
+                filtered = {
+                    str(k): _json_safe_preview(v)
+                    for k, v in all_state.items()
+                    if k != "notebooks"
+                }
+                if filtered:
+                    snapshot["agent_state"] = filtered
+
+        messages = getattr(agent, "messages", None)
+        if isinstance(messages, list):
+            role_counts: dict[str, int] = {}
+            for msg in messages:
+                if isinstance(msg, dict):
+                    role = str(msg.get("role") or "unknown")
+                    role_counts[role] = role_counts.get(role, 0) + 1
+            conv_info: dict[str, Any] = {
+                "message_count": len(messages),
+                "roles": role_counts,
+            }
+            conv_mgr = getattr(agent, "conversation_manager", None)
+            if conv_mgr is not None:
+                conv_info["manager"] = type(conv_mgr).__name__
+                summary_msg = getattr(conv_mgr, "_summary_message", None)
+                if summary_msg is not None:
+                    conv_info["has_summary"] = True
+            snapshot["conversation"] = conv_info
+
+    if isinstance(invocation_state, dict):
+        ctx: dict[str, Any] = {}
+        for k, v in invocation_state.items():
+            key_str = str(k)
+            if key_str == "working_memory":
+                continue
+            ctx[key_str] = _json_safe_preview(v)
+        if ctx:
+            snapshot["invocation_context"] = ctx
+
+    return snapshot
+
+
 class AgentLoopTracerPlugin(Plugin):
-    """Observability plugin recording lifecycle events, prompts, skills, and thinking steps."""
+    """Observability plugin recording lifecycle events, prompts, skills, notebooks, and state."""
 
     name = "paper-qa:loop-tracer"
 
@@ -188,6 +276,12 @@ class AgentLoopTracerPlugin(Plugin):
         skills = extract_loaded_skills(agent)
         if skills:
             wm.set_loaded_skills(skills)
+        notebooks = extract_notebooks(agent)
+        if notebooks:
+            wm.set_notebooks(notebooks)
+        session_state = extract_session_state(agent, getattr(event, "invocation_state", None))
+        if session_state:
+            wm.set_session_state(session_state)
 
     @hook
     def on_before_invocation(self, event: BeforeInvocationEvent) -> None:
@@ -308,7 +402,7 @@ class AgentLoopTracerPlugin(Plugin):
                 status=event.result.get("status"),
                 duration_s=round(event.duration, 4) if event.duration is not None else None,
             )
-            if tool_name == "skills":
+            if tool_name in {"skills", "notebook"}:
                 self._sync_agent_context(event, wm)
 
     @hook

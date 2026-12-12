@@ -285,6 +285,13 @@ class AgentSystemFactory:
         error: str | None = None,
         metrics: dict[str, Any] | None = None,
     ) -> ExecutionTraceRecord:
+        raw_stash = wm.snapshot()
+        stash_payload: dict[str, Any] = {}
+        for k, entry in raw_stash.items():
+            if k.startswith("_"):
+                continue
+            stash_payload[k] = _sanitize_json_safe(entry)
+
         return ExecutionTraceRecord(
             trace_id=trace_id,
             action=action,
@@ -299,6 +306,9 @@ class AgentSystemFactory:
             system_prompt=wm.get_system_prompt(),
             loaded_skills=_sanitize_json_safe(wm.get_loaded_skills()),
             thinking_steps=_sanitize_json_safe(wm.get_thinking_steps()),
+            notebooks=_sanitize_json_safe(wm.get_notebooks()),
+            session_state=_sanitize_json_safe(wm.get_session_state()),
+            stash=stash_payload,
             events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
             metrics=metrics or {},
         )
