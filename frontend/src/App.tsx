@@ -29,12 +29,15 @@ import {
   uploadPaperStream,
 } from "./lib/api";
 import {
+  expireSession,
   getStoredAccessToken,
   handleOAuthCallback,
   isCognitoConfigured,
+  scheduleTokenExpiration,
   startCognitoLogin,
   startCognitoLogout,
   startCognitoSignup,
+  subscribeSessionExpired,
 } from "./lib/auth";
 
 const MAX_CHAT_IMAGES = 4;
@@ -358,10 +361,32 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    return subscribeSessionExpired((reason) => {
+      streamAbortRef.current?.abort();
+      ingestionAbortRef.current?.abort();
+      setAccessToken(null);
+      setPapers([]);
+      setSelectedPaperIds([]);
+      setServerSearchHits(null);
+      setViewingPaperId(null);
+      setLoading(false);
+      setError(reason);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    return scheduleTokenExpiration(accessToken, () => {
+      expireSession("Your session has expired. Please sign in again.");
+    });
+  }, [accessToken]);
+
+  useEffect(() => {
     handleOAuthCallback()
       .then((token) => {
         const activeToken = token ?? getStoredAccessToken();
-        if (token) setAccessToken(token);
+        setAccessToken(activeToken);
+        if (activeToken) setError(null);
         if (!cognitoReady || activeToken) {
           void refreshPapers(activeToken);
         }

@@ -1,3 +1,5 @@
+import { expireSession } from "./auth";
+
 export type EvidenceLevel = "strong" | "moderate" | "preliminary" | "mixed" | "insufficient";
 
 export type CausalStrength =
@@ -261,6 +263,22 @@ function authHeaders(token: string | null, extra?: Record<string, string>): Reco
   return headers;
 }
 
+export class UnauthorizedError extends Error {
+  constructor(message = "Your session has expired. Please sign in again.") {
+    super(message);
+    this.name = "UnauthorizedError";
+  }
+}
+
+function toApiError(status: number, errMsg: string): Error {
+  if (status === 401) {
+    const expiredMessage = "Your session has expired. Please sign in again.";
+    expireSession(expiredMessage);
+    return new UnauthorizedError(expiredMessage);
+  }
+  return new Error(errMsg);
+}
+
 function extractErrorMessage(text: string, status: number): string {
   try {
     const parsed = JSON.parse(text) as { detail?: string };
@@ -299,7 +317,7 @@ async function tracedFetch<T>(
         responsePreview: rawText.slice(0, 1500),
         error: errMsg,
       });
-      throw new Error(errMsg);
+      throw toApiError(res.status, errMsg);
     }
 
     let parsed: T | undefined;
@@ -884,7 +902,7 @@ export async function uploadPaperStream(params: {
         responsePreview: rawText.slice(0, 1500),
         error: errMsg,
       });
-      throw new Error(errMsg);
+      throw toApiError(streamRes.status, errMsg);
     }
 
     return consumeIngestionSseStream({
@@ -912,7 +930,7 @@ export async function uploadPaperStream(params: {
       responsePreview: rawText.slice(0, 1500),
       error: errMsg,
     });
-    throw new Error(errMsg);
+    throw toApiError(presignRes.status, errMsg);
   }
 
   onEvent({
@@ -980,7 +998,7 @@ export async function uploadPaperStream(params: {
       responsePreview: rawText.slice(0, 1500),
       error: errMsg,
     });
-    throw new Error(errMsg);
+    throw toApiError(streamRes.status, errMsg);
   }
 
   return consumeIngestionSseStream({
@@ -1055,7 +1073,7 @@ export async function addPaperLinkStream(params: {
       responsePreview: rawText.slice(0, 1500),
       error: errMsg,
     });
-    throw new Error(errMsg);
+    throw toApiError(streamRes.status, errMsg);
   }
 
   return consumeIngestionSseStream({
@@ -1203,7 +1221,7 @@ export async function fetchPaperFileBlob(
       durationMs,
       error: errMsg,
     });
-    throw new Error(errMsg);
+    throw toApiError(res.status, errMsg);
   }
   const blob = await res.blob();
   const contentType = res.headers.get("content-type") || blob.type || "application/octet-stream";
@@ -1233,7 +1251,7 @@ export async function fetchVisualAssetBlobUrl(
     headers: authHeaders(token),
   });
   if (!res.ok) {
-    throw new Error(`Failed to fetch visual (${res.status})`);
+    throw toApiError(res.status, `Failed to fetch visual (${res.status})`);
   }
   const blob = await res.blob();
   return URL.createObjectURL(blob);
@@ -1339,7 +1357,7 @@ export async function askPapersStream(params: {
       responsePreview: rawText.slice(0, 1500),
       error: errMsg,
     });
-    throw new Error(errMsg);
+    throw toApiError(res.status, errMsg);
   }
 
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
