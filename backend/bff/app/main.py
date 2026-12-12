@@ -40,6 +40,7 @@ from paper_core.store import (
     build_document_view_payload,
     resolve_paper_file_bytes,
 )
+from paper_core.timeline import TraceTimelineResponse, build_trace_timeline
 from paper_core.traces import (
     DynamoDBTraceStore,
     ExecutionTraceRecord,
@@ -149,6 +150,7 @@ def create_app(
     paper_store: PaperStore | None = None,
     trace_store: TraceStore | None = None,
     sqs_client: Any | None = None,
+    logs_client: Any | None = None,
 ) -> FastAPI:
     region = aws_region or os.getenv("AWS_REGION", "us-east-1")
     runtime_arn = (
@@ -785,6 +787,28 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return record
+
+    @app.get("/api/traces/{trace_id}/timeline", response_model=TraceTimelineResponse)
+    @app.get("/traces/{trace_id}/timeline", response_model=TraceTimelineResponse)
+    def get_trace_timeline(
+        trace_id: str,
+        include_cloudwatch: bool = True,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> TraceTimelineResponse:
+        _authenticate(authorization, x_origin_verify)
+        record = traces.get(trace_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
+        return build_trace_timeline(
+            record,
+            logs_client=logs_client,
+            region_name=region,
+            bff_log_group=os.getenv("BFF_LOG_GROUP_NAME", ""),
+            agentcore_log_group_prefix=os.getenv("AGENTCORE_LOG_GROUP_PREFIX", ""),
+            agent_runtime_arn=runtime_arn,
+            include_cloudwatch=include_cloudwatch,
+        )
 
     def _require_dynamodb_store() -> DynamoDBPaperStore:
         if not isinstance(store, DynamoDBPaperStore):

@@ -3127,6 +3127,89 @@ select:focus-visible {
   margin-top: 0;
 }
 
+.e2e-timeline-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.e2e-timeline-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+
+.e2e-timeline-table th,
+.e2e-timeline-table td {
+  padding: 0.5rem 0.65rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.e2e-timeline-table th {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--surface-soft);
+  white-space: nowrap;
+}
+
+.e2e-timeline-table th.num,
+.e2e-timeline-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.e2e-timeline-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.e2e-row.warn {
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.e2e-row.error {
+  background: rgba(239, 68, 68, 0.09);
+}
+
+.e2e-time-badge,
+.e2e-offset-badge {
+  font-size: 0.78rem;
+  padding: 0.14rem 0.4rem;
+  border-radius: 5px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.e2e-event-cell {
+  min-width: 260px;
+}
+
+.e2e-event-text {
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.e2e-event-details {
+  margin-top: 0.35rem;
+}
+
+.e2e-event-details summary {
+  cursor: pointer;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.e2e-event-details pre {
+  margin-top: 0.35rem;
+  max-height: 220px;
+  overflow: auto;
+  font-size: 0.75rem;
+}
+
 .trace-skills-grid {
   display: flex;
   flex-direction: column;

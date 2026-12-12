@@ -167,6 +167,20 @@ class EdgeStack(Stack):
                 resources=[agent_runtime_arn, f"{agent_runtime_arn}/*"],
             )
         )
+        task_def.task_role.add_to_policy(
+            iam.PolicyStatement(
+                sid="ReadObservabilityCloudWatchLogs",
+                actions=[
+                    "logs:DescribeLogGroups",
+                    "logs:FilterLogEvents",
+                ],
+                resources=[
+                    f"arn:{self.partition}:logs:{self.region}:{self.account}:log-group:*",
+                    f"arn:{self.partition}:logs:{self.region}:{self.account}:log-group:/aws/ecs/{config.prefix}-bff:*",
+                    f"arn:{self.partition}:logs:{self.region}:{self.account}:log-group:/aws/bedrock-agentcore/*:*",
+                ],
+            )
+        )
 
         if config.bff_image_uri:
             container_image = ecs.ContainerImage.from_registry(config.bff_image_uri)
@@ -200,6 +214,8 @@ class EdgeStack(Stack):
             "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
             "DYNAMODB_TABLE_NAME": sessions_table.table_name,
             "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
+            "BFF_LOG_GROUP_NAME": log_group.log_group_name,
+            "AGENTCORE_LOG_GROUP_PREFIX": "/aws/bedrock-agentcore/runtimes/",
             "REQUIRE_AUTH_HEADER": "true",
             "COGNITO_USER_POOL_ID": cognito_user_pool_id,
             "COGNITO_CLIENT_ID": cognito_client_id,

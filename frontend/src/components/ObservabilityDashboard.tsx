@@ -6,9 +6,11 @@ import {
   LoopEvent,
   QueryRoutingDecision,
   RuntimeConfigMap,
+  TraceTimelineResponse,
   clearApiCallLogs,
   getApiCallLogs,
   getRuntimeConfig,
+  getTraceTimeline,
   listTraces,
   subscribeApiCallLogs,
 } from "../lib/api";
@@ -447,6 +449,38 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     [filteredTraces, selectedTraceId]
   );
 
+  const [timeline, setTimeline] = useState<TraceTimelineResponse | null>(null);
+  const [timelineLoading, setTimelineLoading] = useState(false);
+  const [timelineError, setTimelineError] = useState<string | null>(null);
+  const [includeCloudwatch, setIncludeCloudwatch] = useState(true);
+
+  const loadTimeline = useCallback(
+    async (traceId: string, withCloudwatch: boolean) => {
+      if (cognitoReady && !accessToken) return;
+      setTimelineLoading(true);
+      setTimelineError(null);
+      try {
+        const res = await getTraceTimeline(accessToken, traceId, withCloudwatch);
+        setTimeline(res);
+      } catch (err) {
+        setTimeline(null);
+        setTimelineError(err instanceof Error ? err.message : "Failed to load timeline");
+      } finally {
+        setTimelineLoading(false);
+      }
+    },
+    [accessToken, cognitoReady]
+  );
+
+  useEffect(() => {
+    if (!selectedTrace?.trace_id) {
+      setTimeline(null);
+      setTimelineError(null);
+      return;
+    }
+    void loadTimeline(selectedTrace.trace_id, includeCloudwatch);
+  }, [selectedTrace?.trace_id, includeCloudwatch, loadTimeline]);
+
   const selectedTraceDecisionSteps = useMemo(
     () => (selectedTrace ? extractDecisionSteps(selectedTrace) : []),
     [selectedTrace]
@@ -714,6 +748,129 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     <pre className="code-block">{selectedTrace.output_summary || "—"}</pre>
                   </div>
                 </div>
+
+                {/* End-to-End Timeline (Trace + CloudWatch Logs) */}
+                <details className="detail-section trace-inspector-panel" open>
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">
+                      End-to-End Timeline (Trace + CloudWatch Logs)
+                    </span>
+                    <span className="trace-panel-meta">
+                      {timelineLoading ? (
+                        <span className="layer-pill">Loading…</span>
+                      ) : timeline ? (
+                        <>
+                          <span className="layer-pill">{timeline.entries.length} events</span>
+                          {timeline.cloudwatch_enabled ? (
+                            <span className="layer-pill tool">
+                              CloudWatch ({timeline.cloudwatch_log_groups.length})
+                            </span>
+                          ) : (
+                            <span className="layer-pill">Trace only</span>
+                          )}
+                        </>
+                      ) : null}
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    <div className="trace-panel-actions">
+                      <span className="muted-sm">
+                        {timeline?.cloudwatch_enabled
+                          ? `Merged with CloudWatch: ${timeline.cloudwatch_log_groups.join(", ")}`
+                          : timeline?.cloudwatch_error
+                            ? `CloudWatch unavailable (${timeline.cloudwatch_error})`
+                            : "Unified chronological view of BFF ECS, Decision 1, AgentCore, and tool events"}
+                      </span>
+                      <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                        <label className="muted-sm" style={{ display: "inline-flex", gap: "0.3rem", alignItems: "center", cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={includeCloudwatch}
+                            onChange={(e) => setIncludeCloudwatch(e.target.checked)}
+                          />
+                          Include CloudWatch
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          disabled={timelineLoading}
+                          onClick={() =>
+                            void loadTimeline(selectedTrace.trace_id, includeCloudwatch)
+                          }
+                        >
+                          {timelineLoading ? "Loading…" : "Refresh"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {timelineError && (
+                      <div className="error-box">
+                        <strong>Timeline Error:</strong> {timelineError}
+                      </div>
+                    )}
+
+                    {timeline && timeline.entries.length > 0 ? (
+                      <div className="e2e-timeline-wrap">
+                        <table className="e2e-timeline-table">
+                          <thead>
+                            <tr>
+                              <th>Time (UTC)</th>
+                              <th className="num">Offset</th>
+                              <th>Source</th>
+                              <th>Event</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {timeline.entries.map((entry, idx) => {
+                              const offsetSec = entry.offset_ms / 1000;
+                              const offsetLabel =
+                                offsetSec === 0
+                                  ? "0.0s"
+                                  : `${offsetSec > 0 ? "+" : ""}${offsetSec.toFixed(1)}s`;
+                              const sourceClass =
+                                entry.source === "Decision 1"
+                                  ? "decision"
+                                  : entry.source === "Tool"
+                                    ? "tool"
+                                    : entry.source === "BFF ECS"
+                                      ? "middleware"
+                                      : "thinking";
+                              return (
+                                <tr
+                                  key={`${entry.timestamp_ms}-${entry.source}-${idx}`}
+                                  className={`e2e-row ${entry.level}`}
+                                >
+                                  <td>
+                                    <code className="e2e-time-badge">{entry.time_utc}</code>
+                                  </td>
+                                  <td className="num">
+                                    <code className="e2e-offset-badge">{offsetLabel}</code>
+                                  </td>
+                                  <td>
+                                    <span className={`layer-pill ${sourceClass}`}>
+                                      {entry.source}
+                                    </span>
+                                  </td>
+                                  <td className="e2e-event-cell">
+                                    <div className="e2e-event-text">{entry.event}</div>
+                                    {entry.details && (
+                                      <details className="e2e-event-details">
+                                        <summary>Raw log / traceback</summary>
+                                        <pre className="code-block">{entry.details}</pre>
+                                      </details>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : !timelineLoading ? (
+                      <p className="muted-sm">No timeline events available for this trace.</p>
+                    ) : null}
+                  </div>
+                </details>
 
                 {/* System Prompt */}
                 <details

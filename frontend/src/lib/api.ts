@@ -1478,6 +1478,41 @@ export async function listTraces(
   });
 }
 
+export interface TimelineEntry {
+  timestamp_ms: number;
+  time_utc: string;
+  offset_ms: number;
+  source: "BFF ECS" | "AgentCore" | "Decision 1" | "Tool" | "Trace";
+  level: "info" | "warn" | "error";
+  event: string;
+  details?: string | null;
+}
+
+export interface TraceTimelineResponse {
+  trace_id: string;
+  action: string;
+  status: string;
+  started_at_ms: number;
+  duration_ms: number;
+  cloudwatch_enabled: boolean;
+  cloudwatch_log_groups: string[];
+  cloudwatch_error?: string | null;
+  entries: TimelineEntry[];
+}
+
+export async function getTraceTimeline(
+  token: string | null,
+  traceId: string,
+  includeCloudwatch = true
+): Promise<TraceTimelineResponse> {
+  return tracedFetch<TraceTimelineResponse>(
+    `/traces/${encodeURIComponent(traceId)}/timeline?include_cloudwatch=${includeCloudwatch ? "true" : "false"}`,
+    {
+      headers: authHeaders(token),
+    }
+  );
+}
+
 export async function getRuntimeConfig(token: string | null): Promise<RuntimeConfigMap> {
   return tracedFetch<RuntimeConfigMap>("/config", {
     headers: authHeaders(token),

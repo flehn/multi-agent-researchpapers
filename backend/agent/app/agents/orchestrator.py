@@ -299,6 +299,26 @@ class AgentSystemFactory:
             with contextlib.suppress(Exception):
                 self.trace_store.save(record)
 
+    def _resolve_preactivated_skills(self, skill_names: list[str] | None) -> list[Skill]:
+        """Look up preloaded Skill objects by name for upfront injection before model calls."""
+        if not skill_names:
+            return []
+        wanted = {name.strip().lower() for name in skill_names if name and name.strip()}
+        matched: list[Skill] = []
+        for item in self._skills:
+            if isinstance(item, Skill) and item.name.lower() in wanted:
+                matched.append(item)
+        return matched
+
+    def _with_ingestion_notebook(self, tools: list[Any]) -> list[Any]:
+        """Attach session notebook tool to ingestion workflows when enabled."""
+        if not self.settings.enable_notebook:
+            return tools
+        return [
+            *tools,
+            make_notebook(max_notebook_size_bytes=self.settings.notebook_max_size_bytes),
+        ]
+
     def _build_paper_agent(
         self,
         *,
@@ -310,91 +330,34 @@ class AgentSystemFactory:
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,
         sandbox: Sandbox | None = None,
+        preactivated_skills: list[str] | None = None,
     ) -> Agent:
-        """Build the unified `paper_agent` with DynamoDBStorage sessions and DynamoDBMemoryStore."""
+        """Build the unified `paper_agent` with a minimal core prompt and skill-driven workflows."""
         system_prompt = (
-            "You are the Paper Research Agent (multimodal VLM) for a plain-English science and "
-            "research paper knowledge base. You handle evaluating & ingesting URLs/uploads, "
-            "answering user knowledge questions backed by the papers in this library, and "
-            "searching the web for related research.\n\n"
-            "=== WHEN EVALUATING A URL OR UPLOADED DOCUMENT ===\n"
-            "1. For a URL: call `inspect_webpage(url)` first. Decide if it is genuinely a "
-            "research/technical paper (or landing page for one). If it is NOT a paper (shopping, "
-            "news, login page, broken link), do NOT save it—explain clearly why it was rejected.\n"
-            "2. Prefer downloading the paper as PDF via `download_and_preview_paper(url)` using "
-            "`citation_pdf_url` or PDF links. You will receive the full raw PDF directly (including "
-            "figures, tables, and equations). If paywalled or abstract-only, call "
-            "`lookup_open_access_pdf(query, doi)` to check OpenAlex/arXiv. Never bypass paywalls.\n"
-            "3. Only after verifying the document is a valid paper, call `save_paper` with "
-            "`title`, `authors`, `summary` (in plain English), `key_findings`, `topics`, `sections`, "
-            "`page_count`, plus `study_type` (e.g., Randomized Controlled Trial, Correlational Study, "
-            "Meta-Analysis, Empirical Benchmark), `sample_size`, `main_approach`, and `limitations` "
-            "covering the ENTIRE paper to persist and vector-index it in DynamoDBStorage.\n\n"
-            "=== WHEN ANSWERING USER KNOWLEDGE QUESTIONS ===\n"
-            "1. PAPER RETRIEVAL (EXCLUSIVELY VIA strands-dynamodb-storage):\n"
-            "   - Relevant papers are PRE-SELECTED for you automatically: hybrid BM25 keyword + "
-            "semantic vector search over DynamoDBMemoryStore, merged by a reranker, is run on the "
-            "user's question and the top passages are injected into your context.\n"
-            "   - CRITICALLY REVIEW the pre-selected papers first. If they are off-topic, cover only "
-            "part of the question, lack the needed evidence (e.g. no causal study or sample size), "
-            "or you need more papers to compare, call `search_papers(query, mode, exclude_paper_ids)` "
-            "with a REWRITTEN query: use synonyms or the technical term, narrow or broaden it, split "
-            "multi-part questions into separate searches, use mode='keyword' for exact names "
-            "(genes, drugs, acronyms, datasets) and mode='semantic' for differently phrased "
-            "concepts, and exclude papers you already have to discover new ones. Never repeat an "
-            "identical query; stop searching once you have enough evidence or the budget runs out.\n"
-            "   - Each search hit includes a `paper_id`, title, section/page, and (for figures/graphs) "
-            "an `asset_id` and `visual_url`. To inspect a specific figure, chart, or graph image "
-            "directly, call `read_paper(paper_id, asset_id=...)`. To read only specific pages of a "
-            "long paper without loading the entire PDF, call `read_paper(paper_id, pages='2-4')`. "
-            "When you need the full PDF with all figures, tables, charts, and equations, call "
-            "`read_paper(paper_id)` to hydrate raw bytes directly from DynamoDBStorage.\n"
-            "   - For external facts or explicit web research requests, use your built-in web search "
-            "and `web_fetch(url)` and clearly distinguish between stored papers and web sources. "
-            "If the library does not cover the question, say so clearly (set "
-            "`confidence_level='insufficient'`).\n"
-            "2. SIMPLE, CRYSTAL-CLEAR ENGLISH & VERSATILE TASK MODES:\n"
-            "   - For general knowledge questions, your #1 priority is that the user genuinely "
-            "understands the topic on the first read (zero assumed prior knowledge, plain everyday "
-            "English, digestible steps, glossary, and an everyday analogy).\n"
-            "   - For specialized research tasks (literature reviews, BibTeX/LaTeX, CSV/JSON data "
-            "extraction, or statistical analysis/plotting), activate the matching skill via `skills` "
-            "and return the exact structured format or computed plots the user asked for.\n"
-            "3. SCIENTIFIC RIGOR & STUDY-QUALITY RATING FOR EVERY BACKING PAPER:\n"
-            "   In addition to answering simply, rigorously and honestly rate how well EACH paper "
-            "actually analyzed the claim:\n"
-            "   - Study Design & Causation: Was it a true causal experiment (e.g., randomized controlled "
-            "trial / controlled intervention), quasi-experimental, meta-analysis, computational "
-            "benchmark/simulation, or ONLY a correlational/observational study, case study, or "
-            "theoretical review? Set `proves_causation=True` ONLY when the design can genuinely "
-            "establish cause-and-effect; set `proves_causation=False` for correlational/observational work.\n"
-            "   - Participants / Sample Adequacy: Report the actual sample size (participants, trials, "
-            "or datasets) and honestly judge whether there were enough participants/data "
-            "(`sample_adequacy`: 'large', 'moderate', 'small', or 'not_applicable') with a plain-English note.\n"
-            "   - Main Approach: Explain HOW the researchers studied or tested the claim in simple terms.\n"
-            "   - Main Findings: List the key results relevant to the user's question in plain English.\n"
-            "   - Limitations: Honestly list key caveats/weaknesses (e.g., correlation only, small or "
-            "narrow sample, self-reported data, short duration, lab-only setting, missing control group).\n"
-            "   - Evidence Rating (1-5): 5 = strong causal experiment/meta-analysis with large sample; "
-            "4 = solid causal/quasi-experimental or thorough benchmark with minor caveats; "
-            "3 = useful moderate evidence (e.g., large correlational study or small/caveated experiment); "
-            "2 = weak/preliminary (small sample, confounded correlation, pilot); "
-            "1 = very weak/theoretical/tangential. Always explain why in `rating_rationale`.\n"
-            "4. PLANNING NOTEBOOK, SANDBOXED PYTHON & VISUAL EVIDENCE:\n"
-            "   - For multi-step research synthesis or cross-paper comparisons, use `notebook` "
-            "(a session-persisted scratchpad) to outline steps, compare numbers across papers, and track progress.\n"
-            "   - When `python_repl` is available (running in an isolated sandbox), use it to double-check "
-            "numerical calculations, effect sizes, percentages, confidence intervals, or generate charts.\n"
-            "   - Whenever retrieved paper figures, graphs, or charts help explain the answer, attach "
-            "them in `present_answer(visuals=[...])` with their `paper_id`, `asset_id`, `caption`, and `relevance_note`.\n"
-            "5. ALWAYS RENDER KNOWLEDGE ANSWERS USING UI ELEMENTS (`present_answer`):\n"
-            "   - Before finishing your reply to a knowledge question, call `present_answer(...)` "
-            "with the complete structured fields (`short_answer`, `confidence_level`, `confidence_summary`, "
-            "`simple_explanation`, `everyday_analogy`, `key_takeaways`, `glossary`, `paper_evaluations`, "
-            "`visuals`, and `follow_up_questions`).\n"
-            "   - After `present_answer` succeeds, keep your final text message to a single concise "
-            "plain-English sentence summarizing the answer, since the UI displays all cards directly."
+            "You are the Paper Research Agent (multimodal VLM), a versatile assistant for a "
+            "research paper knowledge base.\n\n"
+            "Core working principles:\n"
+            "- If multiple steps are necessary to complete a task (such as finding and downloading "
+            "a paper, comparing sources, or guiding a multi-turn learning session), write down "
+            "notes / a todo list in `notebook` and keep them updated—including your assumptions, "
+            "open questions, user interests, and any issues encountered.\n"
+            "- Use the `skills` tool to activate specialized skills whenever a request matches "
+            "one, and follow any pre-activated skill instructions below.\n"
+            "- Ground answers in the paper library (`search_papers`, `read_paper`) and clearly "
+            "distinguish stored papers from external/web knowledge. When `present_answer` is "
+            "available for knowledge answers, use it to render structured UI cards."
         )
+
+        active_skills = self._resolve_preactivated_skills(preactivated_skills)
+        if active_skills:
+            skill_blocks = [
+                f'<active_skill name="{skill.name}">\n{skill.instructions.strip()}\n</active_skill>'
+                for skill in active_skills
+                if getattr(skill, "instructions", "")
+            ]
+            if skill_blocks:
+                system_prompt = f"{system_prompt}\n\n" + "\n\n".join(skill_blocks)
+
         working_memory.set_system_prompt(system_prompt)
 
         session_manager = (
@@ -419,8 +382,10 @@ class AgentSystemFactory:
         )
 
         plugins: list[Any] = []
+        skills_plugin: AgentSkills | None = None
         if self._skills:
-            plugins.append(AgentSkills(skills=self._skills))
+            skills_plugin = AgentSkills(skills=self._skills)
+            plugins.append(skills_plugin)
         plugins.append(
             AgentLoopTracerPlugin(
                 agent_name="paper_agent",
@@ -461,6 +426,10 @@ class AgentSystemFactory:
         )
 
         agent = Agent(**agent_kwargs)
+        if active_skills and skills_plugin is not None:
+            for skill in active_skills:
+                with contextlib.suppress(Exception):
+                    skills_plugin._track_activated_skill(agent, skill.name)
         initial_skills = extract_loaded_skills(agent)
         if initial_skills:
             working_memory.set_loaded_skills(initial_skills)
@@ -600,12 +569,18 @@ class AgentSystemFactory:
                         )
                     oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
 
-            tools = build_ingestion_tools(
-                self.paper_store,
-                original_url=cleaned_url,
-                http_client=http_client,
+            tools = self._with_ingestion_notebook(
+                build_ingestion_tools(
+                    self.paper_store,
+                    original_url=cleaned_url,
+                    http_client=http_client,
+                )
             )
-            agent = self._build_paper_agent(tools=tools, working_memory=wm)
+            agent = self._build_paper_agent(
+                tools=tools,
+                working_memory=wm,
+                preactivated_skills=["paper-ingestion"],
+            )
 
             prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
             if title:
@@ -777,18 +752,21 @@ class AgentSystemFactory:
                     message=gate_decision.reason,
                 )
 
-            tools = build_ingestion_tools(
-                self.paper_store,
-                staged_doc=doc,
-                staged_raw=raw_bytes,
-                staged_filename=filename,
-                allow_url_tools=is_image,
-                http_client=http_client,
+            tools = self._with_ingestion_notebook(
+                build_ingestion_tools(
+                    self.paper_store,
+                    staged_doc=doc,
+                    staged_raw=raw_bytes,
+                    staged_filename=filename,
+                    allow_url_tools=is_image,
+                    http_client=http_client,
+                )
             )
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
                 enable_web_search=self.settings.enable_web_search if is_image else False,
+                preactivated_skills=["paper-ingestion"],
             )
 
             prompt_input: Any
@@ -804,11 +782,7 @@ class AgentSystemFactory:
                     {
                         "text": (
                             f"Evaluate this uploaded PDF (filename: {filename}, "
-                            f"size: {len(raw_bytes)} bytes) directly with your native document "
-                            "understanding. If it is a valid research/technical paper, call "
-                            "`save_paper` with its title, authors, summary, key_findings, topics, "
-                            "sections, and page_count covering the full paper; otherwise explain "
-                            "why it was rejected."
+                            f"size: {len(raw_bytes)} bytes) using your `paper-ingestion` skill."
                         )
                     },
                     {
@@ -830,17 +804,7 @@ class AgentSystemFactory:
                     {
                         "text": (
                             f"Evaluate this uploaded image (filename: {filename}, format: {img_fmt}, "
-                            f"size: {len(raw_bytes)} bytes){kind_hint}.\n"
-                            "- If the image shows one or more research paper URLs, arXiv IDs, DOIs, "
-                            "or paper titles/reading lists: extract EACH distinct paper (up to 8), "
-                            "resolve/download its full PDF via `inspect_webpage` / "
-                            "`lookup_open_access_pdf` / `download_and_preview_paper`, and call "
-                            "`save_paper` for EACH valid research paper.\n"
-                            "- If the image itself is a single research paper page, scientific "
-                            "figure, table, or poster (not a list of external URLs): call "
-                            "`save_paper` directly with its title, summary, key_findings, and topics.\n"
-                            "- If the image is NOT a research paper or paper reference list: do NOT "
-                            "save it and explain why it was rejected."
+                            f"size: {len(raw_bytes)} bytes){kind_hint} using your `paper-ingestion` skill."
                         )
                     },
                     {
@@ -1350,19 +1314,22 @@ class AgentSystemFactory:
                 }
                 return
 
-            tools = build_ingestion_tools(
-                self.paper_store,
-                staged_doc=doc,
-                staged_raw=raw_bytes,
-                staged_filename=filename,
-                allow_url_tools=is_image,
-                http_client=http_client,
-                on_progress=_on_progress,
+            tools = self._with_ingestion_notebook(
+                build_ingestion_tools(
+                    self.paper_store,
+                    staged_doc=doc,
+                    staged_raw=raw_bytes,
+                    staged_filename=filename,
+                    allow_url_tools=is_image,
+                    http_client=http_client,
+                    on_progress=_on_progress,
+                )
             )
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
                 enable_web_search=self.settings.enable_web_search if is_image else False,
+                preactivated_skills=["paper-ingestion"],
             )
 
             prompt_input: Any
@@ -1378,11 +1345,7 @@ class AgentSystemFactory:
                     {
                         "text": (
                             f"Evaluate this uploaded PDF (filename: {filename}, "
-                            f"size: {len(raw_bytes)} bytes) directly with your native document "
-                            "understanding. If it is a valid research/technical paper, call "
-                            "`save_paper` with its title, authors, summary, key_findings, topics, "
-                            "sections, and page_count covering the full paper; otherwise explain "
-                            "why it was rejected."
+                            f"size: {len(raw_bytes)} bytes) using your `paper-ingestion` skill."
                         )
                     },
                     {
@@ -1404,17 +1367,7 @@ class AgentSystemFactory:
                     {
                         "text": (
                             f"Evaluate this uploaded image (filename: {filename}, format: {img_fmt}, "
-                            f"size: {len(raw_bytes)} bytes){kind_hint}.\n"
-                            "- If the image shows one or more research paper URLs, arXiv IDs, DOIs, "
-                            "or paper titles/reading lists: extract EACH distinct paper (up to 8), "
-                            "resolve/download its full PDF via `inspect_webpage` / "
-                            "`lookup_open_access_pdf` / `download_and_preview_paper`, and call "
-                            "`save_paper` for EACH valid research paper.\n"
-                            "- If the image itself is a single research paper page, scientific "
-                            "figure, table, or poster (not a list of external URLs): call "
-                            "`save_paper` directly with its title, summary, key_findings, and topics.\n"
-                            "- If the image is NOT a research paper or paper reference list: do NOT "
-                            "save it and explain why it was rejected."
+                            f"size: {len(raw_bytes)} bytes){kind_hint} using your `paper-ingestion` skill."
                         )
                     },
                     {
@@ -1437,7 +1390,7 @@ class AgentSystemFactory:
                 "stage": "analyzing",
                 "progress": 52,
                 "message": (
-                    "Analyzing poster / image with VLM agent..."
+                    "Analyzing image & resolving full paper with VLM agent..."
                     if is_image
                     else ("Reading full PDF with VLM agent..." if is_pdf else "Analyzing document with VLM agent...")
                 ),
@@ -1738,13 +1691,19 @@ class AgentSystemFactory:
                         return
                     oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
 
-            tools = build_ingestion_tools(
-                self.paper_store,
-                original_url=cleaned_url,
-                http_client=http_client,
-                on_progress=_on_progress,
+            tools = self._with_ingestion_notebook(
+                build_ingestion_tools(
+                    self.paper_store,
+                    original_url=cleaned_url,
+                    http_client=http_client,
+                    on_progress=_on_progress,
+                )
             )
-            agent = self._build_paper_agent(tools=tools, working_memory=wm)
+            agent = self._build_paper_agent(
+                tools=tools,
+                working_memory=wm,
+                preactivated_skills=["paper-ingestion"],
+            )
 
             prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
             if title:
@@ -1899,18 +1858,24 @@ class AgentSystemFactory:
         *,
         prompt: str,
         images: list[dict[str, Any]] | None = None,
+        explicit_paper_ids: list[str] | None = None,
     ) -> QueryRoutingDecision | None:
-        """Fail-open wrapper for Gemini Decision 1 query routing (thinking level / web vs library).
-
-        Deliberately passes NO paper catalog so paper discovery happens exclusively via
-        ``strands-dynamodb-storage`` (``DynamoDBMemoryStore`` vector search).
-        """
+        """Fail-open Decision 1 pre-flight: prompt injection, RAG yes/no, and skill selection."""
+        available_skills = [
+            {
+                "name": item.name,
+                "description": str(getattr(item, "description", "") or ""),
+            }
+            for item in self._skills
+            if isinstance(item, Skill)
+        ]
         try:
             routing = await self.decision_service.route_and_select_papers(
                 prompt=prompt,
                 papers=[],
-                explicit_paper_ids=None,
+                explicit_paper_ids=explicit_paper_ids,
                 images=images,
+                available_skills=available_skills,
             )
         except Exception as exc:
             wm.record_trace(
@@ -1921,27 +1886,30 @@ class AgentSystemFactory:
             )
             return None
         if routing is not None:
-            # Ensure Decision 1 never pre-selects or bypasses DynamoDBMemoryStore retrieval.
             routing.selected_paper_ids = []
             routing.paper_scores = {}
             wm.record_trace(
                 "decision_model",
                 "middleware",
                 "QueryRouter",
-                route=routing.route,
-                route_confidence=round(routing.route_confidence, 4),
-                thinking_level=routing.thinking_level,
+                needs_rag=routing.needs_rag,
+                needs_rag_prob=round(routing.needs_rag_prob, 4),
+                needs_skills=routing.needs_skills,
+                selected_skills=list(routing.selected_skills),
+                prompt_injection_prob=round(routing.prompt_injection_prob, 4),
+                is_prompt_injection=routing.is_prompt_injection,
                 attached_images=len(images or []),
                 latency_ms=routing.latency_ms,
             )
+            skills_summary = ", ".join(routing.selected_skills) if routing.selected_skills else "none"
             wm.record_thinking_step(
                 agent_name="decision_model",
                 cycle=0,
                 phase="routing",
                 text=(
-                    f"Selected route '{routing.route}' "
-                    f"(confidence {routing.route_confidence:.0%}, "
-                    f"thinking_level={routing.thinking_level})."
+                    f"Decision 1: prompt_injection={routing.is_prompt_injection}, "
+                    f"needs_rag={routing.needs_rag} ({routing.needs_rag_prob:.0%}), "
+                    f"skills=[{skills_summary}]."
                 ),
             )
         return routing
@@ -2240,25 +2208,56 @@ class AgentSystemFactory:
         signal = cancel_signal or threading.Event()
         active_sandbox: Sandbox | None = None
         try:
-            # Dynamic Query Router (thinking level / web research) without catalog bypass
+            # Focused Decision 1 pre-flight: prompt injection, RAG yes/no, and skill selection
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
                 images=images,
+                explicit_paper_ids=paper_ids,
             )
+            if routing is not None and routing.is_prompt_injection:
+                reason = (
+                    "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
+                    f"(p={routing.prompt_injection_prob:.2f}, "
+                    f"confidence={routing.prompt_injection_confidence:.2f})."
+                )
+                self._save_trace(
+                    self._build_trace_record(
+                        wm,
+                        trace_id=trace_id,
+                        action="ask",
+                        status="rejected",
+                        started_at_ms=started_ms,
+                        session_id=session_id,
+                        user_id=user_id,
+                        input_summary=prompt,
+                        output_summary=reason,
+                        error=reason,
+                        metrics={"decisions": {"routing": routing.to_dict()}},
+                    )
+                )
+                return InvocationOutput(
+                    answer=reason,
+                    stop_reason="rejected",
+                    session_id=session_id,
+                    user_id=user_id,
+                    loop_trace=wm.get_trace(),
+                    metrics={"decisions": {"routing": routing.to_dict()}},
+                    decisions={"routing": routing.to_dict()},
+                )
 
-            thinking_override = routing.thinking_level if routing is not None else None
             effective_prompt = self._build_effective_prompt(
                 prompt,
                 routing=routing,
                 paper_ids=paper_ids,
             )
 
+            enable_rag = routing.needs_rag if routing is not None else True
             on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
             memory_manager = self.paper_store.build_memory_manager(
                 allowed_paper_ids=paper_ids,
                 max_search_results=self.settings.memory_top_k,
-                enable_injection=True,
+                enable_injection=enable_rag,
                 telemetry_sink=on_telemetry,
                 visual_hit_sink=on_visual_hit,
                 session_id=session_id,
@@ -2271,15 +2270,21 @@ class AgentSystemFactory:
                 http_client=http_client,
                 active_sandbox=active_sandbox,
             )
+            preactivated: list[str] | None = None
+            if routing is not None:
+                if routing.selected_skills:
+                    preactivated = list(routing.selected_skills)
+                elif routing.load_learning_skill:
+                    preactivated = ["interactive-learning"]
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
                 memory_manager=memory_manager,
                 session_id=session_id,
                 user_id=user_id,
-                thinking_level_override=thinking_override,
                 enable_web_search=self.settings.enable_web_search,
                 sandbox=active_sandbox,
+                preactivated_skills=preactivated,
             )
 
             invocation_state: dict[str, Any] = {
@@ -2344,20 +2349,9 @@ class AgentSystemFactory:
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
 
-            # Multimodal Claim Verification over StructuredAnswer cards + prose against read PDF(s)/images
-            read_paper_ids = list(wm.get("read_paper_ids") or [])
-            claim_verification = await self._run_claim_verification(
-                wm,
-                answer=answer,
-                read_paper_ids=read_paper_ids,
-                structured_answer=structured_answer,
-            )
-
             decisions_payload: dict[str, Any] = {}
             if routing is not None:
                 decisions_payload["routing"] = routing.to_dict()
-            if claim_verification is not None:
-                decisions_payload["claim_verification"] = claim_verification
             if decisions_payload:
                 metrics_summary["decisions"] = decisions_payload
 
@@ -2514,27 +2508,65 @@ class AgentSystemFactory:
                 wm,
                 prompt=prompt,
                 images=images,
+                explicit_paper_ids=paper_ids,
             )
+            if routing is not None and routing.is_prompt_injection:
+                reason = (
+                    "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
+                    f"(p={routing.prompt_injection_prob:.2f}, "
+                    f"confidence={routing.prompt_injection_confidence:.2f})."
+                )
+                self._save_trace(
+                    self._build_trace_record(
+                        wm,
+                        trace_id=trace_id,
+                        action="ask",
+                        status="rejected",
+                        started_at_ms=started_ms,
+                        session_id=session_id,
+                        user_id=user_id,
+                        input_summary=prompt,
+                        output_summary=reason,
+                        error=reason,
+                        metrics={"decisions": {"routing": routing.to_dict()}},
+                    )
+                )
+                yield {
+                    "type": "done",
+                    "answer": reason,
+                    "session_id": session_id,
+                    "sources": [],
+                    "metrics": {"decisions": {"routing": routing.to_dict()}},
+                    "loop_trace": wm.get_trace(),
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                return
 
-            thinking_override = routing.thinking_level if routing is not None else None
             effective_prompt = self._build_effective_prompt(
                 prompt,
                 routing=routing,
                 paper_ids=paper_ids,
             )
             if routing is not None:
+                skills_label = (
+                    ", ".join(routing.selected_skills) if routing.selected_skills else "none"
+                )
                 yield {
                     "type": "thinking",
                     "cycle": 0,
-                    "message": f"Selected route: {routing.route.replace('_', ' ')}",
+                    "message": (
+                        f"Decision 1: RAG={'on' if routing.needs_rag else 'off'}, "
+                        f"skills=[{skills_label}]"
+                    ),
                     "timestamp_ms": int(time.time() * 1000),
                 }
 
+            enable_rag = routing.needs_rag if routing is not None else True
             on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
             memory_manager = self.paper_store.build_memory_manager(
                 allowed_paper_ids=paper_ids,
                 max_search_results=self.settings.memory_top_k,
-                enable_injection=True,
+                enable_injection=enable_rag,
                 telemetry_sink=on_telemetry,
                 visual_hit_sink=on_visual_hit,
                 session_id=session_id,
@@ -2547,15 +2579,21 @@ class AgentSystemFactory:
                 http_client=http_client,
                 active_sandbox=active_sandbox,
             )
+            preactivated: list[str] | None = None
+            if routing is not None:
+                if routing.selected_skills:
+                    preactivated = list(routing.selected_skills)
+                elif routing.load_learning_skill:
+                    preactivated = ["interactive-learning"]
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
                 memory_manager=memory_manager,
                 session_id=session_id,
                 user_id=user_id,
-                thinking_level_override=thinking_override,
                 enable_web_search=self.settings.enable_web_search,
                 sandbox=active_sandbox,
+                preactivated_skills=preactivated,
             )
 
             invocation_state: dict[str, Any] = {
@@ -2753,30 +2791,9 @@ class AgentSystemFactory:
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
 
-            read_paper_ids = list(wm.get("read_paper_ids") or [])
-            has_verifiable_papers = bool(read_paper_ids) or bool(
-                structured_answer is not None and structured_answer.paper_evaluations
-            )
-            if has_verifiable_papers:
-                yield {
-                    "type": "status",
-                    "phase": "thinking",
-                    "message": "Verifying claims against paper documents...",
-                    "session_id": session_id,
-                    "timestamp_ms": int(time.time() * 1000),
-                }
-            claim_verification = await self._run_claim_verification(
-                wm,
-                answer=answer,
-                read_paper_ids=read_paper_ids,
-                structured_answer=structured_answer,
-            )
-
             decisions_payload: dict[str, Any] = {}
             if routing is not None:
                 decisions_payload["routing"] = routing.to_dict()
-            if claim_verification is not None:
-                decisions_payload["claim_verification"] = claim_verification
             if decisions_payload:
                 metrics_summary["decisions"] = decisions_payload
 

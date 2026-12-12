@@ -748,6 +748,29 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return record
 
+    @app.get("/traces/{trace_id}/timeline")
+    async def get_trace_timeline(
+        trace_id: str,
+        include_cloudwatch: bool = True,
+    ) -> dict[str, Any]:
+        """Return a unified End-to-End Timeline for a trace."""
+        import os
+
+        from paper_core.timeline import build_trace_timeline
+
+        record = traces.get(trace_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
+        timeline = build_trace_timeline(
+            record,
+            region_name=os.getenv("AWS_REGION", "us-east-1"),
+            bff_log_group=os.getenv("BFF_LOG_GROUP_NAME", ""),
+            agentcore_log_group_prefix=os.getenv("AGENTCORE_LOG_GROUP_PREFIX", ""),
+            agent_runtime_arn=os.getenv("AGENT_RUNTIME_ARN", ""),
+            include_cloudwatch=include_cloudwatch,
+        )
+        return timeline.model_dump()
+
     @app.get("/rag-evals/overview")
     async def get_rag_evals_overview(
         paper_id: str | None = None,
