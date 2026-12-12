@@ -237,6 +237,8 @@ class AgentCoreStack(Stack):
             "ENABLE_WEB_SEARCH": "true",
             "ENABLE_WEB_FETCH": "true",
             "ENABLE_NOTEBOOK": "true",
+            "ENABLE_PAPER_SEARCH_MCP": "true",
+            "PAPER_SEARCH_MCP_TRANSPORT": "stdio",
             "ENABLE_PYTHON_REPL": "true" if config.enable_code_interpreter else "false",
             "SANDBOX_BACKEND": "agentcore" if config.enable_code_interpreter else "none",
             "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": config.code_interpreter_id,

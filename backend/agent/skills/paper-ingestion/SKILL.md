@@ -16,7 +16,7 @@ Follow this workflow whenever a file, image, or URL is submitted for ingestion i
 - A **conference/academic poster, slide, paper screenshot, abstract page, or reading list** is **not** a complete paper—the poster or excerpt alone is not enough.
 - Check whether the image or webpage describes **where to get the actual paper from** (title, authors, venue, URL, QR code, arXiv ID, DOI, or bibliography list).
 - For each distinct paper referenced (up to 8):
-  1. Look up an open-access full PDF using `lookup_open_access_pdf(query=..., doi=...)`, `inspect_webpage(url)`, and/or web search.
+  1. Look up the paper and an open-access full PDF using the `paper_search_*` MCP tools (e.g., `paper_search_search_papers`, `paper_search_search_arxiv`, `paper_search_search_pubmed`, `paper_search_search_semantic`, `paper_search_search_openalex`, `paper_search_get_crossref_paper_by_doi`, `paper_search_search_unpaywall`), `lookup_open_access_pdf(query=..., doi=...)`, `inspect_webpage(url)`, and/or web search.
   2. Download and inspect the full PDF via `download_and_preview_paper(pdf_url)`.
   3. Never bypass paywalls. If the full paper is paywalled or cannot be found, do **not** save the poster or abstract alone—explain clearly what you tried and ask the user to upload the full PDF or provide an open-access link.
 - Only save an image directly if it is a standalone original scientific figure, chart, table, or equation sheet with no underlying full paper to download.

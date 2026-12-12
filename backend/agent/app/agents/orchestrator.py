@@ -39,6 +39,7 @@ from strands.sandbox.base import Sandbox
 from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvironment
 from strands.session import SnapshotSessionManager
 from strands.storage import InMemoryStorage, S3Storage, Storage
+from strands.tools.mcp import MCPClient
 from strands.types.agent import Limits
 from strands.vended_plugins.skills import AgentSkills, Skill
 from strands.vended_tools.notebook import make_notebook
@@ -52,6 +53,7 @@ from app.agents.decisions import (
     QueryRoutingDecision,
     extract_verifiable_claims_from_structured_answer,
 )
+from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import (
     assert_unique_tool_names,
@@ -74,6 +76,7 @@ from app.sandbox import close_sandbox, create_sandbox
 
 MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
 MAX_RETURNED_VISUALS = 6
+_UNSET: Any = object()
 
 
 @dataclass(slots=True)
@@ -163,6 +166,7 @@ class AgentSystemFactory:
         decision_service: DecisionService | None = None,
         skills: list[Any] | None = None,
         sandbox_factory: Callable[[str], Sandbox | None] | None = None,
+        paper_search_mcp_client: MCPClient | None = _UNSET,
     ) -> None:
         if not isinstance(paper_store, DynamoDBPaperStore):
             raise TypeError(
@@ -183,6 +187,11 @@ class AgentSystemFactory:
         )
         self._skills: list[Any] = self._preload_skill_sources(raw_skills)
         self._sandbox_factory = sandbox_factory
+        self._paper_search_mcp_client: MCPClient | None = (
+            create_paper_search_mcp_client(settings)
+            if paper_search_mcp_client is _UNSET
+            else paper_search_mcp_client
+        )
 
     @staticmethod
     def _preload_skill_sources(raw_sources: list[Any]) -> list[Any]:
@@ -264,6 +273,8 @@ class AgentSystemFactory:
                     max_notebook_size_bytes=self.settings.notebook_max_size_bytes,
                 )
             )
+        if self._paper_search_mcp_client is not None:
+            tools.append(self._paper_search_mcp_client)
         # Strict isolation guard: only attach python_repl when backed by a real isolated Sandbox
         if (
             self.settings.enable_python_repl
@@ -376,13 +387,15 @@ class AgentSystemFactory:
         return matched
 
     def _with_ingestion_notebook(self, tools: list[Any]) -> list[Any]:
-        """Attach session notebook tool to ingestion workflows when enabled."""
-        if not self.settings.enable_notebook:
-            return tools
-        return [
-            *tools,
-            make_notebook(max_notebook_size_bytes=self.settings.notebook_max_size_bytes),
-        ]
+        """Attach session notebook and external paper-search MCP tools to ingestion workflows."""
+        extra: list[Any] = []
+        if self.settings.enable_notebook:
+            extra.append(
+                make_notebook(max_notebook_size_bytes=self.settings.notebook_max_size_bytes)
+            )
+        if self._paper_search_mcp_client is not None:
+            extra.append(self._paper_search_mcp_client)
+        return [*tools, *extra] if extra else tools
 
     def _build_paper_agent(
         self,
@@ -408,9 +421,9 @@ class AgentSystemFactory:
             "open questions, user interests, and any issues encountered.\n"
             "- Use the `skills` tool to activate specialized skills whenever a request matches "
             "one, and follow any pre-activated skill instructions below.\n"
-            "- Ground answers in the paper library (`search_papers`, `read_paper`) and clearly "
-            "distinguish stored papers from external/web knowledge. When `present_answer` is "
-            "available for knowledge answers, use it to render structured UI cards."
+            "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
+            "MCP tools for external academic search (arXiv, PubMed, Semantic Scholar, etc.) and "
+            "distinguish stored vs. external papers. Use `present_answer` for structured UI cards."
         )
 
         active_skills = self._resolve_preactivated_skills(preactivated_skills)

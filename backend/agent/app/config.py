@@ -33,6 +33,21 @@ class Settings(BaseSettings):
     notebook_max_size_bytes: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
     enable_python_repl: bool = True
 
+    # External academic paper search MCP server (openags/paper-search-mcp)
+    enable_paper_search_mcp: bool = True
+    paper_search_mcp_transport: Literal["stdio", "http"] = "stdio"
+    paper_search_mcp_url: str = ""
+    paper_search_mcp_command: str = ""
+    paper_search_mcp_args: str = "-m paper_search_mcp.server"
+    paper_search_mcp_prefix: str = "paper_search"
+    paper_search_mcp_allowed_tools: str = (
+        "search_papers,search_arxiv,search_pubmed,search_biorxiv,search_medrxiv,"
+        "search_semantic,search_openalex,search_crossref,get_crossref_paper_by_doi,"
+        "search_europepmc,search_pmc,search_dblp,search_core,search_doaj,"
+        "search_unpaywall,search_openreview,get_citing_papers,get_referenced_papers"
+    )
+    paper_search_mcp_startup_timeout: int = Field(default=30, ge=5, le=120)
+
     # Pluggable Strands Sandbox (python_repl is ONLY attached when an isolated sandbox is active)
     sandbox_backend: Literal["none", "agentcore", "docker", "ssh"] = "none"
     sandbox_agentcore_code_interpreter_id: str = "aws.codeinterpreter.v1"
@@ -121,6 +136,10 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
 
     @property
+    def paper_search_mcp_allowed_tools_list(self) -> list[str]:
+        return [t.strip() for t in self.paper_search_mcp_allowed_tools.split(",") if t.strip()]
+
+    @property
     def agent_skills_dirs_list(self) -> list[str]:
         dirs = [p.strip() for p in self.agent_skills_dirs.split(",") if p.strip()]
         if self.enable_default_skills and DEFAULT_BUNDLED_SKILLS_DIR.is_dir():
@@ -152,6 +171,17 @@ class Settings(BaseSettings):
                 "web_fetch": (
                     "native Strands vended_tools.web_fetch (markdown)"
                     if self.enable_web_fetch
+                    else "disabled"
+                ),
+                "paper_search_mcp": (
+                    f"openags/paper-search-mcp ({self.paper_search_mcp_transport}, "
+                    f"prefix={self.paper_search_mcp_prefix}, "
+                    f"{len(self.paper_search_mcp_allowed_tools_list)} allowed tools)"
+                    if self.enable_paper_search_mcp
+                    and (
+                        self.paper_search_mcp_transport == "stdio"
+                        or bool(self.paper_search_mcp_url.strip())
+                    )
                     else "disabled"
                 ),
                 "notebook": (
