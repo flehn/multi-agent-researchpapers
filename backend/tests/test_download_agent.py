@@ -225,3 +225,86 @@ async def test_acquire_paper_tool_runs_concurrently_for_multiple_papers(tmp_path
     assert out1["status"] == "saved"
     assert out2["status"] == "saved"
     assert len(parent_wm.get("saved_paper_ids") or []) == 2
+
+
+@pytest.mark.asyncio
+async def test_doi_and_arxiv_dedup_skips_redownload_and_llm(tmp_path: Path) -> None:
+    pdf_bytes = _make_pdf("Strategic PAC Learnability via Geometric Definability\nDOI: 10.1145/3589334.3645568", pages=2)
+    download_calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal download_calls
+        download_calls += 1
+        if request.url.path.endswith("/2605.13426v1.pdf"):
+            return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+        return httpx.Response(404)
+
+    cfg = Settings(
+        enable_stash=False,
+        stash_storage_prefix=str(tmp_path / "stash"),
+        download_agent_provider="openrouter",
+    )
+    store = create_local_dynamodb_paper_store(tmp_path / "store")
+
+    # Initial save via download_and_preview_paper + save_paper
+    from app.agents.tools import build_ingestion_tools
+
+    wm = SharedWorkingMemory()
+    ctx = SimpleNamespace(invocation_state={WORKING_MEMORY_STATE_KEY: wm, "user_id": "user-1"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        tools = {t.tool_name: t for t in build_ingestion_tools(store, original_url="", allow_url_tools=True, http_client=client, added_by_user_id="user-1")}
+        dl = await tools["download_and_preview_paper"]._tool_func(
+            ctx,
+            url="https://arxiv.org/pdf/2605.13426v1.pdf",
+            title="Strategic PAC Learnability via Geometric Definability",
+        )
+        assert dl["status"] == "success"
+        saved = json.loads(
+            await tools["save_paper"]._tool_func(
+                ctx,
+                title="Strategic PAC Learnability via Geometric Definability",
+                summary="PAC learnability characterization.",
+            )
+        )
+        assert saved["saved"] is True
+        paper_id = saved["paper_id"]
+        assert download_calls == 1
+
+        # 1. Re-requesting via DOI URL short-circuits run_paper_download_agent with 0 LLM calls and 0 HTTP calls
+        class _NeverCalledFactory(ModelProviderFactory):
+            def build(self, *args: Any, **kwargs: Any) -> Any:
+                raise AssertionError("LLM should not be invoked for already-ingested DOI!")
+
+        parent_wm = SharedWorkingMemory()
+        dedup_by_doi = await run_paper_download_agent(
+            settings=cfg,
+            model_factory=_NeverCalledFactory(cfg),
+            paper_store=store,
+            doi="https://doi.org/10.1145/3589334.3645568",
+            user_id="user-2",
+            http_client=client,
+            parent_wm=parent_wm,
+        )
+        assert dedup_by_doi.status == "saved"
+        assert dedup_by_doi.model_used == "dedup-skip"
+        assert dedup_by_doi.saved_paper_ids == [paper_id]
+        assert download_calls == 1
+
+        # 2. Re-requesting via arXiv DOI (10.48550/arXiv.2605.13426) also short-circuits
+        dedup_by_arxiv_doi = await run_paper_download_agent(
+            settings=cfg,
+            model_factory=_NeverCalledFactory(cfg),
+            paper_store=store,
+            doi="10.48550/arXiv.2605.13426",
+            user_id="user-3",
+            http_client=client,
+        )
+        assert dedup_by_arxiv_doi.model_used == "dedup-skip"
+        assert dedup_by_arxiv_doi.saved_paper_ids == [paper_id]
+        assert download_calls == 1
+
+        # 3. Owners were merged without re-indexing
+        meta = await store.aget_meta(paper_id)
+        assert meta is not None
+        assert set(meta.added_by_user_ids) >= {"user-1", "user-2", "user-3"}
+

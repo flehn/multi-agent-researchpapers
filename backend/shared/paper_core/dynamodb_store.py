@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -75,6 +76,47 @@ PAPERS_MEMORY_STORE_NAME = "papers"
 MAX_TEXT_CHUNKS_PER_PAPER = DEFAULT_MAX_CHUNKS_PER_PAPER
 TEXT_CHUNK_CHARS = DEFAULT_CHUNK_CHARS
 TEXT_CHUNK_OVERLAP_CHARS = DEFAULT_CHUNK_OVERLAP_CHARS
+
+_DOI_RE = re.compile(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", re.IGNORECASE)
+_ARXIV_NEW_RE = re.compile(r"(?:arxiv[:/\s]+|arxiv\.org/(?:abs|pdf|html)/)(\d{4}\.\d{4,5})(?:v\d+)?", re.IGNORECASE)
+_ARXIV_DOI_RE = re.compile(r"10\.48550/arxiv\.(\d{4}\.\d{4,5})(?:v\d+)?", re.IGNORECASE)
+_ARXIV_BARE_RE = re.compile(r"^(\d{4}\.\d{4,5})(?:v\d+)?$")
+
+
+def normalize_doi(raw: str | None) -> str:
+    """Normalize a DOI string or URL (e.g., 'https://doi.org/10.1145/1234' -> '10.1145/1234')."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    match = _DOI_RE.search(text)
+    if not match:
+        return ""
+    return match.group(1).rstrip(".,;:)").lower()
+
+
+def extract_doi_from_text(text: str | None) -> str:
+    """Extract the first canonical DOI from arbitrary text (e.g., page 1 of a paper)."""
+    if not text:
+        return ""
+    return normalize_doi(text[:6000])
+
+
+def normalize_arxiv_id(raw: str | None) -> str:
+    """Extract a versionless canonical arXiv ID (e.g., '2605.13426') from a URL, DOI, or ID."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    for pattern in (_ARXIV_DOI_RE, _ARXIV_NEW_RE, _ARXIV_BARE_RE):
+        match = pattern.search(text)
+        if match:
+            return match.group(1).lower()
+    return ""
+
+
+def normalize_title(raw: str | None) -> str:
+    """Normalize a paper title for exact duplicate comparison."""
+    cleaned = re.sub(r"[^a-z0-9]+", " ", (raw or "").lower()).strip()
+    return cleaned
 
 
 def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
@@ -903,6 +945,15 @@ class DynamoDBPaperStore(PaperStore):
     def _hash_key(sha256_hex: str) -> str:
         return f"{HASH_INDEX_PREFIX}{sha256_hex}"
 
+    @staticmethod
+    def _doi_key(normalized_doi: str) -> str:
+        digest = hashlib.sha256(normalized_doi.encode("utf-8")).hexdigest()
+        return f"doi/{digest}"
+
+    @staticmethod
+    def _arxiv_key(normalized_arxiv_id: str) -> str:
+        return f"arxiv/{normalized_arxiv_id}"
+
     # --- Inverted-index BM25 (used when search_engine is None) ---
 
     def _memory_key_for(self, content: str) -> str:
@@ -1412,6 +1463,99 @@ class DynamoDBPaperStore(PaperStore):
             return None
         return await self.aget_meta(pid)
 
+    async def afind_by_doi(self, doi: str) -> PaperMetadata | None:
+        """O(1) lookup of an already-ingested paper by normalized DOI."""
+        norm = normalize_doi(doi)
+        if not norm:
+            return None
+        raw_pid = await self.catalog_storage.read(self._doi_key(norm))
+        if not raw_pid:
+            return None
+        pid = raw_pid.decode("utf-8", errors="ignore").strip()
+        return await self.aget_meta(pid) if pid else None
+
+    async def afind_by_arxiv_id(self, arxiv_ref: str) -> PaperMetadata | None:
+        """O(1) lookup of an already-ingested paper by versionless arXiv ID."""
+        norm = normalize_arxiv_id(arxiv_ref)
+        if not norm:
+            return None
+        raw_pid = await self.catalog_storage.read(self._arxiv_key(norm))
+        if not raw_pid:
+            return None
+        pid = raw_pid.decode("utf-8", errors="ignore").strip()
+        return await self.aget_meta(pid) if pid else None
+
+    async def afind_existing_paper(
+        self,
+        *,
+        doi: str = "",
+        url: str = "",
+        title: str = "",
+        content_sha256: str = "",
+    ) -> PaperMetadata | None:
+        """Check whether a paper already exists by SHA-256, DOI, arXiv ID, URL, or exact title."""
+        if content_sha256:
+            hit = await self.afind_by_content_hash(content_sha256)
+            if hit is not None:
+                return hit
+
+        norm_doi = normalize_doi(doi) or normalize_doi(url)
+        if norm_doi:
+            hit = await self.afind_by_doi(norm_doi)
+            if hit is not None:
+                return hit
+
+        norm_arxiv = normalize_arxiv_id(doi) or normalize_arxiv_id(url)
+        if norm_arxiv:
+            hit = await self.afind_by_arxiv_id(norm_arxiv)
+            if hit is not None:
+                return hit
+
+        # Fallback scan of lightweight catalog metadata (catches papers ingested before DOI/arXiv indexes).
+        norm_url = (url or "").strip().rstrip("/").lower()
+        norm_title = normalize_title(title)
+        if not (norm_doi or norm_arxiv or norm_url or len(norm_title) >= 12):
+            return None
+
+        existing_list = await self.alist_papers()
+        for meta in existing_list:
+            if norm_doi:
+                meta_doi = normalize_doi(meta.doi) or normalize_doi(meta.source_ref)
+                if meta_doi and meta_doi == norm_doi:
+                    return meta
+            if norm_arxiv:
+                meta_arxiv = (
+                    normalize_arxiv_id(meta.arxiv_id)
+                    or normalize_arxiv_id(meta.doi)
+                    or normalize_arxiv_id(meta.source_ref)
+                )
+                if meta_arxiv and meta_arxiv == norm_arxiv:
+                    return meta
+            if norm_url and (meta.source_ref or "").strip().rstrip("/").lower() == norm_url:
+                return meta
+            if len(norm_title) >= 12 and normalize_title(meta.title) == norm_title:
+                return meta
+        return None
+
+    async def aadd_owner_if_missing(
+        self,
+        paper_id: str,
+        user_id: str | None,
+    ) -> PaperMetadata | None:
+        """Record an additional uploader on an existing paper without re-uploading or re-embedding."""
+        meta = await self.aget_meta(paper_id)
+        if meta is None:
+            return None
+        uid = (user_id or "").strip()
+        if uid and uid not in meta.added_by_user_ids:
+            updated_owners = [*meta.added_by_user_ids, uid]
+            meta = meta.model_copy(update={"added_by_user_ids": updated_owners})
+            await self.catalog_storage.write(
+                self._meta_key(paper_id),
+                meta.model_dump_json().encode("utf-8"),
+            )
+        return meta
+
     async def aget_meta(self, paper_id: str) -> PaperMetadata | None:
         """Read ONLY lightweight metadata JSON (avoids loading full pages/text)."""
         raw = await self.catalog_storage.read(self._meta_key(paper_id))
@@ -1479,6 +1623,16 @@ class DynamoDBPaperStore(PaperStore):
                         await self.catalog_storage.delete(self._visual_key(meta.paper_id, asset_id))
             raise
 
+        if not meta.doi:
+            first_page_text = document.pages[0].text if document.pages else document.full_text
+            meta.doi = normalize_doi(meta.source_ref) or extract_doi_from_text(first_page_text)
+        else:
+            meta.doi = normalize_doi(meta.doi) or meta.doi.strip().lower()
+        if not meta.arxiv_id:
+            meta.arxiv_id = normalize_arxiv_id(meta.doi) or normalize_arxiv_id(meta.source_ref)
+        else:
+            meta.arxiv_id = normalize_arxiv_id(meta.arxiv_id) or meta.arxiv_id.strip().lower()
+
         await self.catalog_storage.write(
             self._doc_key(meta.paper_id),
             document.model_dump_json().encode("utf-8"),
@@ -1490,6 +1644,16 @@ class DynamoDBPaperStore(PaperStore):
         if meta.content_sha256:
             await self.catalog_storage.write(
                 self._hash_key(meta.content_sha256),
+                meta.paper_id.encode("utf-8"),
+            )
+        if meta.doi:
+            await self.catalog_storage.write(
+                self._doi_key(meta.doi),
+                meta.paper_id.encode("utf-8"),
+            )
+        if meta.arxiv_id:
+            await self.catalog_storage.write(
+                self._arxiv_key(meta.arxiv_id),
                 meta.paper_id.encode("utf-8"),
             )
         await self._notify_progress(
@@ -1614,6 +1778,14 @@ class DynamoDBPaperStore(PaperStore):
             if existing_meta.content_sha256:
                 with contextlib.suppress(Exception):
                     await self.catalog_storage.delete(self._hash_key(existing_meta.content_sha256))
+            if existing_meta.doi:
+                with contextlib.suppress(Exception):
+                    await self.catalog_storage.delete(self._doi_key(normalize_doi(existing_meta.doi) or existing_meta.doi))
+            if existing_meta.arxiv_id:
+                with contextlib.suppress(Exception):
+                    await self.catalog_storage.delete(
+                        self._arxiv_key(normalize_arxiv_id(existing_meta.arxiv_id) or existing_meta.arxiv_id)
+                    )
             if (
                 self._s3_bucket
                 and existing_meta.raw_storage_key

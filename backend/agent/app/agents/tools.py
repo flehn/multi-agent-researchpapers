@@ -712,22 +712,67 @@ def build_ingestion_tools(
         tool_context: ToolContext,
         url: str,
         title: str = "",
+        doi: str = "",
     ) -> dict[str, Any]:
         """Download a paper into Stash + keyed staging and return ONLY a Page-1 preview.
 
-        Full PDFs and full extracted text are written to the session Stash workspace so
-        multi-paper ingestion does not bloat the context window. Callers can call this
-        tool concurrently for multiple papers, verify each from Page 1, and inspect the
-        full text via ``read`` only when Page 1 looks incomplete or non-paper.
+        Checks whether the paper already exists in the Knowledge Base (by DOI, arXiv ID,
+        URL, or exact title) BEFORE downloading so existing papers are never re-added.
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
+        owner_id = (
+            added_by_user_id
+            or str(tool_context.invocation_state.get("user_id") or "").strip()
+            or None
+        )
         try:
+            existing = await store.afind_existing_paper(doi=doi, url=url, title=title)
+            if existing is not None:
+                updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
+                saved_ids = list(wm.get("saved_paper_ids") or [])
+                if updated_meta.paper_id not in saved_ids:
+                    saved_ids.append(updated_meta.paper_id)
+                    wm.put("saved_paper_ids", saved_ids, author="paper_agent")
+                wm.put("saved_paper_id", updated_meta.paper_id, author="paper_agent")
+                wm.record_trace(
+                    "paper_agent",
+                    "tool",
+                    "download_and_preview_paper",
+                    url=url,
+                    doi=doi or updated_meta.doi,
+                    already_exists=True,
+                    paper_id=updated_meta.paper_id,
+                )
+                return {
+                    "status": "success",
+                    "content": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "downloaded": False,
+                                    "already_exists": True,
+                                    "paper_id": updated_meta.paper_id,
+                                    "title": updated_meta.title,
+                                    "doi": updated_meta.doi,
+                                    "arxiv_id": updated_meta.arxiv_id,
+                                    "message": (
+                                        f"Paper '{updated_meta.title}' ({updated_meta.paper_id}) is already in the "
+                                        "Knowledge Base; skipped re-downloading and re-indexing."
+                                    ),
+                                }
+                            )
+                        }
+                    ],
+                }
+
             doc, raw_bytes, filename = await fetch_and_parse_url(
                 url,
                 source_ref=original_url or url,
                 title_override=title.strip() or None,
                 http_client=http_client,
             )
+            if doi.strip() and not doc.metadata.doi:
+                doc.metadata.doi = doi.strip()
             paper_key = str(doc.metadata.paper_id)
             method = "pdf" if doc.metadata.has_raw_pdf else "html"
             stash_paths: dict[str, str] | None = None
@@ -849,6 +894,7 @@ def build_ingestion_tools(
         main_approach: str = "",
         limitations: list[str] | None = None,
         paper_key: str = "",
+        doi: str = "",
     ) -> str:
         """Persist a verified staged paper (full PDF + text chunks + multimodal figures) via DynamoDBStorage.
 
@@ -874,21 +920,55 @@ def build_ingestion_tools(
             )
 
         doc = entry["doc"]
-        # Deduplicate identical binary uploads by SHA-256 hash so re-uploads update in place.
-        existing_owners: list[str] = list(doc.metadata.added_by_user_ids)
-        if doc.metadata.content_sha256:
-            existing = await store.afind_by_content_hash(doc.metadata.content_sha256)
-            if existing is not None:
-                doc.metadata.paper_id = existing.paper_id
-                for uid in existing.added_by_user_ids:
-                    if uid and uid not in existing_owners:
-                        existing_owners.append(uid)
+        if doi.strip() and not doc.metadata.doi:
+            doc.metadata.doi = doi.strip()
 
         owner_id = (
             added_by_user_id
             or str(tool_context.invocation_state.get("user_id") or "").strip()
             or None
         )
+
+        # Deduplicate by SHA-256, DOI, arXiv ID, or URL — skip re-uploading & re-embedding if already present.
+        existing = await store.afind_existing_paper(
+            doi=doc.metadata.doi,
+            url=entry.get("resolved_url") or doc.metadata.source_ref,
+            content_sha256=doc.metadata.content_sha256,
+        )
+        if existing is not None:
+            updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
+            saved_ids = list(wm.get("saved_paper_ids") or [])
+            if updated_meta.paper_id not in saved_ids:
+                saved_ids.append(updated_meta.paper_id)
+                wm.put("saved_paper_ids", saved_ids, author="paper_agent")
+            wm.put("saved_paper_id", updated_meta.paper_id, author="paper_agent")
+            wm.put("resolved_url", entry.get("resolved_url"), author="paper_agent")
+            wm.put("ingest_method", entry.get("method") or "upload", author="paper_agent")
+            wm.record_trace(
+                "paper_agent",
+                "tool",
+                "save_paper",
+                paper_id=updated_meta.paper_id,
+                paper_key=resolved_key,
+                title=updated_meta.title,
+                already_exists=True,
+                skipped_reindex=True,
+                storage="strands-dynamodb-storage",
+            )
+            return json.dumps(
+                {
+                    "saved": True,
+                    "already_exists": True,
+                    "skipped_reindex": True,
+                    "paper_key": resolved_key,
+                    "paper_id": updated_meta.paper_id,
+                    "title": updated_meta.title,
+                    "doi": updated_meta.doi,
+                    "page_count": updated_meta.page_count,
+                }
+            )
+
+        existing_owners: list[str] = list(doc.metadata.added_by_user_ids)
         if owner_id and owner_id not in existing_owners:
             existing_owners.append(owner_id)
         doc.metadata.added_by_user_ids = existing_owners

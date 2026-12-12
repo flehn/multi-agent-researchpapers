@@ -265,6 +265,8 @@ class PaperMetadata(BaseModel):
     raw_storage_key: str | None = None
     document_storage_key: str | None = None
     content_sha256: str = ""
+    doi: str = ""
+    arxiv_id: str = ""
     tenant_id: str = "default"
     added_by_user_ids: list[str] = Field(default_factory=list)
     added_by_me: bool = False

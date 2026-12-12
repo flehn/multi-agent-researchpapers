@@ -237,6 +237,40 @@ async def run_paper_download_agent(
     parent_wm: SharedWorkingMemory | None = None,
 ) -> DownloadAgentResult:
     """Run ``paper_download_agent`` with automatic fallback from primary to secondary OpenRouter model."""
+    existing = await paper_store.afind_existing_paper(
+        doi=doi,
+        url=url or (oa_hint_url or ""),
+        title=title,
+    )
+    if existing is not None:
+        updated_meta = await paper_store.aadd_owner_if_missing(existing.paper_id, user_id) or existing
+        if parent_wm is not None:
+            parent_saved = list(parent_wm.get("saved_paper_ids") or [])
+            if updated_meta.paper_id not in parent_saved:
+                parent_saved.append(updated_meta.paper_id)
+                parent_wm.put("saved_paper_ids", parent_saved, author=PAPER_DOWNLOAD_AGENT_NAME)
+            parent_wm.put("saved_paper_id", updated_meta.paper_id, author=PAPER_DOWNLOAD_AGENT_NAME)
+            parent_wm.record_trace(
+                PAPER_DOWNLOAD_AGENT_NAME,
+                "subagent",
+                "acquire_paper",
+                title=updated_meta.title[:120],
+                doi=updated_meta.doi,
+                status="already_exists",
+                paper_id=updated_meta.paper_id,
+            )
+        return DownloadAgentResult(
+            status="saved",
+            message=(
+                f"Already in library: '{updated_meta.title}' ({updated_meta.paper_id}) "
+                "— skipped re-downloading."
+            ),
+            saved_paper_ids=[updated_meta.paper_id],
+            resolved_url=updated_meta.source_ref or url or None,
+            method="existing",
+            model_used="dedup-skip",
+        )
+
     owns_workspace = stash_workspace is None
     workspace = stash_workspace or await asyncio.to_thread(
         prepare_stash_workspace,
