@@ -234,6 +234,7 @@ def test_hardened_defaults_and_async_sqs_ingestion() -> None:
             "search_engine_backend": "qdrant",
             "search_engine_url": "http://qdrant.internal:6333",
             "origin_verify_secret": "cf-origin-secret-token",
+            "cloudfront_prefix_list_id": "pl-3b927c52",
             "agent_image_uri": TEST_AGENT_IMAGE,
             "bff_image_uri": TEST_BFF_IMAGE,
             "auth_callback_urls": ["https://papers.example.com"],
@@ -242,6 +243,18 @@ def test_hardened_defaults_and_async_sqs_ingestion() -> None:
         env=TEST_ENV,
     )
     stacks = {stack.stack_name: stack for stack in app.node.children}
+
+    # NetworkStack restricts ALB ingress to CloudFront managed prefix list when configured
+    net_tpl = Template.from_stack(stacks["paper-qa-prod-network"])
+    net_tpl.has_resource_properties(
+        "AWS::EC2::SecurityGroupIngress",
+        {
+            "FromPort": 80,
+            "ToPort": 80,
+            "IpProtocol": "tcp",
+            "SourcePrefixListId": "pl-3b927c52",
+        },
+    )
 
     # AgentCoreMemory is off by default (no unused paid resource)
     ac_tpl = Template.from_stack(stacks["paper-qa-prod-agentcore"])
@@ -253,7 +266,7 @@ def test_hardened_defaults_and_async_sqs_ingestion() -> None:
                 {
                     "SEARCH_ENGINE_BACKEND": "qdrant",
                     "SEARCH_ENGINE_URL": "http://qdrant.internal:6333",
-                    "RERANKER_BUDGET_MS": "35",
+                    "RERANKER_BUDGET_MS": "1200",
                 }
             )
         },
@@ -272,6 +285,37 @@ def test_hardened_defaults_and_async_sqs_ingestion() -> None:
 
     # EdgeStack passes Cognito Pool/Client IDs, SQS queue URL, and CloudFront X-Origin-Verify
     edge_tpl = Template.from_stack(stacks["paper-qa-prod-edge"])
+    edge_tpl.has_resource_properties(
+        "AWS::ElasticLoadBalancingV2::Listener",
+        {
+            "DefaultActions": [
+                Match.object_like(
+                    {
+                        "Type": "fixed-response",
+                        "FixedResponseConfig": Match.object_like({"StatusCode": "403"}),
+                    }
+                )
+            ]
+        },
+    )
+    edge_tpl.has_resource_properties(
+        "AWS::ElasticLoadBalancingV2::ListenerRule",
+        {
+            "Priority": 10,
+            "Conditions": Match.array_with(
+                [
+                    {"Field": "path-pattern", "PathPatternConfig": {"Values": ["/api/*"]}},
+                    {
+                        "Field": "http-header",
+                        "HttpHeaderConfig": {
+                            "HttpHeaderName": "X-Origin-Verify",
+                            "Values": ["cf-origin-secret-token"],
+                        },
+                    },
+                ]
+            ),
+        },
+    )
     edge_tpl.has_resource_properties(
         "AWS::ECS::TaskDefinition",
         {

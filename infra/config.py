@@ -62,7 +62,7 @@ class PlatformConfig:
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
     reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
     reranker_candidates: int = 20
-    reranker_budget_ms: int = 35
+    reranker_budget_ms: int = 1200
     reranker_skip_margin: float = 0.25
 
     retrieval_mode: str = "hybrid"
@@ -75,6 +75,7 @@ class PlatformConfig:
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
     cors_allowed_origins: tuple[str, ...] = ()
     origin_verify_secret: str = ""
+    cloudfront_prefix_list_id: str = ""
 
     agent_image_uri: str = ""
     bff_image_uri: str = ""
@@ -187,7 +188,7 @@ class PlatformConfig:
             reranker_budget_ms=int(
                 scope.node.try_get_context("reranker_budget_ms")
                 if scope.node.try_get_context("reranker_budget_ms") is not None
-                else 35
+                else 1200
             ),
             reranker_skip_margin=float(
                 scope.node.try_get_context("reranker_skip_margin")
@@ -218,6 +219,9 @@ class PlatformConfig:
                 (),
             ),
             origin_verify_secret=str(scope.node.try_get_context("origin_verify_secret") or ""),
+            cloudfront_prefix_list_id=str(
+                scope.node.try_get_context("cloudfront_prefix_list_id") or ""
+            ),
             agent_image_uri=str(scope.node.try_get_context("agent_image_uri") or ""),
             bff_image_uri=str(scope.node.try_get_context("bff_image_uri") or ""),
         )

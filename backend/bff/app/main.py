@@ -27,6 +27,7 @@ from paper_core.embedder import (
     DEFAULT_NEMOTRON_URL,
     build_embedder,
 )
+from paper_core.logging_config import configure_service_logging
 from paper_core.models import PaperMetadata
 from paper_core.rag_evals import RagSearchTrace
 from paper_core.reranker import (
@@ -152,6 +153,7 @@ def create_app(
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
 ) -> FastAPI:
+    logger = configure_service_logging("bff")
     region = aws_region or os.getenv("AWS_REGION", "us-east-1")
     runtime_arn = (
         agent_runtime_arn
@@ -272,6 +274,8 @@ def create_app(
 
     def _invoke_runtime(payload_dict: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
         runtime_session_id = _normalize_runtime_session_id(session_id)
+        action = str(payload_dict.get("action") or "ask")
+        t0 = time.perf_counter()
         try:
             result = client.invoke_agent_runtime(
                 agentRuntimeArn=runtime_arn,
@@ -281,10 +285,24 @@ def create_app(
                 payload=json.dumps(payload_dict).encode("utf-8"),
             )
         except Exception as exc:
+            logger.error(
+                "agentcore_invoke_failed action=%s session_id=%s duration_ms=%.1f error=%s",
+                action,
+                runtime_session_id,
+                (time.perf_counter() - t0) * 1000.0,
+                exc,
+            )
             raise HTTPException(
                 status_code=502, detail=f"AgentCore Runtime invocation failed: {exc}"
             ) from exc
-        return _decode_runtime_response(result.get("response", result))
+        decoded = _decode_runtime_response(result.get("response", result))
+        logger.info(
+            "agentcore_invoke_ok action=%s session_id=%s duration_ms=%.1f",
+            action,
+            runtime_session_id,
+            (time.perf_counter() - t0) * 1000.0,
+        )
+        return decoded
 
     @app.get("/ping")
     def ping() -> dict[str, Any]:

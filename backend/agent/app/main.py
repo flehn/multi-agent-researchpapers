@@ -21,6 +21,7 @@ from paper_core.dynamodb_store import (
     create_local_dynamodb_paper_store,
 )
 from paper_core.embedder import build_embedder
+from paper_core.logging_config import configure_service_logging
 from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer, VisualEvidence
 from paper_core.rag_evals import RagSearchTrace
 from paper_core.reranker import build_reranker
@@ -193,6 +194,7 @@ def create_app(
     agent_system: AgentSystemFactory | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
+    logger = configure_service_logging("agent")
     cfg = settings or Settings()
     store = paper_store or _build_paper_store(cfg)
     traces = trace_store or _build_trace_store(cfg)
@@ -324,6 +326,15 @@ def create_app(
         )
         user_id = payload.user_id or "anonymous"
         wants_stream = payload.stream or bool(accept and "text/event-stream" in accept.lower())
+        logger.info(
+            "invocation_start action=%s session_id=%s user_id=%s stream=%s papers=%d images=%d",
+            payload.action,
+            session_id,
+            user_id,
+            wants_stream,
+            len(payload.paper_ids or []),
+            len(payload.images),
+        )
 
         if payload.action == "ingest_link":
             if not payload.url:

@@ -295,18 +295,55 @@ class EdgeStack(Stack):
         )
 
         listener = self.alb.add_listener("HttpListener", port=80, open=False)
-        listener.add_targets(
-            "BffTargetGroup",
-            port=8080,
-            protocol=elbv2.ApplicationProtocol.HTTP,
-            targets=[service],
-            health_check=elbv2.HealthCheck(
-                path="/ping",
-                healthy_http_codes="200",
-                interval=Duration.seconds(30),
-                timeout=Duration.seconds(5),
-            ),
+        health_check = elbv2.HealthCheck(
+            path="/ping",
+            healthy_http_codes="200",
+            interval=Duration.seconds(30),
+            timeout=Duration.seconds(5),
         )
+        if config.enable_frontend:
+            # CloudFront only forwards /api/* to the ALB; reject direct scanner probes
+            # (/, /boaform/*, /metrics, etc.) at the ALB before they reach ECS.
+            target_group = elbv2.ApplicationTargetGroup(
+                self,
+                "BffTargetGroup",
+                vpc=vpc,
+                port=8080,
+                protocol=elbv2.ApplicationProtocol.HTTP,
+                targets=[service],
+                health_check=health_check,
+            )
+            listener.add_action(
+                "DefaultDenyDirectAlb",
+                action=elbv2.ListenerAction.fixed_response(
+                    status_code=403,
+                    content_type="text/plain",
+                    message_body="Forbidden",
+                ),
+            )
+            conditions: list[elbv2.ListenerCondition] = [
+                elbv2.ListenerCondition.path_patterns(["/api/*"]),
+            ]
+            if config.origin_verify_secret:
+                conditions.append(
+                    elbv2.ListenerCondition.http_header(
+                        "X-Origin-Verify", [config.origin_verify_secret]
+                    )
+                )
+            listener.add_action(
+                "AllowCloudFrontApiOnly",
+                priority=10,
+                conditions=conditions,
+                action=elbv2.ListenerAction.forward([target_group]),
+            )
+        else:
+            listener.add_targets(
+                "BffTargetGroup",
+                port=8080,
+                protocol=elbv2.ApplicationProtocol.HTTP,
+                targets=[service],
+                health_check=health_check,
+            )
 
         CfnOutput(self, "AlbDnsName", value=self.alb.load_balancer_dns_name)
 

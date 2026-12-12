@@ -83,15 +83,21 @@ class NetworkStack(Stack):
             description="Security group for internet-facing Application Load Balancer",
             allow_all_outbound=True,
         )
+        ingress_peer = (
+            ec2.Peer.prefix_list(config.cloudfront_prefix_list_id)
+            if config.cloudfront_prefix_list_id
+            else ec2.Peer.any_ipv4()
+        )
+        ingress_source = "CloudFront origin-facing prefix list" if config.cloudfront_prefix_list_id else "public"
         self.alb_sg.add_ingress_rule(
-            ec2.Peer.any_ipv4(),
+            ingress_peer,
             ec2.Port.tcp(80),
-            "Allow HTTP ingress",
+            f"Allow HTTP ingress from {ingress_source}",
         )
         self.alb_sg.add_ingress_rule(
-            ec2.Peer.any_ipv4(),
+            ingress_peer,
             ec2.Port.tcp(443),
-            "Allow HTTPS ingress",
+            f"Allow HTTPS ingress from {ingress_source}",
         )
 
         CfnOutput(self, "VpcId", value=self.vpc.vpc_id)
