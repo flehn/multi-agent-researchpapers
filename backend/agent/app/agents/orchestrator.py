@@ -89,6 +89,9 @@ class InvocationOutput:
     loop_trace: list[TraceEntry] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     decisions: dict[str, Any] = field(default_factory=dict)
+    notebooks: dict[str, str] = field(default_factory=dict)
+    session_state: dict[str, Any] = field(default_factory=dict)
+    stash: dict[str, Any] = field(default_factory=dict)
     ingested_papers: list[PaperMetadata] = field(default_factory=list)
 
 
@@ -331,6 +334,9 @@ class AgentSystemFactory:
         model_id: str | None = None,
         decisions: dict[str, Any] | None = None,
         trace_count: int | None = None,
+        notebooks: dict[str, str] | None = None,
+        session_state: dict[str, Any] | None = None,
+        stash: dict[str, Any] | None = None,
     ) -> None:
         if self.chat_store is None or not session_id:
             return
@@ -353,6 +359,9 @@ class AgentSystemFactory:
                     trace_count=trace_count,
                     created_at_ms=int(time.time() * 1000),
                 ),
+                notebooks=notebooks,
+                session_state=session_state,
+                stash=stash,
             )
 
     def _resolve_preactivated_skills(self, skill_names: list[str] | None) -> list[Skill]:
@@ -2450,6 +2459,13 @@ class AgentSystemFactory:
                     metrics=metrics_summary,
                 )
             )
+            notebooks_snapshot = _sanitize_json_safe(wm.get_notebooks())
+            session_state_snapshot = _sanitize_json_safe(wm.get_session_state())
+            stash_snapshot = {
+                k: _sanitize_json_safe(v)
+                for k, v in wm.snapshot().items()
+                if not k.startswith("_")
+            }
             self._save_chat_turn(
                 user_id=user_id,
                 session_id=session_id,
@@ -2461,6 +2477,9 @@ class AgentSystemFactory:
                 model_id=self.settings.active_model_id,
                 decisions=decisions_payload,
                 trace_count=len(wm.get_trace()),
+                notebooks=notebooks_snapshot,
+                session_state=session_state_snapshot,
+                stash=stash_snapshot,
             )
             return InvocationOutput(
                 answer=answer,
@@ -2472,6 +2491,9 @@ class AgentSystemFactory:
                 loop_trace=wm.get_trace(),
                 metrics=metrics_summary,
                 decisions=decisions_payload,
+                notebooks=notebooks_snapshot,
+                session_state=session_state_snapshot,
+                stash=stash_snapshot,
                 ingested_papers=ingested_papers,
             )
         except Exception as exc:
@@ -2831,6 +2853,15 @@ class AgentSystemFactory:
                                     "status": "error" if status == "error" else "ok",
                                     "timestamp_ms": int(time.time() * 1000),
                                 }
+                                if tu_name == "notebook":
+                                    yield {
+                                        "type": "session_state",
+                                        "notebooks": _sanitize_json_safe(wm.get_notebooks()),
+                                        "session_state": _sanitize_json_safe(
+                                            wm.get_session_state()
+                                        ),
+                                        "timestamp_ms": int(time.time() * 1000),
+                                    }
                         raw_sa = wm.get("structured_answer")
                         if not emitted_structured and isinstance(raw_sa, dict):
                             emitted_structured = True
@@ -2904,6 +2935,13 @@ class AgentSystemFactory:
                     metrics=metrics_summary,
                 )
             )
+            notebooks_snapshot = _sanitize_json_safe(wm.get_notebooks())
+            session_state_snapshot = _sanitize_json_safe(wm.get_session_state())
+            stash_snapshot = {
+                k: _sanitize_json_safe(v)
+                for k, v in wm.snapshot().items()
+                if not k.startswith("_")
+            }
             self._save_chat_turn(
                 user_id=user_id,
                 session_id=session_id,
@@ -2915,6 +2953,9 @@ class AgentSystemFactory:
                 model_id=self.settings.active_model_id,
                 decisions=decisions_payload,
                 trace_count=len(wm.get_trace()),
+                notebooks=notebooks_snapshot,
+                session_state=session_state_snapshot,
+                stash=stash_snapshot,
             )
             yield {
                 "type": "done",
@@ -2929,6 +2970,9 @@ class AgentSystemFactory:
                 "loop_trace": [entry.to_dict() for entry in wm.get_trace()],
                 "metrics": metrics_summary,
                 "decisions": decisions_payload,
+                "notebooks": notebooks_snapshot,
+                "session_state": session_state_snapshot,
+                "stash": stash_snapshot,
                 "ingested_papers": ingested_papers,
                 "timestamp_ms": int(time.time() * 1000),
             }

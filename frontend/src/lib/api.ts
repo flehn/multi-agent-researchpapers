@@ -125,6 +125,9 @@ export interface ChatSummary {
 
 export interface ChatDetail extends ChatSummary {
   messages: ChatMessageRecord[];
+  notebooks?: Record<string, string>;
+  session_state?: Record<string, unknown>;
+  stash?: Record<string, unknown>;
 }
 
 export interface SourceEvidence {
@@ -207,6 +210,9 @@ export interface InvocationResult {
   loop_trace: LoopEvent[];
   metrics: Record<string, unknown>;
   decisions?: InvocationDecisions;
+  notebooks?: Record<string, string>;
+  session_state?: Record<string, unknown>;
+  stash?: Record<string, unknown>;
   ingested_papers?: PaperMetadata[];
   timestamp_ms: number;
 }
@@ -1221,6 +1227,13 @@ export type AgentStreamEvent =
       timestamp_ms?: number;
     }
   | { type: "structured_answer"; structured_answer: StructuredAnswer; timestamp_ms?: number }
+  | {
+      type: "session_state";
+      notebooks?: Record<string, string>;
+      session_state?: Record<string, unknown>;
+      stash?: Record<string, unknown>;
+      timestamp_ms?: number;
+    }
   | { type: "text_delta"; delta: string; timestamp_ms?: number }
   | ({ type: "done" } & InvocationResult)
   | { type: "error"; error: string; session_id?: string; timestamp_ms?: number };

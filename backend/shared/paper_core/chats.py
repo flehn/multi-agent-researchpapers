@@ -47,9 +47,12 @@ class ChatSummary(BaseModel):
 
 
 class ChatDetail(ChatSummary):
-    """Full chat record with all persisted messages for the owning user."""
+    """Full chat record with all persisted messages and latest session notebook/state."""
 
     messages: list[ChatMessageRecord] = Field(default_factory=list)
+    notebooks: dict[str, str] = Field(default_factory=dict)
+    session_state: dict[str, Any] = Field(default_factory=dict)
+    stash: dict[str, Any] = Field(default_factory=dict)
 
 
 def _derive_chat_title(text: str) -> str:
@@ -84,6 +87,12 @@ def _compact_message(msg: ChatMessageRecord) -> ChatMessageRecord:
     )
 
 
+def _compact_notebooks(notebooks: dict[str, str] | None) -> dict[str, str]:
+    if not notebooks:
+        return {}
+    return {str(k)[:120]: str(v)[:16_000] for k, v in list(notebooks.items())[:20]}
+
+
 class ChatStore(ABC):
     """Persistence contract for strictly user-isolated chat histories."""
 
@@ -103,6 +112,9 @@ class ChatStore(ABC):
         session_id: str,
         user_message: ChatMessageRecord,
         assistant_message: ChatMessageRecord,
+        notebooks: dict[str, str] | None = None,
+        session_state: dict[str, Any] | None = None,
+        stash: dict[str, Any] | None = None,
     ) -> ChatDetail:
         raise NotImplementedError
 
@@ -163,12 +175,30 @@ class LocalChatStore(ChatStore):
         session_id: str,
         user_message: ChatMessageRecord,
         assistant_message: ChatMessageRecord,
+        notebooks: dict[str, str] | None = None,
+        session_state: dict[str, Any] | None = None,
+        stash: dict[str, Any] | None = None,
     ) -> ChatDetail:
         with self._lock:
             existing = self.get_chat(user_id, session_id)
             now_ms = int(time.time() * 1000)
             u_msg = _compact_message(user_message)
             a_msg = _compact_message(assistant_message)
+            next_notebooks = (
+                _compact_notebooks(notebooks)
+                if notebooks is not None
+                else (existing.notebooks if existing is not None else {})
+            )
+            next_state = (
+                dict(session_state)
+                if session_state is not None
+                else (existing.session_state if existing is not None else {})
+            )
+            next_stash = (
+                dict(stash)
+                if stash is not None
+                else (existing.stash if existing is not None else {})
+            )
             if existing is None:
                 messages = [u_msg, a_msg]
                 detail = ChatDetail(
@@ -179,6 +209,9 @@ class LocalChatStore(ChatStore):
                     updated_at_ms=a_msg.created_at_ms or now_ms,
                     last_message_preview=_derive_chat_title(a_msg.content or u_msg.content),
                     messages=messages,
+                    notebooks=next_notebooks,
+                    session_state=next_state,
+                    stash=next_stash,
                 )
             else:
                 messages = [*existing.messages, u_msg, a_msg][-80:]
@@ -188,6 +221,9 @@ class LocalChatStore(ChatStore):
                         "updated_at_ms": a_msg.created_at_ms or now_ms,
                         "last_message_preview": _derive_chat_title(a_msg.content or u_msg.content),
                         "messages": messages,
+                        "notebooks": next_notebooks,
+                        "session_state": next_state,
+                        "stash": next_stash,
                     }
                 )
             self._chat_path(user_id, session_id).write_text(
@@ -271,11 +307,29 @@ class DynamoDBChatStore(ChatStore):
         session_id: str,
         user_message: ChatMessageRecord,
         assistant_message: ChatMessageRecord,
+        notebooks: dict[str, str] | None = None,
+        session_state: dict[str, Any] | None = None,
+        stash: dict[str, Any] | None = None,
     ) -> ChatDetail:
         existing = self.get_chat(user_id, session_id)
         now_ms = int(time.time() * 1000)
         u_msg = _compact_message(user_message)
         a_msg = _compact_message(assistant_message)
+        next_notebooks = (
+            _compact_notebooks(notebooks)
+            if notebooks is not None
+            else (existing.notebooks if existing is not None else {})
+        )
+        next_state = (
+            dict(session_state)
+            if session_state is not None
+            else (existing.session_state if existing is not None else {})
+        )
+        next_stash = (
+            dict(stash)
+            if stash is not None
+            else (existing.stash if existing is not None else {})
+        )
         if existing is None:
             messages = [u_msg, a_msg]
             detail = ChatDetail(
@@ -286,6 +340,9 @@ class DynamoDBChatStore(ChatStore):
                 updated_at_ms=a_msg.created_at_ms or now_ms,
                 last_message_preview=_derive_chat_title(a_msg.content or u_msg.content),
                 messages=messages,
+                notebooks=next_notebooks,
+                session_state=next_state,
+                stash=next_stash,
             )
         else:
             messages = [*existing.messages, u_msg, a_msg][-60:]
@@ -295,6 +352,9 @@ class DynamoDBChatStore(ChatStore):
                     "updated_at_ms": a_msg.created_at_ms or now_ms,
                     "last_message_preview": _derive_chat_title(a_msg.content or u_msg.content),
                     "messages": messages,
+                    "notebooks": next_notebooks,
+                    "session_state": next_state,
+                    "stash": next_stash,
                 }
             )
 

@@ -11,6 +11,7 @@ import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
 import { PapersPage } from "./components/PapersPage";
 import { RagEvalsPage } from "./components/RagEvalsPage";
+import { SessionStateDrawer } from "./components/SessionStateDrawer";
 import { VisualGallery } from "./components/VisualGallery";
 import {
   AgentStreamEvent,
@@ -319,6 +320,13 @@ export function App() {
   const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
   const [chatSearch, setChatSearch] = useState("");
 
+  const [sessionNotebooks, setSessionNotebooks] = useState<Record<string, string>>({});
+  const [sessionState, setSessionState] = useState<Record<string, unknown>>({});
+  const [sessionStash, setSessionStash] = useState<Record<string, unknown>>({});
+  const [sideWindowOpen, setSideWindowOpen] = useState<boolean>(
+    () => typeof window !== "undefined" && window.innerWidth >= 1100
+  );
+
   const [linkUrl, setLinkUrl] = useState("");
   const [ingestionJob, setIngestionJob] = useState<IngestionJobState | null>(null);
   const ingesting = ingestionJob?.status === "running";
@@ -375,6 +383,9 @@ export function App() {
     streamAbortRef.current?.abort();
     setMessages([]);
     setPendingImages([]);
+    setSessionNotebooks({});
+    setSessionState({});
+    setSessionStash({});
     setSessionId(crypto.randomUUID());
     setError(null);
     setView("workspace");
@@ -403,6 +414,9 @@ export function App() {
             decisions: m.decisions ?? undefined,
           }))
         );
+        setSessionNotebooks(detail.notebooks ?? {});
+        setSessionState(detail.session_state ?? {});
+        setSessionStash(detail.stash ?? {});
         setPendingImages([]);
         setView("workspace");
       } catch (err) {
@@ -424,6 +438,9 @@ export function App() {
           streamAbortRef.current?.abort();
           setMessages([]);
           setPendingImages([]);
+          setSessionNotebooks({});
+          setSessionState({});
+          setSessionStash({});
           setSessionId(crypto.randomUUID());
         }
       } catch (err) {
@@ -440,6 +457,9 @@ export function App() {
       setAccessToken(null);
       setPapers([]);
       setChats([]);
+      setSessionNotebooks({});
+      setSessionState({});
+      setSessionStash({});
       setSelectedPaperIds([]);
       setViewingPaperId(null);
       setLoading(false);
@@ -775,8 +795,16 @@ export function App() {
           if (ev.type === "status" && ev.session_id) {
             setSessionId(ev.session_id);
           }
-          if (ev.type === "done" && ev.session_id) {
-            setSessionId(ev.session_id);
+          if (ev.type === "session_state") {
+            if (ev.notebooks) setSessionNotebooks(ev.notebooks);
+            if (ev.session_state) setSessionState(ev.session_state);
+            if (ev.stash) setSessionStash(ev.stash);
+          }
+          if (ev.type === "done") {
+            if (ev.session_id) setSessionId(ev.session_id);
+            if (ev.notebooks) setSessionNotebooks(ev.notebooks);
+            if (ev.session_state) setSessionState(ev.session_state);
+            if (ev.stash) setSessionStash(ev.stash);
           }
           setMessages((prev) =>
             prev.map((m) => (m.id === assistantMsgId ? applyStreamEventToMessage(m, ev) : m))
@@ -784,6 +812,9 @@ export function App() {
         },
       });
       setSessionId(data.session_id);
+      if (data.notebooks) setSessionNotebooks(data.notebooks);
+      if (data.session_state) setSessionState(data.session_state);
+      if (data.stash) setSessionStash(data.stash);
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantMsgId
@@ -981,7 +1012,7 @@ export function App() {
           onDeletePaper={handleDeletePaper}
         />
       ) : (
-        <main className="workspace">
+        <main className={sideWindowOpen ? "workspace with-sidewindow" : "workspace"}>
           <aside className="sidebar" aria-label="Your Chats">
             <div className="sidebar-head">
               <h2>Chats</h2>
@@ -1132,15 +1163,35 @@ export function App() {
                   </strong>
                 </span>
               </div>
-              {selectedPaperIds.length > 0 && (
+              <div className="scope-right">
+                {selectedPaperIds.length > 0 && (
+                  <button
+                    type="button"
+                    className="text-toggle-btn"
+                    onClick={() => setSelectedPaperIds([])}
+                  >
+                    Clear selection
+                  </button>
+                )}
                 <button
+                  id="btn-toggle-sidewindow"
                   type="button"
-                  className="text-toggle-btn"
-                  onClick={() => setSelectedPaperIds([])}
+                  className={
+                    sideWindowOpen
+                      ? "btn secondary btn-sm sidewindow-toggle active"
+                      : "btn secondary btn-sm sidewindow-toggle"
+                  }
+                  onClick={() => setSideWindowOpen((prev) => !prev)}
+                  title="Toggle Notebook & Session State side window"
                 >
-                  Clear selection
+                  Notebook &amp; State
+                  {Object.keys(sessionNotebooks).length > 0 && (
+                    <span className="tab-count-badge">
+                      {Object.keys(sessionNotebooks).length}
+                    </span>
+                  )}
                 </button>
-              )}
+              </div>
             </div>
 
             <div className="messages">
@@ -1416,6 +1467,19 @@ export function App() {
               </form>
             </div>
           </section>
+
+          {sideWindowOpen && (
+            <SessionStateDrawer
+              sessionId={sessionId}
+              selectedPaperCount={selectedPaperIds.length}
+              totalPaperCount={papers.length}
+              messageCount={messages.length}
+              notebooks={sessionNotebooks}
+              sessionState={sessionState}
+              stash={sessionStash}
+              onClose={() => setSideWindowOpen(false)}
+            />
+          )}
         </main>
       )}
 

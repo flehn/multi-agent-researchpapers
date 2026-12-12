@@ -91,6 +91,9 @@ class InvocationResponse(BaseModel):
     loop_trace: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
     decisions: dict[str, Any] = Field(default_factory=dict)
+    notebooks: dict[str, str] = Field(default_factory=dict)
+    session_state: dict[str, Any] = Field(default_factory=dict)
+    stash: dict[str, Any] = Field(default_factory=dict)
     paper: PaperMetadata | None = None
     ingested_papers: list[PaperMetadata] = Field(default_factory=list)
     ingestion: IngestionResult | None = None
@@ -579,6 +582,9 @@ def create_app(
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             decisions=output.decisions,
+            notebooks=output.notebooks,
+            session_state=output.session_state,
+            stash=output.stash,
             ingested_papers=output.ingested_papers,
             timestamp_ms=int(time.time() * 1000),
         )
