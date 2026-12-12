@@ -1,5 +1,5 @@
 import { DragEvent, FormEvent, RefObject, useEffect, useState } from "react";
-import { IngestionStreamEvent, PaperMetadata } from "../lib/api";
+import { IngestionStreamEvent, IngestionTodoItem, PaperMetadata } from "../lib/api";
 import { InlineMarkdown } from "./MarkdownText";
 
 export type IngestionStepStatus = "pending" | "active" | "done" | "error";
@@ -43,11 +43,13 @@ export interface IngestionJobState {
   subDetail?: string;
   uploadBytes?: { loaded: number; total: number; percent: number };
   steps: IngestionStep[];
+  todos: IngestionTodoItem[];
   tools: IngestionToolEvent[];
   thinkingText: string;
   logs: IngestionLogEntry[];
   warnings: string[];
   savedPapers: PaperMetadata[];
+  partial?: boolean;
   message?: string;
 }
 
@@ -107,6 +109,7 @@ export function createInitialIngestionJob(
         { id: "analyze", label: "VLM Analysis", status: "pending" },
         { id: "index", label: "Save & Index", status: "pending" },
       ],
+      todos: [],
       tools: [],
       thinkingText: "",
       logs: [{ id: crypto.randomUUID(), timestampMs: now, message: `Selected ${params.file.name} (${formatBytes(params.file.size)})` }],
@@ -131,6 +134,7 @@ export function createInitialIngestionJob(
       { id: "analyze", label: "Read & Analyze", status: "pending" },
       { id: "index", label: "Save & Index", status: "pending" },
     ],
+    todos: [],
     tools: [],
     thinkingText: "",
     logs: [{ id: crypto.randomUUID(), timestampMs: now, message: `Inspecting ${params.url}` }],
@@ -318,6 +322,24 @@ export function applyIngestionStreamEvent(
     };
   }
 
+  if (ev.type === "todos") {
+    const doneCount = ev.todos.filter((t) => t.status === "completed").length;
+    const total = ev.todos.length;
+    const progressPct =
+      total > 0 ? Math.min(95, Math.max(job.progress, 55 + Math.round((doneCount / total) * 38))) : job.progress;
+    return {
+      ...job,
+      todos: ev.todos,
+      progress: progressPct,
+      logs: appendLog(
+        job.logs,
+        `Checklist updated (${doneCount}/${total} completed)`,
+        "info",
+        ev.timestamp_ms
+      ),
+    };
+  }
+
   if (ev.type === "warning") {
     const nextWarnings = job.warnings.includes(ev.message)
       ? job.warnings
@@ -345,6 +367,7 @@ export function applyIngestionStreamEvent(
 
   if (ev.type === "done") {
     const ok = ev.status === "ingested";
+    const isPartial = Boolean(ev.partial);
     const mergedPapers =
       ev.papers && ev.papers.length > 0
         ? ev.papers
@@ -355,15 +378,23 @@ export function applyIngestionStreamEvent(
       ev.warnings && ev.warnings.length > 0
         ? Array.from(new Set([...job.warnings, ...ev.warnings]))
         : job.warnings;
+    const todoTotal = job.todos.length;
+    const partialSuffix =
+      isPartial && todoTotal > mergedPapers.length
+        ? ` (${mergedPapers.length} of ${todoTotal} — stopped early)`
+        : isPartial
+          ? " (partial — stopped early)"
+          : "";
     return {
       ...job,
       status: ev.status,
+      partial: isPartial,
       finishedAtMs: ev.timestamp_ms ?? Date.now(),
-      progress: ok ? 100 : job.progress,
+      progress: ok ? (isPartial && todoTotal > 0 ? Math.min(95, Math.round((mergedPapers.length / todoTotal) * 100)) : 100) : job.progress,
       headline: ok
         ? mergedPapers.length > 1
-          ? `Added ${mergedPapers.length} papers to Knowledge Base`
-          : `Added '${mergedPapers[0]?.title ?? job.label}'`
+          ? `Added ${mergedPapers.length} papers to Knowledge Base${partialSuffix}`
+          : `Added '${mergedPapers[0]?.title ?? job.label}'${partialSuffix}`
         : ev.status === "rejected"
           ? "Upload was not added"
           : ev.status === "paywalled"
@@ -640,6 +671,39 @@ export function IngestionPanel({
               </li>
             ))}
           </ol>
+
+          {/* Live paper checklist from Strands Todos */}
+          {job.todos.length > 0 && (
+            <div className="ingest-todos">
+              <div className="ingest-todos-head">
+                <span>Paper checklist</span>
+                <span>
+                  {job.todos.filter((t) => t.status === "completed").length}/{job.todos.length}
+                </span>
+              </div>
+              <ul className="ingest-todos-list">
+                {job.todos.map((item, idx) => (
+                  <li key={idx} className={`ingest-todo-row status-${item.status}`}>
+                    <span className="ingest-todo-dot" aria-hidden="true">
+                      {item.status === "in_progress" ? (
+                        <span className="mini-spinner" />
+                      ) : item.status === "completed" ? (
+                        "✓"
+                      ) : (
+                        "○"
+                      )}
+                    </span>
+                    <span
+                      className="ingest-todo-text"
+                      title={item.status === "in_progress" ? item.activeForm : item.content}
+                    >
+                      {item.status === "in_progress" ? item.activeForm : item.content}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {/* Live tool calls while running (or when expanded) */}
           {job.tools.length > 0 && (isRunning || showDetails) && (

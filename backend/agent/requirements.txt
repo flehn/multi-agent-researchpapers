@@ -1,5 +1,7 @@
-strands-agents[web-fetch]>=1.69.0
+strands-agents[openai,web-fetch]>=1.69.0
 strands-dynamodb-storage>=0.3.0
+strands-stash>=0.1.0
+strands-stash-memory-manager>=0.1.1
 google-genai>=3.2.0
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0

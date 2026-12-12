@@ -42,6 +42,8 @@ from strands.storage import InMemoryStorage, S3Storage, Storage
 from strands.tools.mcp import MCPClient
 from strands.types.agent import Limits
 from strands.vended_plugins.skills import AgentSkills, Skill
+from strands.vended_plugins.todos import Todos
+from strands.vended_tools import read as stash_read_tool
 from strands.vended_tools.notebook import make_notebook
 from strands.vended_tools.python_repl import make_python_repl
 from strands.vended_tools.web_fetch import make_web_fetch
@@ -53,10 +55,17 @@ from app.agents.decisions import (
     QueryRoutingDecision,
     extract_verifiable_claims_from_structured_answer,
 )
+from app.agents.download_agent import (
+    build_acquire_paper_tool,
+    build_download_prompt,
+    build_paper_download_agent,
+    run_paper_download_agent,
+)
 from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import (
     assert_unique_tool_names,
+    tool_name_of,
 )
 from app.agents.tools import (
     build_answer_tools,
@@ -73,6 +82,7 @@ from app.loop.working_memory import (
     TraceEntry,
 )
 from app.sandbox import close_sandbox, create_sandbox
+from app.stash import StashWorkspace, prepare_stash_workspace
 
 MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
 MAX_RETURNED_VISUALS = 6
@@ -149,6 +159,62 @@ def _classify_uncommitted_outcome(agent_message: str) -> Literal["rejected", "pa
     if "not a research paper" in lower or "not a paper" in lower or "reject" in lower:
         return "rejected"
     return "failed"
+
+
+_LIMIT_STOP_REASONS = frozenset(
+    {
+        "limit_total_tokens",
+        "limit_turns",
+        "limit_max_turns",
+        "max_tokens",
+        "tool_quota_exceeded",
+    }
+)
+
+
+def _normalize_todos(raw: Any) -> list[dict[str, str]]:
+    """Normalize Strands Todos input into JSON-safe dicts for SSE streaming."""
+    if not isinstance(raw, list):
+        return []
+    normalized: list[dict[str, str]] = []
+    for item in raw[:50]:
+        if not isinstance(item, dict):
+            continue
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        status = str(item.get("status") or "pending").strip().lower()
+        if status not in {"pending", "in_progress", "completed"}:
+            status = "pending"
+        active_form = str(item.get("activeForm") or content).strip()
+        normalized.append({"content": content, "activeForm": active_form, "status": status})
+    return normalized
+
+
+def _build_partial_stop_warning(
+    *,
+    stop_reason: str | None,
+    todos: list[dict[str, str]],
+    saved_count: int,
+) -> str | None:
+    """Return a user-facing warning if ingestion stopped early or left planned items unfinished."""
+    sr = (stop_reason or "").strip()
+    incomplete = [t for t in todos if t.get("status") != "completed"]
+    total = len(todos)
+    is_limit_stop = sr in _LIMIT_STOP_REASONS or sr.startswith("limit_")
+    if is_limit_stop:
+        if total > 0:
+            return (
+                f"Ingestion stopped early ({sr}): saved {saved_count} of {total} planned items "
+                f"({len(incomplete)} remaining)."
+            )
+        return f"Ingestion stopped early ({sr}) after saving {saved_count} paper(s)."
+    if total > 1 and incomplete:
+        return (
+            f"Saved {saved_count} paper(s), but {len(incomplete)} of {total} planned items "
+            "were not completed."
+        )
+    return None
 
 
 class AgentSystemFactory:
@@ -409,6 +475,9 @@ class AgentSystemFactory:
         enable_web_search: bool | None = None,
         sandbox: Sandbox | None = None,
         preactivated_skills: list[str] | None = None,
+        max_tool_calls: int | None = None,
+        enable_todos: bool = False,
+        stash_workspace: StashWorkspace | None = None,
     ) -> Agent:
         """Build the unified `paper_agent` with a minimal core prompt and skill-driven workflows."""
         system_prompt = (
@@ -416,15 +485,23 @@ class AgentSystemFactory:
             "research paper knowledge base.\n\n"
             "Core working principles:\n"
             "- If multiple steps are necessary to complete a task (such as finding and downloading "
-            "a paper, comparing sources, or guiding a multi-turn learning session), write down "
-            "notes / a todo list in `notebook` and keep them updated—including your assumptions, "
-            "open questions, user interests, and any issues encountered.\n"
+            "multiple papers, comparing sources, or guiding a multi-turn learning session), use "
+            "`todo_write` (when available) to maintain a live checklist and/or `notebook` for "
+            "assumptions, open questions, and issues encountered.\n"
             "- Use the `skills` tool to activate specialized skills whenever a request matches "
             "one, and follow any pre-activated skill instructions below.\n"
             "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
             "MCP tools for external academic search (arXiv, PubMed, Semantic Scholar, etc.) and "
             "distinguish stored vs. external papers. Use `present_answer` for structured UI cards."
         )
+
+        if stash_workspace is not None:
+            system_prompt += (
+                f"\n- Downloaded papers are staged in your Stash workspace at "
+                f"`{stash_workspace.papers_dir}` so full PDFs stay outside the context window. "
+                "Verify each paper from its Page-1 preview first; only use `read` on a paper's "
+                "`stash_full_text_path` if Page 1 looks incomplete, non-paper, or unclear."
+            )
 
         active_skills = self._resolve_preactivated_skills(preactivated_skills)
         if active_skills:
@@ -437,6 +514,16 @@ class AgentSystemFactory:
                 system_prompt = f"{system_prompt}\n\n" + "\n\n".join(skill_blocks)
 
         working_memory.set_system_prompt(system_prompt)
+
+        effective_tools = list(tools)
+        if stash_workspace is not None:
+            existing_names = {tool_name_of(t) for t in effective_tools}
+            if "read" not in existing_names:
+                effective_tools.append(stash_read_tool)
+
+        effective_memory_manager = memory_manager
+        if effective_memory_manager is None and stash_workspace is not None:
+            effective_memory_manager = stash_workspace.memory_manager
 
         session_manager = (
             SnapshotSessionManager(
@@ -464,11 +551,19 @@ class AgentSystemFactory:
         if self._skills:
             skills_plugin = AgentSkills(skills=self._skills)
             plugins.append(skills_plugin)
+        if enable_todos and self.settings.enable_todos:
+            plugins.append(Todos())
         plugins.append(
             AgentLoopTracerPlugin(
                 agent_name="paper_agent",
                 default_working_memory=working_memory,
             )
+        )
+
+        effective_tool_quota = (
+            max_tool_calls
+            if max_tool_calls is not None and max_tool_calls > 0
+            else self.settings.max_tool_calls_per_invocation
         )
 
         agent_kwargs: dict[str, Any] = {
@@ -479,16 +574,16 @@ class AgentSystemFactory:
                 enable_web_search=enable_web_search,
             ),
             "system_prompt": system_prompt,
-            "tools": tools,
+            "tools": effective_tools,
             "storage": self.session_storage if session_manager is not None else None,
             "session_manager": session_manager,
-            "memory_manager": memory_manager,
+            "memory_manager": effective_memory_manager,
             "conversation_manager": conversation_manager,
             "plugins": plugins,
             "hooks": [
                 ToolQuotaHook(
                     agent_name="paper_agent",
-                    max_tool_calls=self.settings.max_tool_calls_per_invocation,
+                    max_tool_calls=effective_tool_quota,
                 )
             ],
             "callback_handler": None,
@@ -498,9 +593,14 @@ class AgentSystemFactory:
 
         # Fail fast on tool-name collisions (e.g. a MemoryManager or Strands Stash tool
         # shadowing `search_papers`). Our tools may never use Stash's `search`/`status`.
+        external_tools = (
+            list(getattr(effective_memory_manager, "tools", None) or [])
+            if effective_memory_manager is not None
+            else []
+        )
         assert_unique_tool_names(
-            tools,
-            external_tools=list(memory_manager.tools) if memory_manager is not None else [],
+            effective_tools,
+            external_tools=external_tools,
         )
 
         agent = Agent(**agent_kwargs)
@@ -551,6 +651,92 @@ class AgentSystemFactory:
                 **decision.to_dict(),
             )
         return decision
+
+    async def acquire_paper(
+        self,
+        *,
+        url: str = "",
+        title: str = "",
+        authors: str = "",
+        doi: str = "",
+        notes: str = "",
+        user_id: str = "anonymous",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> IngestionResult:
+        """Directly invoke the dedicated ``paper_download_agent`` (OpenRouter primary + fallback)."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        dl_result = await run_paper_download_agent(
+            settings=self.settings,
+            model_factory=self.model_factory,
+            paper_store=self.paper_store,
+            url=url,
+            title=title,
+            authors=authors,
+            doi=doi,
+            notes=notes,
+            user_id=user_id,
+            http_client=http_client,
+            parent_wm=wm,
+        )
+        saved_papers: list[PaperMetadata] = []
+        for sid in dl_result.saved_paper_ids:
+            loaded = await self.paper_store.aget(str(sid))
+            if loaded is not None:
+                saved_papers.append(loaded.metadata)
+
+        if saved_papers:
+            primary = saved_papers[0]
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="ingest_link",
+                    status="ok",
+                    started_at_ms=started_ms,
+                    input_summary=title or url or doi,
+                    output_summary=f"Saved paper '{primary.title}' ({primary.paper_id})",
+                    metrics={"download_agent_model": dl_result.model_used},
+                )
+            )
+            return IngestionResult(
+                status="ingested",
+                paper=primary,
+                papers=saved_papers,
+                resolved_url=dl_result.resolved_url,
+                method=dl_result.method or "pdf",
+                message=dl_result.message or f"Saved '{primary.title}'.",
+                warnings=dl_result.warnings,
+            )
+
+        outcome_status: Literal["rejected", "paywalled", "failed"] = (
+            "paywalled"
+            if dl_result.status == "paywalled"
+            else ("rejected" if dl_result.status == "rejected" else "failed")
+        )
+        self._save_trace(
+            self._build_trace_record(
+                wm,
+                trace_id=trace_id,
+                action="ingest_link",
+                status="paywalled" if outcome_status == "paywalled" else ("rejected" if outcome_status == "rejected" else "error"),
+                started_at_ms=started_ms,
+                input_summary=title or url or doi,
+                output_summary=dl_result.message,
+                error=dl_result.message,
+                metrics={"download_agent_model": dl_result.model_used},
+            )
+        )
+        return IngestionResult(
+            status=outcome_status,
+            paper=None,
+            papers=[],
+            resolved_url=dl_result.resolved_url,
+            method="none",
+            message=dl_result.message or "Paper was not saved.",
+            warnings=dl_result.warnings,
+        )
 
     async def ingest_link(
         self,
@@ -648,42 +834,80 @@ class AgentSystemFactory:
                         )
                     oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
 
-            tools = self._with_ingestion_notebook(
-                build_ingestion_tools(
-                    self.paper_store,
-                    original_url=cleaned_url,
-                    http_client=http_client,
-                    added_by_user_id=user_id,
+            stash_workspace = await asyncio.to_thread(
+                prepare_stash_workspace,
+                self.settings,
+                session_id=f"ingest-link-{trace_id}",
+            )
+            if self.settings.enable_download_agent:
+                try:
+                    dl_result = await run_paper_download_agent(
+                        settings=self.settings,
+                        model_factory=self.model_factory,
+                        paper_store=self.paper_store,
+                        url=cleaned_url,
+                        title=title or "",
+                        oa_hint_url=oa_hint_url,
+                        user_id=user_id,
+                        http_client=http_client,
+                        stash_workspace=stash_workspace,
+                        parent_wm=wm,
+                    )
+                finally:
+                    await stash_workspace.flush_and_cleanup()
+                message = dl_result.message
+                metrics_summary: dict[str, Any] = {
+                    "download_agent_model": dl_result.model_used,
+                    **dl_result.metrics,
+                }
+                if dl_result.stop_reason:
+                    metrics_summary["stop_reason"] = dl_result.stop_reason
+                if gate_decision is not None:
+                    metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
+            else:
+                tools = self._with_ingestion_notebook(
+                    build_ingestion_tools(
+                        self.paper_store,
+                        original_url=cleaned_url,
+                        http_client=http_client,
+                        added_by_user_id=user_id,
+                        stash_workspace=stash_workspace,
+                    )
                 )
-            )
-            agent = self._build_paper_agent(
-                tools=tools,
-                working_memory=wm,
-                preactivated_skills=["paper-ingestion"],
-            )
+                agent = self._build_paper_agent(
+                    tools=tools,
+                    working_memory=wm,
+                    preactivated_skills=["paper-ingestion"],
+                    max_tool_calls=self.settings.ingestion_max_tool_calls,
+                    enable_todos=True,
+                    stash_workspace=stash_workspace,
+                )
 
-            prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
-            if title:
-                prompt += f"\nOptional title hint: {title}"
-            if oa_hint_url:
-                prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
+                prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
+                if title:
+                    prompt += f"\nOptional title hint: {title}"
+                if oa_hint_url:
+                    prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
 
-            limits: Limits = {
-                "turns": self.settings.orchestrator_max_turns,
-                "total_tokens": self.settings.max_total_tokens,
-            }
-            result = await asyncio.wait_for(
-                agent.invoke_async(
-                    prompt,
-                    invocation_state={WORKING_MEMORY_STATE_KEY: wm, "url": cleaned_url},
-                    limits=limits,
-                ),
-                timeout=self.settings.request_timeout_seconds,
-            )
-            message = str(result).strip()
-            metrics_summary = _extract_compact_metrics(result)
-            if gate_decision is not None:
-                metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
+                limits: Limits = {
+                    "turns": self.settings.ingestion_max_turns,
+                    "total_tokens": self.settings.ingestion_max_total_tokens,
+                }
+                try:
+                    result = await asyncio.wait_for(
+                        agent.invoke_async(
+                            prompt,
+                            invocation_state={WORKING_MEMORY_STATE_KEY: wm, "url": cleaned_url},
+                            limits=limits,
+                        ),
+                        timeout=self.settings.ingestion_request_timeout_seconds,
+                    )
+                finally:
+                    await stash_workspace.flush_and_cleanup(agent)
+                message = str(result).strip()
+                metrics_summary = _extract_compact_metrics(result)
+                if gate_decision is not None:
+                    metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
 
             saved_id = wm.get("saved_paper_id")
             if saved_id:
@@ -835,6 +1059,15 @@ class AgentSystemFactory:
                     message=gate_decision.reason,
                 )
 
+            stash_workspace: StashWorkspace | None = (
+                await asyncio.to_thread(
+                    prepare_stash_workspace,
+                    self.settings,
+                    session_id=f"ingest-upload-{trace_id}",
+                )
+                if is_image
+                else None
+            )
             tools = self._with_ingestion_notebook(
                 build_ingestion_tools(
                     self.paper_store,
@@ -844,13 +1077,29 @@ class AgentSystemFactory:
                     allow_url_tools=is_image,
                     http_client=http_client,
                     added_by_user_id=user_id,
+                    stash_workspace=stash_workspace,
                 )
             )
+            if is_image and self.settings.enable_download_agent and stash_workspace is not None:
+                tools = [
+                    *tools,
+                    build_acquire_paper_tool(
+                        settings=self.settings,
+                        model_factory=self.model_factory,
+                        paper_store=self.paper_store,
+                        stash_workspace=stash_workspace,
+                        http_client=http_client,
+                        added_by_user_id=user_id,
+                    ),
+                ]
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
                 enable_web_search=self.settings.enable_web_search if is_image else False,
                 preactivated_skills=["paper-ingestion"],
+                max_tool_calls=self.settings.ingestion_max_tool_calls if is_image else None,
+                enable_todos=is_image,
+                stash_workspace=stash_workspace,
             )
 
             prompt_input: Any
@@ -907,17 +1156,29 @@ class AgentSystemFactory:
                 )
 
             limits: Limits = {
-                "turns": self.settings.orchestrator_max_turns if is_image else 4,
-                "total_tokens": self.settings.max_total_tokens,
-            }
-            result = await asyncio.wait_for(
-                agent.invoke_async(
-                    prompt_input,
-                    invocation_state={WORKING_MEMORY_STATE_KEY: wm, "filename": filename},
-                    limits=limits,
+                "turns": self.settings.ingestion_max_turns if is_image else 4,
+                "total_tokens": (
+                    self.settings.ingestion_max_total_tokens
+                    if is_image
+                    else self.settings.max_total_tokens
                 ),
-                timeout=self.settings.request_timeout_seconds,
-            )
+            }
+            try:
+                result = await asyncio.wait_for(
+                    agent.invoke_async(
+                        prompt_input,
+                        invocation_state={WORKING_MEMORY_STATE_KEY: wm, "filename": filename},
+                        limits=limits,
+                    ),
+                    timeout=(
+                        self.settings.ingestion_request_timeout_seconds
+                        if is_image
+                        else self.settings.request_timeout_seconds
+                    ),
+                )
+            finally:
+                if stash_workspace is not None:
+                    await stash_workspace.flush_and_cleanup(agent)
             message = str(result).strip()
             metrics_summary = _extract_compact_metrics(result)
             if gate_decision is not None:
@@ -1172,7 +1433,16 @@ class AgentSystemFactory:
                             tu_id = str(tu.get("toolUseId") or "")
                             tu_name = str(tu.get("name") or tool_names_by_id.get(tu_id, "tool"))
                             tool_names_by_id[tu_id] = tu_name
-                            detail = self._friendly_tool_input(tu_name, tu.get("input"))
+                            tu_input = tu.get("input")
+                            detail = self._friendly_tool_input(tu_name, tu_input)
+                            if tu_name == "todo_write" and isinstance(tu_input, dict):
+                                normalized_todos = _normalize_todos(tu_input.get("todos"))
+                                wm.put("ingestion_todos", normalized_todos, author="paper_agent")
+                                yield {
+                                    "type": "todos",
+                                    "todos": normalized_todos,
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
                             if tu_id and tu_id not in started_tool_ids:
                                 started_tool_ids.add(tu_id)
                                 yield {
@@ -1403,6 +1673,15 @@ class AgentSystemFactory:
                 }
                 return
 
+            stash_workspace: StashWorkspace | None = (
+                await asyncio.to_thread(
+                    prepare_stash_workspace,
+                    self.settings,
+                    session_id=f"ingest-upload-{trace_id}",
+                )
+                if is_image
+                else None
+            )
             tools = self._with_ingestion_notebook(
                 build_ingestion_tools(
                     self.paper_store,
@@ -1413,13 +1692,30 @@ class AgentSystemFactory:
                     http_client=http_client,
                     on_progress=_on_progress,
                     added_by_user_id=user_id,
+                    stash_workspace=stash_workspace,
                 )
             )
+            if is_image and self.settings.enable_download_agent and stash_workspace is not None:
+                tools = [
+                    *tools,
+                    build_acquire_paper_tool(
+                        settings=self.settings,
+                        model_factory=self.model_factory,
+                        paper_store=self.paper_store,
+                        stash_workspace=stash_workspace,
+                        http_client=http_client,
+                        on_progress=_on_progress,
+                        added_by_user_id=user_id,
+                    ),
+                ]
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
                 enable_web_search=self.settings.enable_web_search if is_image else False,
                 preactivated_skills=["paper-ingestion"],
+                max_tool_calls=self.settings.ingestion_max_tool_calls if is_image else None,
+                enable_todos=is_image,
+                stash_workspace=stash_workspace,
             )
 
             prompt_input: Any
@@ -1488,24 +1784,40 @@ class AgentSystemFactory:
             }
 
             limits: Limits = {
-                "turns": self.settings.orchestrator_max_turns if is_image else 4,
-                "total_tokens": self.settings.max_total_tokens,
+                "turns": self.settings.ingestion_max_turns if is_image else 4,
+                "total_tokens": (
+                    self.settings.ingestion_max_total_tokens
+                    if is_image
+                    else self.settings.max_total_tokens
+                ),
             }
-            async for ev in self._stream_ingestion_agent(
-                agent=agent,
-                prompt_input=prompt_input,
-                invocation_state={WORKING_MEMORY_STATE_KEY: wm, "filename": filename},
-                limits=limits,
-                wm=wm,
-                progress_queue=progress_queue,
-                deadline=deadline,
-                cancel_signal=signal,
-            ):
-                yield ev
+            effective_deadline = (
+                time.monotonic() + self.settings.ingestion_request_timeout_seconds
+                if is_image
+                else deadline
+            )
+            try:
+                async for ev in self._stream_ingestion_agent(
+                    agent=agent,
+                    prompt_input=prompt_input,
+                    invocation_state={WORKING_MEMORY_STATE_KEY: wm, "filename": filename},
+                    limits=limits,
+                    wm=wm,
+                    progress_queue=progress_queue,
+                    deadline=effective_deadline,
+                    cancel_signal=signal,
+                ):
+                    yield ev
+            finally:
+                if stash_workspace is not None:
+                    await stash_workspace.flush_and_cleanup(agent)
 
             final_result = wm.get("_stream_final_result")
             message = str(final_result).strip() if final_result is not None else ""
+            stop_reason = str(getattr(final_result, "stop_reason", "") or "") or None
             metrics_summary = _extract_compact_metrics(final_result)
+            if stop_reason:
+                metrics_summary["stop_reason"] = stop_reason
             if gate_decision is not None:
                 metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
 
@@ -1521,6 +1833,20 @@ class AgentSystemFactory:
                     saved_papers.append(loaded.metadata)
 
             warnings = list(wm.get("indexing_warnings") or [])
+            todos_snapshot = list(wm.get("ingestion_todos") or [])
+            partial_warning = _build_partial_stop_warning(
+                stop_reason=stop_reason,
+                todos=todos_snapshot,
+                saved_count=len(saved_papers),
+            )
+            if partial_warning and partial_warning not in warnings:
+                warnings.append(partial_warning)
+                yield {
+                    "type": "warning",
+                    "message": partial_warning,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+
             if saved_papers:
                 primary = saved_papers[0]
                 summary_text = (
@@ -1529,6 +1855,8 @@ class AgentSystemFactory:
                     if len(saved_papers) > 1
                     else f"Saved paper '{primary.title}' ({primary.paper_id})"
                 )
+                if partial_warning:
+                    summary_text = f"{summary_text} — {partial_warning}"
                 self._save_trace(
                     self._build_trace_record(
                         wm,
@@ -1557,6 +1885,8 @@ class AgentSystemFactory:
                     "method": "image" if is_image else "upload",
                     "message": message or summary_text,
                     "warnings": warnings,
+                    "stop_reason": stop_reason,
+                    "partial": bool(partial_warning),
                     "duration_ms": int(time.time() * 1000) - started_ms,
                     "timestamp_ms": int(time.time() * 1000),
                 }
@@ -1643,7 +1973,6 @@ class AgentSystemFactory:
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = threading.Event()
-        deadline = time.monotonic() + self.settings.request_timeout_seconds
         progress_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
         def _on_progress(stage: str, message: str, progress: int | None = None) -> None:
@@ -1782,95 +2111,229 @@ class AgentSystemFactory:
                         return
                     oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
 
-            tools = self._with_ingestion_notebook(
-                build_ingestion_tools(
-                    self.paper_store,
-                    original_url=cleaned_url,
-                    http_client=http_client,
-                    on_progress=_on_progress,
-                    added_by_user_id=user_id,
+            stash_workspace = await asyncio.to_thread(
+                prepare_stash_workspace,
+                self.settings,
+                session_id=f"ingest-link-{trace_id}",
+            )
+            download_model_used: str | None = None
+            if self.settings.enable_download_agent:
+                prompt = build_download_prompt(
+                    url=cleaned_url,
+                    title=title or "",
+                    oa_hint_url=oa_hint_url,
                 )
-            )
-            agent = self._build_paper_agent(
-                tools=tools,
-                working_memory=wm,
-                preactivated_skills=["paper-ingestion"],
-            )
+                yield {
+                    "type": "stage",
+                    "stage": "analyzing",
+                    "progress": 50,
+                    "message": (
+                        f"Inspecting website & downloading paper with dedicated download agent "
+                        f"({self.settings.download_agent_model_id})..."
+                    ),
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                limits: Limits = {
+                    "turns": self.settings.download_agent_max_turns,
+                    "total_tokens": self.settings.download_agent_max_total_tokens,
+                }
+                effective_deadline = time.monotonic() + self.settings.download_agent_timeout_seconds
+                primary_model = self.settings.download_agent_model_id.strip()
+                fallback_model = self.settings.download_agent_fallback_model_id.strip()
+                candidate_overrides: list[str | None] = [None]
+                if (
+                    self.settings.download_agent_provider == "openrouter"
+                    and fallback_model
+                    and fallback_model != primary_model
+                ):
+                    candidate_overrides.append(fallback_model)
 
-            prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
-            if title:
-                prompt += f"\nOptional title hint: {title}"
-            if oa_hint_url:
-                prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
+                last_stream_err: Exception | None = None
+                agent: Agent | None = None
+                try:
+                    for idx, model_override in enumerate(candidate_overrides):
+                        agent, download_model_used = build_paper_download_agent(
+                            settings=self.settings,
+                            model_factory=self.model_factory,
+                            paper_store=self.paper_store,
+                            working_memory=wm,
+                            stash_workspace=stash_workspace,
+                            original_url=cleaned_url,
+                            http_client=http_client,
+                            on_progress=_on_progress,
+                            added_by_user_id=user_id,
+                            model_id_override=model_override,
+                        )
+                        try:
+                            async for ev in self._stream_ingestion_agent(
+                                agent=agent,
+                                prompt_input=prompt,
+                                invocation_state={
+                                    WORKING_MEMORY_STATE_KEY: wm,
+                                    "url": cleaned_url,
+                                    "user_id": user_id,
+                                },
+                                limits=limits,
+                                wm=wm,
+                                progress_queue=progress_queue,
+                                deadline=effective_deadline,
+                                cancel_signal=signal,
+                            ):
+                                yield ev
+                            last_stream_err = None
+                            break
+                        except Exception as exc:
+                            last_stream_err = exc
+                            if idx + 1 < len(candidate_overrides):
+                                yield {
+                                    "type": "warning",
+                                    "message": (
+                                        f"Primary download model ({primary_model}) unavailable; "
+                                        f"falling back to {candidate_overrides[idx + 1]}..."
+                                    ),
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+                                continue
+                            raise
+                    if last_stream_err is not None:
+                        raise last_stream_err
+                finally:
+                    await stash_workspace.flush_and_cleanup(agent)
+            else:
+                tools = self._with_ingestion_notebook(
+                    build_ingestion_tools(
+                        self.paper_store,
+                        original_url=cleaned_url,
+                        http_client=http_client,
+                        on_progress=_on_progress,
+                        added_by_user_id=user_id,
+                        stash_workspace=stash_workspace,
+                    )
+                )
+                agent = self._build_paper_agent(
+                    tools=tools,
+                    working_memory=wm,
+                    preactivated_skills=["paper-ingestion"],
+                    max_tool_calls=self.settings.ingestion_max_tool_calls,
+                    enable_todos=True,
+                    stash_workspace=stash_workspace,
+                )
 
-            yield {
-                "type": "stage",
-                "stage": "analyzing",
-                "progress": 50,
-                "message": "Downloading & analyzing paper with VLM agent...",
-                "timestamp_ms": int(time.time() * 1000),
-            }
+                prompt = f"Evaluate and ingest this URL if it is a valid research paper: {cleaned_url}"
+                if title:
+                    prompt += f"\nOptional title hint: {title}"
+                if oa_hint_url:
+                    prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
 
-            limits: Limits = {
-                "turns": self.settings.orchestrator_max_turns,
-                "total_tokens": self.settings.max_total_tokens,
-            }
-            async for ev in self._stream_ingestion_agent(
-                agent=agent,
-                prompt_input=prompt,
-                invocation_state={WORKING_MEMORY_STATE_KEY: wm, "url": cleaned_url},
-                limits=limits,
-                wm=wm,
-                progress_queue=progress_queue,
-                deadline=deadline,
-                cancel_signal=signal,
-            ):
-                yield ev
+                yield {
+                    "type": "stage",
+                    "stage": "analyzing",
+                    "progress": 50,
+                    "message": "Downloading & analyzing paper with VLM agent...",
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+
+                limits = {
+                    "turns": self.settings.ingestion_max_turns,
+                    "total_tokens": self.settings.ingestion_max_total_tokens,
+                }
+                effective_deadline = time.monotonic() + self.settings.ingestion_request_timeout_seconds
+                try:
+                    async for ev in self._stream_ingestion_agent(
+                        agent=agent,
+                        prompt_input=prompt,
+                        invocation_state={WORKING_MEMORY_STATE_KEY: wm, "url": cleaned_url},
+                        limits=limits,
+                        wm=wm,
+                        progress_queue=progress_queue,
+                        deadline=effective_deadline,
+                        cancel_signal=signal,
+                    ):
+                        yield ev
+                finally:
+                    await stash_workspace.flush_and_cleanup(agent)
 
             final_result = wm.get("_stream_final_result")
             message = str(final_result).strip() if final_result is not None else ""
+            stop_reason = str(getattr(final_result, "stop_reason", "") or "") or None
             metrics_summary = _extract_compact_metrics(final_result)
+            if download_model_used:
+                metrics_summary["download_agent_model"] = download_model_used
+            if stop_reason:
+                metrics_summary["stop_reason"] = stop_reason
             if gate_decision is not None:
                 metrics_summary["decisions"] = {"ingestion_gate": gate_decision.to_dict()}
 
+            saved_ids = list(wm.get("saved_paper_ids") or [])
+            last_saved_id = wm.get("saved_paper_id")
+            if last_saved_id and str(last_saved_id) not in saved_ids:
+                saved_ids.append(str(last_saved_id))
+
+            saved_papers: list[PaperMetadata] = []
+            for sid in saved_ids:
+                loaded = await self.paper_store.aget(str(sid))
+                if loaded is not None:
+                    saved_papers.append(loaded.metadata)
+
             warnings = list(wm.get("indexing_warnings") or [])
-            saved_id = wm.get("saved_paper_id")
-            if saved_id:
-                doc = await self.paper_store.aget(str(saved_id))
-                if doc is not None:
-                    self._save_trace(
-                        self._build_trace_record(
-                            wm,
-                            trace_id=trace_id,
-                            action="ingest_link",
-                            status="ok",
-                            started_at_ms=started_ms,
-                            input_summary=cleaned_url,
-                            output_summary=f"Saved paper '{doc.metadata.title}' ({doc.metadata.paper_id})",
-                            metrics=metrics_summary,
-                        )
+            todos_snapshot = list(wm.get("ingestion_todos") or [])
+            partial_warning = _build_partial_stop_warning(
+                stop_reason=stop_reason,
+                todos=todos_snapshot,
+                saved_count=len(saved_papers),
+            )
+            if partial_warning and partial_warning not in warnings:
+                warnings.append(partial_warning)
+                yield {
+                    "type": "warning",
+                    "message": partial_warning,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+
+            if saved_papers:
+                primary = saved_papers[0]
+                summary_text = (
+                    f"Saved {len(saved_papers)} papers: "
+                    + ", ".join(f"'{p.title}' ({p.paper_id})" for p in saved_papers)
+                    if len(saved_papers) > 1
+                    else f"Saved paper '{primary.title}' ({primary.paper_id})"
+                )
+                if partial_warning:
+                    summary_text = f"{summary_text} — {partial_warning}"
+                self._save_trace(
+                    self._build_trace_record(
+                        wm,
+                        trace_id=trace_id,
+                        action="ingest_link",
+                        status="ok",
+                        started_at_ms=started_ms,
+                        input_summary=cleaned_url,
+                        output_summary=summary_text,
+                        metrics=metrics_summary,
                     )
-                    yield {
-                        "type": "stage",
-                        "stage": "complete",
-                        "progress": 100,
-                        "message": f"Saved '{doc.metadata.title}'",
-                        "timestamp_ms": int(time.time() * 1000),
-                    }
-                    sanitized_meta = sanitize_paper_for_user(doc.metadata, user_id).model_dump()
-                    yield {
-                        "type": "done",
-                        "status": "ingested",
-                        "paper": sanitized_meta,
-                        "papers": [sanitized_meta],
-                        "resolved_url": wm.get("resolved_url") or cleaned_url,
-                        "method": str(wm.get("ingest_method") or "pdf"),
-                        "message": message or "Paper verified and saved to DynamoDBStorage.",
-                        "warnings": warnings,
-                        "duration_ms": int(time.time() * 1000) - started_ms,
-                        "timestamp_ms": int(time.time() * 1000),
-                    }
-                    return
+                )
+                yield {
+                    "type": "stage",
+                    "stage": "complete",
+                    "progress": 100,
+                    "message": summary_text,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                yield {
+                    "type": "done",
+                    "status": "ingested",
+                    "paper": sanitize_paper_for_user(primary, user_id).model_dump(),
+                    "papers": [sanitize_paper_for_user(p, user_id).model_dump() for p in saved_papers],
+                    "resolved_url": wm.get("resolved_url") or cleaned_url,
+                    "method": str(wm.get("ingest_method") or "pdf"),
+                    "message": message or summary_text,
+                    "warnings": warnings,
+                    "stop_reason": stop_reason,
+                    "partial": bool(partial_warning),
+                    "duration_ms": int(time.time() * 1000) - started_ms,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                return
 
             outcome_status = _classify_uncommitted_outcome(message)
             trace_status: Literal["rejected", "paywalled", "error"] = (
@@ -2538,6 +3001,9 @@ class AgentSystemFactory:
             "save_paper": "Saving & indexing paper + figures in DynamoDBStorage",
             "web_fetch": "Fetching web research page",
             "notebook": "Updating research notebook",
+            "todo_write": "Updating ingestion checklist",
+            "read": "Inspecting staged paper in Stash",
+            "acquire_paper": "Downloading & verifying paper via paper_download_agent",
             "python_repl": "Running Python in isolated sandbox",
             "skills": "Loading agent skill",
         }
@@ -2546,6 +3012,11 @@ class AgentSystemFactory:
     def _friendly_tool_input(self, tool_name: str, tool_input: Any) -> str:
         if not isinstance(tool_input, dict):
             return ""
+        if tool_name == "acquire_paper":
+            title = str(tool_input.get("title") or "").strip()
+            url = str(tool_input.get("url") or "").strip()
+            target = title or url
+            return f"Acquiring '{target[:90]}'" if target else "Acquiring paper"
         if tool_name == "search_papers":
             query = str(tool_input.get("query") or "").strip()
             mode = str(tool_input.get("mode") or "hybrid").strip()
@@ -2571,6 +3042,15 @@ class AgentSystemFactory:
             mode = str(tool_input.get("mode") or "").strip()
             nb_name = str(tool_input.get("name") or "default").strip()
             return f"{mode} notebook '{nb_name}'" if mode else f"notebook '{nb_name}'"
+        if tool_name == "todo_write":
+            todos = tool_input.get("todos")
+            if isinstance(todos, list):
+                done_count = sum(1 for t in todos if isinstance(t, dict) and t.get("status") == "completed")
+                return f"Checklist: {done_count}/{len(todos)} done"
+            return "Updating checklist"
+        if tool_name == "read":
+            path = str(tool_input.get("path") or tool_input.get("file_path") or "").strip()
+            return f"Reading {path[-90:]}" if path else "Reading file from Stash"
         if tool_name == "python_repl":
             code = str(tool_input.get("code") or "").strip()
             first_line = next((ln.strip() for ln in code.splitlines() if ln.strip()), "")

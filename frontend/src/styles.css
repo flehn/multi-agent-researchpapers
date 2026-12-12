@@ -659,6 +659,73 @@ select:focus-visible {
   border-color: var(--danger-border);
 }
 
+.ingest-todos {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  padding: 0.5rem 0.58rem;
+  border-radius: 9px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.ingest-todos-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ingest-todos-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+}
+
+.ingest-todo-row {
+  display: flex;
+  align-items: center;
+  gap: 0.42rem;
+  font-size: 0.74rem;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.ingest-todo-row.status-completed {
+  color: var(--text-muted);
+}
+
+.ingest-todo-row.status-in_progress {
+  color: var(--accent-text, var(--text));
+  font-weight: 500;
+}
+
+.ingest-todo-dot {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.ingest-todo-row.status-completed .ingest-todo-dot {
+  color: var(--success-text, #16a34a);
+}
+
+.ingest-todo-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ingest-tool-dot {
   width: 14px;
   display: inline-flex;

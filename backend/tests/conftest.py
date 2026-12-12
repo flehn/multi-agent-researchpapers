@@ -141,16 +141,18 @@ class StubModelFactory(ModelProviderFactory):
 
     def build(
         self,
-        role: Literal["orchestrator", "specialist"] = "orchestrator",
+        role: Literal["orchestrator", "specialist", "download_agent"] = "orchestrator",
         *,
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,
+        model_id_override: str | None = None,
     ) -> Model:
+        del model_id_override
         self.requested_thinking_levels.append(thinking_level_override)
         self.requested_web_search_flags.append(enable_web_search)
         responder = (
             self._orchestrator_responder
-            if role == "orchestrator"
+            if role == "orchestrator" or self._specialist_responder is None
             else self._specialist_responder
         )
         return SequenceStubModel(responder=responder)

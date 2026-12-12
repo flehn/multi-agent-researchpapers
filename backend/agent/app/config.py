@@ -120,6 +120,30 @@ class Settings(BaseSettings):
     context_compression_threshold: float = Field(default=0.15, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
 
+    # Multi-paper ingestion loop budgets (reading lists, conference schedules, multi-paper posters)
+    ingestion_max_turns: int = Field(default=20, ge=1, le=50)
+    ingestion_max_tool_calls: int = Field(default=64, ge=1, le=200)
+    ingestion_max_total_tokens: int = Field(default=256000, ge=256)
+    ingestion_request_timeout_seconds: float = Field(default=300.0, gt=1.0)
+
+    # Strands Stash stateful context workspace (single-tenant per AgentCore Runtime session)
+    enable_stash: bool = True
+    stash_mount_name: str = "papers"
+    stash_storage_prefix: str = "/tmp/paper-stash"
+    stash_prepare_timeout_seconds: float = Field(default=25.0, gt=1.0, le=180.0)
+    enable_todos: bool = True
+
+    # Dedicated Paper Download Specialist Agent (OpenRouter primary + fallback)
+    enable_download_agent: bool = True
+    download_agent_provider: Literal["openrouter", "default"] = "openrouter"
+    download_agent_base_url: str = "https://openrouter.ai/api/v1"
+    download_agent_model_id: str = "meta/muse-ember-1.1:free"
+    download_agent_fallback_model_id: str = "thinkingmachines/inkling-2-mini"
+    download_agent_max_turns: int = Field(default=8, ge=1, le=20)
+    download_agent_max_tool_calls: int = Field(default=16, ge=1, le=50)
+    download_agent_max_total_tokens: int = Field(default=64000, ge=256)
+    download_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
+
     # Bundled + custom skill directories for Strands AgentSkills
     enable_default_skills: bool = True
     agent_skills_dirs: str = ""
@@ -187,6 +211,22 @@ class Settings(BaseSettings):
                 "notebook": (
                     f"native Strands vended_tools.notebook (max {self.notebook_max_size_bytes} bytes, session-persisted)"
                     if self.enable_notebook
+                    else "disabled"
+                ),
+                "todos": (
+                    "native Strands vended_plugins.todos (live todo_write checklist)"
+                    if self.enable_todos
+                    else "disabled"
+                ),
+                "stash": (
+                    f"Strands Stash workspace (mount={self.stash_mount_name}, prefix={self.stash_storage_prefix})"
+                    if self.enable_stash
+                    else "disabled"
+                ),
+                "download_agent": (
+                    f"dedicated paper_download_agent ({self.download_agent_provider}: "
+                    f"{self.download_agent_model_id}, fallback={self.download_agent_fallback_model_id})"
+                    if self.enable_download_agent
                     else "disabled"
                 ),
                 "python_repl": (

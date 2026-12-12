@@ -7,7 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
     PYTHONPATH=/app \
-    UV_HTTP_TIMEOUT=120
+    UV_HTTP_TIMEOUT=120 \
+    STASH_STORAGE_PREFIX=/tmp/paper-stash
 
 WORKDIR /app
 
@@ -20,8 +21,8 @@ COPY agent/app ./app
 COPY agent/skills ./skills
 
 RUN useradd --create-home --uid 10001 agentuser \
-    && mkdir -p /app/data \
-    && chown -R agentuser:agentuser /app
+    && mkdir -p /app/data /tmp/paper-stash \
+    && chown -R agentuser:agentuser /app /tmp/paper-stash
 USER agentuser
 
 EXPOSE 8080

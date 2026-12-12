@@ -22,10 +22,36 @@ from strands import ToolContext, tool
 
 from app.agents.tool_names import SEARCH_PAPERS_TOOL
 from app.loop.working_memory import get_or_create_working_memory
+from app.stash import StashWorkspace, write_paper_to_stash
+
+MAX_FIRST_PAGE_PDF_BYTES = 2 * 1024 * 1024  # 2 MB cap for inline page-1 preview
+MAX_PREVIEW_TEXT_CHARS = 4500
 
 
 def _safe_doc_name(title: str, fallback: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", title)[:48] or fallback
+
+
+def _extract_first_page_pdf(raw_bytes: bytes) -> bytes | None:
+    """Slice only page 1 of a PDF so full multi-page PDFs stay in Stash, not in context."""
+    if not raw_bytes or not raw_bytes[:1024].lstrip().startswith(b"%PDF"):
+        return None
+    try:
+        import pymupdf
+    except Exception:
+        return None
+    try:
+        with pymupdf.open(stream=raw_bytes, filetype="pdf") as src:
+            if src.page_count < 1:
+                return None
+            with pymupdf.open() as first_only:
+                first_only.insert_pdf(src, from_page=0, to_page=0)
+                sliced = first_only.tobytes()
+                if sliced and len(sliced) <= MAX_FIRST_PAGE_PDF_BYTES:
+                    return sliced
+    except Exception:
+        return None
+    return None
 
 
 def _parse_page_spec(spec: str, max_page: int) -> list[int]:
@@ -619,15 +645,24 @@ def build_ingestion_tools(
     http_client: httpx.AsyncClient | None = None,
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     added_by_user_id: str | None = None,
+    stash_workspace: StashWorkspace | None = None,
+    inline_pdf_preview: bool = True,
 ) -> list[Any]:
-    """Tools for the unified Paper Agent (inspect, download raw PDF directly to VLM, then save)."""
-    pending: dict[str, Any] = {
-        "doc": staged_doc,
-        "raw_bytes": staged_raw,
-        "filename": staged_filename,
-        "resolved_url": original_url,
-        "method": "upload" if staged_doc is not None else "",
-    }
+    """Tools for the unified Paper Agent (inspect, download to Stash with Page-1 preview, then save)."""
+    staged_papers: dict[str, dict[str, Any]] = {}
+    staging_state: dict[str, str | None] = {"latest_key": None}
+
+    if staged_doc is not None:
+        initial_key = str(getattr(staged_doc.metadata, "paper_id", "") or "uploaded")
+        staged_papers[initial_key] = {
+            "doc": staged_doc,
+            "raw_bytes": staged_raw,
+            "filename": staged_filename,
+            "resolved_url": original_url,
+            "method": "upload",
+            "stash_paths": None,
+        }
+        staging_state["latest_key"] = initial_key
 
     @tool(context=True)
     async def inspect_webpage(tool_context: ToolContext, url: str) -> str:
@@ -678,7 +713,13 @@ def build_ingestion_tools(
         url: str,
         title: str = "",
     ) -> dict[str, Any]:
-        """Download a PDF or HTML paper into memory and pass raw PDF bytes directly to the VLM."""
+        """Download a paper into Stash + keyed staging and return ONLY a Page-1 preview.
+
+        Full PDFs and full extracted text are written to the session Stash workspace so
+        multi-paper ingestion does not bloat the context window. Callers can call this
+        tool concurrently for multiple papers, verify each from Page 1, and inspect the
+        full text via ``read`` only when Page 1 looks incomplete or non-paper.
+        """
         wm = get_or_create_working_memory(tool_context.invocation_state)
         try:
             doc, raw_bytes, filename = await fetch_and_parse_url(
@@ -687,44 +728,103 @@ def build_ingestion_tools(
                 title_override=title.strip() or None,
                 http_client=http_client,
             )
-            pending["doc"] = doc
-            pending["raw_bytes"] = raw_bytes
-            pending["filename"] = filename
-            pending["resolved_url"] = url
-            pending["method"] = "pdf" if doc.metadata.has_raw_pdf else "html"
+            paper_key = str(doc.metadata.paper_id)
+            method = "pdf" if doc.metadata.has_raw_pdf else "html"
+            stash_paths: dict[str, str] | None = None
+            if stash_workspace is not None:
+                try:
+                    stash_paths = write_paper_to_stash(
+                        stash_workspace,
+                        paper_key=paper_key,
+                        doc=doc,
+                        raw_bytes=raw_bytes,
+                        filename=filename,
+                        resolved_url=url,
+                    )
+                except Exception as stash_exc:
+                    wm.record_trace(
+                        "paper_agent",
+                        "tool",
+                        "stash_write_error",
+                        paper_key=paper_key,
+                        error=str(stash_exc),
+                    )
+
+            staged_papers[paper_key] = {
+                "doc": doc,
+                "raw_bytes": raw_bytes,
+                "filename": filename,
+                "resolved_url": url,
+                "method": method,
+                "stash_paths": stash_paths,
+            }
+            staging_state["latest_key"] = paper_key
+
             wm.record_trace(
                 "paper_agent",
                 "tool",
                 "download_and_preview_paper",
+                paper_key=paper_key,
                 url=url,
-                method=pending["method"],
+                method=method,
                 bytes=len(raw_bytes),
                 estimated_pages=doc.metadata.page_count,
+                offloaded_to_stash=bool(stash_paths),
             )
-            meta_info = {
+
+            page_1_text = (
+                doc.pages[0].text[:MAX_PREVIEW_TEXT_CHARS]
+                if doc.pages
+                else (doc.full_text or "")[:MAX_PREVIEW_TEXT_CHARS]
+            )
+            meta_info: dict[str, Any] = {
                 "downloaded": True,
-                "method": pending["method"],
+                "paper_key": paper_key,
+                "method": method,
                 "title": doc.metadata.title,
                 "content_type": doc.metadata.content_type,
                 "estimated_pages": doc.metadata.page_count,
                 "bytes": len(raw_bytes),
                 "has_raw_pdf": doc.metadata.has_raw_pdf,
+                "resolved_url": url,
+                "preview_scope": "first_page_only",
+                "page_1_text": page_1_text,
             }
+            if stash_paths:
+                meta_info["stash_full_text_path"] = stash_paths["full_text_path"]
+                meta_info["stash_metadata_path"] = stash_paths["metadata_path"]
+                if stash_paths.get("pdf_path"):
+                    meta_info["stash_pdf_path"] = stash_paths["pdf_path"]
+                meta_info["inspection_hint"] = (
+                    "Full paper is stored in Stash outside context. Only Page 1 is returned here. "
+                    "If Page 1 confirms this is a valid research paper, call save_paper(paper_key=...) directly. "
+                    "Only if Page 1 looks suspicious, incomplete, or not like a research paper PDF, "
+                    "use `read` on stash_full_text_path to inspect the rest."
+                )
+            else:
+                meta_info["inspection_hint"] = (
+                    "Only Page 1 is returned here to save context tokens. "
+                    "Call save_paper(paper_key=...) once verified."
+                )
+
             if doc.metadata.has_raw_pdf:
-                return {
-                    "status": "success",
-                    "content": [
-                        {"text": json.dumps(meta_info)},
-                        {
-                            "document": {
-                                "format": "pdf",
-                                "name": _safe_doc_name(doc.metadata.title, doc.metadata.paper_id),
-                                "source": {"bytes": raw_bytes},
+                content_blocks: list[dict[str, Any]] = [{"text": json.dumps(meta_info)}]
+                if inline_pdf_preview:
+                    first_page_pdf = _extract_first_page_pdf(raw_bytes)
+                    if first_page_pdf is not None:
+                        content_blocks.append(
+                            {
+                                "document": {
+                                    "format": "pdf",
+                                    "name": _safe_doc_name(
+                                        f"{doc.metadata.title}_p1", f"{paper_key}_p1"
+                                    ),
+                                    "source": {"bytes": first_page_pdf},
+                                }
                             }
-                        },
-                    ],
-                }
-            meta_info["text"] = doc.full_text[:48000]
+                        )
+                return {"status": "success", "content": content_blocks}
+
             return {"status": "success", "content": [{"text": json.dumps(meta_info)}]}
         except Exception as exc:
             return {
@@ -748,17 +848,32 @@ def build_ingestion_tools(
         sample_size: str = "",
         main_approach: str = "",
         limitations: list[str] | None = None,
+        paper_key: str = "",
     ) -> str:
-        """Persist the verified paper (raw file + text chunks + multimodal figures) via DynamoDBStorage."""
+        """Persist a verified staged paper (full PDF + text chunks + multimodal figures) via DynamoDBStorage.
+
+        Pass ``paper_key`` (returned by ``download_and_preview_paper``) when saving from
+        multiple concurrently downloaded papers. If omitted, saves the most recently staged paper.
+        """
         wm = get_or_create_working_memory(tool_context.invocation_state)
-        doc = pending.get("doc")
-        if doc is None:
+        requested_key = (paper_key or "").strip()
+        resolved_key = requested_key or staging_state.get("latest_key")
+        entry = staged_papers.get(resolved_key) if resolved_key else None
+        if entry is None:
+            if requested_key and staged_papers:
+                return json.dumps(
+                    {
+                        "error": f"Unknown paper_key '{requested_key}'.",
+                        "available_paper_keys": list(staged_papers.keys()),
+                    }
+                )
             return json.dumps(
                 {
                     "error": "No paper has been downloaded or staged yet. Call download_and_preview_paper first."
                 }
             )
 
+        doc = entry["doc"]
         # Deduplicate identical binary uploads by SHA-256 hash so re-uploads update in place.
         existing_owners: list[str] = list(doc.metadata.added_by_user_ids)
         if doc.metadata.content_sha256:
@@ -800,8 +915,8 @@ def build_ingestion_tools(
         indexing_warnings: list[str] = []
         await store.asave(
             doc,
-            raw_bytes=pending.get("raw_bytes"),
-            raw_filename=pending.get("filename"),
+            raw_bytes=entry.get("raw_bytes"),
+            raw_filename=entry.get("filename"),
             on_progress=on_progress,
             warnings_out=indexing_warnings,
         )
@@ -818,13 +933,14 @@ def build_ingestion_tools(
             saved_ids.append(doc.metadata.paper_id)
             wm.put("saved_paper_ids", saved_ids, author="paper_agent")
         wm.put("saved_paper_id", doc.metadata.paper_id, author="paper_agent")
-        wm.put("resolved_url", pending.get("resolved_url"), author="paper_agent")
-        wm.put("ingest_method", pending.get("method") or "upload", author="paper_agent")
+        wm.put("resolved_url", entry.get("resolved_url"), author="paper_agent")
+        wm.put("ingest_method", entry.get("method") or "upload", author="paper_agent")
         wm.record_trace(
             "paper_agent",
             "tool",
             "save_paper",
             paper_id=doc.metadata.paper_id,
+            paper_key=resolved_key,
             title=doc.metadata.title,
             visual_assets=doc.metadata.visual_asset_count,
             warnings=len(indexing_warnings),
@@ -832,6 +948,7 @@ def build_ingestion_tools(
         )
         result_payload: dict[str, Any] = {
             "saved": True,
+            "paper_key": resolved_key,
             "paper_id": doc.metadata.paper_id,
             "title": doc.metadata.title,
             "page_count": doc.metadata.page_count,

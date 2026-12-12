@@ -490,6 +490,11 @@ export type IngestionStreamEvent =
       status: "ok" | "error";
       timestamp_ms?: number;
     }
+  | {
+      type: "todos";
+      todos: IngestionTodoItem[];
+      timestamp_ms?: number;
+    }
   | { type: "warning"; message: string; timestamp_ms?: number }
   | { type: "paper_saved"; paper: PaperMetadata; count: number; timestamp_ms?: number }
   | {
@@ -501,6 +506,8 @@ export type IngestionStreamEvent =
       method?: string;
       message?: string;
       warnings?: string[];
+      stop_reason?: string | null;
+      partial?: boolean;
       duration_ms?: number;
       timestamp_ms?: number;
     }
@@ -510,6 +517,12 @@ export type IngestionStreamEvent =
       error: string;
       timestamp_ms?: number;
     };
+
+export interface IngestionTodoItem {
+  content: string;
+  activeForm: string;
+  status: "pending" | "in_progress" | "completed";
+}
 
 export interface IngestionStreamResult {
   status: "ingested" | "rejected" | "paywalled" | "failed";

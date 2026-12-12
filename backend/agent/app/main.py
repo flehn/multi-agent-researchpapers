@@ -65,11 +65,13 @@ class ChatImageAttachment(BaseModel):
 
 
 class InvocationRequest(BaseModel):
-    action: Literal["ask", "ingest_link", "ingest_upload", "ingest_s3"] = "ask"
+    action: Literal["ask", "ingest_link", "ingest_upload", "ingest_s3", "acquire_paper"] = "ask"
     prompt: str | None = Field(default=None, max_length=32000)
     stream: bool = False
     url: str | None = None
     title: str | None = None
+    authors: str | None = None
+    doi: str | None = None
     filename: str | None = None
     content_type: str | None = None
     file_b64: str | None = None
@@ -410,6 +412,34 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 paper=sanitize_paper_for_user(outcome.paper, user_id) if outcome.paper else None,
+                ingestion=outcome,
+                error=None if outcome.status == "ingested" else outcome.message,
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "acquire_paper":
+            if not (payload.url or payload.title or payload.doi):
+                raise HTTPException(
+                    status_code=400,
+                    detail="At least one of url, title, or doi is required for acquire_paper.",
+                )
+            outcome = await system.acquire_paper(
+                url=payload.url or "",
+                title=payload.title or "",
+                authors=payload.authors or "",
+                doi=payload.doi or "",
+                notes=payload.prompt or "",
+                user_id=user_id,
+                http_client=http_client,
+            )
+            return InvocationResponse(
+                response=outcome.message,
+                session_id=session_id,
+                model_id=cfg.download_agent_model_id,
+                paper=sanitize_paper_for_user(outcome.paper, user_id) if outcome.paper else None,
+                ingested_papers=[
+                    sanitize_paper_for_user(p, user_id) for p in outcome.papers
+                ],
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),

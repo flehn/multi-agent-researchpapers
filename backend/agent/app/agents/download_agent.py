@@ -1,0 +1,442 @@
+"""Dedicated Paper Download Specialist Agent (OpenRouter: meta/muse-ember-1.1:free + thinkingmachines/inkling-2-mini fallback).
+
+This specialist agent focuses exclusively on paper discovery, website inspection,
+open-access PDF acquisition into Strands Stash, Page-1 verification (reading deeper
+from Stash only when Page 1 looks suspicious or non-paper), and saving via ``save_paper``.
+
+It can be invoked in two ways:
+1. **By the main orchestrator (`paper_agent`) as a tool (`acquire_paper`)** — enabling
+   concurrent, isolated per-paper acquisition when an uploaded image/schedule lists
+   many papers (so each paper gets its own fresh, tiny context window).
+2. **Directly after a frontend upload or URL submission** — via ``build_paper_download_agent``
+   and ``run_paper_download_agent`` (or streaming in ``ingest_link_stream`` / ``action="acquire_paper"``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from paper_core.dynamodb_store import DynamoDBPaperStore
+from strands import Agent, ToolContext, tool
+from strands.types.agent import Limits
+from strands.vended_tools import read as stash_read_tool
+from strands.vended_tools.web_fetch import make_web_fetch
+
+from app.agents.models import ModelProviderFactory
+from app.agents.tool_names import assert_unique_tool_names, tool_name_of
+from app.agents.tools import build_ingestion_tools
+from app.config import Settings
+from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook
+from app.loop.middleware import register_loop_middlewares
+from app.loop.working_memory import (
+    WORKING_MEMORY_STATE_KEY,
+    SharedWorkingMemory,
+    get_or_create_working_memory,
+)
+from app.stash import StashWorkspace, prepare_stash_workspace
+
+logger = logging.getLogger("app.download_agent")
+
+PAPER_DOWNLOAD_AGENT_NAME = "paper_download_agent"
+
+PAPER_DOWNLOAD_SYSTEM_PROMPT = (
+    "You are the Paper Download Specialist Agent. Your sole job is to locate, download, "
+    "verify, and save genuine research/technical papers into the knowledge base.\n\n"
+    "Workflow:\n"
+    "1. **Find the actual full paper PDF**:\n"
+    "   - If given a webpage URL, call `inspect_webpage(url)` (or `web_fetch`) to see if it is "
+    "already a PDF, links to an open-access PDF, is paywalled, or is not a research paper.\n"
+    "   - If given a title, authors, DOI, or an abstract/conference page without a direct PDF, "
+    "call `lookup_open_access_pdf(query=..., doi=...)` to find an open-access PDF (arXiv, OpenAlex, etc.).\n"
+    "   - **Never bypass paywalls.** If the full paper is paywalled or unavailable, stop and explain "
+    "clearly what you checked without saving an abstract/landing page.\n"
+    "2. **Download to Stash and verify Page 1**:\n"
+    "   - Call `download_and_preview_paper(url=..., title=...)`. The full PDF and full extracted "
+    "text are stored in your Stash workspace outside context, and you receive **Page 1** plus "
+    "`paper_key` and `stash_full_text_path`.\n"
+    "   - Check Page 1 (`page_1_text`, `has_raw_pdf`, `estimated_pages`). If Page 1 clearly "
+    "confirms this is a complete research paper matching the target, proceed directly to Step 3.\n"
+    "   - **Only if Page 1 looks suspicious, incomplete, corrupted, or not like a real paper PDF**, "
+    "call `read` on `stash_full_text_path` to inspect further pages before deciding whether to save or reject.\n"
+    "3. **Save verified paper**:\n"
+    "   - Call `save_paper(paper_key=..., title=..., summary=..., authors=..., key_findings=..., "
+    "topics=..., sections=..., page_count=..., study_type=..., sample_size=..., main_approach=..., "
+    "limitations=...)`.\n"
+    "   - Keep your final response concise: state whether the paper was saved (with title/paper_id), "
+    "paywalled, rejected, or not found."
+)
+
+
+@dataclass(slots=True)
+class DownloadAgentResult:
+    """Outcome from running the dedicated paper_download_agent."""
+
+    status: str  # "saved" | "paywalled" | "rejected" | "failed"
+    message: str
+    saved_paper_ids: list[str] = field(default_factory=list)
+    resolved_url: str | None = None
+    method: str = "none"
+    model_used: str = ""
+    warnings: list[str] = field(default_factory=list)
+    stop_reason: str | None = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+def _classify_download_status(message: str, saved_ids: list[str]) -> str:
+    if saved_ids:
+        return "saved"
+    lower = (message or "").lower()
+    if "paywall" in lower or "subscribe" in lower or "institutional access" in lower:
+        return "paywalled"
+    if "not a research paper" in lower or "not a paper" in lower or "reject" in lower:
+        return "rejected"
+    return "failed"
+
+
+def build_paper_download_agent(
+    *,
+    settings: Settings,
+    model_factory: ModelProviderFactory,
+    paper_store: DynamoDBPaperStore,
+    working_memory: SharedWorkingMemory,
+    stash_workspace: StashWorkspace,
+    original_url: str = "",
+    http_client: httpx.AsyncClient | None = None,
+    on_progress: Callable[[str, str, int | None], Any] | None = None,
+    added_by_user_id: str | None = None,
+    model_id_override: str | None = None,
+) -> tuple[Agent, str]:
+    """Build a lightweight, isolated ``paper_download_agent`` backed by OpenRouter + Stash."""
+    # OpenRouter chat-completions models (meta/muse-ember-1.1:free, thinkingmachines/inkling-2-mini)
+    # operate on clean JSON/text tool outputs rather than OpenAI binary `type: "file"` blocks.
+    inline_pdf = settings.download_agent_provider != "openrouter"
+    tools: list[Any] = build_ingestion_tools(
+        paper_store,
+        original_url=original_url,
+        allow_url_tools=True,
+        http_client=http_client,
+        on_progress=on_progress,
+        added_by_user_id=added_by_user_id,
+        stash_workspace=stash_workspace,
+        inline_pdf_preview=inline_pdf,
+    )
+    if settings.enable_web_fetch:
+        tools.append(make_web_fetch())
+
+    existing_names = {tool_name_of(t) for t in tools}
+    if "read" not in existing_names:
+        tools.append(stash_read_tool)
+
+    system_prompt = (
+        f"{PAPER_DOWNLOAD_SYSTEM_PROMPT}\n\n"
+        f"Your Stash paper workspace directory is `{stash_workspace.papers_dir}`."
+    )
+
+    build_kwargs: dict[str, Any] = {
+        "role": "download_agent",
+        "enable_web_search": False,
+    }
+    if model_id_override is not None:
+        build_kwargs["model_id_override"] = model_id_override
+    model = model_factory.build(**build_kwargs)
+    model_used = (
+        model_id_override
+        or (
+            settings.download_agent_model_id
+            if settings.download_agent_provider == "openrouter"
+            else settings.active_model_id
+        )
+    )
+
+    external_tools = (
+        list(getattr(stash_workspace.memory_manager, "tools", None) or [])
+        if stash_workspace.memory_manager is not None
+        else []
+    )
+    assert_unique_tool_names(tools, external_tools=external_tools)
+
+    agent = Agent(
+        name=PAPER_DOWNLOAD_AGENT_NAME,
+        model=model,
+        system_prompt=system_prompt,
+        tools=tools,
+        memory_manager=stash_workspace.memory_manager,
+        plugins=[
+            AgentLoopTracerPlugin(
+                agent_name=PAPER_DOWNLOAD_AGENT_NAME,
+                default_working_memory=working_memory,
+            )
+        ],
+        hooks=[
+            ToolQuotaHook(
+                agent_name=PAPER_DOWNLOAD_AGENT_NAME,
+                max_tool_calls=settings.download_agent_max_tool_calls,
+            )
+        ],
+        callback_handler=None,
+    )
+    register_loop_middlewares(
+        agent,
+        agent_name=PAPER_DOWNLOAD_AGENT_NAME,
+        working_memory=working_memory,
+    )
+    return agent, model_used
+
+
+def build_download_prompt(
+    *,
+    url: str = "",
+    title: str = "",
+    authors: str = "",
+    doi: str = "",
+    oa_hint_url: str | None = None,
+    notes: str = "",
+) -> str:
+    """Format a focused task prompt for ``paper_download_agent``."""
+    lines: list[str] = (
+        [f"Evaluate and ingest this URL if it is a valid research paper: {url.strip()}"]
+        if url.strip()
+        else ["Acquire, verify, and save the following research paper:"]
+    )
+    if title.strip():
+        lines.append(f"- Title: {title.strip()}")
+    if authors.strip():
+        lines.append(f"- Authors: {authors.strip()}")
+    if doi.strip():
+        lines.append(f"- DOI / arXiv ID: {doi.strip()}")
+    if oa_hint_url:
+        lines.append(f"- Open-access PDF candidate already discovered: {oa_hint_url}")
+    if notes.strip():
+        lines.append(f"- Additional context: {notes.strip()}")
+    return "\n".join(lines)
+
+
+async def run_paper_download_agent(
+    *,
+    settings: Settings,
+    model_factory: ModelProviderFactory,
+    paper_store: DynamoDBPaperStore,
+    url: str = "",
+    title: str = "",
+    authors: str = "",
+    doi: str = "",
+    oa_hint_url: str | None = None,
+    notes: str = "",
+    user_id: str = "anonymous",
+    http_client: httpx.AsyncClient | None = None,
+    on_progress: Callable[[str, str, int | None], Any] | None = None,
+    stash_workspace: StashWorkspace | None = None,
+    parent_wm: SharedWorkingMemory | None = None,
+) -> DownloadAgentResult:
+    """Run ``paper_download_agent`` with automatic fallback from primary to secondary OpenRouter model."""
+    owns_workspace = stash_workspace is None
+    workspace = stash_workspace or await asyncio.to_thread(
+        prepare_stash_workspace,
+        settings,
+        session_id=f"dl-{uuid.uuid4().hex[:12]}",
+    )
+
+    prompt = build_download_prompt(
+        url=url,
+        title=title,
+        authors=authors,
+        doi=doi,
+        oa_hint_url=oa_hint_url,
+        notes=notes,
+    )
+    limits: Limits = {
+        "turns": settings.download_agent_max_turns,
+        "total_tokens": settings.download_agent_max_total_tokens,
+    }
+
+    primary_model = settings.download_agent_model_id.strip()
+    fallback_model = settings.download_agent_fallback_model_id.strip()
+    candidate_overrides: list[str | None] = [None]
+    if (
+        settings.download_agent_provider == "openrouter"
+        and fallback_model
+        and fallback_model != primary_model
+    ):
+        candidate_overrides.append(fallback_model)
+
+    last_error: Exception | None = None
+    for idx, model_override in enumerate(candidate_overrides):
+        local_wm = SharedWorkingMemory()
+        agent: Agent | None = None
+        try:
+            agent, model_used = build_paper_download_agent(
+                settings=settings,
+                model_factory=model_factory,
+                paper_store=paper_store,
+                working_memory=local_wm,
+                stash_workspace=workspace,
+                original_url=url,
+                http_client=http_client,
+                on_progress=on_progress,
+                added_by_user_id=user_id,
+                model_id_override=model_override,
+            )
+            result = await asyncio.wait_for(
+                agent.invoke_async(
+                    prompt,
+                    invocation_state={
+                        WORKING_MEMORY_STATE_KEY: local_wm,
+                        "url": url,
+                        "title": title,
+                        "user_id": user_id,
+                    },
+                    limits=limits,
+                ),
+                timeout=settings.download_agent_timeout_seconds,
+            )
+            message = str(result).strip()
+            stop_reason = str(getattr(result, "stop_reason", "") or "") or None
+            saved_ids = list(local_wm.get("saved_paper_ids") or [])
+            last_saved = local_wm.get("saved_paper_id")
+            if last_saved and str(last_saved) not in saved_ids:
+                saved_ids.append(str(last_saved))
+            warnings = list(local_wm.get("indexing_warnings") or [])
+            resolved_url = local_wm.get("resolved_url") or url or None
+            method = str(local_wm.get("ingest_method") or ("pdf" if saved_ids else "none"))
+
+            if parent_wm is not None:
+                parent_saved = list(parent_wm.get("saved_paper_ids") or [])
+                for sid in saved_ids:
+                    if sid not in parent_saved:
+                        parent_saved.append(sid)
+                if parent_saved:
+                    parent_wm.put("saved_paper_ids", parent_saved, author=PAPER_DOWNLOAD_AGENT_NAME)
+                    parent_wm.put("saved_paper_id", parent_saved[-1], author=PAPER_DOWNLOAD_AGENT_NAME)
+                if warnings:
+                    parent_warnings = list(parent_wm.get("indexing_warnings") or [])
+                    for w in warnings:
+                        if w not in parent_warnings:
+                            parent_warnings.append(w)
+                    parent_wm.put("indexing_warnings", parent_warnings, author=PAPER_DOWNLOAD_AGENT_NAME)
+                parent_wm.record_trace(
+                    PAPER_DOWNLOAD_AGENT_NAME,
+                    "subagent",
+                    "acquire_paper",
+                    title=title[:120],
+                    url=url[:160],
+                    model_used=model_used,
+                    status=_classify_download_status(message, saved_ids),
+                    saved_count=len(saved_ids),
+                    stop_reason=stop_reason,
+                )
+
+            return DownloadAgentResult(
+                status=_classify_download_status(message, saved_ids),
+                message=message,
+                saved_paper_ids=saved_ids,
+                resolved_url=str(resolved_url) if resolved_url else None,
+                method=method,
+                model_used=model_used,
+                warnings=warnings,
+                stop_reason=stop_reason,
+            )
+        except Exception as exc:
+            last_error = exc
+            if idx + 1 < len(candidate_overrides):
+                logger.warning(
+                    "download_agent_primary_failed model=%s err=%s retrying_fallback=%s",
+                    primary_model,
+                    exc,
+                    candidate_overrides[idx + 1],
+                )
+                continue
+        finally:
+            if owns_workspace:
+                await workspace.flush_and_cleanup(agent)
+            elif agent is not None and hasattr(agent, "cleanup"):
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(agent.cleanup)
+
+    err_msg = f"Paper download agent failed ({type(last_error).__name__}): {last_error}"
+    if parent_wm is not None:
+        parent_wm.record_trace(
+            PAPER_DOWNLOAD_AGENT_NAME,
+            "subagent",
+            "acquire_paper_error",
+            title=title[:120],
+            url=url[:160],
+            error=err_msg,
+        )
+    return DownloadAgentResult(
+        status="failed",
+        message=err_msg,
+        model_used=fallback_model or primary_model,
+    )
+
+
+def build_acquire_paper_tool(
+    *,
+    settings: Settings,
+    model_factory: ModelProviderFactory,
+    paper_store: DynamoDBPaperStore,
+    stash_workspace: StashWorkspace,
+    http_client: httpx.AsyncClient | None = None,
+    on_progress: Callable[[str, str, int | None], Any] | None = None,
+    added_by_user_id: str | None = None,
+) -> Any:
+    """Build the ``acquire_paper`` Agents-as-Tools wrapper around ``paper_download_agent``."""
+
+    @tool(context=True)
+    async def acquire_paper(
+        tool_context: ToolContext,
+        title: str = "",
+        url: str = "",
+        authors: str = "",
+        doi: str = "",
+        notes: str = "",
+    ) -> str:
+        """Delegate finding, downloading (to Stash), verifying Page 1, and saving ONE paper to the dedicated paper_download_agent.
+
+        Call this tool **concurrently** for multiple papers (e.g., all 9 papers from a
+        conference schedule or reading list). Each invocation runs in its own isolated
+        context window on the dedicated download agent, downloads the full PDF into
+        Stash, verifies Page 1 (reading deeper only if Page 1 looks off), saves it to
+        the Knowledge Base, and returns a compact status summary.
+        """
+        parent_wm = get_or_create_working_memory(tool_context.invocation_state)
+        owner = (
+            added_by_user_id
+            or str(tool_context.invocation_state.get("user_id") or "").strip()
+            or "anonymous"
+        )
+        outcome = await run_paper_download_agent(
+            settings=settings,
+            model_factory=model_factory,
+            paper_store=paper_store,
+            url=url,
+            title=title,
+            authors=authors,
+            doi=doi,
+            notes=notes,
+            user_id=owner,
+            http_client=http_client,
+            on_progress=on_progress,
+            stash_workspace=stash_workspace,
+            parent_wm=parent_wm,
+        )
+        return json.dumps(
+            {
+                "status": outcome.status,
+                "saved_paper_ids": outcome.saved_paper_ids,
+                "resolved_url": outcome.resolved_url,
+                "method": outcome.method,
+                "model_used": outcome.model_used,
+                "message": outcome.message[:1000],
+                "warnings": outcome.warnings,
+            }
+        )
+
+    return acquire_paper
