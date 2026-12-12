@@ -1,5 +1,6 @@
-import { DragEvent, FormEvent, ReactNode, RefObject, useEffect, useState } from "react";
+import { DragEvent, FormEvent, RefObject, useEffect, useState } from "react";
 import { IngestionStreamEvent, PaperMetadata } from "../lib/api";
+import { InlineMarkdown } from "./MarkdownText";
 
 export type IngestionStepStatus = "pending" | "active" | "done" | "error";
 
@@ -396,36 +397,6 @@ export function applyIngestionStreamEvent(
   return job;
 }
 
-/** Render simple inline markdown (**bold**, *italic*, `code`) safely without raw markup leakage. */
-function renderInlineFormatted(text: string): ReactNode[] {
-  const parts: ReactNode[] = [];
-  const tokenRe = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
-  let lastIdx = 0;
-  let match: RegExpExecArray | null = tokenRe.exec(text);
-  let keyIdx = 0;
-  while (match !== null) {
-    if (match.index > lastIdx) {
-      parts.push(text.slice(lastIdx, match.index));
-    }
-    const token = match[0];
-    if (token.startsWith("**") && token.endsWith("**")) {
-      parts.push(<strong key={keyIdx++}>{token.slice(2, -2)}</strong>);
-    } else if (token.startsWith("*") && token.endsWith("*")) {
-      parts.push(<em key={keyIdx++}>{token.slice(1, -1)}</em>);
-    } else if (token.startsWith("`") && token.endsWith("`")) {
-      parts.push(<code key={keyIdx++}>{token.slice(1, -1)}</code>);
-    } else {
-      parts.push(token);
-    }
-    lastIdx = match.index + token.length;
-    match = tokenRe.exec(text);
-  }
-  if (lastIdx < text.length) {
-    parts.push(text.slice(lastIdx));
-  }
-  return parts;
-}
-
 interface IngestionPanelProps {
   job: IngestionJobState | null;
   linkUrl: string;
@@ -738,7 +709,9 @@ export function IngestionPanel({
             job.status === "cancelled") && (
             <div className={`ingest-error-box tone-${job.status}`}>
               {job.message && (
-                <p className="ingest-error-msg">{renderInlineFormatted(job.message)}</p>
+                <p className="ingest-error-msg">
+                  <InlineMarkdown text={job.message} />
+                </p>
               )}
               <div className="ingest-error-actions">
                 {(job.file || job.url) && (

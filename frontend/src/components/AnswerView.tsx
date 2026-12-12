@@ -8,6 +8,7 @@ import {
   StructuredAnswer,
   VisualEvidence,
 } from "../lib/api";
+import { InlineMarkdown, MarkdownText } from "./MarkdownText";
 import { VisualGallery } from "./VisualGallery";
 
 interface AnswerViewProps {
@@ -241,15 +242,21 @@ function PaperEvaluationCard({
                 {sampleInfo.label}
               </div>
               {paper.sample_adequacy_note && (
-                <p className="rigor-cell-note">{paper.sample_adequacy_note}</p>
+                <p className="rigor-cell-note">
+                  <InlineMarkdown text={paper.sample_adequacy_note} />
+                </p>
               )}
             </div>
 
             <div className="rigor-cell">
               <div className="rigor-cell-kicker">Why This Rating</div>
               <p className="rigor-cell-note strong-note">
-                {paper.rating_rationale ||
-                  "Rated based on study design strength, sample adequacy, and relevance to your question."}
+                <InlineMarkdown
+                  text={
+                    paper.rating_rationale ||
+                    "Rated based on study design strength, sample adequacy, and relevance to your question."
+                  }
+                />
               </p>
             </div>
           </div>
@@ -273,7 +280,9 @@ function PaperEvaluationCard({
                 </svg>
                 Main Approach — How They Studied It
               </h5>
-              <p className="eval-approach-text">{paper.main_approach}</p>
+              <p className="eval-approach-text">
+                <InlineMarkdown text={paper.main_approach} />
+              </p>
             </div>
           )}
 
@@ -295,7 +304,9 @@ function PaperEvaluationCard({
                 </h5>
                 <ul className="eval-list findings-list">
                   {paper.main_findings.map((finding, idx) => (
-                    <li key={idx}>{finding}</li>
+                    <li key={idx}>
+                      <InlineMarkdown text={finding} />
+                    </li>
                   ))}
                 </ul>
               </div>
@@ -317,7 +328,9 @@ function PaperEvaluationCard({
                 </h5>
                 <ul className="eval-list limitations-list">
                   {paper.limitations.map((lim, idx) => (
-                    <li key={idx}>{lim}</li>
+                    <li key={idx}>
+                      <InlineMarkdown text={lim} />
+                    </li>
                   ))}
                 </ul>
               </div>
@@ -426,11 +439,13 @@ export function AnswerView({
           </div>
         </div>
 
-        <p className="short-answer-text">{answer.short_answer}</p>
+        <p className="short-answer-text">
+          <InlineMarkdown text={answer.short_answer} />
+        </p>
 
         {answer.confidence_summary && (
           <div className={`confidence-note ${confidence.tone}`}>
-            <strong>Evidence check:</strong> {answer.confidence_summary}
+            <strong>Evidence check:</strong> <InlineMarkdown text={answer.confidence_summary} />
           </div>
         )}
       </section>
@@ -443,7 +458,9 @@ export function AnswerView({
             {answer.key_takeaways.map((item, idx) => (
               <div key={idx} className="takeaway-item">
                 <span className="takeaway-num">{idx + 1}</span>
-                <p>{item}</p>
+                <p>
+                  <InlineMarkdown text={item} />
+                </p>
               </div>
             ))}
           </div>
@@ -463,8 +480,12 @@ export function AnswerView({
                     {idx + 1}
                   </div>
                   <div className="step-content">
-                    <h4 className="step-title">{step.title}</h4>
-                    <p className="step-body">{step.explanation}</p>
+                    <h4 className="step-title">
+                      <InlineMarkdown text={step.title} />
+                    </h4>
+                    <p className="step-body">
+                      <InlineMarkdown text={step.explanation} />
+                    </p>
                   </div>
                 </li>
               ))}
@@ -491,7 +512,9 @@ export function AnswerView({
               </div>
               <div>
                 <div className="analogy-label">Think of it like this</div>
-                <p className="analogy-text">{answer.everyday_analogy}</p>
+                <p className="analogy-text">
+                  <InlineMarkdown text={answer.everyday_analogy} />
+                </p>
               </div>
             </div>
           )}
@@ -519,7 +542,9 @@ export function AnswerView({
               {answer.glossary.map((g, idx) => (
                 <div key={idx} className="glossary-def-item">
                   <span className="glossary-term-name">{g.term}</span>
-                  <p className="glossary-term-meaning">{g.plain_meaning}</p>
+                  <p className="glossary-term-meaning">
+                    <InlineMarkdown text={g.plain_meaning} />
+                  </p>
                 </div>
               ))}
             </div>
@@ -544,7 +569,7 @@ export function AnswerView({
               {answer.glossary[selectedGlossaryIdx] && (
                 <div className="glossary-active-def" role="tabpanel">
                   <strong>{answer.glossary[selectedGlossaryIdx].term}:</strong>{" "}
-                  {answer.glossary[selectedGlossaryIdx].plain_meaning}
+                  <InlineMarkdown text={answer.glossary[selectedGlossaryIdx].plain_meaning} />
                 </div>
               )}
             </div>
@@ -704,7 +729,9 @@ export function AnswerView({
         )}
       </footer>
 
-      {showRawText && fallbackText && <p className="raw-summary-box">{fallbackText}</p>}
+      {showRawText && fallbackText && (
+        <MarkdownText content={fallbackText} className="raw-summary-box" />
+      )}
     </div>
   );
 }

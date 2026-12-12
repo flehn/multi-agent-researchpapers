@@ -6,6 +6,7 @@ import {
   applyIngestionStreamEvent,
   createInitialIngestionJob,
 } from "./components/IngestionPanel";
+import { MarkdownText } from "./components/MarkdownText";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
 import { PapersPage } from "./components/PapersPage";
@@ -1301,7 +1302,7 @@ export function App() {
                                 <span className="muted-sm">{msg.traceCount} agent steps</span>
                               )}
                             </div>
-                            <p className="bubble-text">{msg.content}</p>
+                            <MarkdownText content={msg.content} className="bubble-text" />
                             {msg.visuals && msg.visuals.length > 0 && (
                               <VisualGallery
                                 visuals={msg.visuals}
