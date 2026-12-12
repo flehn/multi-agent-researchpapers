@@ -94,9 +94,37 @@ export interface PaperMetadata {
   char_count: number;
   has_raw_pdf: boolean;
   visual_asset_count?: number;
+  added_by_me?: boolean;
   status: "parsed" | "processed" | "failed";
   analysis?: PaperAnalysis | null;
   created_at_ms: number;
+}
+
+export type PaperScope = "all" | "mine";
+
+export interface ChatMessageRecord {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  structured_answer?: StructuredAnswer | null;
+  visuals?: VisualEvidence[];
+  trace_count?: number | null;
+  model_id?: string | null;
+  decisions?: InvocationDecisions | null;
+  created_at_ms: number;
+}
+
+export interface ChatSummary {
+  session_id: string;
+  title: string;
+  message_count: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  last_message_preview: string;
+}
+
+export interface ChatDetail extends ChatSummary {
+  messages: ChatMessageRecord[];
 }
 
 export interface SourceEvidence {
@@ -115,16 +143,26 @@ export interface LoopEvent {
 }
 
 export interface QueryRoutingDecision {
-  route:
+  route?:
     | "metadata_only"
     | "single_paper_low_thinking"
     | "deep_multimodal_high_thinking"
     | "web_research";
-  route_confidence: number;
-  thinking_level: "low" | "high";
-  route_probabilities: Record<string, number>;
-  selected_paper_ids: string[];
-  paper_scores: Record<string, number>;
+  route_confidence?: number;
+  thinking_level?: "low" | "high";
+  route_probabilities?: Record<string, number>;
+  selected_paper_ids?: string[];
+  paper_scores?: Record<string, number>;
+  needs_rag?: boolean;
+  needs_rag_prob?: number;
+  needs_skills?: boolean;
+  selected_skills?: string[];
+  skill_scores?: Record<string, number>;
+  prompt_injection_prob?: number;
+  prompt_injection_confidence?: number;
+  is_prompt_injection?: boolean;
+  load_learning_skill?: boolean;
+  learning_skill_prob?: number;
   latency_ms: number;
   model_id: string;
 }
@@ -374,8 +412,12 @@ async function tracedFetch<T>(
   }
 }
 
-export async function listPapers(token: string | null): Promise<PaperMetadata[]> {
-  return tracedFetch<PaperMetadata[]>("/papers", { headers: authHeaders(token) });
+export async function listPapers(
+  token: string | null,
+  scope: PaperScope = "all"
+): Promise<PaperMetadata[]> {
+  const query = scope === "mine" ? "?scope=mine" : "";
+  return tracedFetch<PaperMetadata[]>(`/papers${query}`, { headers: authHeaders(token) });
 }
 
 function inferUploadContentType(file: File): string {
@@ -1182,9 +1224,42 @@ export type AgentStreamEvent =
 
 export async function searchPapers(
   query: string,
-  token: string | null
+  token: string | null,
+  scope: PaperScope = "all"
 ): Promise<PaperSearchHit[]> {
-  return tracedFetch<PaperSearchHit[]>(`/papers/search?q=${encodeURIComponent(query)}`, {
+  const scopeParam = scope === "mine" ? "&scope=mine" : "";
+  return tracedFetch<PaperSearchHit[]>(
+    `/papers/search?q=${encodeURIComponent(query)}${scopeParam}`,
+    {
+      headers: authHeaders(token),
+    }
+  );
+}
+
+export async function listChats(
+  token: string | null,
+  limit = 50
+): Promise<ChatSummary[]> {
+  return tracedFetch<ChatSummary[]>(`/chats?limit=${limit}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function getChat(
+  sessionId: string,
+  token: string | null
+): Promise<ChatDetail> {
+  return tracedFetch<ChatDetail>(`/chats/${encodeURIComponent(sessionId)}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function deleteChat(
+  sessionId: string,
+  token: string | null
+): Promise<void> {
+  await tracedFetch(`/chats/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
     headers: authHeaders(token),
   });
 }

@@ -618,6 +618,7 @@ def build_ingestion_tools(
     allow_url_tools: bool = False,
     http_client: httpx.AsyncClient | None = None,
     on_progress: Callable[[str, str, int | None], Any] | None = None,
+    added_by_user_id: str | None = None,
 ) -> list[Any]:
     """Tools for the unified Paper Agent (inspect, download raw PDF directly to VLM, then save)."""
     pending: dict[str, Any] = {
@@ -759,10 +760,23 @@ def build_ingestion_tools(
             )
 
         # Deduplicate identical binary uploads by SHA-256 hash so re-uploads update in place.
+        existing_owners: list[str] = list(doc.metadata.added_by_user_ids)
         if doc.metadata.content_sha256:
             existing = await store.afind_by_content_hash(doc.metadata.content_sha256)
             if existing is not None:
                 doc.metadata.paper_id = existing.paper_id
+                for uid in existing.added_by_user_ids:
+                    if uid and uid not in existing_owners:
+                        existing_owners.append(uid)
+
+        owner_id = (
+            added_by_user_id
+            or str(tool_context.invocation_state.get("user_id") or "").strip()
+            or None
+        )
+        if owner_id and owner_id not in existing_owners:
+            existing_owners.append(owner_id)
+        doc.metadata.added_by_user_ids = existing_owners
 
         analysis = PaperAnalysis(
             title=title.strip() or doc.metadata.title,

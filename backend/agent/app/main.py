@@ -15,6 +15,13 @@ import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from paper_core.chats import (
+    ChatDetail,
+    ChatStore,
+    ChatSummary,
+    DynamoDBChatStore,
+    LocalChatStore,
+)
 from paper_core.dynamodb_store import (
     DynamoDBPaperStore,
     create_aws_dynamodb_paper_store,
@@ -22,7 +29,13 @@ from paper_core.dynamodb_store import (
 )
 from paper_core.embedder import build_embedder
 from paper_core.logging_config import configure_service_logging
-from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer, VisualEvidence
+from paper_core.models import (
+    IngestionResult,
+    PaperMetadata,
+    StructuredAnswer,
+    VisualEvidence,
+    sanitize_paper_for_user,
+)
 from paper_core.rag_evals import RagSearchTrace
 from paper_core.reranker import build_reranker
 from paper_core.search_engine import build_search_engine
@@ -186,11 +199,21 @@ def _build_trace_store(cfg: Settings) -> TraceStore:
     return LocalTraceStore(cfg.data_dir)
 
 
+def _build_chat_store(cfg: Settings) -> ChatStore:
+    if cfg.paper_store_backend == "aws":
+        return DynamoDBChatStore(
+            table_name=cfg.dynamodb_table_name,
+            region_name=cfg.aws_region,
+        )
+    return LocalChatStore(cfg.data_dir)
+
+
 def create_app(
     *,
     settings: Settings | None = None,
     paper_store: DynamoDBPaperStore | None = None,
     trace_store: TraceStore | None = None,
+    chat_store: ChatStore | None = None,
     agent_system: AgentSystemFactory | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
@@ -198,7 +221,13 @@ def create_app(
     cfg = settings or Settings()
     store = paper_store or _build_paper_store(cfg)
     traces = trace_store or _build_trace_store(cfg)
-    system = agent_system or AgentSystemFactory(cfg, paper_store=store, trace_store=traces)
+    chats = chat_store or _build_chat_store(cfg)
+    system = agent_system or AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=traces,
+        chat_store=chats,
+    )
 
     app = FastAPI(
         title="Paper Q&A AgentCore Runtime",
@@ -344,6 +373,7 @@ def create_app(
                     system.ingest_link_stream(
                         payload.url,
                         title=payload.title,
+                        user_id=user_id,
                         http_client=http_client,
                     )
                 )
@@ -351,6 +381,7 @@ def create_app(
                 outcome = await system.ingest_link(
                     payload.url,
                     title=payload.title,
+                    user_id=user_id,
                     http_client=http_client,
                 )
             except ValueError as exc:
@@ -375,7 +406,7 @@ def create_app(
                 response=outcome.message,
                 session_id=session_id,
                 model_id=cfg.active_model_id,
-                paper=outcome.paper,
+                paper=sanitize_paper_for_user(outcome.paper, user_id) if outcome.paper else None,
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
@@ -391,6 +422,7 @@ def create_app(
                         filename=payload.filename or "paper.pdf",
                         content_type=payload.content_type,
                         title=payload.title,
+                        user_id=user_id,
                         http_client=http_client,
                     )
                 )
@@ -400,6 +432,7 @@ def create_app(
                     filename=payload.filename or "paper.pdf",
                     content_type=payload.content_type,
                     title=payload.title,
+                    user_id=user_id,
                     http_client=http_client,
                 )
             except ValueError as exc:
@@ -424,8 +457,8 @@ def create_app(
                 response=outcome.message,
                 session_id=session_id,
                 model_id=cfg.active_model_id,
-                paper=outcome.paper,
-                ingested_papers=outcome.papers,
+                paper=sanitize_paper_for_user(outcome.paper, user_id) if outcome.paper else None,
+                ingested_papers=[sanitize_paper_for_user(p, user_id) for p in outcome.papers],
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
@@ -445,6 +478,7 @@ def create_app(
                         filename=payload.filename or "paper.pdf",
                         content_type=payload.content_type,
                         title=payload.title,
+                        user_id=user_id,
                         http_client=http_client,
                     )
                 )
@@ -455,6 +489,7 @@ def create_app(
                     filename=payload.filename or "paper.pdf",
                     content_type=payload.content_type,
                     title=payload.title,
+                    user_id=user_id,
                     http_client=http_client,
                 )
             except ValueError as exc:
@@ -479,8 +514,8 @@ def create_app(
                 response=outcome.message,
                 session_id=session_id,
                 model_id=cfg.active_model_id,
-                paper=outcome.paper,
-                ingested_papers=outcome.papers,
+                paper=sanitize_paper_for_user(outcome.paper, user_id) if outcome.paper else None,
+                ingested_papers=[sanitize_paper_for_user(p, user_id) for p in outcome.papers],
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
                 timestamp_ms=int(time.time() * 1000),
@@ -662,8 +697,10 @@ def create_app(
         response: Response,
         limit: int | None = None,
         cursor: str | None = None,
+        scope: Literal["all", "mine"] = "all",
     ) -> list[PaperMetadata]:
         """List verified papers stored in strands-dynamodb-storage (supports cursor pagination)."""
+        user_id = "anonymous"
         if limit is not None or cursor is not None:
             items, next_cursor = await store.alist_papers_page(
                 limit=limit or 50,
@@ -671,13 +708,61 @@ def create_app(
             )
             if next_cursor:
                 response.headers["X-Next-Cursor"] = next_cursor
-            return items
-        return await store.alist_papers()
+        else:
+            items = await store.alist_papers()
+        if scope == "mine":
+            items = [p for p in items if user_id in p.added_by_user_ids]
+        return [sanitize_paper_for_user(p, user_id) for p in items]
 
     @app.get("/papers/search")
-    async def search_papers(q: str = "") -> list[dict[str, Any]]:
+    async def search_papers(
+        q: str = "",
+        scope: Literal["all", "mine"] = "all",
+    ) -> list[dict[str, Any]]:
         """Semantic vector search across papers via DynamoDBMemoryStore."""
-        return await store.asearch_papers(q)
+        user_id = "anonymous"
+        hits = await store.asearch_papers(q)
+        sanitized: list[dict[str, Any]] = []
+        for hit in hits:
+            raw_paper = hit.get("paper")
+            paper_obj = (
+                raw_paper
+                if isinstance(raw_paper, PaperMetadata)
+                else PaperMetadata.model_validate(raw_paper)
+                if isinstance(raw_paper, dict)
+                else None
+            )
+            if paper_obj is None:
+                continue
+            if scope == "mine" and user_id not in paper_obj.added_by_user_ids:
+                continue
+            sanitized.append(
+                {
+                    **hit,
+                    "paper": sanitize_paper_for_user(paper_obj, user_id).model_dump(),
+                }
+            )
+        return sanitized
+
+    @app.get("/chats", response_model=list[ChatSummary])
+    async def list_chats(limit: int = 50) -> list[ChatSummary]:
+        """List saved chats for the local user."""
+        return chats.list_chats("anonymous", limit=max(1, min(limit, 100)))
+
+    @app.get("/chats/{session_id}", response_model=ChatDetail)
+    async def get_chat(session_id: str) -> ChatDetail:
+        """Load a saved chat session for the local user."""
+        chat = chats.get_chat("anonymous", session_id)
+        if chat is None:
+            raise HTTPException(status_code=404, detail=f"Chat '{session_id}' not found.")
+        return chat
+
+    @app.delete("/chats/{session_id}")
+    async def delete_chat(session_id: str) -> dict[str, Any]:
+        """Delete a saved chat session for the local user."""
+        if not chats.delete_chat("anonymous", session_id):
+            raise HTTPException(status_code=404, detail=f"Chat '{session_id}' not found.")
+        return {"deleted": True, "session_id": session_id}
 
     @app.get("/papers/{paper_id}/document")
     async def get_paper_document(paper_id: str) -> dict[str, Any]:

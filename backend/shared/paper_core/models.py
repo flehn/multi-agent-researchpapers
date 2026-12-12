@@ -266,9 +266,26 @@ class PaperMetadata(BaseModel):
     document_storage_key: str | None = None
     content_sha256: str = ""
     tenant_id: str = "default"
+    added_by_user_ids: list[str] = Field(default_factory=list)
+    added_by_me: bool = False
     status: Literal["parsed", "processed", "failed"] = "parsed"
     analysis: PaperAnalysis | None = None
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+
+
+def sanitize_paper_for_user(paper: PaperMetadata, user_id: str | None) -> PaperMetadata:
+    """Return a copy of PaperMetadata with ``added_by_me`` computed and all uploader IDs stripped.
+
+    Every paper is shared across all users, while ensuring no user can see who added a paper.
+    """
+    uid = (user_id or "").strip()
+    is_mine = bool(uid and uid in paper.added_by_user_ids)
+    return paper.model_copy(
+        update={
+            "added_by_me": is_mine,
+            "added_by_user_ids": [],
+        }
+    )
 
 
 class PaperDocument(BaseModel):

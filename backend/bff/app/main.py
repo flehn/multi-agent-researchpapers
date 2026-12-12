@@ -16,6 +16,13 @@ from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from paper_core.auth import AuthenticatedUser, CognitoJwtVerifier, verify_origin_secret
+from paper_core.chats import (
+    ChatDetail,
+    ChatStore,
+    ChatSummary,
+    DynamoDBChatStore,
+    LocalChatStore,
+)
 from paper_core.dynamodb_store import (
     DynamoDBPaperStore,
     create_aws_dynamodb_paper_store,
@@ -28,7 +35,7 @@ from paper_core.embedder import (
     build_embedder,
 )
 from paper_core.logging_config import configure_service_logging
-from paper_core.models import PaperMetadata
+from paper_core.models import PaperMetadata, sanitize_paper_for_user
 from paper_core.rag_evals import RagSearchTrace
 from paper_core.reranker import (
     DEFAULT_OPENROUTER_RERANK_MODEL,
@@ -138,6 +145,49 @@ def _decode_runtime_response(raw_response: Any) -> dict[str, Any]:
     return {"response": str(raw_response)}
 
 
+def _iter_unbuffered_stream(raw_stream: Any) -> Iterator[bytes]:
+    """Yield SSE chunks from a botocore StreamingBody without waiting for a 1 KB buffer.
+
+    botocore's ``StreamingBody.iter_chunks(chunk_size=1024)`` delegates to ``read(1024)``,
+    which blocks until 1,024 bytes accumulate across HTTP chunks. For SSE streams whose
+    initial status/thinking frames are ~150-300 bytes, that stalls the UI until enough
+    LLM tokens arrive. Reading directly from urllib3's ``read_chunked(amt=None)`` (or
+    ``read1``) flushes each HTTP chunk immediately as AgentCore writes it.
+    """
+    try:
+        raw_http = getattr(raw_stream, "_raw_stream", None)
+        supports_chunked = getattr(raw_http, "supports_chunked_reads", None)
+        if (
+            raw_http is not None
+            and getattr(raw_http, "chunked", False)
+            and (supports_chunked is None or supports_chunked())
+            and callable(getattr(raw_http, "read_chunked", None))
+        ):
+            for chunk in raw_http.read_chunked(amt=None, decode_content=True):
+                if chunk:
+                    yield chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+            return
+
+        if raw_http is not None and callable(getattr(raw_http, "read1", None)):
+            while True:
+                chunk = raw_http.read1(1024)
+                if not chunk:
+                    break
+                yield chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+            return
+
+        if callable(getattr(raw_stream, "iter_chunks", None)):
+            for chunk in raw_stream.iter_chunks(chunk_size=64):
+                if chunk:
+                    yield chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+            return
+    finally:
+        close_fn = getattr(raw_stream, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+
 def create_app(
     *,
     aws_region: str | None = None,
@@ -150,6 +200,7 @@ def create_app(
     agentcore_client: AgentCoreClient | None = None,
     paper_store: PaperStore | None = None,
     trace_store: TraceStore | None = None,
+    chat_store: ChatStore | None = None,
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
 ) -> FastAPI:
@@ -258,6 +309,16 @@ def create_app(
         )
     else:
         traces = LocalTraceStore(os.getenv("DATA_DIR", "./data"))
+
+    if chat_store is not None:
+        chats = chat_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        chats = DynamoDBChatStore(
+            table_name=os.environ["DYNAMODB_TABLE_NAME"],
+            region_name=region,
+        )
+    else:
+        chats = LocalChatStore(os.getenv("DATA_DIR", "./data"))
 
     app = FastAPI(
         title="Paper Q&A Edge BFF",
@@ -389,9 +450,7 @@ def create_app(
                     ev = {"type": "done", **decoded}
                     yield f"event: done\ndata: {json.dumps(ev, default=str)}\n\n".encode()
                     return
-                for chunk in raw_stream.iter_chunks(chunk_size=1024):
-                    if chunk:
-                        yield chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                yield from _iter_unbuffered_stream(raw_stream)
                 return
 
             if hasattr(raw_stream, "read"):
@@ -557,7 +616,7 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Upload ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
-        return PaperMetadata.model_validate(resp["paper"])
+        return sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
 
     @app.post("/api/papers/ingest-staged/stream")
     @app.post("/papers/ingest-staged/stream")
@@ -609,7 +668,7 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Upload ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
-        return PaperMetadata.model_validate(resp["paper"])
+        return sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
 
     @app.post("/api/papers/upload/stream")
     @app.post("/papers/upload/stream")
@@ -657,7 +716,7 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Link ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
-        return PaperMetadata.model_validate(resp["paper"])
+        return sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
 
     @app.post("/api/papers/link/stream")
     @app.post("/papers/link/stream")
@@ -684,30 +743,57 @@ def create_app(
         response: Response,
         limit: int = 100,
         cursor: str | None = None,
+        scope: Literal["all", "mine"] = "all",
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[PaperMetadata]:
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
         if isinstance(store, DynamoDBPaperStore):
             items, next_cursor = await store.alist_papers_page(limit=limit, cursor=cursor)
-            if next_cursor:
+            if next_cursor and scope == "all":
                 response.headers["X-Next-Cursor"] = next_cursor
-            return items
-        return store.list_papers()
+        else:
+            items = store.list_papers()
+        if scope == "mine":
+            items = [p for p in items if user.user_id in p.added_by_user_ids]
+        return [sanitize_paper_for_user(p, user.user_id) for p in items]
 
     @app.get("/api/papers/search")
     @app.get("/papers/search")
     async def search_papers(
         q: str = "",
         limit: int = 10,
+        scope: Literal["all", "mine"] = "all",
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[dict[str, Any]]:
         """Hybrid vector + BM25 search hydrating only matched paper metadata (zero N+1 scans)."""
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
         if isinstance(store, DynamoDBPaperStore):
-            return await store.asearch_papers(q, max_results=max(1, min(limit, 50)))
-        return store.search_papers(q)
+            hits = await store.asearch_papers(q, max_results=max(1, min(limit, 50)))
+        else:
+            hits = store.search_papers(q)
+        sanitized: list[dict[str, Any]] = []
+        for hit in hits:
+            raw_paper = hit.get("paper")
+            paper_obj = (
+                raw_paper
+                if isinstance(raw_paper, PaperMetadata)
+                else PaperMetadata.model_validate(raw_paper)
+                if isinstance(raw_paper, dict)
+                else None
+            )
+            if paper_obj is None:
+                continue
+            if scope == "mine" and user.user_id not in paper_obj.added_by_user_ids:
+                continue
+            sanitized.append(
+                {
+                    **hit,
+                    "paper": sanitize_paper_for_user(paper_obj, user.user_id).model_dump(),
+                }
+            )
+        return sanitized
 
     @app.get("/api/papers/{paper_id}/document")
     @app.get("/papers/{paper_id}/document")
@@ -717,11 +803,56 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Return paper metadata, parsed pages/text, and short-lived presigned inline view URL."""
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
         payload = build_document_view_payload(store, paper_id)
         if payload is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        raw_paper = payload.get("paper")
+        if isinstance(raw_paper, dict):
+            payload["paper"] = sanitize_paper_for_user(
+                PaperMetadata.model_validate(raw_paper), user.user_id
+            ).model_dump()
+        elif isinstance(raw_paper, PaperMetadata):
+            payload["paper"] = sanitize_paper_for_user(raw_paper, user.user_id).model_dump()
         return payload
+
+    @app.get("/api/chats", response_model=list[ChatSummary])
+    @app.get("/chats", response_model=list[ChatSummary])
+    def list_chats(
+        limit: int = 50,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> list[ChatSummary]:
+        """List saved chats strictly scoped to the authenticated user."""
+        user = _authenticate(authorization, x_origin_verify)
+        return chats.list_chats(user.user_id, limit=max(1, min(limit, 100)))
+
+    @app.get("/api/chats/{session_id}", response_model=ChatDetail)
+    @app.get("/chats/{session_id}", response_model=ChatDetail)
+    def get_chat(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> ChatDetail:
+        """Load a saved chat session strictly scoped to the authenticated user."""
+        user = _authenticate(authorization, x_origin_verify)
+        chat = chats.get_chat(user.user_id, session_id)
+        if chat is None:
+            raise HTTPException(status_code=404, detail=f"Chat '{session_id}' not found.")
+        return chat
+
+    @app.delete("/api/chats/{session_id}")
+    @app.delete("/chats/{session_id}")
+    def delete_chat(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Delete a saved chat session strictly scoped to the authenticated user."""
+        user = _authenticate(authorization, x_origin_verify)
+        if not chats.delete_chat(user.user_id, session_id):
+            raise HTTPException(status_code=404, detail=f"Chat '{session_id}' not found.")
+        return {"deleted": True, "session_id": session_id}
 
     @app.get("/api/papers/{paper_id}/file")
     @app.get("/papers/{paper_id}/file")

@@ -15,8 +15,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from paper_core.chats import ChatMessageRecord, ChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore
-from paper_core.models import IngestionResult, PaperMetadata, StructuredAnswer, VisualEvidence
+from paper_core.models import (
+    IngestionResult,
+    PaperMetadata,
+    StructuredAnswer,
+    VisualEvidence,
+    sanitize_paper_for_user,
+)
 from paper_core.parser import (
     inspect_url_metadata,
     parse_paper_bytes,
@@ -147,6 +154,7 @@ class AgentSystemFactory:
         *,
         paper_store: DynamoDBPaperStore,
         trace_store: TraceStore | None = None,
+        chat_store: ChatStore | None = None,
         session_storage: Storage[Any, Any] | None = None,
         model_factory: ModelProviderFactory | None = None,
         decision_service: DecisionService | None = None,
@@ -161,6 +169,7 @@ class AgentSystemFactory:
         self.settings = settings
         self.paper_store = paper_store
         self.trace_store = trace_store
+        self.chat_store = chat_store
         self.session_storage = session_storage or create_session_storage(settings, paper_store)
         self.model_factory = model_factory or ModelProviderFactory(settings)
         self.decision_service: DecisionService = decision_service or GeminiDecisionService(
@@ -298,6 +307,43 @@ class AgentSystemFactory:
         if self.trace_store is not None:
             with contextlib.suppress(Exception):
                 self.trace_store.save(record)
+
+    def _save_chat_turn(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+        started_at_ms: int,
+        structured_answer: StructuredAnswer | None = None,
+        visuals: list[VisualEvidence] | None = None,
+        model_id: str | None = None,
+        decisions: dict[str, Any] | None = None,
+        trace_count: int | None = None,
+    ) -> None:
+        if self.chat_store is None or not session_id:
+            return
+        with contextlib.suppress(Exception):
+            self.chat_store.append_turn(
+                user_id=user_id,
+                session_id=session_id,
+                user_message=ChatMessageRecord(
+                    role="user",
+                    content=user_text,
+                    created_at_ms=started_at_ms,
+                ),
+                assistant_message=ChatMessageRecord(
+                    role="assistant",
+                    content=assistant_text,
+                    structured_answer=structured_answer,
+                    visuals=list(visuals or []),
+                    model_id=model_id,
+                    decisions=decisions or None,
+                    trace_count=trace_count,
+                    created_at_ms=int(time.time() * 1000),
+                ),
+            )
 
     def _resolve_preactivated_skills(self, skill_names: list[str] | None) -> list[Skill]:
         """Look up preloaded Skill objects by name for upfront injection before model calls."""
@@ -479,6 +525,7 @@ class AgentSystemFactory:
         url: str,
         *,
         title: str | None = None,
+        user_id: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
         """Screen link with Gemini Decision 1, then send valid papers to `paper_agent`."""
@@ -574,6 +621,7 @@ class AgentSystemFactory:
                     self.paper_store,
                     original_url=cleaned_url,
                     http_client=http_client,
+                    added_by_user_id=user_id,
                 )
             )
             agent = self._build_paper_agent(
@@ -677,6 +725,7 @@ class AgentSystemFactory:
         filename: str,
         content_type: str | None = None,
         title: str | None = None,
+        user_id: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
         """Read a browser-uploaded file from S3 staging, evaluate via `paper_agent`, and clean up staging."""
@@ -689,6 +738,7 @@ class AgentSystemFactory:
                 filename=filename,
                 content_type=content_type,
                 title=title,
+                user_id=user_id,
                 http_client=http_client,
             )
         finally:
@@ -701,6 +751,7 @@ class AgentSystemFactory:
         filename: str,
         content_type: str | None = None,
         title: str | None = None,
+        user_id: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
         """Screen uploaded PDF/image/text with Decision 1, then send raw bytes directly to `paper_agent`."""
@@ -760,6 +811,7 @@ class AgentSystemFactory:
                     staged_filename=filename,
                     allow_url_tools=is_image,
                     http_client=http_client,
+                    added_by_user_id=user_id,
                 )
             )
             agent = self._build_paper_agent(
@@ -1145,7 +1197,9 @@ class AgentSystemFactory:
                                 emitted_saved_ids.add(sid_str)
                                 yield {
                                     "type": "paper_saved",
-                                    "paper": loaded.metadata.model_dump(),
+                                    "paper": loaded.metadata.model_copy(
+                                        update={"added_by_me": True, "added_by_user_ids": []}
+                                    ).model_dump(),
                                     "count": len(emitted_saved_ids),
                                     "timestamp_ms": int(time.time() * 1000),
                                 }
@@ -1163,6 +1217,7 @@ class AgentSystemFactory:
         filename: str,
         content_type: str | None = None,
         title: str | None = None,
+        user_id: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream live ingestion progress while reading from S3 staging, analyzing, and saving."""
@@ -1188,6 +1243,7 @@ class AgentSystemFactory:
                 filename=filename,
                 content_type=content_type,
                 title=title,
+                user_id=user_id,
                 http_client=http_client,
             ):
                 yield ev
@@ -1208,6 +1264,7 @@ class AgentSystemFactory:
         filename: str,
         content_type: str | None = None,
         title: str | None = None,
+        user_id: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream live progress stages, gatekeeper verdicts, VLM activity, and indexing status for an upload."""
@@ -1323,6 +1380,7 @@ class AgentSystemFactory:
                     allow_url_tools=is_image,
                     http_client=http_client,
                     on_progress=_on_progress,
+                    added_by_user_id=user_id,
                 )
             )
             agent = self._build_paper_agent(
@@ -1461,8 +1519,8 @@ class AgentSystemFactory:
                 yield {
                     "type": "done",
                     "status": "ingested",
-                    "paper": primary.model_dump(),
-                    "papers": [p.model_dump() for p in saved_papers],
+                    "paper": sanitize_paper_for_user(primary, user_id).model_dump(),
+                    "papers": [sanitize_paper_for_user(p, user_id).model_dump() for p in saved_papers],
                     "resolved_url": None,
                     "method": "image" if is_image else "upload",
                     "message": message or summary_text,
@@ -1545,6 +1603,7 @@ class AgentSystemFactory:
         url: str,
         *,
         title: str | None = None,
+        user_id: str | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream live progress stages, gatekeeper verdicts, VLM activity, and indexing status for a URL."""
@@ -1697,6 +1756,7 @@ class AgentSystemFactory:
                     original_url=cleaned_url,
                     http_client=http_client,
                     on_progress=_on_progress,
+                    added_by_user_id=user_id,
                 )
             )
             agent = self._build_paper_agent(
@@ -1765,11 +1825,12 @@ class AgentSystemFactory:
                         "message": f"Saved '{doc.metadata.title}'",
                         "timestamp_ms": int(time.time() * 1000),
                     }
+                    sanitized_meta = sanitize_paper_for_user(doc.metadata, user_id).model_dump()
                     yield {
                         "type": "done",
                         "status": "ingested",
-                        "paper": doc.metadata.model_dump(),
-                        "papers": [doc.metadata.model_dump()],
+                        "paper": sanitized_meta,
+                        "papers": [sanitized_meta],
                         "resolved_url": wm.get("resolved_url") or cleaned_url,
                         "method": str(wm.get("ingest_method") or "pdf"),
                         "message": message or "Paper verified and saved to DynamoDBStorage.",
@@ -2360,7 +2421,7 @@ class AgentSystemFactory:
             for sid in saved_ids:
                 loaded = await self.paper_store.aget(str(sid))
                 if loaded is not None:
-                    ingested_papers.append(loaded.metadata)
+                    ingested_papers.append(sanitize_paper_for_user(loaded.metadata, user_id))
 
             input_summary = (
                 f"{prompt} (+{len(images)} image(s))" if images else prompt
@@ -2378,6 +2439,18 @@ class AgentSystemFactory:
                     output_summary=answer,
                     metrics=metrics_summary,
                 )
+            )
+            self._save_chat_turn(
+                user_id=user_id,
+                session_id=session_id,
+                user_text=input_summary,
+                assistant_text=answer,
+                started_at_ms=started_ms,
+                structured_answer=structured_answer,
+                visuals=visuals,
+                model_id=self.settings.active_model_id,
+                decisions=decisions_payload,
+                trace_count=len(wm.get_trace()),
             )
             return InvocationOutput(
                 answer=answer,
@@ -2802,7 +2875,9 @@ class AgentSystemFactory:
             for sid in saved_ids:
                 loaded = await self.paper_store.aget(str(sid))
                 if loaded is not None:
-                    ingested_papers.append(loaded.metadata.model_dump())
+                    ingested_papers.append(
+                        sanitize_paper_for_user(loaded.metadata, user_id).model_dump()
+                    )
             input_summary = f"{prompt} (+{len(images)} image(s))" if images else prompt
 
             self._save_trace(
@@ -2818,6 +2893,18 @@ class AgentSystemFactory:
                     output_summary=answer,
                     metrics=metrics_summary,
                 )
+            )
+            self._save_chat_turn(
+                user_id=user_id,
+                session_id=session_id,
+                user_text=input_summary,
+                assistant_text=answer,
+                started_at_ms=started_ms,
+                structured_answer=structured_answer,
+                visuals=visuals,
+                model_id=self.settings.active_model_id,
+                decisions=decisions_payload,
+                trace_count=len(wm.get_trace()),
             )
             yield {
                 "type": "done",

@@ -3,28 +3,30 @@ import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivit
 import { AnswerView } from "./components/AnswerView";
 import {
   IngestionJobState,
-  IngestionPanel,
   applyIngestionStreamEvent,
   createInitialIngestionJob,
 } from "./components/IngestionPanel";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
+import { PapersPage } from "./components/PapersPage";
 import { RagEvalsPage } from "./components/RagEvalsPage";
 import { VisualGallery } from "./components/VisualGallery";
 import {
   AgentStreamEvent,
   ChatImageAttachment,
+  ChatSummary,
   InvocationDecisions,
   PaperMetadata,
-  PaperSearchHit,
   StructuredAnswer,
   VisualEvidence,
   addPaperLinkStream,
   askPapersStream,
+  deleteChat,
   deletePaper,
   getApiCallLogs,
+  getChat,
+  listChats,
   listPapers,
-  searchPapers,
   subscribeApiCallLogs,
   uploadPaperStream,
 } from "./lib/api";
@@ -104,27 +106,6 @@ function readImageAsAttachment(file: File): Promise<PendingChatImage> {
     };
     reader.readAsDataURL(file);
   });
-}
-
-function matchesPaperLocally(paper: PaperMetadata, query: string): boolean {
-  const cleaned = query.trim().toLowerCase();
-  if (!cleaned) return true;
-  const terms = cleaned.split(/\s+/).filter(Boolean);
-  const haystack = [
-    paper.title,
-    paper.source_ref,
-    paper.analysis?.summary ?? "",
-    paper.analysis?.study_type ?? "",
-    paper.analysis?.sample_size ?? "",
-    paper.analysis?.main_approach ?? "",
-    ...(paper.analysis?.authors ?? []),
-    ...(paper.analysis?.topics ?? []),
-    ...(paper.analysis?.key_findings ?? []),
-    ...(paper.analysis?.limitations ?? []),
-  ]
-    .join("\n")
-    .toLowerCase();
-  return terms.every((t) => haystack.includes(t));
 }
 
 function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): ChatMessage {
@@ -268,12 +249,15 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
   return msg;
 }
 
-type AppView = "workspace" | "rag_evals" | "observability";
+type AppView = "workspace" | "papers" | "rag_evals" | "observability";
 
 function resolveViewFromLocation(): AppView {
   const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
   const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
   const queryPage = new URLSearchParams(window.location.search).get("page")?.toLowerCase() ?? "";
+  if (path === "/papers" || hash === "papers" || queryPage === "papers") {
+    return "papers";
+  }
   if (path === "/rag_evals" || hash === "rag_evals" || queryPage === "rag_evals") {
     return "rag_evals";
   }
@@ -281,6 +265,20 @@ function resolveViewFromLocation(): AppView {
     return "observability";
   }
   return "workspace";
+}
+
+function formatChatTime(ms: number): string {
+  if (!ms) return "";
+  const date = new Date(ms);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
 export function App() {
@@ -312,13 +310,13 @@ export function App() {
   );
 
   const [papers, setPapers] = useState<PaperMetadata[]>([]);
-  const [paperSearch, setPaperSearch] = useState("");
-  const [serverSearchHits, setServerSearchHits] = useState<PaperSearchHit[] | null>(null);
-  const [searchingPapers, setSearchingPapers] = useState(false);
-
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
-  const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
   const [viewingPaperId, setViewingPaperId] = useState<string | null>(null);
+
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [chatsLoading, setChatsLoading] = useState(false);
+  const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
+  const [chatSearch, setChatSearch] = useState("");
 
   const [linkUrl, setLinkUrl] = useState("");
   const [ingestionJob, setIngestionJob] = useState<IngestionJobState | null>(null);
@@ -360,14 +358,88 @@ export function App() {
     }
   }, []);
 
+  const refreshChats = useCallback(async (token: string | null) => {
+    setChatsLoading(true);
+    try {
+      const items = await listChats(token);
+      setChats(items);
+    } catch {
+      // Keep existing chat list on transient errors
+    } finally {
+      setChatsLoading(false);
+    }
+  }, []);
+
+  const handleNewChat = useCallback(() => {
+    streamAbortRef.current?.abort();
+    setMessages([]);
+    setPendingImages([]);
+    setSessionId(crypto.randomUUID());
+    setError(null);
+    setView("workspace");
+    setTimeout(() => questionInputRef.current?.focus(), 40);
+  }, [setView]);
+
+  const handleSelectChat = useCallback(
+    async (targetSessionId: string) => {
+      if (loadingChatId === targetSessionId) return;
+      streamAbortRef.current?.abort();
+      setLoading(false);
+      setError(null);
+      setLoadingChatId(targetSessionId);
+      try {
+        const detail = await getChat(targetSessionId, accessToken);
+        setSessionId(detail.session_id);
+        setMessages(
+          detail.messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            structuredAnswer: m.structured_answer ?? null,
+            visuals: m.visuals ?? undefined,
+            traceCount: m.trace_count ?? undefined,
+            modelId: m.model_id ?? undefined,
+            decisions: m.decisions ?? undefined,
+          }))
+        );
+        setPendingImages([]);
+        setView("workspace");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to load chat");
+      } finally {
+        setLoadingChatId(null);
+      }
+    },
+    [accessToken, loadingChatId, setView]
+  );
+
+  const handleDeleteChat = useCallback(
+    async (targetSessionId: string) => {
+      setError(null);
+      try {
+        await deleteChat(targetSessionId, accessToken);
+        setChats((prev) => prev.filter((c) => c.session_id !== targetSessionId));
+        if (sessionId === targetSessionId) {
+          streamAbortRef.current?.abort();
+          setMessages([]);
+          setPendingImages([]);
+          setSessionId(crypto.randomUUID());
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to delete chat");
+      }
+    },
+    [accessToken, sessionId]
+  );
+
   useEffect(() => {
     return subscribeSessionExpired((reason) => {
       streamAbortRef.current?.abort();
       ingestionAbortRef.current?.abort();
       setAccessToken(null);
       setPapers([]);
+      setChats([]);
       setSelectedPaperIds([]);
-      setServerSearchHits(null);
       setViewingPaperId(null);
       setLoading(false);
       setError(reason);
@@ -389,60 +461,23 @@ export function App() {
         if (activeToken) setError(null);
         if (!cognitoReady || activeToken) {
           void refreshPapers(activeToken);
+          void refreshChats(activeToken);
         }
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : "Authentication callback failed");
       });
-  }, [cognitoReady, refreshPapers]);
+  }, [cognitoReady, refreshPapers, refreshChats]);
 
-  // Debounced server-side full-text paper search (supplements instant client-side filtering)
-  useEffect(() => {
-    const q = paperSearch.trim();
-    if (!q) {
-      setServerSearchHits(null);
-      setSearchingPapers(false);
-      return;
-    }
-    if (cognitoReady && !accessToken) return;
-
-    let cancelled = false;
-    setSearchingPapers(true);
-    const timer = window.setTimeout(() => {
-      searchPapers(q, accessToken)
-        .then((hits) => {
-          if (!cancelled) setServerSearchHits(hits);
-        })
-        .catch(() => {
-          if (!cancelled) setServerSearchHits(null);
-        })
-        .finally(() => {
-          if (!cancelled) setSearchingPapers(false);
-        });
-    }, 220);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [paperSearch, accessToken, cognitoReady]);
-
-  const displayedPapers = useMemo(() => {
-    const q = paperSearch.trim();
-    if (!q) {
-      return papers.map((paper) => ({ paper, matchField: "", snippet: "" }));
-    }
-    if (serverSearchHits !== null) {
-      return serverSearchHits.map((hit) => ({
-        paper: hit.paper,
-        matchField: hit.match_field,
-        snippet: hit.snippet,
-      }));
-    }
-    return papers
-      .filter((p) => matchesPaperLocally(p, q))
-      .map((paper) => ({ paper, matchField: "", snippet: "" }));
-  }, [papers, paperSearch, serverSearchHits]);
+  const filteredChats = useMemo(() => {
+    const q = chatSearch.trim().toLowerCase();
+    if (!q) return chats;
+    return chats.filter(
+      (c) =>
+        c.title.toLowerCase().includes(q) ||
+        c.last_message_preview.toLowerCase().includes(q)
+    );
+  }, [chats, chatSearch]);
 
   const viewingPaper = useMemo(
     () => papers.find((p) => p.paper_id === viewingPaperId) ?? null,
@@ -512,14 +547,12 @@ export function App() {
           if (ev.type === "paper_saved" && ev.paper) {
             const saved = ev.paper;
             setPapers((prev) => [saved, ...prev.filter((p) => p.paper_id !== saved.paper_id)]);
-            setExpandedPaperId(saved.paper_id);
           }
         },
       });
       if (outcome.status === "ingested" && outcome.paper) {
         const primary = outcome.paper;
         setPapers((prev) => [primary, ...prev.filter((p) => p.paper_id !== primary.paper_id)]);
-        setExpandedPaperId(primary.paper_id);
         // Refresh catalog so multi-paper extractions (e.g. from a screenshot of URLs) all appear
         await refreshPapers(accessToken);
       }
@@ -573,7 +606,6 @@ export function App() {
           if (ev.type === "paper_saved" && ev.paper) {
             const saved = ev.paper;
             setPapers((prev) => [saved, ...prev.filter((p) => p.paper_id !== saved.paper_id)]);
-            setExpandedPaperId(saved.paper_id);
           }
         },
       });
@@ -581,7 +613,6 @@ export function App() {
         setLinkUrl("");
         const primary = outcome.paper;
         setPapers((prev) => [primary, ...prev.filter((p) => p.paper_id !== primary.paper_id)]);
-        setExpandedPaperId(primary.paper_id);
       }
     } catch (err) {
       const isAbort = err instanceof DOMException && err.name === "AbortError";
@@ -762,6 +793,7 @@ export function App() {
       if (data.ingested_papers && data.ingested_papers.length > 0) {
         void refreshPapers(accessToken);
       }
+      void refreshChats(accessToken);
     } catch (err) {
       const isAbort = err instanceof DOMException && err.name === "AbortError";
       if (isAbort) {
@@ -832,7 +864,16 @@ export function App() {
               className={view === "workspace" ? "seg-btn active" : "seg-btn"}
               onClick={() => setView("workspace")}
             >
-              Workspace
+              Chat
+            </button>
+            <button
+              id="tab-papers"
+              type="button"
+              className={view === "papers" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("papers")}
+            >
+              Papers
+              {papers.length > 0 && <span className="tab-count-badge">{papers.length}</span>}
             </button>
             <button
               id="tab-rag-evals"
@@ -882,13 +923,7 @@ export function App() {
               id="btn-new-chat"
               type="button"
               className="btn secondary"
-              onClick={() => {
-                streamAbortRef.current?.abort();
-                setMessages([]);
-                setPendingImages([]);
-                setSessionId(crypto.randomUUID());
-                setError(null);
-              }}
+              onClick={handleNewChat}
             >
               New Chat
             </button>
@@ -896,7 +931,7 @@ export function App() {
         </div>
       </header>
 
-      {error && view === "workspace" && (
+      {error && (view === "workspace" || view === "papers") && (
         <div className="banner-error" role="alert">
           <span>{error}</span>
           <button
@@ -919,222 +954,165 @@ export function App() {
           cognitoReady={cognitoReady}
           onOpenPaper={(pid) => setViewingPaperId(pid)}
         />
+      ) : view === "papers" ? (
+        <PapersPage
+          papers={papers}
+          selectedPaperIds={selectedPaperIds}
+          accessToken={accessToken}
+          cognitoReady={cognitoReady}
+          ingestionJob={ingestionJob}
+          linkUrl={linkUrl}
+          fileInputRef={fileInputRef}
+          onLinkUrlChange={setLinkUrl}
+          onFileSelected={(file) => void handleFileUpload(file)}
+          onLinkSubmit={handleLinkSubmit}
+          onCancelIngestion={handleCancelIngestion}
+          onRetryIngestion={handleRetryIngestion}
+          onDismissIngestion={handleDismissIngestion}
+          onTogglePaperSelection={togglePaperSelection}
+          onClearSelection={() => setSelectedPaperIds([])}
+          onOpenPaper={(pid) => setViewingPaperId(pid)}
+          onAskPapers={(pids) => {
+            setSelectedPaperIds(pids);
+            setView("workspace");
+            setTimeout(() => questionInputRef.current?.focus(), 60);
+          }}
+          onDeletePaper={handleDeletePaper}
+        />
       ) : (
         <main className="workspace">
-          <aside className="sidebar" aria-label="Paper Knowledge Base">
+          <aside className="sidebar" aria-label="Your Chats">
             <div className="sidebar-head">
-              <h2>Knowledge Base</h2>
-              <span className="count-pill">
-                {paperSearch.trim()
-                  ? `${displayedPapers.length} / ${papers.length}`
-                  : papers.length}
-              </span>
-            </div>
-
-            {/* Paper Text Search */}
-            <div className="paper-search-box">
-              <svg
-                className="paper-search-icon"
-                viewBox="0 0 18 18"
-                width="14"
-                height="14"
-                fill="none"
-                aria-hidden="true"
+              <h2>Chats</h2>
+              <button
+                type="button"
+                className="btn secondary btn-sm"
+                onClick={handleNewChat}
+                title="Start a new chat"
               >
-                <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.6" />
-                <path
-                  d="M12.2 12.2L15.5 15.5"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                />
-              </svg>
-              <input
-                id="input-paper-search"
-                type="text"
-                placeholder="Search title, topic, or text..."
-                value={paperSearch}
-                onChange={(e) => setPaperSearch(e.target.value)}
-                aria-label="Search papers"
-              />
-              {paperSearch && (
-                <button
-                  type="button"
-                  className="search-clear-btn"
-                  onClick={() => setPaperSearch("")}
-                  aria-label="Clear search"
-                >
-                  ×
-                </button>
-              )}
+                + New
+              </button>
             </div>
 
-            <IngestionPanel
-              job={ingestionJob}
-              linkUrl={linkUrl}
-              onLinkUrlChange={setLinkUrl}
-              fileInputRef={fileInputRef}
-              onFileSelected={(file) => void handleFileUpload(file)}
-              onLinkSubmit={handleLinkSubmit}
-              onCancel={handleCancelIngestion}
-              onRetry={handleRetryIngestion}
-              onDismiss={handleDismissIngestion}
-              onOpenPaper={(pid) => setViewingPaperId(pid)}
-              onAskPaper={(pid) => {
-                setSelectedPaperIds([pid]);
-                setTimeout(() => questionInputRef.current?.focus(), 60);
-              }}
-            />
+            {chats.length > 0 && (
+              <div className="paper-search-box">
+                <svg
+                  className="paper-search-icon"
+                  viewBox="0 0 18 18"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.6" />
+                  <path
+                    d="M12.2 12.2L15.5 15.5"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <input
+                  id="input-chat-search"
+                  type="text"
+                  placeholder="Filter your chats..."
+                  value={chatSearch}
+                  onChange={(e) => setChatSearch(e.target.value)}
+                  aria-label="Filter your chats"
+                />
+                {chatSearch && (
+                  <button
+                    type="button"
+                    className="search-clear-btn"
+                    onClick={() => setChatSearch("")}
+                    aria-label="Clear chat filter"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            )}
 
-            <div className="paper-list">
-              {papers.length === 0 ? (
+            <div className="chat-list">
+              {chatsLoading && chats.length === 0 ? (
+                <div className="sidebar-empty">
+                  <p className="muted">Loading your chats...</p>
+                </div>
+              ) : chats.length === 0 ? (
                 <div className="sidebar-empty">
                   <p className="muted">
-                    No papers in your knowledge base yet. Upload a PDF, screenshot of paper links,
-                    or paste a research paper URL above.
+                    No previous chats yet. Ask a question to start your first private conversation.
                   </p>
                 </div>
-              ) : displayedPapers.length === 0 ? (
+              ) : filteredChats.length === 0 ? (
                 <div className="sidebar-empty">
-                  <p className="muted">
-                    {searchingPapers
-                      ? "Searching paper library..."
-                      : `No papers match "${paperSearch.trim()}".`}
-                  </p>
-                  {!searchingPapers && (
-                    <button
-                      type="button"
-                      className="text-toggle-btn"
-                      onClick={() => setPaperSearch("")}
-                    >
-                      Clear search
-                    </button>
-                  )}
+                  <p className="muted">No chats match "{chatSearch.trim()}".</p>
+                  <button
+                    type="button"
+                    className="text-toggle-btn"
+                    onClick={() => setChatSearch("")}
+                  >
+                    Clear filter
+                  </button>
                 </div>
               ) : (
-                displayedPapers.map(({ paper, matchField, snippet }) => {
-                  const isSelected = selectedPaperIds.includes(paper.paper_id);
-                  const isExpanded = expandedPaperId === paper.paper_id;
+                filteredChats.map((chat) => {
+                  const isActive = chat.session_id === sessionId;
+                  const isLoadingThis = loadingChatId === chat.session_id;
                   return (
                     <div
-                      key={paper.paper_id}
-                      className={isSelected ? "paper-card selected" : "paper-card"}
+                      key={chat.session_id}
+                      className={isActive ? "chat-item active" : "chat-item"}
                     >
-                      <div className="paper-card-head">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => togglePaperSelection(paper.paper_id)}
-                          title="Scope questions to this paper"
-                          aria-label={`Scope questions to ${paper.title}`}
-                        />
-                        <button
-                          type="button"
-                          className="paper-title-btn"
-                          onClick={() =>
-                            setExpandedPaperId(isExpanded ? null : paper.paper_id)
-                          }
-                        >
-                          {paper.title}
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => void handleDeletePaper(paper.paper_id)}
-                          title="Delete paper"
-                          aria-label={`Delete ${paper.title}`}
-                        >
-                          ×
-                        </button>
-                      </div>
-                      <div className="paper-meta-row">
-                        <div className="paper-meta">
-                          <span>{paper.page_count} pages</span>
-                          <span className={`pill ${paper.status}`}>{paper.status}</span>
-                          {paper.analysis?.study_type && (
-                            <span className="study-type-chip">{paper.analysis.study_type}</span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          className="paper-open-btn"
-                          onClick={() => setViewingPaperId(paper.paper_id)}
-                          title="Open actual paper document"
-                        >
-                          <svg
-                            viewBox="0 0 16 16"
-                            width="12"
-                            height="12"
-                            fill="none"
-                            aria-hidden="true"
-                          >
-                            <path
-                              d="M3 2.5H9.5L13 6V13.5H3V2.5Z"
-                              stroke="currentColor"
-                              strokeWidth="1.4"
-                              strokeLinejoin="round"
-                            />
-                            <path d="M9 2.5V6.5H13" stroke="currentColor" strokeWidth="1.4" />
-                          </svg>
-                          Open Paper
-                        </button>
-                      </div>
-
-                      {snippet && (
-                        <div className="search-snippet">
-                          <span className="snippet-field">{matchField.replace("_", " ")}:</span>{" "}
-                          {snippet}
-                        </div>
-                      )}
-
-                      {isExpanded && paper.analysis && (
-                        <div className="paper-details">
-                          {paper.analysis.summary && <p>{paper.analysis.summary}</p>}
-                          {paper.analysis.sample_size && (
-                            <div className="paper-detail-kv">
-                              <strong>Sample:</strong> {paper.analysis.sample_size}
-                            </div>
-                          )}
-                          {paper.analysis.main_approach && (
-                            <div className="paper-detail-kv">
-                              <strong>Approach:</strong> {paper.analysis.main_approach}
-                            </div>
-                          )}
-                          {paper.analysis.key_findings.length > 0 && (
-                            <div className="paper-detail-block">
-                              <strong>Key findings</strong>
-                              <ul>
-                                {paper.analysis.key_findings.map((finding, idx) => (
-                                  <li key={idx}>{finding}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {paper.analysis.limitations && paper.analysis.limitations.length > 0 && (
-                            <div className="paper-detail-block limitations">
-                              <strong>Limitations</strong>
-                              <ul>
-                                {paper.analysis.limitations.map((lim, idx) => (
-                                  <li key={idx}>{lim}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {paper.analysis.topics.length > 0 && (
-                            <div className="topics">
-                              {paper.analysis.topics.map((topic) => (
-                                <span key={topic} className="topic-tag">
-                                  {topic}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        className="chat-item-btn"
+                        disabled={isLoadingThis}
+                        onClick={() => void handleSelectChat(chat.session_id)}
+                        title={chat.title}
+                      >
+                        <span className="chat-item-title">
+                          {isLoadingThis ? "Loading..." : chat.title}
+                        </span>
+                        <span className="chat-item-meta">
+                          <span>{formatChatTime(chat.updated_at_ms)}</span>
+                          <span>
+                            {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
+                            {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn chat-delete-btn"
+                        onClick={() => void handleDeleteChat(chat.session_id)}
+                        title="Delete chat"
+                        aria-label={`Delete chat ${chat.title}`}
+                      >
+                        ×
+                      </button>
                     </div>
                   );
                 })
               )}
+            </div>
+
+            <div className="sidebar-library-footer">
+              <div className="sidebar-library-info">
+                <strong>Paper Library</strong>
+                <span className="muted-sm">
+                  {selectedPaperIds.length > 0
+                    ? `${selectedPaperIds.length} selected · ${papers.length} available`
+                    : `${papers.length} papers available`}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn secondary btn-sm"
+                onClick={() => setView("papers")}
+              >
+                Browse / Add →
+              </button>
             </div>
           </aside>
 
@@ -1276,10 +1254,16 @@ export function App() {
                             {routing && (
                               <span
                                 className="decision-pill"
-                                title={`Gemini Decision 1 route (${Math.round(routing.route_confidence * 100)}% conf, ${routing.latency_ms} ms)`}
+                                title={`Gemini Decision 1 (${Math.round((routing.route_confidence ?? 1) * 100)}% conf, ${routing.latency_ms} ms)`}
                               >
-                                {routing.route.replace(/_/g, " ")} · thinking:{" "}
-                                {routing.thinking_level}
+                                {typeof routing.needs_rag === "boolean"
+                                  ? `RAG: ${routing.needs_rag ? "on" : "off"}`
+                                  : (routing.route ?? "default").replace(/_/g, " ")}
+                                {routing.selected_skills && routing.selected_skills.length > 0
+                                  ? ` · skills: ${routing.selected_skills.join(", ")}`
+                                  : routing.thinking_level
+                                    ? ` · thinking: ${routing.thinking_level}`
+                                    : ""}
                               </span>
                             )}
                             {verify && verify.total_claims > 0 && (
@@ -1439,10 +1423,11 @@ export function App() {
           paperId={viewingPaperId}
           initialPaper={viewingPaper}
           accessToken={accessToken}
-          initialSearchQuery={paperSearch}
+          initialSearchQuery=""
           onClose={() => setViewingPaperId(null)}
           onAskAboutPaper={(pid) => {
             setSelectedPaperIds([pid]);
+            setView("workspace");
             setTimeout(() => questionInputRef.current?.focus(), 60);
           }}
         />

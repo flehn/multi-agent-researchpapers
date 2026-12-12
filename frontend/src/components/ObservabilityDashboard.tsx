@@ -96,7 +96,7 @@ function isDecisionEvent(ev: LoopEvent): boolean {
 
 function extractDecisionSteps(trace: ExecutionTraceRecord): DecisionStepRecord[] {
   const decisions = getTraceDecisions(trace);
-  const events = trace.events.filter(isDecisionEvent);
+  const events = (trace.events ?? []).filter(isDecisionEvent);
   const steps: DecisionStepRecord[] = [];
 
   events.forEach((ev, idx) => {
@@ -222,35 +222,82 @@ function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
   }
 
   if (routing) {
-    const routeProbs = Object.entries(routing.route_probabilities || {}).sort(
+    const routeProbs = Object.entries(routing.route_probabilities ?? {}).sort(
       (a, b) => b[1] - a[1]
     );
-    const paperScores = Object.entries(routing.paper_scores || {}).sort((a, b) => b[1] - a[1]);
+    const paperScores = Object.entries(routing.paper_scores ?? {}).sort((a, b) => b[1] - a[1]);
+    const selectedPaperIds = Array.isArray(routing.selected_paper_ids)
+      ? routing.selected_paper_ids
+      : [];
+    const selectedSkills = Array.isArray(routing.selected_skills) ? routing.selected_skills : [];
+    const skillScores = Object.entries(routing.skill_scores ?? {}).sort((a, b) => b[1] - a[1]);
+    const routeLabel = (routing.route ?? "default").replace(/_/g, " ");
     return (
       <div className="decision-card-body">
         <div className="decision-metrics-row">
-          <span className="verify-pill ok">
-            route: {routing.route.replace(/_/g, " ")} ({formatPct(routing.route_confidence)})
-          </span>
-          <span className="decision-pill">thinking_level: {routing.thinking_level}</span>
-          {routing.selected_paper_ids.length > 0 && (
+          {typeof routing.needs_rag === "boolean" && (
+            <span className={`verify-pill ${routing.needs_rag ? "ok" : "warn"}`}>
+              RAG: {routing.needs_rag ? "on" : "off"} ({formatPct(routing.needs_rag_prob)})
+            </span>
+          )}
+          {routing.is_prompt_injection && (
+            <span className="verify-pill bad">
+              prompt injection ({formatPct(routing.prompt_injection_prob)})
+            </span>
+          )}
+          {typeof routing.prompt_injection_prob === "number" && !routing.is_prompt_injection && (
             <span className="decision-pill">
-              pre-selected papers: {routing.selected_paper_ids.join(", ")}
+              p(injection): {formatPct(routing.prompt_injection_prob)}
+            </span>
+          )}
+          {routing.route && (
+            <span className="decision-pill">
+              route: {routeLabel} ({formatPct(routing.route_confidence)})
+            </span>
+          )}
+          {routing.thinking_level && (
+            <span className="decision-pill">thinking_level: {routing.thinking_level}</span>
+          )}
+          {selectedSkills.length > 0 && (
+            <span className="decision-pill">skills: {selectedSkills.join(", ")}</span>
+          )}
+          {selectedPaperIds.length > 0 && (
+            <span className="decision-pill">
+              pre-selected papers: {selectedPaperIds.join(", ")}
             </span>
           )}
         </div>
-        {routeProbs.length > 0 && (
+        {(routeProbs.length > 0 || paperScores.length > 0 || skillScores.length > 0) && (
           <div className="decision-subgrid">
-            <div>
-              <span className="muted-sm">Route probabilities</span>
-              <div className="decision-prob-list">
-                {routeProbs.map(([name, prob]) => (
-                  <span key={name} className="topic-tag">
-                    {name}: {formatPct(prob)}
-                  </span>
-                ))}
+            {skillScores.length > 0 && (
+              <div>
+                <span className="muted-sm">Skill relevance scores</span>
+                <div className="decision-prob-list">
+                  {skillScores.map(([name, prob]) => (
+                    <span
+                      key={name}
+                      className={`topic-tag ${
+                        selectedSkills.includes(name) ? "selected-paper-score" : ""
+                      }`}
+                    >
+                      {name}: {formatPct(prob)}
+                    </span>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
+            {routeProbs.length > 0 && (
+              <div>
+                <span className="muted-sm">Route probabilities</span>
+                <div className="decision-prob-list">
+                  {routeProbs.map(([name, prob]) => (
+                    <span key={name} className="topic-tag">
+                      {name}: {formatPct(prob)}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             {paperScores.length > 0 && (
               <div>
                 <span className="muted-sm">Paper relevance scores</span>
@@ -259,7 +306,7 @@ function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
                     <span
                       key={pid}
                       className={`topic-tag ${
-                        routing.selected_paper_ids.includes(pid) ? "selected-paper-score" : ""
+                        selectedPaperIds.includes(pid) ? "selected-paper-score" : ""
                       }`}
                     >
                       {pid}: {formatPct(prob)}
@@ -275,6 +322,8 @@ function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
   }
 
   if (verify) {
+    const verifyPaperIds = Array.isArray(verify.paper_ids) ? verify.paper_ids : [];
+    const verifyClaims = Array.isArray(verify.claims) ? verify.claims : [];
     const verifyTone =
       verify.unsupported_count > 0 ? "bad" : verify.uncertain_count > 0 ? "warn" : "ok";
     return (
@@ -291,12 +340,12 @@ function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
             <span className="verify-pill bad">{verify.unsupported_count} unsupported</span>
           )}
           <span className="decision-pill">
-            verified PDFs: {verify.paper_ids.join(", ") || "—"}
+            verified PDFs: {verifyPaperIds.join(", ") || "—"}
           </span>
         </div>
-        {verify.claims.length > 0 && (
+        {verifyClaims.length > 0 && (
           <ul className="verification-list">
-            {verify.claims.map((c, idx) => (
+            {verifyClaims.map((c, idx) => (
               <li key={idx} className="verification-item">
                 <span className={`claim-score ${c.verdict}`}>
                   {formatPct(c.supported_probability)} {c.verdict}
@@ -382,7 +431,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   );
   const summaryProvider = String(runtimeConfig?.model_and_agent?.model_provider ?? "—");
   const totalVarCount = Object.values(combinedInfraConfig).reduce(
-    (acc, group) => acc + Object.keys(group).length,
+    (acc, group) => acc + Object.keys(group ?? {}).length,
     0
   );
 
@@ -702,7 +751,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     <div className="trace-row-input">{trace.input_summary || "(empty input)"}</div>
                     <div className="trace-row-meta">
                       <span>{formatTime(trace.started_at_ms)}</span>
-                      <span>{trace.events.length} events</span>
+                      <span>{(trace.events ?? []).length} events</span>
                     </div>
                   </button>
                 );
@@ -1167,7 +1216,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   );
                 })()}
 
-                {Object.keys(selectedTrace.metrics).length > 0 && (
+                {Object.keys(selectedTrace.metrics ?? {}).length > 0 && (
                   <details className="detail-section">
                     <summary>Metrics (JSON)</summary>
                     <pre className="code-block">
@@ -1176,11 +1225,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   </details>
                 )}
 
-                {selectedTrace.sources.length > 0 && (
+                {(selectedTrace.sources ?? []).length > 0 && (
                   <details className="detail-section">
-                    <summary>Sources ({selectedTrace.sources.length})</summary>
+                    <summary>Sources ({(selectedTrace.sources ?? []).length})</summary>
                     <ul>
-                      {selectedTrace.sources.map((s, idx) => (
+                      {(selectedTrace.sources ?? []).map((s, idx) => (
                         <li key={idx}>
                           <strong>{s.paper_title}</strong> (p. {s.page_number}): {s.excerpt}
                         </li>
@@ -1190,9 +1239,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 )}
 
                 <div className="detail-section">
-                  <strong>Agent Loop Events ({selectedTrace.events.length})</strong>
+                  <strong>Agent Loop Events ({(selectedTrace.events ?? []).length})</strong>
                   <div className="event-timeline">
-                    {selectedTrace.events.map((ev, idx) => {
+                    {(selectedTrace.events ?? []).map((ev, idx) => {
                       const decisionEv = isDecisionEvent(ev);
                       const thinkingEv = ev.layer === "thinking" || ev.event_name === "ThinkingStep";
                       return (

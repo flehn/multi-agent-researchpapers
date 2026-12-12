@@ -1,0 +1,412 @@
+import { FormEvent, RefObject, useEffect, useMemo, useState } from "react";
+import { PaperMetadata, PaperScope, PaperSearchHit, searchPapers } from "../lib/api";
+import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
+
+interface PapersPageProps {
+  papers: PaperMetadata[];
+  selectedPaperIds: string[];
+  accessToken: string | null;
+  cognitoReady: boolean;
+  ingestionJob: IngestionJobState | null;
+  linkUrl: string;
+  fileInputRef: RefObject<HTMLInputElement | null>;
+  onLinkUrlChange: (url: string) => void;
+  onFileSelected: (file: File | undefined) => void;
+  onLinkSubmit: (event: FormEvent) => Promise<void>;
+  onCancelIngestion: () => void;
+  onRetryIngestion: () => void;
+  onDismissIngestion: () => void;
+  onTogglePaperSelection: (paperId: string) => void;
+  onClearSelection: () => void;
+  onOpenPaper: (paperId: string) => void;
+  onAskPapers: (paperIds: string[]) => void;
+  onDeletePaper: (paperId: string) => Promise<void>;
+}
+
+function matchesPaperLocally(paper: PaperMetadata, query: string): boolean {
+  const cleaned = query.trim().toLowerCase();
+  if (!cleaned) return true;
+  const terms = cleaned.split(/\s+/).filter(Boolean);
+  const haystack = [
+    paper.title,
+    paper.source_ref,
+    paper.analysis?.summary ?? "",
+    paper.analysis?.study_type ?? "",
+    paper.analysis?.sample_size ?? "",
+    paper.analysis?.main_approach ?? "",
+    ...(paper.analysis?.authors ?? []),
+    ...(paper.analysis?.topics ?? []),
+    ...(paper.analysis?.key_findings ?? []),
+    ...(paper.analysis?.limitations ?? []),
+  ]
+    .join("\n")
+    .toLowerCase();
+  return terms.every((t) => haystack.includes(t));
+}
+
+export function PapersPage({
+  papers,
+  selectedPaperIds,
+  accessToken,
+  cognitoReady,
+  ingestionJob,
+  linkUrl,
+  fileInputRef,
+  onLinkUrlChange,
+  onFileSelected,
+  onLinkSubmit,
+  onCancelIngestion,
+  onRetryIngestion,
+  onDismissIngestion,
+  onTogglePaperSelection,
+  onClearSelection,
+  onOpenPaper,
+  onAskPapers,
+  onDeletePaper,
+}: PapersPageProps) {
+  const [scope, setScope] = useState<PaperScope>("all");
+  const [query, setQuery] = useState("");
+  const [serverHits, setServerHits] = useState<PaperSearchHit[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
+
+  const myPapers = useMemo(() => papers.filter((p) => Boolean(p.added_by_me)), [papers]);
+  const scopedPapers = scope === "mine" ? myPapers : papers;
+
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
+      setServerHits(null);
+      setSearching(false);
+      return;
+    }
+    if (cognitoReady && !accessToken) return;
+
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      searchPapers(q, accessToken, scope)
+        .then((hits) => {
+          if (!cancelled) setServerHits(hits);
+        })
+        .catch(() => {
+          if (!cancelled) setServerHits(null);
+        })
+        .finally(() => {
+          if (!cancelled) setSearching(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, scope, accessToken, cognitoReady]);
+
+  const displayedPapers = useMemo(() => {
+    const q = query.trim();
+    if (!q) {
+      return scopedPapers.map((paper) => ({ paper, matchField: "", snippet: "" }));
+    }
+    if (serverHits !== null) {
+      return serverHits.map((hit) => ({
+        paper: hit.paper,
+        matchField: hit.match_field,
+        snippet: hit.snippet,
+      }));
+    }
+    return scopedPapers
+      .filter((p) => matchesPaperLocally(p, q))
+      .map((paper) => ({ paper, matchField: "", snippet: "" }));
+  }, [scopedPapers, query, serverHits]);
+
+  return (
+    <main className="papers-page" aria-label="Research Papers Library">
+      <div className="papers-page-inner">
+        <div className="papers-page-header">
+          <div>
+            <h2>Research Papers Library</h2>
+            <p className="muted-sm">
+              Browse and search your own added papers or explore the entire shared library. Every
+              paper is anonymously available to all users.
+            </p>
+          </div>
+          {selectedPaperIds.length > 0 && (
+            <div className="papers-selection-bar">
+              <span>
+                <strong>{selectedPaperIds.length}</strong>{" "}
+                {selectedPaperIds.length === 1 ? "paper" : "papers"} selected for chat
+              </span>
+              <button
+                type="button"
+                className="btn primary btn-sm"
+                onClick={() => onAskPapers(selectedPaperIds)}
+              >
+                Ask in Chat →
+              </button>
+              <button type="button" className="text-toggle-btn" onClick={onClearSelection}>
+                Clear
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="papers-page-layout">
+          <section className="papers-ingest-col" aria-label="Add paper">
+            <div className="papers-ingest-card">
+              <h3>Add a Paper</h3>
+              <p className="muted-sm">
+                Upload a PDF, screenshot of links, or paste an arXiv / journal URL. Papers you add
+                appear under <strong>My Added Papers</strong> and become available in the shared
+                library without showing your identity.
+              </p>
+              <IngestionPanel
+                job={ingestionJob}
+                linkUrl={linkUrl}
+                onLinkUrlChange={onLinkUrlChange}
+                fileInputRef={fileInputRef}
+                onFileSelected={onFileSelected}
+                onLinkSubmit={onLinkSubmit}
+                onCancel={onCancelIngestion}
+                onRetry={onRetryIngestion}
+                onDismiss={onDismissIngestion}
+                onOpenPaper={onOpenPaper}
+                onAskPaper={(pid) => onAskPapers([pid])}
+              />
+            </div>
+          </section>
+
+          <section className="papers-catalog-col" aria-label="Paper catalog">
+            <div className="papers-toolbar">
+              <div className="seg-group" role="tablist" aria-label="Paper scope">
+                <button
+                  id="papers-scope-all"
+                  type="button"
+                  role="tab"
+                  aria-selected={scope === "all"}
+                  className={scope === "all" ? "seg-btn active" : "seg-btn"}
+                  onClick={() => setScope("all")}
+                >
+                  All Available Papers ({papers.length})
+                </button>
+                <button
+                  id="papers-scope-mine"
+                  type="button"
+                  role="tab"
+                  aria-selected={scope === "mine"}
+                  className={scope === "mine" ? "seg-btn active" : "seg-btn"}
+                  onClick={() => setScope("mine")}
+                >
+                  My Added Papers ({myPapers.length})
+                </button>
+              </div>
+
+              <div className="paper-search-box papers-page-search">
+                <svg
+                  className="paper-search-icon"
+                  viewBox="0 0 18 18"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.6" />
+                  <path
+                    d="M12.2 12.2L15.5 15.5"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <input
+                  id="input-papers-page-search"
+                  type="text"
+                  placeholder={
+                    scope === "mine"
+                      ? "Search your added papers by title, topic, or text..."
+                      : "Search all available papers by title, topic, or text..."
+                  }
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  aria-label="Search papers"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="search-clear-btn"
+                    onClick={() => setQuery("")}
+                    aria-label="Clear search"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {scopedPapers.length === 0 ? (
+              <div className="papers-empty-state">
+                <p className="muted">
+                  {scope === "mine"
+                    ? "You haven't added any papers yet. Upload a PDF or paste a paper URL on the left, or switch to All Available Papers to browse the shared library."
+                    : "No papers in the knowledge base yet. Upload a PDF, screenshot of links, or paste a paper URL on the left."}
+                </p>
+                {scope === "mine" && papers.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => setScope("all")}
+                  >
+                    Browse All Available Papers ({papers.length})
+                  </button>
+                )}
+              </div>
+            ) : displayedPapers.length === 0 ? (
+              <div className="papers-empty-state">
+                <p className="muted">
+                  {searching
+                    ? "Searching papers..."
+                    : `No papers match "${query.trim()}" in ${
+                        scope === "mine" ? "My Added Papers" : "All Available Papers"
+                      }.`}
+                </p>
+                {!searching && (
+                  <button type="button" className="text-toggle-btn" onClick={() => setQuery("")}>
+                    Clear search
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="papers-grid">
+                {displayedPapers.map(({ paper, matchField, snippet }) => {
+                  const isSelected = selectedPaperIds.includes(paper.paper_id);
+                  const isExpanded = expandedPaperId === paper.paper_id;
+                  return (
+                    <div
+                      key={paper.paper_id}
+                      className={isSelected ? "paper-card selected" : "paper-card"}
+                    >
+                      <div className="paper-card-head">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => onTogglePaperSelection(paper.paper_id)}
+                          title="Scope chat questions to this paper"
+                          aria-label={`Scope questions to ${paper.title}`}
+                        />
+                        <button
+                          type="button"
+                          className="paper-title-btn"
+                          onClick={() =>
+                            setExpandedPaperId(isExpanded ? null : paper.paper_id)
+                          }
+                        >
+                          {paper.title}
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          onClick={() => void onDeletePaper(paper.paper_id)}
+                          title="Delete paper"
+                          aria-label={`Delete ${paper.title}`}
+                        >
+                          ×
+                        </button>
+                      </div>
+
+                      <div className="paper-meta-row">
+                        <div className="paper-meta">
+                          <span>{paper.page_count} pages</span>
+                          <span className={`pill ${paper.status}`}>{paper.status}</span>
+                          {paper.added_by_me && (
+                            <span className="paper-mine-badge">Added by you</span>
+                          )}
+                          {paper.analysis?.study_type && (
+                            <span className="study-type-chip">{paper.analysis.study_type}</span>
+                          )}
+                        </div>
+                        <div className="paper-card-actions">
+                          <button
+                            type="button"
+                            className="paper-open-btn"
+                            onClick={() => onAskPapers([paper.paper_id])}
+                            title="Ask about this paper in Chat"
+                          >
+                            Ask
+                          </button>
+                          <button
+                            type="button"
+                            className="paper-open-btn"
+                            onClick={() => onOpenPaper(paper.paper_id)}
+                            title="Open actual paper document"
+                          >
+                            Open Paper
+                          </button>
+                        </div>
+                      </div>
+
+                      {snippet && (
+                        <div className="search-snippet">
+                          <span className="snippet-field">{matchField.replace("_", " ")}:</span>{" "}
+                          {snippet}
+                        </div>
+                      )}
+
+                      {!isExpanded && paper.analysis?.summary && (
+                        <p className="paper-card-summary">{paper.analysis.summary}</p>
+                      )}
+
+                      {isExpanded && paper.analysis && (
+                        <div className="paper-details">
+                          {paper.analysis.summary && <p>{paper.analysis.summary}</p>}
+                          {paper.analysis.sample_size && (
+                            <div className="paper-detail-kv">
+                              <strong>Sample:</strong> {paper.analysis.sample_size}
+                            </div>
+                          )}
+                          {paper.analysis.main_approach && (
+                            <div className="paper-detail-kv">
+                              <strong>Approach:</strong> {paper.analysis.main_approach}
+                            </div>
+                          )}
+                          {paper.analysis.key_findings.length > 0 && (
+                            <div className="paper-detail-block">
+                              <strong>Key findings</strong>
+                              <ul>
+                                {paper.analysis.key_findings.map((finding, idx) => (
+                                  <li key={idx}>{finding}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {paper.analysis.limitations && paper.analysis.limitations.length > 0 && (
+                            <div className="paper-detail-block limitations">
+                              <strong>Limitations</strong>
+                              <ul>
+                                {paper.analysis.limitations.map((lim, idx) => (
+                                  <li key={idx}>{lim}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {paper.analysis.topics.length > 0 && (
+                            <div className="topics">
+                              {paper.analysis.topics.map((topic) => (
+                                <span key={topic} className="topic-tag">
+                                  {topic}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </main>
+  );
+}
