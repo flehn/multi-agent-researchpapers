@@ -1,6 +1,7 @@
 import { ClipboardEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
 import { AnswerView } from "./components/AnswerView";
+import { ArchitecturePage } from "./components/ArchitecturePage";
 import {
   IngestionJobState,
   applyIngestionStreamEvent,
@@ -251,7 +252,7 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
   return msg;
 }
 
-type AppView = "workspace" | "papers" | "rag_evals" | "observability";
+type AppView = "workspace" | "papers" | "rag_evals" | "observability" | "architecture";
 
 function resolveViewFromLocation(): AppView {
   const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
@@ -265,6 +266,9 @@ function resolveViewFromLocation(): AppView {
   }
   if (path === "/observability" || hash === "observability" || queryPage === "observability") {
     return "observability";
+  }
+  if (path === "/architecture" || hash === "architecture" || queryPage === "architecture") {
+    return "architecture";
   }
   return "workspace";
 }
@@ -924,6 +928,14 @@ export function App() {
               Observability
               {apiErrorCount > 0 && <span className="err-badge">{apiErrorCount}</span>}
             </button>
+            <button
+              id="tab-architecture"
+              type="button"
+              className={view === "architecture" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("architecture")}
+            >
+              Architecture
+            </button>
           </div>
 
           {cognitoReady &&
@@ -978,7 +990,9 @@ export function App() {
         </div>
       )}
 
-      {view === "observability" ? (
+      {view === "architecture" ? (
+        <ArchitecturePage />
+      ) : view === "observability" ? (
         <ObservabilityDashboard accessToken={accessToken} cognitoReady={cognitoReady} />
       ) : view === "rag_evals" ? (
         <RagEvalsPage

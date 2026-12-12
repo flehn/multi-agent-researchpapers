@@ -5531,3 +5531,818 @@ select:focus-visible {
     box-shadow: -8px 0 28px rgba(24, 27, 32, 0.16);
   }
 }
+
+/* ============================================================================
+   Architecture Visualization & Live Flow Simulator Page
+   ============================================================================ */
+
+.arch-page {
+  flex: 1;
+  overflow-y: auto;
+  padding: 1.25rem 1.5rem 2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+  background: var(--bg);
+}
+
+.arch-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.arch-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.arch-page-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.28rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.arch-page-subtitle {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--muted);
+  max-width: 90ch;
+}
+
+.arch-scenario-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.arch-scenario-card {
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.78rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.34rem;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease, background-color 0.16s ease;
+}
+
+.arch-scenario-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-card);
+  transform: translateY(-1px);
+}
+
+.arch-scenario-card.active {
+  border-color: var(--accent);
+  background: linear-gradient(180deg, #ffffff 0%, #f5fbfa 100%);
+  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.14), var(--shadow-card);
+}
+
+.arch-scenario-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.arch-scenario-badge {
+  font-size: 0.69rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.arch-scenario-meta {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.arch-scenario-title {
+  font-family: var(--font-display);
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.arch-scenario-action {
+  font-size: 0.76rem;
+  line-height: 1.38;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Main Stage Grid */
+.arch-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 370px;
+  gap: 1rem;
+  align-items: start;
+}
+
+.arch-canvas-column {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+/* Live Client Status Strip */
+.arch-live-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.68rem 0.95rem;
+  box-shadow: var(--shadow-sm);
+}
+
+.arch-live-left {
+  display: flex;
+  align-items: center;
+  gap: 0.68rem;
+  min-width: 0;
+}
+
+.arch-live-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.arch-live-dot.playing {
+  animation: archDotPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes archDotPulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.35);
+    opacity: 0.65;
+  }
+}
+
+.arch-live-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+  min-width: 0;
+}
+
+.arch-live-step-tag {
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.arch-live-title {
+  font-family: var(--font-display);
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.arch-live-client-pill {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.3rem 0.72rem;
+  font-size: 0.76rem;
+}
+
+.arch-live-client-label {
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  font-size: 0.66rem;
+  letter-spacing: 0.05em;
+}
+
+.arch-live-client-value {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.arch-live-clock {
+  padding-left: 0.5rem;
+  border-left: 1px solid var(--border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  color: var(--accent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* SVG Frame */
+.arch-svg-frame {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 0.6rem;
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.arch-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  user-select: none;
+}
+
+.arch-zone-label {
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 700;
+  fill: #181b20;
+  letter-spacing: -0.01em;
+}
+
+.arch-zone-sublabel {
+  font-family: var(--font-sans);
+  font-size: 10.2px;
+  font-weight: 500;
+  fill: #626a76;
+}
+
+.arch-node {
+  cursor: pointer;
+  transition: opacity 0.18s ease;
+}
+
+.arch-node:hover rect:nth-of-type(1) {
+  stroke: #0f766e;
+}
+
+.arch-node-badge {
+  font-family: var(--font-sans);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.arch-node-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  fill: #181b20;
+  letter-spacing: -0.01em;
+}
+
+.arch-node-subtitle {
+  font-family: var(--font-sans);
+  font-size: 10.3px;
+  font-weight: 500;
+  fill: #626a76;
+}
+
+.arch-packet-pill-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 9.8px;
+  font-weight: 700;
+}
+
+.arch-active-edge-flow {
+  animation: archEdgeDash 0.9s linear infinite;
+}
+
+@keyframes archEdgeDash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.arch-node-pulse-ring {
+  animation: archNodePulse 1.5s ease-out infinite;
+}
+
+@keyframes archNodePulse {
+  0% {
+    opacity: 0.65;
+    stroke-width: 2.2;
+  }
+  100% {
+    opacity: 0.06;
+    stroke-width: 4.5;
+  }
+}
+
+/* Playback Controls Bar */
+.arch-controls-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.58rem 0.85rem;
+  box-shadow: var(--shadow-sm);
+}
+
+.arch-transport-group {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.arch-ctrl-btn {
+  padding: 0.38rem 0.78rem;
+  font-size: 0.8rem;
+}
+
+.arch-speed-group {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.arch-speed-label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-right: 0.15rem;
+}
+
+.arch-speed-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--text-secondary);
+  border-radius: 7px;
+  padding: 0.24rem 0.5rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.arch-speed-btn:hover {
+  background: var(--surface-tint);
+}
+
+.arch-speed-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.arch-loop-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  margin-left: 0.45rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+/* Step Scrubber Timeline */
+.arch-timeline-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.48rem;
+}
+
+.arch-step-chip {
+  position: relative;
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.5rem 0.62rem 0.62rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.24rem;
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.arch-step-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-soft);
+}
+
+.arch-step-chip.done {
+  border-color: #c9dfd9;
+  background: #f9fcfb;
+}
+
+.arch-step-chip.current {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.arch-step-chip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+}
+
+.arch-step-num {
+  width: 19px;
+  height: 19px;
+  border-radius: 50%;
+  background: var(--surface-tint);
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.arch-step-chip.done .arch-step-num {
+  background: var(--good-bg);
+  color: var(--good);
+}
+
+.arch-step-chip.current .arch-step-num {
+  background: var(--accent);
+  color: #fff;
+}
+
+.arch-step-ms {
+  font-size: 0.68rem;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.arch-step-chip-title {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.28;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.arch-step-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(15, 118, 110, 0.14);
+}
+
+.arch-step-progress-fill {
+  display: block;
+  height: 100%;
+  transition: width 60ms linear;
+}
+
+/* Right Inspector Panel */
+.arch-inspector {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.arch-inspector-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.arch-inspector-tab {
+  border: none;
+  background: transparent;
+  padding: 0.72rem 0.75rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.arch-inspector-tab.active {
+  color: var(--accent);
+  background: var(--panel);
+  border-bottom-color: var(--accent);
+}
+
+.arch-inspector-body {
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-height: 760px;
+  overflow-y: auto;
+}
+
+.arch-card {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+}
+
+.arch-card-eyebrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.arch-pill {
+  font-size: 0.69rem;
+  font-weight: 700;
+  padding: 0.15rem 0.52rem;
+  border-radius: 999px;
+}
+
+.arch-pill.neutral {
+  background: var(--surface-tint);
+  color: var(--text-secondary);
+}
+
+.arch-latency-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.arch-card-heading {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.arch-card-summary {
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.arch-card-detail {
+  margin: 0;
+  font-size: 0.79rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.arch-mini-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.arch-involved-nodes {
+  margin-top: 0.2rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.arch-node-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.arch-node-ref-chip {
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 0.2rem 0.58rem;
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.arch-node-ref-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.arch-client-card {
+  background: #ffffff;
+  border-left: 3px solid var(--accent);
+}
+
+.arch-client-status {
+  font-size: 0.86rem;
+  color: var(--text);
+}
+
+.arch-client-detail {
+  font-size: 0.78rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.arch-payload-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.arch-payload-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.arch-payload-pre {
+  margin: 0;
+  padding: 0.62rem 0.72rem;
+  border-radius: 8px;
+  background: #181b20;
+  color: #e6edf3;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.48;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.arch-log-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.24rem;
+}
+
+.arch-log-btn {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.45rem;
+  text-align: left;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 7px;
+  padding: 0.32rem 0.42rem;
+  cursor: pointer;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.arch-log-btn:hover {
+  background: var(--surface-tint);
+  color: var(--text);
+}
+
+.arch-log-item.done .arch-log-btn {
+  color: var(--text-secondary);
+}
+
+.arch-log-item.current .arch-log-btn {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.arch-log-idx {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.arch-log-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.arch-log-ms {
+  font-size: 0.69rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  opacity: 0.85;
+}
+
+.arch-tag-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.arch-tech-pill {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 0.2rem 0.52rem;
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.arch-ops-list {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.26rem;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.arch-ops-list code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.73rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0.08rem 0.36rem;
+}
+
+.arch-security-card {
+  background: #f9fcfb;
+  border-color: var(--accent-border);
+}
+
+.arch-empty-node {
+  text-align: center;
+  padding: 1.4rem 1rem;
+}
+
+@media (max-width: 1220px) {
+  .arch-scenario-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .arch-stage {
+    grid-template-columns: 1fr;
+  }
+  .arch-inspector-body {
+    max-height: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .arch-page {
+    padding: 0.9rem 0.85rem 1.4rem;
+  }
+  .arch-scenario-grid {
+    grid-template-columns: 1fr;
+  }
+}
