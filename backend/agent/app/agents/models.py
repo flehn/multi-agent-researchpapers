@@ -1,9 +1,10 @@
-"""Model factory supporting Google Gemini 4 Neon (GeminiModel) and Amazon Bedrock (BedrockModel)."""
+"""Model factory supporting OpenRouter (Muse Ember 1.1, Nemotron 3 Ultra), Gemini 4 Neon, and Bedrock."""
 
 from __future__ import annotations
 
 from typing import Any, Literal
 
+from paper_core.models import ModelProviderName, infer_provider_for_model_id
 from paper_core.secrets import PLACEHOLDER_KEY, resolve_api_key
 from strands.models import BedrockModel, Model
 
@@ -11,7 +12,7 @@ from app.config import Settings
 
 
 class ModelProviderFactory:
-    """Builds stateless Strands Model instances (Gemini 4 Neon, Bedrock, or OpenRouter OpenAIModel)."""
+    """Builds stateless Strands Model instances (OpenRouter OpenAIModel, GeminiModel, or BedrockModel)."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -67,8 +68,66 @@ class ModelProviderFactory:
         return None
 
     def resolve_openrouter_api_key(self) -> str | None:
-        """Public accessor for the cached OpenRouter API key (shared by download_agent, embedder, reranker)."""
+        """Public accessor for the cached OpenRouter API key (shared by OpenRouter models, embedder, reranker)."""
         return self._resolve_openrouter_api_key()
+
+    def resolve_effective_model(
+        self,
+        *,
+        role: Literal["orchestrator", "download_agent"] = "orchestrator",
+        model_id_override: str | None = None,
+    ) -> tuple[ModelProviderName, str]:
+        """Resolve (provider, model_id) for the given role and optional per-request override."""
+        if role == "download_agent":
+            if self.settings.download_agent_provider == "openrouter":
+                target = (model_id_override or self.settings.download_agent_model_id).strip()
+                return infer_provider_for_model_id(target, default_provider="openrouter"), target
+            return self.settings.resolve_model(model_id_override)
+        return self.settings.resolve_model(model_id_override)
+
+    def supports_inline_pdf_blocks(self, model_id_override: str | None = None) -> bool:
+        """Return True when the active model natively supports binary PDF/image tool blocks."""
+        provider, _ = self.resolve_effective_model(
+            role="orchestrator",
+            model_id_override=model_id_override,
+        )
+        return provider != "openrouter"
+
+    def _build_openrouter_model(
+        self,
+        *,
+        model_id: str,
+        temperature: float,
+        fallback_model_id: str = "",
+        base_url: str | None = None,
+    ) -> Model:
+        from strands.models.openai import OpenAIModel
+
+        openrouter_key = self._resolve_openrouter_api_key()
+        if not openrouter_key:
+            raise RuntimeError(
+                f"OPENROUTER_API_KEY is not configured for OpenRouter model '{model_id}'. "
+                "Set OPENROUTER_API_KEY or configure AWS Secrets Manager secret "
+                "'prod_openrouter_api_key_research_papers'."
+            )
+        params: dict[str, Any] = {"temperature": temperature}
+        if fallback_model_id and fallback_model_id != model_id:
+            params["extra_body"] = {
+                "models": [model_id, fallback_model_id],
+                "route": "fallback",
+            }
+        return OpenAIModel(
+            client_args={
+                "api_key": openrouter_key,
+                "base_url": base_url or self.settings.openrouter_base_url,
+                "default_headers": {
+                    "HTTP-Referer": "https://github.com/flehn/multi-agent-researchpapers",
+                    "X-Title": "Paper Research Agent",
+                },
+            },
+            model_id=model_id,
+            params=params,
+        )
 
     def build(
         self,
@@ -83,39 +142,36 @@ class ModelProviderFactory:
         if role == "download_agent" and self.settings.download_agent_provider == "openrouter":
             openrouter_key = self._resolve_openrouter_api_key()
             if openrouter_key:
-                from strands.models.openai import OpenAIModel
-
                 primary_id = (model_id_override or self.settings.download_agent_model_id).strip()
-                fallback_id = self.settings.download_agent_fallback_model_id.strip()
-                params: dict[str, Any] = {"temperature": temperature}
-                if (
-                    not model_id_override
-                    and fallback_id
-                    and fallback_id != primary_id
-                ):
-                    params["extra_body"] = {
-                        "models": [primary_id, fallback_id],
-                        "route": "fallback",
-                    }
-                return OpenAIModel(
-                    client_args={
-                        "api_key": openrouter_key,
-                        "base_url": self.settings.download_agent_base_url,
-                        "default_headers": {
-                            "HTTP-Referer": "https://github.com/flehn/multi-agent-researchpapers",
-                            "X-Title": "Paper Research Agent",
-                        },
-                    },
+                fallback_id = (
+                    ""
+                    if model_id_override
+                    else self.settings.download_agent_fallback_model_id.strip()
+                )
+                return self._build_openrouter_model(
                     model_id=primary_id,
-                    params=params,
+                    temperature=temperature,
+                    fallback_model_id=fallback_id,
+                    base_url=self.settings.download_agent_base_url,
                 )
 
-        if self.settings.model_provider == "gemini":
+        effective_provider, effective_model_id = self.resolve_effective_model(
+            role=role,
+            model_id_override=model_id_override,
+        )
+
+        if effective_provider == "openrouter":
+            return self._build_openrouter_model(
+                model_id=effective_model_id,
+                temperature=temperature,
+            )
+
+        if effective_provider == "gemini":
             from google import genai
             from strands.models.gemini import GeminiModel
 
             api_key = self._resolve_gemini_api_key()
-            params = {"temperature": temperature}
+            params: dict[str, Any] = {"temperature": temperature}
             thinking_level = (
                 (thinking_level_override or self.settings.gemini_thinking_level).strip().lower()
             )
@@ -132,7 +188,7 @@ class ModelProviderFactory:
             )
             kwargs: dict[str, Any] = {
                 "client_args": {"api_key": api_key},
-                "model_id": model_id_override or self.settings.gemini_model_id,
+                "model_id": effective_model_id,
                 "params": params,
             }
             if use_search:
@@ -144,7 +200,7 @@ class ModelProviderFactory:
             return GeminiModel(**kwargs)
 
         return BedrockModel(
-            model_id=model_id_override or self.settings.bedrock_model_id,
+            model_id=effective_model_id,
             region_name=self.settings.aws_region,
             temperature=temperature,
         )

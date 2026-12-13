@@ -148,7 +148,7 @@ def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> 
 
 
 def test_single_agent_ingestion_and_paper_qa(tmp_path: Path) -> None:
-    cfg = Settings(data_dir=str(tmp_path))
+    cfg = Settings(data_dir=str(tmp_path), model_provider="gemini")
     store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
     system = AgentSystemFactory(

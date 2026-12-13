@@ -5,6 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
+from paper_core.models import (
+    AVAILABLE_MAIN_MODELS,
+    DEFAULT_MAIN_MODEL_ID,
+    GEMINI_NEON_MODEL_ID,
+    ModelProviderName,
+    infer_provider_for_model_id,
+)
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -22,8 +29,10 @@ class Settings(BaseSettings):
 
     aws_region: str = "us-east-1"
     environment: str = "dev"
-    model_provider: Literal["gemini", "bedrock"] = "gemini"
-    gemini_model_id: str = "gemini-4-neon"
+    model_provider: ModelProviderName = "openrouter"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model_id: str = DEFAULT_MAIN_MODEL_ID
+    gemini_model_id: str = GEMINI_NEON_MODEL_ID
     gemini_thinking_level: str = "low"
     gemini_decision_model_id: str = "gemini-decision-1"
     enable_decision_model: bool = True
@@ -153,7 +162,19 @@ class Settings(BaseSettings):
 
     @property
     def active_model_id(self) -> str:
-        return self.gemini_model_id if self.model_provider == "gemini" else self.bedrock_model_id
+        if self.model_provider == "openrouter":
+            return self.openrouter_model_id
+        if self.model_provider == "gemini":
+            return self.gemini_model_id
+        return self.bedrock_model_id
+
+    def resolve_model(self, model_id_override: str | None = None) -> tuple[ModelProviderName, str]:
+        """Resolve (provider, model_id) honoring an optional per-request model override."""
+        cleaned = (model_id_override or "").strip()
+        if not cleaned:
+            return self.model_provider, self.active_model_id
+        provider = infer_provider_for_model_id(cleaned, default_provider=self.model_provider)
+        return provider, cleaned
 
     @property
     def cors_origins_list(self) -> list[str]:
@@ -178,7 +199,9 @@ class Settings(BaseSettings):
             "model_and_agent": {
                 "model_provider": self.model_provider,
                 "active_model_id": self.active_model_id,
+                "openrouter_model_id": self.openrouter_model_id,
                 "gemini_model_id": self.gemini_model_id,
+                "available_models": [opt.model_dump() for opt in AVAILABLE_MAIN_MODELS],
                 "gemini_thinking_level": self.gemini_thinking_level,
                 "decision_model_enabled": self.enable_decision_model,
                 "gemini_decision_model_id": self.gemini_decision_model_id,
@@ -188,8 +211,8 @@ class Settings(BaseSettings):
                     else "disabled"
                 ),
                 "web_search": (
-                    "native Strands GeminiModel GoogleSearch"
-                    if self.enable_web_search and self.model_provider == "gemini"
+                    "native Strands GeminiModel GoogleSearch (when Gemini 4 Neon selected)"
+                    if self.enable_web_search
                     else "disabled"
                 ),
                 "web_fetch": (

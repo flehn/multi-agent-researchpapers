@@ -17,6 +17,14 @@ from typing import Any, Literal
 import httpx
 from paper_core.chats import ChatMessageRecord, ChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore
+from paper_core.feed import (
+    BackfillFactsResult,
+    FactStore,
+    InterestStore,
+    PaperFact,
+    extract_topics_from_chat_turn,
+    extract_topics_from_paper,
+)
 from paper_core.models import (
     IngestionResult,
     PaperMetadata,
@@ -62,6 +70,7 @@ from app.agents.download_agent import (
     build_paper_download_agent,
     run_paper_download_agent,
 )
+from app.agents.fact_extractor import extract_and_verify_paper_facts
 from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import (
@@ -107,6 +116,7 @@ class InvocationOutput:
     session_state: dict[str, Any] = field(default_factory=dict)
     stash: dict[str, Any] = field(default_factory=dict)
     ingested_papers: list[PaperMetadata] = field(default_factory=list)
+    model_id: str = ""
 
 
 def create_session_storage(
@@ -228,6 +238,8 @@ class AgentSystemFactory:
         paper_store: DynamoDBPaperStore,
         trace_store: TraceStore | None = None,
         chat_store: ChatStore | None = None,
+        fact_store: FactStore | None = None,
+        interest_store: InterestStore | None = None,
         session_storage: Storage[Any, Any] | None = None,
         model_factory: ModelProviderFactory | None = None,
         decision_service: DecisionService | None = None,
@@ -244,6 +256,8 @@ class AgentSystemFactory:
         self.paper_store = paper_store
         self.trace_store = trace_store
         self.chat_store = chat_store
+        self.fact_store = fact_store
+        self.interest_store = interest_store
         self.session_storage = session_storage or create_session_storage(settings, paper_store)
         self.model_factory = model_factory or ModelProviderFactory(settings)
         self.decision_service: DecisionService = decision_service or GeminiDecisionService(
@@ -259,6 +273,150 @@ class AgentSystemFactory:
             if paper_search_mcp_client is _UNSET
             else paper_search_mcp_client
         )
+
+    async def extract_and_store_facts_for_paper(
+        self,
+        paper_id: str,
+        *,
+        force: bool = False,
+        http_client: httpx.AsyncClient | None = None,
+        use_llm: bool = True,
+    ) -> list[PaperFact]:
+        """Extract 2-5 verified PaperFact cards for a stored paper and persist them globally."""
+        if self.fact_store is None:
+            return []
+        if not force:
+            existing = self.fact_store.list_facts_for_paper(paper_id)
+            if existing:
+                return existing
+        doc = await self.paper_store.aget(paper_id)
+        if doc is None:
+            return []
+        raw_bytes: bytes | None = None
+        if doc.metadata.has_raw_pdf or doc.metadata.has_raw_image:
+            with contextlib.suppress(Exception):
+                raw_bytes = await self.paper_store.aget_raw_bytes(paper_id)
+        facts = await extract_and_verify_paper_facts(
+            doc,
+            settings=self.settings,
+            model_factory=self.model_factory,
+            decision_service=self.decision_service,
+            raw_pdf_bytes=raw_bytes,
+            http_client=http_client,
+            use_llm=use_llm,
+        )
+        if facts:
+            return self.fact_store.save_facts_for_paper(paper_id, facts)
+        return []
+
+    async def _post_ingest_paper_hooks(
+        self,
+        papers: list[PaperMetadata],
+        *,
+        user_id: str,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        """Fail-open post-ingestion hook: extract verified facts + reinforce passive user interests."""
+        for paper in papers:
+            if self.interest_store is not None and (user_id or "").strip():
+                with contextlib.suppress(Exception):
+                    topics = extract_topics_from_paper(paper)
+                    if topics:
+                        self.interest_store.record_passive_signals(
+                            user_id,
+                            topics,
+                            source="paper",
+                        )
+            if self.fact_store is not None:
+                with contextlib.suppress(Exception):
+                    await self.extract_and_store_facts_for_paper(
+                        paper.paper_id,
+                        force=False,
+                        http_client=http_client,
+                    )
+
+    async def _record_chat_interests(
+        self,
+        *,
+        user_id: str,
+        prompt: str,
+        structured_answer: StructuredAnswer | None,
+        read_paper_ids: list[str],
+    ) -> None:
+        """Passively capture user topic interests from chat questions and cited papers."""
+        if self.interest_store is None or not (user_id or "").strip():
+            return
+        with contextlib.suppress(Exception):
+            target_ids: list[str] = list(read_paper_ids)
+            if structured_answer is not None:
+                for ev in structured_answer.paper_evaluations:
+                    if ev.paper_id and ev.paper_id not in target_ids:
+                        target_ids.append(ev.paper_id)
+            cited_papers: list[PaperMetadata] = []
+            for pid in target_ids[:4]:
+                doc = await self.paper_store.aget(pid)
+                if doc is not None:
+                    cited_papers.append(doc.metadata)
+            corpus_topics: list[str] = []
+            if self.fact_store is not None:
+                for f in self.fact_store.list_facts(limit=100):
+                    corpus_topics.extend(f.topics)
+            inferred = extract_topics_from_chat_turn(
+                prompt,
+                cited_papers=cited_papers,
+                known_topics=corpus_topics,
+            )
+            if inferred:
+                self.interest_store.record_passive_signals(
+                    user_id,
+                    inferred,
+                    source="chat",
+                )
+
+    async def backfill_facts(
+        self,
+        *,
+        paper_ids: list[str] | None = None,
+        limit: int = 50,
+        force: bool = False,
+        http_client: httpx.AsyncClient | None = None,
+        use_llm: bool = True,
+    ) -> BackfillFactsResult:
+        """Generate & verify PaperFact cards for existing library papers missing facts."""
+        result = BackfillFactsResult()
+        if self.fact_store is None:
+            return result
+        all_papers = await self.paper_store.alist_papers()
+        allowed_set = set(paper_ids) if paper_ids else None
+        targets = [p for p in all_papers if allowed_set is None or p.paper_id in allowed_set]
+        result.papers_scanned = len(targets)
+
+        processed = 0
+        for meta in targets:
+            if processed >= limit:
+                break
+            if not force and self.fact_store.list_facts_for_paper(meta.paper_id):
+                result.papers_skipped_existing += 1
+                continue
+            try:
+                facts = await self.extract_and_store_facts_for_paper(
+                    meta.paper_id,
+                    force=force,
+                    http_client=http_client,
+                    use_llm=use_llm,
+                )
+                processed += 1
+                result.papers_processed += 1
+                result.facts_created += len(facts)
+                result.facts_verified += sum(
+                    1 for f in facts if f.verification_status == "verified"
+                )
+                result.facts_rejected += sum(
+                    1 for f in facts if f.verification_status == "rejected"
+                )
+            except Exception as exc:
+                result.errors.append(f"{meta.paper_id}: {type(exc).__name__}: {exc}")
+        return result
 
     @staticmethod
     def _preload_skill_sources(raw_sources: list[Any]) -> list[Any]:
@@ -309,6 +467,7 @@ class AgentSystemFactory:
         paper_ids: list[str] | None,
         http_client: httpx.AsyncClient | None,
         active_sandbox: Sandbox | None,
+        inline_pdf_bytes: bool = True,
     ) -> list[Any]:
         """Assemble Q&A tools including Strands notebook and strictly sandboxed python_repl."""
         tools: list[Any] = [
@@ -318,12 +477,17 @@ class AgentSystemFactory:
                 max_searches=self.settings.max_paper_searches_per_turn,
                 default_max_results=self.settings.memory_top_k,
             ),
-            *build_paper_reader_tools(self.paper_store, allowed_paper_ids=paper_ids),
+            *build_paper_reader_tools(
+                self.paper_store,
+                allowed_paper_ids=paper_ids,
+                inline_pdf_bytes=inline_pdf_bytes,
+            ),
             *build_answer_tools(),
             *build_ingestion_tools(
                 self.paper_store,
                 original_url="",
                 http_client=http_client,
+                inline_pdf_preview=inline_pdf_bytes,
             ),
         ]
         if self.settings.enable_web_fetch:
@@ -479,6 +643,7 @@ class AgentSystemFactory:
         max_tool_calls: int | None = None,
         enable_todos: bool = False,
         stash_workspace: StashWorkspace | None = None,
+        model_id_override: str | None = None,
     ) -> Agent:
         """Build the unified `paper_agent` with a minimal core prompt and skill-driven workflows."""
         system_prompt = (
@@ -573,6 +738,7 @@ class AgentSystemFactory:
                 role="orchestrator",
                 thinking_level_override=thinking_level_override,
                 enable_web_search=enable_web_search,
+                model_id_override=model_id_override,
             ),
             "system_prompt": system_prompt,
             "tools": effective_tools,
@@ -689,6 +855,11 @@ class AgentSystemFactory:
 
         if saved_papers:
             primary = saved_papers[0]
+            await self._post_ingest_paper_hooks(
+                saved_papers,
+                user_id=user_id,
+                http_client=http_client,
+            )
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -914,6 +1085,11 @@ class AgentSystemFactory:
             if saved_id:
                 doc = await self.paper_store.aget(str(saved_id))
                 if doc is not None:
+                    await self._post_ingest_paper_hooks(
+                        [doc.metadata],
+                        user_id=user_id,
+                        http_client=http_client,
+                    )
                     self._save_trace(
                         self._build_trace_record(
                             wm,
@@ -1114,28 +1290,40 @@ class AgentSystemFactory:
 
             prompt_input: Any
             if is_pdf:
-                if len(raw_bytes) > MAX_VLM_PDF_BYTES:
-                    raise ValueError(
-                        f"PDF size ({len(raw_bytes)} bytes) exceeds the 50 MB inline Gemini limit."
-                    )
-                safe_name = (
-                    re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48] or doc.metadata.paper_id
-                )
-                prompt_input = [
-                    {
-                        "text": (
-                            f"Evaluate this uploaded PDF (filename: {filename}, "
-                            f"size: {len(raw_bytes)} bytes) using your `paper-ingestion` skill."
+                if self.model_factory.supports_inline_pdf_blocks():
+                    if len(raw_bytes) > MAX_VLM_PDF_BYTES:
+                        raise ValueError(
+                            f"PDF size ({len(raw_bytes)} bytes) exceeds the 50 MB inline Gemini limit."
                         )
-                    },
-                    {
-                        "document": {
-                            "format": "pdf",
-                            "name": safe_name,
-                            "source": {"bytes": raw_bytes},
-                        }
-                    },
-                ]
+                    safe_name = (
+                        re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48]
+                        or doc.metadata.paper_id
+                    )
+                    prompt_input = [
+                        {
+                            "text": (
+                                f"Evaluate this uploaded PDF (filename: {filename}, "
+                                f"size: {len(raw_bytes)} bytes) using your `paper-ingestion` skill."
+                            )
+                        },
+                        {
+                            "document": {
+                                "format": "pdf",
+                                "name": safe_name,
+                                "source": {"bytes": raw_bytes},
+                            }
+                        },
+                    ]
+                else:
+                    excerpt = doc.full_text[:90000]
+                    prompt_input = (
+                        f"Evaluate this uploaded PDF (filename: {filename}, "
+                        f"pages: {doc.metadata.page_count}, size: {len(raw_bytes)} bytes) "
+                        "using your `paper-ingestion` skill. If it is a valid research/technical "
+                        "paper, call `save_paper` with its title, authors, journal, publication_year, "
+                        "summary, key_findings, topics, study_type, sample_size, main_approach, and "
+                        f"limitations.\n\n{excerpt}"
+                    )
             elif is_image:
                 img_fmt = "png" if doc.metadata.content_type == "image/png" else "jpeg"
                 kind_hint = (
@@ -1219,6 +1407,11 @@ class AgentSystemFactory:
                     + ", ".join(f"'{p.title}' ({p.paper_id})" for p in saved_papers)
                     if len(saved_papers) > 1
                     else f"Saved paper '{primary.title}' ({primary.paper_id})"
+                )
+                await self._post_ingest_paper_hooks(
+                    saved_papers,
+                    user_id=user_id,
+                    http_client=http_client,
                 )
                 self._save_trace(
                     self._build_trace_record(
@@ -1747,28 +1940,40 @@ class AgentSystemFactory:
 
             prompt_input: Any
             if is_pdf:
-                if len(raw_bytes) > MAX_VLM_PDF_BYTES:
-                    raise ValueError(
-                        f"PDF size ({len(raw_bytes)} bytes) exceeds the 50 MB inline Gemini limit."
-                    )
-                safe_name = (
-                    re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48] or doc.metadata.paper_id
-                )
-                prompt_input = [
-                    {
-                        "text": (
-                            f"Evaluate this uploaded PDF (filename: {filename}, "
-                            f"size: {len(raw_bytes)} bytes) using your `paper-ingestion` skill."
+                if self.model_factory.supports_inline_pdf_blocks():
+                    if len(raw_bytes) > MAX_VLM_PDF_BYTES:
+                        raise ValueError(
+                            f"PDF size ({len(raw_bytes)} bytes) exceeds the 50 MB inline Gemini limit."
                         )
-                    },
-                    {
-                        "document": {
-                            "format": "pdf",
-                            "name": safe_name,
-                            "source": {"bytes": raw_bytes},
-                        }
-                    },
-                ]
+                    safe_name = (
+                        re.sub(r"[^A-Za-z0-9_-]", "_", doc.metadata.title)[:48]
+                        or doc.metadata.paper_id
+                    )
+                    prompt_input = [
+                        {
+                            "text": (
+                                f"Evaluate this uploaded PDF (filename: {filename}, "
+                                f"size: {len(raw_bytes)} bytes) using your `paper-ingestion` skill."
+                            )
+                        },
+                        {
+                            "document": {
+                                "format": "pdf",
+                                "name": safe_name,
+                                "source": {"bytes": raw_bytes},
+                            }
+                        },
+                    ]
+                else:
+                    excerpt = doc.full_text[:90000]
+                    prompt_input = (
+                        f"Evaluate this uploaded PDF (filename: {filename}, "
+                        f"pages: {doc.metadata.page_count}, size: {len(raw_bytes)} bytes) "
+                        "using your `paper-ingestion` skill. If it is a valid research/technical "
+                        "paper, call `save_paper` with its title, authors, journal, publication_year, "
+                        "summary, key_findings, topics, study_type, sample_size, main_approach, and "
+                        f"limitations.\n\n{excerpt}"
+                    )
             elif is_image:
                 img_fmt = "png" if doc.metadata.content_type == "image/png" else "jpeg"
                 kind_hint = (
@@ -1896,6 +2101,11 @@ class AgentSystemFactory:
                 )
                 if partial_warning:
                     summary_text = f"{summary_text} — {partial_warning}"
+                await self._post_ingest_paper_hooks(
+                    saved_papers,
+                    user_id=user_id,
+                    http_client=http_client,
+                )
                 self._save_trace(
                     self._build_trace_record(
                         wm,
@@ -2339,6 +2549,11 @@ class AgentSystemFactory:
                 )
                 if partial_warning:
                     summary_text = f"{summary_text} — {partial_warning}"
+                await self._post_ingest_paper_hooks(
+                    saved_papers,
+                    user_id=user_id,
+                    http_client=http_client,
+                )
                 self._save_trace(
                     self._build_trace_record(
                         wm,
@@ -2792,6 +3007,7 @@ class AgentSystemFactory:
         session_id: str,
         paper_ids: list[str] | None = None,
         images: list[dict[str, Any]] | None = None,
+        model_id: str | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -2802,6 +3018,11 @@ class AgentSystemFactory:
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
         active_sandbox: Sandbox | None = None
+        _, effective_model_id = self.model_factory.resolve_effective_model(
+            role="orchestrator",
+            model_id_override=model_id,
+        )
+        inline_pdf_bytes = self.model_factory.supports_inline_pdf_blocks(model_id)
         try:
             # Focused Decision 1 pre-flight: prompt injection, RAG yes/no, and skill selection
             routing = await self._run_query_router(
@@ -2864,6 +3085,7 @@ class AgentSystemFactory:
                 paper_ids=paper_ids,
                 http_client=http_client,
                 active_sandbox=active_sandbox,
+                inline_pdf_bytes=inline_pdf_bytes,
             )
             preactivated: list[str] | None = None
             if routing is not None:
@@ -2880,6 +3102,7 @@ class AgentSystemFactory:
                 enable_web_search=self.settings.enable_web_search,
                 sandbox=active_sandbox,
                 preactivated_skills=preactivated,
+                model_id_override=model_id,
             )
 
             invocation_state: dict[str, Any] = {
@@ -2989,13 +3212,25 @@ class AgentSystemFactory:
                 started_at_ms=started_ms,
                 structured_answer=structured_answer,
                 visuals=visuals,
-                model_id=self.settings.active_model_id,
+                model_id=effective_model_id,
                 decisions=decisions_payload,
                 trace_count=len(wm.get_trace()),
                 notebooks=notebooks_snapshot,
                 session_state=session_state_snapshot,
                 stash=stash_snapshot,
             )
+            await self._record_chat_interests(
+                user_id=user_id,
+                prompt=prompt,
+                structured_answer=structured_answer,
+                read_paper_ids=list(wm.get("read_paper_ids") or []),
+            )
+            if ingested_papers:
+                await self._post_ingest_paper_hooks(
+                    ingested_papers,
+                    user_id=user_id,
+                    http_client=http_client,
+                )
             return InvocationOutput(
                 answer=answer,
                 stop_reason=str(result.stop_reason),
@@ -3010,6 +3245,7 @@ class AgentSystemFactory:
                 session_state=session_state_snapshot,
                 stash=stash_snapshot,
                 ingested_papers=ingested_papers,
+                model_id=effective_model_id,
             )
         except Exception as exc:
             self._save_trace(
@@ -3113,6 +3349,7 @@ class AgentSystemFactory:
         session_id: str,
         paper_ids: list[str] | None = None,
         images: list[dict[str, Any]] | None = None,
+        model_id: str | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -3123,6 +3360,11 @@ class AgentSystemFactory:
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
         deadline = time.monotonic() + self.settings.request_timeout_seconds
+        _, effective_model_id = self.model_factory.resolve_effective_model(
+            role="orchestrator",
+            model_id_override=model_id,
+        )
+        inline_pdf_bytes = self.model_factory.supports_inline_pdf_blocks(model_id)
 
         yield {
             "type": "status",
@@ -3215,6 +3457,7 @@ class AgentSystemFactory:
                 paper_ids=paper_ids,
                 http_client=http_client,
                 active_sandbox=active_sandbox,
+                inline_pdf_bytes=inline_pdf_bytes,
             )
             preactivated: list[str] | None = None
             if routing is not None:
@@ -3231,6 +3474,7 @@ class AgentSystemFactory:
                 enable_web_search=self.settings.enable_web_search,
                 sandbox=active_sandbox,
                 preactivated_skills=preactivated,
+                model_id_override=model_id,
             )
 
             invocation_state: dict[str, Any] = {
@@ -3482,18 +3726,33 @@ class AgentSystemFactory:
                 started_at_ms=started_ms,
                 structured_answer=structured_answer,
                 visuals=visuals,
-                model_id=self.settings.active_model_id,
+                model_id=effective_model_id,
                 decisions=decisions_payload,
                 trace_count=len(wm.get_trace()),
                 notebooks=notebooks_snapshot,
                 session_state=session_state_snapshot,
                 stash=stash_snapshot,
             )
+            await self._record_chat_interests(
+                user_id=user_id,
+                prompt=prompt,
+                structured_answer=structured_answer,
+                read_paper_ids=list(wm.get("read_paper_ids") or []),
+            )
+            if ingested_papers:
+                await self._post_ingest_paper_hooks(
+                    [
+                        PaperMetadata.model_validate(p) if isinstance(p, dict) else p
+                        for p in ingested_papers
+                    ],
+                    user_id=user_id,
+                    http_client=http_client,
+                )
             yield {
                 "type": "done",
                 "response": answer,
                 "session_id": session_id,
-                "model_id": self.settings.active_model_id,
+                "model_id": effective_model_id,
                 "structured_answer": (
                     structured_answer.model_dump() if structured_answer is not None else None
                 ),

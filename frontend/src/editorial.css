@@ -1705,3 +1705,718 @@ body {
     display: none;
   }
 }
+
+/* ============================================================================
+   MODEL SWITCHER BAR (Workspace Composer)
+   ============================================================================ */
+.composer-model-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 1.4rem 0.25rem;
+  border-bottom: 1px solid rgba(20, 20, 19, 0.06);
+  flex-wrap: wrap;
+}
+
+.composer-model-label {
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.composer-model-pills {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  padding: 0.25rem 0.62rem;
+  border: 1px solid rgba(20, 20, 19, 0.14);
+  background: transparent;
+  color: var(--text);
+  font-size: 0.74rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.model-pill:hover:not(:disabled) {
+  border-color: var(--obsidian);
+}
+
+.model-pill.active {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #f9f8f5;
+}
+
+.model-pill-provider {
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.68;
+}
+
+.model-pill.active .model-pill-provider {
+  opacity: 0.82;
+}
+
+/* ============================================================================
+   KNOWLEDGE TIMELINE / QUALIA-STYLE EDITORIAL FEED
+   ============================================================================ */
+.feed-page {
+  max-width: 1320px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 2rem 2rem 4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.feed-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1.5rem;
+  padding-bottom: 1.35rem;
+  border-bottom: 1px solid rgba(20, 20, 19, 0.12);
+  flex-wrap: wrap;
+}
+
+.feed-header-copy {
+  max-width: 640px;
+}
+
+.feed-eyebrow {
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 0.35rem;
+}
+
+.feed-header h2 {
+  font-family: var(--font-display, Georgia, "Times New Roman", serif);
+  font-size: 2.15rem;
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.45rem;
+  color: var(--obsidian);
+}
+
+.feed-subtitle {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.feed-header-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.85rem;
+}
+
+.feed-stats-strip {
+  display: flex;
+  gap: 1.4rem;
+}
+
+.feed-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.feed-stat-num {
+  font-family: var(--font-display, Georgia, serif);
+  font-size: 1.35rem;
+  line-height: 1.1;
+  color: var(--obsidian);
+}
+
+.feed-stat-label {
+  font-size: 0.68rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.feed-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.feed-backfill-banner,
+.feed-notice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.85rem 1.1rem;
+  border: 1px solid rgba(20, 20, 19, 0.14);
+  background: rgba(255, 255, 255, 0.72);
+  font-size: 0.86rem;
+}
+
+/* Interest Profile Studio */
+.feed-interests-panel {
+  border: 1px solid rgba(20, 20, 19, 0.1);
+  background: rgba(255, 255, 255, 0.62);
+  padding: 1.15rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.feed-interests-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.feed-interests-head h3 {
+  margin: 0 0 0.18rem;
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--obsidian);
+}
+
+.feed-interest-form {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 280px;
+}
+
+.feed-interest-form input {
+  flex: 1;
+  border: none;
+  border-bottom: 1px solid #111110;
+  background: transparent;
+  padding: 0.38rem 0.15rem;
+  font-size: 0.84rem;
+  color: var(--obsidian);
+  outline: none;
+}
+
+.feed-interest-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  align-items: center;
+}
+
+.interest-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border: 1px solid rgba(20, 20, 19, 0.15);
+  background: #faf9f6;
+  color: var(--obsidian);
+  font-size: 0.78rem;
+  padding: 0.25rem 0.55rem;
+  transition: all 0.15s ease;
+}
+
+button.interest-chip {
+  cursor: pointer;
+}
+
+.interest-chip.active {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #f9f8f5;
+}
+
+.interest-chip.pinned:not(.active) {
+  border-color: #8c6244;
+  background: #f6efe9;
+}
+
+.interest-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  background: none;
+  border: none;
+  color: inherit;
+  padding: 0;
+  cursor: pointer;
+  font-size: inherit;
+  font-weight: 500;
+}
+
+.interest-source-tag {
+  font-size: 0.62rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.08rem 0.3rem;
+  border: 1px solid currentColor;
+  opacity: 0.68;
+}
+
+.interest-chip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.1rem;
+  margin-left: 0.2rem;
+  padding-left: 0.3rem;
+  border-left: 1px solid rgba(128, 128, 120, 0.28);
+}
+
+.interest-mini-btn {
+  background: none;
+  border: none;
+  color: inherit;
+  opacity: 0.62;
+  cursor: pointer;
+  padding: 0 0.18rem;
+  font-size: 0.76rem;
+  line-height: 1;
+}
+
+.interest-mini-btn:hover {
+  opacity: 1;
+}
+
+.feed-starter-topics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.starter-topic-btn {
+  border: 1px dashed rgba(20, 20, 19, 0.24);
+  background: transparent;
+  color: var(--obsidian);
+  font-size: 0.75rem;
+  padding: 0.2rem 0.55rem;
+  cursor: pointer;
+}
+
+.starter-topic-btn:hover {
+  border-style: solid;
+  background: rgba(20, 20, 19, 0.04);
+}
+
+.feed-muted-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+/* Editorial Card Grid */
+.feed-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.qualia-card {
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  border: 1px solid rgba(20, 20, 19, 0.12);
+  overflow: hidden;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.qualia-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 18px 36px rgba(20, 20, 19, 0.08);
+}
+
+/* Qualia-style Moody Editorial Visual Stage */
+.qualia-stage {
+  position: relative;
+  min-height: 360px;
+  padding: 1.5rem 1.55rem 1.45rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  color: #f6f4ef;
+  overflow: hidden;
+  background: radial-gradient(circle at 72% 24%, #6a5646 0%, #3a2e25 46%, #161311 100%);
+}
+
+.qualia-stage.theme-nutrition {
+  background:
+    radial-gradient(circle at 68% 22%, rgba(196, 152, 114, 0.48) 0%, rgba(110, 82, 58, 0.35) 36%, transparent 65%),
+    linear-gradient(160deg, #5e4b3c 0%, #2d241d 52%, #13100d 100%);
+}
+
+.qualia-stage.theme-medicine {
+  background:
+    radial-gradient(circle at 74% 20%, rgba(186, 116, 108, 0.38) 0%, transparent 58%),
+    linear-gradient(160deg, #3c2a2c 0%, #20191c 54%, #110e10 100%);
+}
+
+.qualia-stage.theme-neuroscience {
+  background:
+    radial-gradient(circle at 70% 24%, rgba(124, 146, 192, 0.38) 0%, transparent 58%),
+    linear-gradient(160deg, #273046 0%, #171c2b 55%, #0d1018 100%);
+}
+
+.qualia-stage.theme-ai {
+  background:
+    radial-gradient(circle at 72% 22%, rgba(120, 154, 168, 0.34) 0%, transparent 58%),
+    linear-gradient(160deg, #233036 0%, #151c20 55%, #0b0e10 100%);
+}
+
+.qualia-stage.theme-climate {
+  background:
+    radial-gradient(circle at 70% 22%, rgba(126, 162, 134, 0.38) 0%, transparent 58%),
+    linear-gradient(160deg, #2b3e31 0%, #19251d 55%, #0e1410 100%);
+}
+
+.qualia-stage.theme-psychology {
+  background:
+    radial-gradient(circle at 70% 22%, rgba(176, 138, 168, 0.36) 0%, transparent 58%),
+    linear-gradient(160deg, #3a2d3b 0%, #211a23 55%, #120f14 100%);
+}
+
+.qualia-stage.theme-biology {
+  background:
+    radial-gradient(circle at 70% 22%, rgba(132, 168, 154, 0.38) 0%, transparent 58%),
+    linear-gradient(160deg, #263d39 0%, #162422 55%, #0d1413 100%);
+}
+
+.qualia-stage.theme-physics {
+  background:
+    radial-gradient(circle at 70% 22%, rgba(164, 152, 122, 0.35) 0%, transparent 58%),
+    linear-gradient(160deg, #322f27 0%, #1c1b17 55%, #0f0f0d 100%);
+}
+
+.qualia-stage-glow {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(12, 11, 10, 0.14) 0%, rgba(12, 11, 10, 0.18) 38%, rgba(12, 11, 10, 0.76) 100%);
+  pointer-events: none;
+}
+
+.qualia-stage-grain {
+  position: absolute;
+  inset: 0;
+  opacity: 0.08;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.8) 0.5px, transparent 0.5px);
+  background-size: 6px 6px;
+  pointer-events: none;
+}
+
+.qualia-stage-top,
+.qualia-stage-body {
+  position: relative;
+  z-index: 1;
+}
+
+.qualia-stage-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.qualia-brand {
+  font-family: var(--font-display, Georgia, "Times New Roman", serif);
+  font-size: 0.92rem;
+  letter-spacing: 0.26em;
+  text-transform: uppercase;
+  color: rgba(255, 252, 247, 0.92);
+}
+
+.qualia-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+
+.qualia-badge {
+  font-size: 0.65rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 0.2rem 0.5rem;
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(15, 14, 13, 0.45);
+  color: #f8f6f2;
+}
+
+.qualia-badge.verified {
+  border-color: rgba(145, 224, 174, 0.55);
+  background: rgba(21, 74, 44, 0.56);
+  color: #d6fbe4;
+}
+
+.qualia-badge.unverified {
+  border-color: rgba(240, 200, 128, 0.48);
+  background: rgba(96, 68, 22, 0.48);
+  color: #fae6be;
+}
+
+.qualia-stage-body {
+  margin-top: 2.4rem;
+}
+
+.qualia-claim {
+  margin: 0;
+  font-size: 1.28rem;
+  line-height: 1.38;
+  font-weight: 300;
+  letter-spacing: -0.012em;
+  color: rgba(255, 252, 248, 0.92);
+}
+
+.qualia-claim strong {
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.qualia-rule {
+  width: 58%;
+  height: 1.5px;
+  margin: 1rem 0 0.65rem;
+  background: linear-gradient(90deg, rgba(216, 152, 138, 0.92) 0%, rgba(216, 152, 138, 0.2) 100%);
+}
+
+.qualia-citation-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.qualia-citation {
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: rgba(255, 248, 240, 0.76);
+}
+
+.feed-rigor-dots {
+  display: inline-flex;
+  gap: 0.24rem;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.feed-rigor-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  background: transparent;
+}
+
+.feed-rigor-dot.filled {
+  background: #f5e6d8;
+  border-color: #f5e6d8;
+}
+
+/* Metadata & Action Bar beneath Stage */
+.qualia-meta-bar {
+  padding: 0.85rem 1.1rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  background: #ffffff;
+}
+
+.qualia-meta-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 0.7rem;
+}
+
+.qualia-match-pill,
+.qualia-causal-pill,
+.qualia-sample-pill {
+  padding: 0.14rem 0.45rem;
+  border: 1px solid rgba(20, 20, 19, 0.14);
+  background: #faf9f6;
+  color: var(--obsidian);
+}
+
+.qualia-causal-pill {
+  border-color: rgba(34, 114, 72, 0.32);
+  background: #eef8f2;
+  color: #165232;
+  font-weight: 600;
+}
+
+.qualia-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.qualia-action-btn {
+  padding: 0.36rem 0.72rem;
+  font-size: 0.76rem;
+}
+
+.qualia-details-toggle {
+  font-size: 0.75rem;
+  margin-left: 0.15rem;
+}
+
+.qualia-feedback-group {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+}
+
+.qualia-icon-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(20, 20, 19, 0.14);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 0.85rem;
+  transition: all 0.15s ease;
+}
+
+.qualia-icon-btn:hover:not(:disabled) {
+  border-color: var(--obsidian);
+  color: var(--obsidian);
+}
+
+.qualia-icon-btn.active {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #ffffff;
+}
+
+.qualia-details-drawer {
+  border-top: 1px solid rgba(20, 20, 19, 0.1);
+  padding-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.qualia-detail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.qualia-detail-label {
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.qualia-quote {
+  margin: 0;
+  padding-left: 0.7rem;
+  border-left: 2px solid rgba(20, 20, 19, 0.22);
+  color: var(--muted);
+  font-style: italic;
+}
+
+.qualia-detail-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding-top: 0.35rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.qualia-topic-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.qualia-topic-tag {
+  border: 1px solid rgba(20, 20, 19, 0.16);
+  background: transparent;
+  padding: 0.1rem 0.42rem;
+  font-size: 0.7rem;
+  color: var(--obsidian);
+  cursor: pointer;
+}
+
+.qualia-topic-tag:hover {
+  background: var(--obsidian);
+  color: #ffffff;
+}
+
+.feed-empty-state {
+  border: 1px solid rgba(20, 20, 19, 0.12);
+  background: rgba(255, 255, 255, 0.68);
+  padding: 3rem 2rem;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.feed-empty-state h3 {
+  font-family: var(--font-display, Georgia, serif);
+  font-size: 1.45rem;
+  font-weight: 400;
+  margin: 0;
+}
+
+.feed-empty-state p {
+  max-width: 520px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+@media (max-width: 760px) {
+  .feed-page {
+    padding: 1.25rem 1rem 3rem;
+  }
+
+  .feed-header-actions {
+    align-items: flex-start;
+  }
+
+  .feed-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .qualia-stage {
+    min-height: 310px;
+  }
+}
+

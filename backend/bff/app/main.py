@@ -47,8 +47,27 @@ from paper_core.embedder import (
     DEFAULT_NEMOTRON_URL,
     build_embedder,
 )
+from paper_core.feed import (
+    BackfillFactsResult,
+    DynamoDBFactStore,
+    DynamoDBInterestStore,
+    FactStore,
+    FeedResponse,
+    InterestStore,
+    LocalFactStore,
+    LocalInterestStore,
+    UserInterestProfile,
+    extract_topics_from_paper,
+    rank_feed_facts,
+)
 from paper_core.logging_config import configure_service_logging
-from paper_core.models import PaperMetadata, sanitize_paper_for_user
+from paper_core.models import (
+    AVAILABLE_MAIN_MODELS,
+    DEFAULT_MAIN_MODEL_ID,
+    PaperMetadata,
+    normalize_selectable_model_id,
+    sanitize_paper_for_user,
+)
 from paper_core.rag_evals import RagSearchTrace
 from paper_core.reading_list import (
     extract_reading_list_candidates,
@@ -90,6 +109,7 @@ class BffInvocationRequest(BaseModel):
     prompt: str = Field(default="", max_length=32000)
     session_id: str | None = None
     paper_ids: list[str] | None = None
+    model_id: str | None = Field(default=None, max_length=256)
     images: list[ChatImageAttachment] = Field(default_factory=list, max_length=4)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -144,6 +164,26 @@ class RagEvalSearchRequest(BaseModel):
 
 class Bm25TokenizeRequest(BaseModel):
     text: str = Field(default="", max_length=8000)
+
+
+class AddInterestRequest(BaseModel):
+    label: str = Field(..., min_length=2, max_length=64)
+    pinned: bool = False
+
+
+class UpdateInterestRequest(BaseModel):
+    pinned: bool | None = None
+    muted: bool | None = None
+
+
+class FactFeedbackRequest(BaseModel):
+    action: Literal["save", "unsave", "like", "unlike", "dismiss"]
+
+
+class BackfillFactsRequest(BaseModel):
+    paper_ids: list[str] | None = None
+    limit: int = Field(default=25, ge=1, le=200)
+    force: bool = False
 
 
 def _normalize_runtime_session_id(session_id: str | None) -> str:
@@ -228,6 +268,8 @@ def create_app(
     trace_store: TraceStore | None = None,
     chat_store: ChatStore | None = None,
     batch_job_store: BatchJobStore | None = None,
+    fact_store: FactStore | None = None,
+    interest_store: InterestStore | None = None,
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
 ) -> FastAPI:
@@ -357,6 +399,26 @@ def create_app(
     else:
         batch_jobs = LocalBatchJobStore(os.getenv("DATA_DIR", "./data"))
 
+    if fact_store is not None:
+        facts = fact_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        facts = DynamoDBFactStore(
+            table_name=os.environ["DYNAMODB_TABLE_NAME"],
+            region_name=region,
+        )
+    else:
+        facts = LocalFactStore(os.getenv("DATA_DIR", "./data"))
+
+    if interest_store is not None:
+        interests = interest_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        interests = DynamoDBInterestStore(
+            table_name=os.environ["DYNAMODB_TABLE_NAME"],
+            region_name=region,
+        )
+    else:
+        interests = LocalInterestStore(os.getenv("DATA_DIR", "./data"))
+
     batch_max_concurrency = max(
         1, min(50, int(os.getenv("ASYNC_INGESTION_MAX_CONCURRENCY", "10")))
     )
@@ -440,6 +502,12 @@ def create_app(
                     "data_b64": img.data_b64,
                 }
             )
+        try:
+            selected_model_id = normalize_selectable_model_id(
+                payload.model_id or payload.metadata.get("model_id")
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         session_id = _normalize_runtime_session_id(payload.session_id)
         resp = _invoke_runtime(
             {
@@ -448,6 +516,7 @@ def create_app(
                 "user_id": user.user_id,
                 "session_id": session_id,
                 "paper_ids": payload.paper_ids,
+                "model_id": selected_model_id,
                 "images": normalized_images,
                 "metadata": payload.metadata,
             },
@@ -561,6 +630,12 @@ def create_app(
                     "data_b64": img.data_b64,
                 }
             )
+        try:
+            selected_model_id = normalize_selectable_model_id(
+                payload.model_id or payload.metadata.get("model_id")
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         session_id = _normalize_runtime_session_id(payload.session_id)
         return _invoke_runtime_stream(
             {
@@ -569,6 +644,7 @@ def create_app(
                 "user_id": user.user_id,
                 "session_id": session_id,
                 "paper_ids": payload.paper_ids,
+                "model_id": selected_model_id,
                 "images": normalized_images,
                 "metadata": payload.metadata,
             },
@@ -1350,7 +1426,150 @@ def create_app(
         _authenticate(authorization, x_origin_verify)
         if not store.delete(paper_id):
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        with contextlib.suppress(Exception):
+            facts.delete_facts_for_paper(paper_id)
         return {"deleted": True, "paper_id": paper_id}
+
+    @app.get("/api/feed", response_model=FeedResponse)
+    @app.get("/feed", response_model=FeedResponse)
+    def get_feed(
+        topic: str | None = None,
+        saved_only: bool = False,
+        include_unverified: bool | None = None,
+        limit: int = 40,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> FeedResponse:
+        """Return personalized Qualia-style paper-backed knowledge feed for the signed-in user."""
+        user = _authenticate(authorization, x_origin_verify)
+        profile = interests.get_profile(user.user_id)
+        all_papers = store.list_papers()
+        if not profile.interests and all_papers:
+            seed_topics: list[str] = []
+            for p in all_papers[:12]:
+                if user.user_id in p.added_by_user_ids:
+                    seed_topics.extend(extract_topics_from_paper(p))
+            if seed_topics:
+                profile = interests.record_passive_signals(
+                    user.user_id,
+                    list(dict.fromkeys(seed_topics))[:10],
+                    source="paper",
+                )
+        all_facts = facts.list_facts(limit=400)
+        verified_count = sum(1 for f in all_facts if f.verification_status == "verified")
+        papers_with_facts_ids = {f.paper_id for f in all_facts}
+        papers_with_facts = sum(1 for p in all_papers if p.paper_id in papers_with_facts_ids)
+        effective_include_unverified = (
+            include_unverified if include_unverified is not None else (verified_count == 0)
+        )
+        ranked = rank_feed_facts(
+            all_facts,
+            profile,
+            topic_filter=topic,
+            saved_only=saved_only,
+            include_unverified=effective_include_unverified,
+            limit=max(1, min(limit, 100)),
+        )
+        return FeedResponse(
+            items=ranked,
+            profile=profile,
+            total_verified_facts=verified_count,
+            papers_total=len(all_papers),
+            papers_with_facts=papers_with_facts,
+            papers_needing_backfill=max(0, len(all_papers) - papers_with_facts),
+        )
+
+    @app.post("/api/feed/backfill", response_model=BackfillFactsResult)
+    @app.post("/feed/backfill", response_model=BackfillFactsResult)
+    def backfill_feed_facts(
+        payload: BackfillFactsRequest | None = None,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> BackfillFactsResult:
+        """Trigger AgentCore Runtime to extract & verify PaperFact cards for existing papers."""
+        user = _authenticate(authorization, x_origin_verify)
+        req = payload or BackfillFactsRequest()
+        session_id = _normalize_runtime_session_id(f"backfill-{uuid.uuid4().hex[:12]}")
+        resp = _invoke_runtime(
+            {
+                "action": "backfill_facts",
+                "user_id": user.user_id,
+                "session_id": session_id,
+                "paper_ids": req.paper_ids,
+                "metadata": {"limit": req.limit, "force": req.force},
+            },
+            session_id=session_id,
+        )
+        if resp.get("error"):
+            raise HTTPException(status_code=502, detail=str(resp["error"]))
+        raw_backfill = resp.get("backfill")
+        if isinstance(raw_backfill, dict):
+            return BackfillFactsResult.model_validate(raw_backfill)
+        return BackfillFactsResult()
+
+    @app.post("/api/feed/{fact_id}/feedback", response_model=UserInterestProfile)
+    @app.post("/feed/{fact_id}/feedback", response_model=UserInterestProfile)
+    def feed_fact_feedback(
+        fact_id: str,
+        payload: FactFeedbackRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> UserInterestProfile:
+        """Save, like, or dismiss a fact card and update user interest weights."""
+        user = _authenticate(authorization, x_origin_verify)
+        fact = facts.get_fact(fact_id)
+        if fact is None:
+            raise HTTPException(status_code=404, detail=f"Fact '{fact_id}' not found.")
+        return interests.record_fact_feedback(user.user_id, fact, payload.action)
+
+    @app.get("/api/interests", response_model=UserInterestProfile)
+    @app.get("/interests", response_model=UserInterestProfile)
+    def get_interests(
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> UserInterestProfile:
+        """Return the signed-in user's explicit and passively inferred interest profile."""
+        user = _authenticate(authorization, x_origin_verify)
+        return interests.get_profile(user.user_id)
+
+    @app.post("/api/interests", response_model=UserInterestProfile)
+    @app.post("/interests", response_model=UserInterestProfile)
+    def add_interest(
+        payload: AddInterestRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> UserInterestProfile:
+        """Add an explicit topic to the signed-in user's interest profile."""
+        user = _authenticate(authorization, x_origin_verify)
+        return interests.add_explicit_interest(user.user_id, payload.label, pinned=payload.pinned)
+
+    @app.patch("/api/interests/{slug}", response_model=UserInterestProfile)
+    @app.patch("/interests/{slug}", response_model=UserInterestProfile)
+    def update_interest(
+        slug: str,
+        payload: UpdateInterestRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> UserInterestProfile:
+        """Pin, unpin, mute, or unmute a topic in the signed-in user's interest profile."""
+        user = _authenticate(authorization, x_origin_verify)
+        return interests.update_interest(
+            user.user_id,
+            slug,
+            pinned=payload.pinned,
+            muted=payload.muted,
+        )
+
+    @app.delete("/api/interests/{slug}", response_model=UserInterestProfile)
+    @app.delete("/interests/{slug}", response_model=UserInterestProfile)
+    def delete_interest(
+        slug: str,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> UserInterestProfile:
+        """Remove a topic from the signed-in user's interest profile."""
+        user = _authenticate(authorization, x_origin_verify)
+        return interests.remove_interest(user.user_id, slug)
 
     @app.get("/api/traces", response_model=list[ExecutionTraceRecord])
     @app.get("/traces", response_model=list[ExecutionTraceRecord])
@@ -1477,15 +1696,23 @@ def create_app(
     ) -> dict[str, dict[str, Any]]:
         """Return all non-secret infrastructure and runtime variables for observability."""
         _authenticate(authorization, x_origin_verify)
-        provider = os.getenv("MODEL_PROVIDER", "gemini")
+        provider = os.getenv("MODEL_PROVIDER", "openrouter").lower()
+        openrouter_model = os.getenv("OPENROUTER_MODEL_ID", DEFAULT_MAIN_MODEL_ID)
         gemini_model = os.getenv("GEMINI_MODEL_ID", "gemini-4-neon")
         bedrock_model = os.getenv("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-4-6")
-        active_model = gemini_model if provider == "gemini" else bedrock_model
+        if provider == "openrouter":
+            active_model = openrouter_model
+        elif provider == "gemini":
+            active_model = gemini_model
+        else:
+            active_model = bedrock_model
         return {
             "model_and_agent": {
                 "model_provider": provider,
                 "active_model_id": active_model,
+                "openrouter_model_id": openrouter_model,
                 "gemini_model_id": gemini_model,
+                "available_models": [opt.model_dump() for opt in AVAILABLE_MAIN_MODELS],
                 "gemini_thinking_level": os.getenv("GEMINI_THINKING_LEVEL", "low (dynamic: low/high)"),
                 "gemini_decision_model_id": os.getenv("GEMINI_DECISION_MODEL_ID", "gemini-decision-1"),
                 "decision_model_enabled": os.getenv("ENABLE_DECISION_MODEL", "true"),

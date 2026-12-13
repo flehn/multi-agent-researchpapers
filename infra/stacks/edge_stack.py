@@ -221,6 +221,7 @@ class EdgeStack(Stack):
             "COGNITO_CLIENT_ID": cognito_client_id,
             "ENVIRONMENT": config.environment,
             "MODEL_PROVIDER": config.model_provider,
+            "OPENROUTER_MODEL_ID": config.openrouter_model_id,
             "GEMINI_MODEL_ID": config.gemini_model_id,
             "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
             "GEMINI_API_KEY_SECRET_NAME": config.gemini_secret_name,

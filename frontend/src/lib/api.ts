@@ -100,6 +100,127 @@ export interface PaperMetadata {
   created_at_ms: number;
 }
 
+export type ModelProviderName = "openrouter" | "gemini" | "bedrock";
+
+export interface SelectableModelOption {
+  id: string;
+  label: string;
+  provider: ModelProviderName;
+  badge: string;
+  description: string;
+  is_default?: boolean;
+}
+
+export const DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1:free";
+
+export const AVAILABLE_MAIN_MODELS: SelectableModelOption[] = [
+  {
+    id: "meta/muse-ember-1.1:free",
+    label: "Muse Ember 1.1",
+    provider: "openrouter",
+    badge: "OpenRouter · Free · Default",
+    description: "Default fast OpenRouter model for paper Q&A and synthesis.",
+    is_default: true,
+  },
+  {
+    id: "nvidia/nemotron-3-ultra-550b-a55b:free",
+    label: "Nemotron 3 Ultra 550B",
+    provider: "openrouter",
+    badge: "OpenRouter · Free · 550B",
+    description: "NVIDIA Nemotron 3 Ultra 550B-A55B reasoning model via OpenRouter.",
+  },
+  {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    provider: "gemini",
+    badge: "Google Gemini · Multimodal PDF",
+    description: "Multimodal Gemini 4 Neon with native PDF inspection and Google Search.",
+  },
+];
+
+export type InterestSource = "explicit" | "paper" | "chat" | "feedback";
+export type FactVerificationStatus = "verified" | "unverified" | "rejected";
+export type VisualTheme =
+  | "nutrition"
+  | "medicine"
+  | "neuroscience"
+  | "ai"
+  | "climate"
+  | "psychology"
+  | "biology"
+  | "physics"
+  | "editorial";
+
+export interface UserInterest {
+  slug: string;
+  label: string;
+  source: InterestSource;
+  weight: number;
+  pinned: boolean;
+  muted: boolean;
+  signal_count: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UserInterestProfile {
+  interests: UserInterest[];
+  saved_fact_ids: string[];
+  liked_fact_ids: string[];
+  dismissed_fact_ids: string[];
+  updated_at_ms: number;
+}
+
+export interface FeedFactCard {
+  fact_id: string;
+  paper_id: string;
+  paper_title: string;
+  framing: string;
+  claim_text: string;
+  highlight_phrase: string;
+  citation_short: string;
+  study_design: CausalStrength;
+  study_design_label: string;
+  evidence_rating: number;
+  proves_causation: boolean;
+  sample_size: string;
+  key_caveat: string;
+  evidence_quote: string;
+  citation_pages: number[];
+  topics: string[];
+  visual_asset_id?: string | null;
+  visual_theme: VisualTheme;
+  verification_status: FactVerificationStatus;
+  verification_probability: number;
+  verification_confidence: number;
+  verification_model_id: string;
+  created_at_ms: number;
+  relevance_score: number;
+  matched_interests: string[];
+  saved: boolean;
+  liked: boolean;
+  visual_image_url: string;
+}
+
+export interface FeedResponse {
+  items: FeedFactCard[];
+  profile: UserInterestProfile;
+  total_verified_facts: number;
+  papers_total: number;
+  papers_with_facts: number;
+  papers_needing_backfill: number;
+}
+
+export interface BackfillFactsResult {
+  papers_scanned: number;
+  papers_processed: number;
+  papers_skipped_existing: number;
+  facts_created: number;
+  facts_verified: number;
+  facts_rejected: number;
+  errors: string[];
+}
+
 export type PaperScope = "all" | "mine";
 
 export interface ChatMessageRecord {
@@ -1440,6 +1561,7 @@ export async function askPapers(params: {
   prompt: string;
   sessionId: string;
   paperIds?: string[];
+  modelId?: string;
   images?: ChatImageAttachment[];
   token: string | null;
 }): Promise<InvocationResult> {
@@ -1447,6 +1569,7 @@ export async function askPapers(params: {
     prompt: params.prompt,
     session_id: params.sessionId,
     paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
+    model_id: params.modelId || undefined,
     images: params.images && params.images.length > 0 ? params.images : undefined,
   };
   const body = JSON.stringify(payload);
@@ -1454,6 +1577,7 @@ export async function askPapers(params: {
     prompt: params.prompt,
     session_id: params.sessionId,
     paper_ids: payload.paper_ids,
+    model_id: payload.model_id,
     images: params.images?.map((i) => ({
       filename: i.filename,
       content_type: i.content_type,
@@ -1475,6 +1599,7 @@ export async function askPapersStream(params: {
   prompt: string;
   sessionId: string;
   paperIds?: string[];
+  modelId?: string;
   images?: ChatImageAttachment[];
   token: string | null;
   onEvent: (event: AgentStreamEvent) => void;
@@ -1485,6 +1610,7 @@ export async function askPapersStream(params: {
     prompt: params.prompt,
     session_id: params.sessionId,
     paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
+    model_id: params.modelId || undefined,
     images: params.images && params.images.length > 0 ? params.images : undefined,
   };
   const body = JSON.stringify(payload);
@@ -1492,6 +1618,7 @@ export async function askPapersStream(params: {
     prompt: params.prompt,
     session_id: params.sessionId,
     paper_ids: payload.paper_ids,
+    model_id: payload.model_id,
     images: params.images?.map((i) => ({
       filename: i.filename,
       content_type: i.content_type,
@@ -1516,6 +1643,7 @@ export async function askPapersStream(params: {
       prompt: params.prompt,
       sessionId: params.sessionId,
       paperIds: params.paperIds,
+      modelId: params.modelId,
       images: params.images,
       token: params.token,
     });
@@ -2045,3 +2173,113 @@ export async function tokenizeBm25Query(
     body
   );
 }
+
+export async function getFeed(
+  token: string | null,
+  opts?: {
+    topic?: string | null;
+    savedOnly?: boolean;
+    includeUnverified?: boolean;
+    limit?: number;
+  }
+): Promise<FeedResponse> {
+  const params = new URLSearchParams();
+  if (opts?.topic) params.set("topic", opts.topic);
+  if (opts?.savedOnly) params.set("saved_only", "true");
+  if (typeof opts?.includeUnverified === "boolean") {
+    params.set("include_unverified", opts.includeUnverified ? "true" : "false");
+  }
+  if (opts?.limit) params.set("limit", String(opts.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return tracedFetch<FeedResponse>(`/feed${qs}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function backfillFeedFacts(
+  token: string | null,
+  opts?: { paperIds?: string[]; limit?: number; force?: boolean }
+): Promise<BackfillFactsResult> {
+  const body = JSON.stringify({
+    paper_ids: opts?.paperIds && opts.paperIds.length > 0 ? opts.paperIds : undefined,
+    limit: opts?.limit ?? 25,
+    force: opts?.force ?? false,
+  });
+  return tracedFetch<BackfillFactsResult>(
+    "/feed/backfill",
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
+export async function sendFactFeedback(
+  factId: string,
+  action: "save" | "unsave" | "like" | "unlike" | "dismiss",
+  token: string | null
+): Promise<UserInterestProfile> {
+  const body = JSON.stringify({ action });
+  return tracedFetch<UserInterestProfile>(
+    `/feed/${encodeURIComponent(factId)}/feedback`,
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
+export async function getInterests(token: string | null): Promise<UserInterestProfile> {
+  return tracedFetch<UserInterestProfile>("/interests", {
+    headers: authHeaders(token),
+  });
+}
+
+export async function addInterest(
+  label: string,
+  token: string | null,
+  pinned = false
+): Promise<UserInterestProfile> {
+  const body = JSON.stringify({ label: label.trim(), pinned });
+  return tracedFetch<UserInterestProfile>(
+    "/interests",
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
+export async function updateInterest(
+  slug: string,
+  patch: { pinned?: boolean; muted?: boolean },
+  token: string | null
+): Promise<UserInterestProfile> {
+  const body = JSON.stringify(patch);
+  return tracedFetch<UserInterestProfile>(
+    `/interests/${encodeURIComponent(slug)}`,
+    {
+      method: "PATCH",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
+export async function deleteInterest(
+  slug: string,
+  token: string | null
+): Promise<UserInterestProfile> {
+  return tracedFetch<UserInterestProfile>(`/interests/${encodeURIComponent(slug)}`, {
+    method: "DELETE",
+    headers: authHeaders(token),
+  });
+}
+

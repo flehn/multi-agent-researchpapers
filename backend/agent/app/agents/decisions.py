@@ -358,8 +358,16 @@ class GeminiDecisionService:
         return self._client
 
     def _is_enabled(self) -> bool:
+        import os
+
+        if not self.settings.enable_decision_model:
+            return False
+        if self._client is not None or self.settings.model_provider == "gemini":
+            return True
         return bool(
-            self.settings.enable_decision_model and self.settings.model_provider == "gemini"
+            self.settings.gemini_api_key.strip()
+            or self.settings.gemini_api_key_secret_arn.strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
         )
 
     async def _create_decision(
@@ -629,19 +637,29 @@ class GeminiDecisionService:
         evidence_docs: list[dict[str, Any]],
     ) -> ClaimVerificationSummary | None:
         """Verify factual claims against the actual raw PDFs/images/text read during Q&A."""
-        if not self._is_enabled() or not evidence_docs:
-            return None
-
         claims = extract_verifiable_claims(answer)
         if not claims:
             return None
+        return await self.verify_claims_list(claims=claims, evidence_docs=evidence_docs)
+
+    async def verify_claims_list(
+        self,
+        *,
+        claims: list[str],
+        evidence_docs: list[dict[str, Any]],
+    ) -> ClaimVerificationSummary | None:
+        """Verify an explicit list of candidate factual claims directly against source paper(s)."""
+        cleaned_claims = [c.strip() for c in claims if c and c.strip()][:MAX_CLAIMS_TO_VERIFY]
+        if not self._is_enabled() or not evidence_docs or not cleaned_claims:
+            return None
+        claims = cleaned_claims
 
         input_blocks: list[dict[str, Any]] = [
             {
                 "type": "text",
                 "text": (
-                    "Source research paper(s) read to produce the answer. Evaluate whether each "
-                    "claim is directly supported by the text, tables, equations, or figures."
+                    "Source research paper(s). Evaluate whether each candidate factual claim is "
+                    "directly and accurately supported by the text, numbers, tables, equations, or figures."
                 ),
             }
         ]

@@ -19,6 +19,96 @@ CausalStrength = Literal[
 ]
 SampleAdequacy = Literal["large", "moderate", "small", "not_applicable"]
 ClaimStance = Literal["supports", "partially_supports", "contradicts", "contextual"]
+ModelProviderName = Literal["openrouter", "gemini", "bedrock"]
+
+DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1:free"
+NEMOTRON_ULTRA_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b:free"
+GEMINI_NEON_MODEL_ID = "gemini-4-neon"
+
+
+class SelectableModelOption(BaseModel):
+    """User-selectable main LLM option exposed in the UI and /api/config."""
+
+    id: str
+    label: str
+    provider: ModelProviderName
+    badge: str = ""
+    description: str = ""
+    is_default: bool = False
+
+
+AVAILABLE_MAIN_MODELS: tuple[SelectableModelOption, ...] = (
+    SelectableModelOption(
+        id=DEFAULT_MAIN_MODEL_ID,
+        label="Muse Ember 1.1",
+        provider="openrouter",
+        badge="OpenRouter · Free",
+        description="Default fast OpenRouter model for paper Q&A and synthesis.",
+        is_default=True,
+    ),
+    SelectableModelOption(
+        id=NEMOTRON_ULTRA_MODEL_ID,
+        label="Nemotron 3 Ultra 550B",
+        provider="openrouter",
+        badge="OpenRouter · Free · 550B",
+        description="NVIDIA Nemotron 3 Ultra 550B-A55B reasoning model via OpenRouter.",
+    ),
+    SelectableModelOption(
+        id=GEMINI_NEON_MODEL_ID,
+        label="Gemini 4 Neon",
+        provider="gemini",
+        badge="Google Gemini · Multimodal PDF",
+        description="Multimodal Gemini 4 Neon with native PDF inspection and Google Search.",
+    ),
+)
+
+AVAILABLE_MAIN_MODEL_MAP: dict[str, SelectableModelOption] = {
+    opt.id: opt for opt in AVAILABLE_MAIN_MODELS
+}
+
+_MODEL_ID_ALIASES: dict[str, str] = {
+    "meta/muse-ember-1.1:free": DEFAULT_MAIN_MODEL_ID,
+    "https://openrouter.ai/meta/muse-ember-1.1:free": DEFAULT_MAIN_MODEL_ID,
+    "nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_ULTRA_MODEL_ID,
+    "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_ULTRA_MODEL_ID,
+    "gemini-4-neon": GEMINI_NEON_MODEL_ID,
+}
+
+
+def normalize_selectable_model_id(raw: str | None) -> str | None:
+    """Validate and normalize a user-selected model ID (or OpenRouter URL) against the allowlist."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    normalized = _MODEL_ID_ALIASES.get(cleaned.lower()) or _MODEL_ID_ALIASES.get(cleaned)
+    if normalized:
+        return normalized
+    if cleaned in AVAILABLE_MAIN_MODEL_MAP:
+        return cleaned
+    allowed = ", ".join(AVAILABLE_MAIN_MODEL_MAP)
+    raise ValueError(f"Unsupported model_id '{cleaned}'. Allowed models: {allowed}.")
+
+
+def infer_provider_for_model_id(
+    model_id: str | None,
+    default_provider: ModelProviderName = "openrouter",
+) -> ModelProviderName:
+    """Resolve the backend provider for a given model ID."""
+    cleaned = (model_id or "").strip()
+    if not cleaned:
+        return default_provider
+    canonical = _MODEL_ID_ALIASES.get(cleaned.lower()) or cleaned
+    option = AVAILABLE_MAIN_MODEL_MAP.get(canonical)
+    if option is not None:
+        return option.provider
+    lower = canonical.lower()
+    if lower.startswith("gemini"):
+        return "gemini"
+    if "/" in canonical:
+        return "openrouter"
+    if lower.startswith(("us.", "eu.", "apac.", "anthropic.", "amazon.", "meta.llama")):
+        return "bedrock"
+    return default_provider
 
 
 def _normalize_evidence_level(value: object) -> str:
@@ -129,6 +219,8 @@ class PaperAnalysis(BaseModel):
 
     title: str | None = None
     authors: list[str] = Field(default_factory=list)
+    journal: str = ""
+    publication_year: int | None = None
     summary: str = ""
     key_findings: list[str] = Field(default_factory=list)
     topics: list[str] = Field(default_factory=list)

@@ -83,6 +83,7 @@ def build_paper_reader_tools(
     store: DynamoDBPaperStore,
     *,
     allowed_paper_ids: list[str] | None = None,
+    inline_pdf_bytes: bool = True,
 ) -> list[Any]:
     """Direct multimodal paper reading tool backed exclusively by strands-dynamodb-storage.
 
@@ -185,30 +186,34 @@ def build_paper_reader_tools(
                 mode="visual_asset",
                 bytes=len(img_bytes),
             )
-            return {
-                "status": "success",
-                "content": [
-                    {
-                        "text": json.dumps(
-                            {
-                                "paper_id": doc.metadata.paper_id,
-                                "title": doc.metadata.title,
-                                "asset_id": cleaned_asset,
-                                "page_number": page_num,
-                                "caption": caption,
-                                "image_url": visual_entry["image_url"],
-                                "mode": "visual_asset",
-                                "bytes": len(img_bytes),
-                            }
-                        )
-                    },
+            content_blocks: list[dict[str, Any]] = [
+                {
+                    "text": json.dumps(
+                        {
+                            "paper_id": doc.metadata.paper_id,
+                            "title": doc.metadata.title,
+                            "asset_id": cleaned_asset,
+                            "page_number": page_num,
+                            "caption": caption,
+                            "image_url": visual_entry["image_url"],
+                            "mode": "visual_asset" if inline_pdf_bytes else "visual_asset_metadata",
+                            "bytes": len(img_bytes),
+                        }
+                    )
+                }
+            ]
+            if inline_pdf_bytes:
+                content_blocks.append(
                     {
                         "image": {
                             "format": img_fmt,
                             "source": {"bytes": img_bytes},
                         }
-                    },
-                ],
+                    }
+                )
+            return {
+                "status": "success",
+                "content": content_blocks,
             }
 
         # Mode 2: Targeted extracted page-range text read (keeps context lean for long papers)
@@ -272,7 +277,7 @@ def build_paper_reader_tools(
             for a in doc.visual_assets
         ]
 
-        if doc.metadata.has_raw_pdf:
+        if inline_pdf_bytes and doc.metadata.has_raw_pdf:
             raw_bytes = await store.aget_raw_bytes(paper_id)
             if not raw_bytes:
                 return {
@@ -328,7 +333,7 @@ def build_paper_reader_tools(
                 ],
             }
 
-        if doc.metadata.has_raw_image:
+        if inline_pdf_bytes and doc.metadata.has_raw_image:
             raw_bytes = await store.aget_raw_bytes(paper_id)
             if not raw_bytes:
                 return {
@@ -385,6 +390,9 @@ def build_paper_reader_tools(
             }
 
         full_text = doc.full_text
+        max_text_chars = 90_000
+        truncated = len(full_text) > max_text_chars
+        returned_text = full_text[:max_text_chars] if truncated else full_text
         read_ids = list(wm.get("read_paper_ids") or [])
         if paper_id not in read_ids:
             read_ids.append(paper_id)
@@ -396,7 +404,8 @@ def build_paper_reader_tools(
             paper_id=paper_id,
             storage="strands-dynamodb-storage",
             mode="text",
-            chars=len(full_text),
+            chars=len(returned_text),
+            truncated=truncated,
         )
         return {
             "status": "success",
@@ -406,8 +415,10 @@ def build_paper_reader_tools(
                         {
                             "paper_id": doc.metadata.paper_id,
                             "title": doc.metadata.title,
+                            "page_count": doc.metadata.page_count,
                             "mode": "text",
-                            "text": full_text,
+                            "truncated": truncated,
+                            "text": returned_text,
                             "visual_assets": visual_catalog,
                         }
                     )
@@ -893,6 +904,8 @@ def build_ingestion_tools(
         sample_size: str = "",
         main_approach: str = "",
         limitations: list[str] | None = None,
+        journal: str = "",
+        publication_year: int | None = None,
         paper_key: str = "",
         doi: str = "",
     ) -> str:
@@ -976,6 +989,8 @@ def build_ingestion_tools(
         analysis = PaperAnalysis(
             title=title.strip() or doc.metadata.title,
             authors=[str(a) for a in (authors or []) if str(a).strip()],
+            journal=journal.strip(),
+            publication_year=publication_year if (publication_year and 1900 <= publication_year <= 2100) else None,
             summary=summary.strip(),
             key_findings=[str(f) for f in (key_findings or []) if str(f).strip()],
             topics=[str(t) for t in (topics or []) if str(t).strip()],

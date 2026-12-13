@@ -3,6 +3,7 @@ import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivit
 import { AnswerView } from "./components/AnswerView";
 import { ArchitecturePage } from "./components/ArchitecturePage";
 import { AuthMode, AuthView } from "./components/AuthView";
+import { FeedPage } from "./components/FeedPage";
 import {
   IngestionJobState,
   applyIngestionStreamEvent,
@@ -16,10 +17,13 @@ import { RagEvalsPage } from "./components/RagEvalsPage";
 import { SessionStateDrawer } from "./components/SessionStateDrawer";
 import { VisualGallery } from "./components/VisualGallery";
 import {
+  AVAILABLE_MAIN_MODELS,
   AgentStreamEvent,
   BatchIngestionJob,
   ChatImageAttachment,
   ChatSummary,
+  DEFAULT_MAIN_MODEL_ID,
+  FeedFactCard,
   InvocationDecisions,
   PaperMetadata,
   StructuredAnswer,
@@ -259,6 +263,7 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
 
 type AppView =
   | "workspace"
+  | "feed"
   | "papers"
   | "rag_evals"
   | "observability"
@@ -266,6 +271,20 @@ type AppView =
   | "login"
   | "register"
   | "forgot_password";
+
+const MODEL_STORAGE_KEY = "paper_qa_selected_model_id";
+
+function readInitialModelId(): string {
+  try {
+    const saved = window.localStorage.getItem(MODEL_STORAGE_KEY);
+    if (saved && AVAILABLE_MAIN_MODELS.some((m) => m.id === saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return DEFAULT_MAIN_MODEL_ID;
+}
 
 function resolveViewFromLocation(): AppView {
   const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
@@ -291,6 +310,9 @@ function resolveViewFromLocation(): AppView {
     queryPage === "forgot_password"
   ) {
     return "forgot_password";
+  }
+  if (path === "/feed" || path === "/timeline" || hash === "feed" || hash === "timeline" || queryPage === "feed") {
+    return "feed";
   }
   if (path === "/papers" || hash === "papers" || queryPage === "papers") {
     return "papers";
@@ -323,6 +345,15 @@ function formatChatTime(ms: number): string {
 
 export function App() {
   const [view, setViewState] = useState<AppView>(() => resolveViewFromLocation());
+  const [selectedModelId, setSelectedModelIdState] = useState<string>(() => readInitialModelId());
+  const setSelectedModelId = useCallback((nextModelId: string) => {
+    setSelectedModelIdState(nextModelId);
+    try {
+      window.localStorage.setItem(MODEL_STORAGE_KEY, nextModelId);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const setView = useCallback((next: AppView) => {
     setViewState(next);
     const hashSegment = next === "forgot_password" ? "forgot-password" : next;
@@ -852,10 +883,15 @@ export function App() {
     streamAbortRef.current?.abort();
   }
 
-  async function submitQuestion(questionText: string, attachedImages: PendingChatImage[] = []) {
+  async function submitQuestion(
+    questionText: string,
+    attachedImages: PendingChatImage[] = [],
+    paperIdsOverride?: string[]
+  ) {
     const trimmed = questionText.trim();
     if ((!trimmed && attachedImages.length === 0) || loading) return;
 
+    const effectivePaperIds = paperIdsOverride ?? selectedPaperIds;
     const displayText =
       trimmed ||
       `Analyze ${attachedImages.length} attached image${attachedImages.length > 1 ? "s" : ""}`;
@@ -900,7 +936,8 @@ export function App() {
       const data = await askPapersStream({
         prompt: trimmed,
         sessionId,
-        paperIds: selectedPaperIds,
+        paperIds: effectivePaperIds,
+        modelId: selectedModelId,
         images: attachedImages.map(({ filename, content_type, data_b64 }) => ({
           filename,
           content_type,
@@ -1055,6 +1092,14 @@ export function App() {
               Chat
             </button>
             <button
+              id="tab-feed"
+              type="button"
+              className={view === "feed" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("feed")}
+            >
+              Feed
+            </button>
+            <button
               id="tab-papers"
               type="button"
               className={view === "papers" ? "seg-btn active" : "seg-btn"}
@@ -1152,6 +1197,18 @@ export function App() {
           accessToken={accessToken}
           cognitoReady={cognitoReady}
           onOpenPaper={(pid) => setViewingPaperId(pid)}
+        />
+      ) : view === "feed" ? (
+        <FeedPage
+          accessToken={accessToken}
+          cognitoReady={cognitoReady}
+          onOpenPaper={(pid) => setViewingPaperId(pid)}
+          onAskAgentAboutFact={(fact: FeedFactCard) => {
+            setSelectedPaperIds([fact.paper_id]);
+            setView("workspace");
+            const deepDivePrompt = `Explain this finding from "${fact.paper_title}" in plain English, including the methodology, strength of evidence, and practical limitations: "${fact.claim_text}"`;
+            void submitQuestion(deepDivePrompt, [], [fact.paper_id]);
+          }}
         />
       ) : view === "papers" ? (
         <PapersPage
@@ -1659,6 +1716,32 @@ export function App() {
             </div>
 
             <div className="composer-wrap">
+              <div className="composer-model-bar" aria-label="Main model selection">
+                <span className="composer-model-label">Model</span>
+                <div className="composer-model-pills" role="radiogroup" aria-label="Choose model">
+                  {AVAILABLE_MAIN_MODELS.map((opt) => {
+                    const active = selectedModelId === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        className={active ? "model-pill active" : "model-pill"}
+                        disabled={loading}
+                        title={`${opt.id} — ${opt.description}`}
+                        onClick={() => setSelectedModelId(opt.id)}
+                      >
+                        <span className="model-pill-name">{opt.label}</span>
+                        <span className="model-pill-provider">
+                          {opt.provider === "openrouter" ? "OpenRouter" : "Gemini"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {pendingImages.length > 0 && (
                 <div className="composer-attachments">
                   {pendingImages.map((img) => (

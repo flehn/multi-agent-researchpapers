@@ -28,12 +28,26 @@ from paper_core.dynamodb_store import (
     create_local_dynamodb_paper_store,
 )
 from paper_core.embedder import build_embedder
+from paper_core.feed import (
+    BackfillFactsResult,
+    DynamoDBFactStore,
+    DynamoDBInterestStore,
+    FactStore,
+    FeedResponse,
+    InterestStore,
+    LocalFactStore,
+    LocalInterestStore,
+    UserInterestProfile,
+    extract_topics_from_paper,
+    rank_feed_facts,
+)
 from paper_core.logging_config import configure_service_logging
 from paper_core.models import (
     IngestionResult,
     PaperMetadata,
     StructuredAnswer,
     VisualEvidence,
+    normalize_selectable_model_id,
     sanitize_paper_for_user,
 )
 from paper_core.rag_evals import RagSearchTrace
@@ -65,9 +79,17 @@ class ChatImageAttachment(BaseModel):
 
 
 class InvocationRequest(BaseModel):
-    action: Literal["ask", "ingest_link", "ingest_upload", "ingest_s3", "acquire_paper"] = "ask"
+    action: Literal[
+        "ask",
+        "ingest_link",
+        "ingest_upload",
+        "ingest_s3",
+        "acquire_paper",
+        "backfill_facts",
+    ] = "ask"
     prompt: str | None = Field(default=None, max_length=32000)
     stream: bool = False
+    model_id: str | None = Field(default=None, max_length=256)
     url: str | None = None
     title: str | None = None
     authors: str | None = None
@@ -99,6 +121,7 @@ class InvocationResponse(BaseModel):
     paper: PaperMetadata | None = None
     ingested_papers: list[PaperMetadata] = Field(default_factory=list)
     ingestion: IngestionResult | None = None
+    backfill: BackfillFactsResult | None = None
     error: str | None = None
     timestamp_ms: int
 
@@ -119,6 +142,26 @@ class RagEvalSearchRequest(BaseModel):
 
 class Bm25TokenizeRequest(BaseModel):
     text: str = Field(default="", max_length=8000)
+
+
+class AddInterestRequest(BaseModel):
+    label: str = Field(..., min_length=2, max_length=64)
+    pinned: bool = False
+
+
+class UpdateInterestRequest(BaseModel):
+    pinned: bool | None = None
+    muted: bool | None = None
+
+
+class FactFeedbackRequest(BaseModel):
+    action: Literal["save", "unsave", "like", "unlike", "dismiss"]
+
+
+class BackfillFactsRequest(BaseModel):
+    paper_ids: list[str] | None = None
+    limit: int = Field(default=25, ge=1, le=200)
+    force: bool = False
 
 
 class PingResponse(BaseModel):
@@ -213,12 +256,32 @@ def _build_chat_store(cfg: Settings) -> ChatStore:
     return LocalChatStore(cfg.data_dir)
 
 
+def _build_fact_store(cfg: Settings) -> FactStore:
+    if cfg.paper_store_backend == "aws":
+        return DynamoDBFactStore(
+            table_name=cfg.dynamodb_table_name,
+            region_name=cfg.aws_region,
+        )
+    return LocalFactStore(cfg.data_dir)
+
+
+def _build_interest_store(cfg: Settings) -> InterestStore:
+    if cfg.paper_store_backend == "aws":
+        return DynamoDBInterestStore(
+            table_name=cfg.dynamodb_table_name,
+            region_name=cfg.aws_region,
+        )
+    return LocalInterestStore(cfg.data_dir)
+
+
 def create_app(
     *,
     settings: Settings | None = None,
     paper_store: DynamoDBPaperStore | None = None,
     trace_store: TraceStore | None = None,
     chat_store: ChatStore | None = None,
+    fact_store: FactStore | None = None,
+    interest_store: InterestStore | None = None,
     agent_system: AgentSystemFactory | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
@@ -227,11 +290,15 @@ def create_app(
     store = paper_store or _build_paper_store(cfg)
     traces = trace_store or _build_trace_store(cfg)
     chats = chat_store or _build_chat_store(cfg)
+    facts = fact_store or _build_fact_store(cfg)
+    interests = interest_store or _build_interest_store(cfg)
     system = agent_system or AgentSystemFactory(
         cfg,
         paper_store=store,
         trace_store=traces,
         chat_store=chats,
+        fact_store=facts,
+        interest_store=interests,
     )
 
     app = FastAPI(
@@ -248,7 +315,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=cfg.cors_origins_list,
             allow_credentials=True,
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
         )
 
@@ -333,6 +400,7 @@ def create_app(
         session_id: str,
         paper_ids: list[str] | None,
         images: list[dict[str, Any]] | None = None,
+        model_id: str | None = None,
     ) -> StreamingResponse:
         return _sse_from_event_stream(
             system.invoke_stream(
@@ -341,6 +409,7 @@ def create_app(
                 session_id=session_id,
                 paper_ids=paper_ids,
                 images=images,
+                model_id=model_id,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -369,6 +438,26 @@ def create_app(
             len(payload.paper_ids or []),
             len(payload.images),
         )
+
+        if payload.action == "backfill_facts":
+            limit = int(payload.metadata.get("limit") or 25)
+            force = bool(payload.metadata.get("force") or False)
+            summary = await system.backfill_facts(
+                paper_ids=payload.paper_ids,
+                limit=max(1, min(limit, 200)),
+                force=force,
+                http_client=http_client,
+            )
+            return InvocationResponse(
+                response=(
+                    f"Backfilled {summary.facts_created} fact(s) "
+                    f"({summary.facts_verified} verified) across {summary.papers_processed} paper(s)."
+                ),
+                session_id=session_id,
+                model_id=cfg.active_model_id,
+                backfill=summary,
+                timestamp_ms=int(time.time() * 1000),
+            )
 
         if payload.action == "ingest_link":
             if not payload.url:
@@ -566,6 +655,13 @@ def create_app(
             raise HTTPException(status_code=400, detail="prompt or image attachment is required.")
 
         paper_ids = payload.paper_ids or payload.metadata.get("paper_ids")
+        try:
+            selected_model_id = normalize_selectable_model_id(
+                payload.model_id or payload.metadata.get("model_id")
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _, resolved_model_id = cfg.resolve_model(selected_model_id)
 
         if wants_stream:
             return _sse_stream_response(
@@ -574,6 +670,7 @@ def create_app(
                 session_id=session_id,
                 paper_ids=paper_ids,
                 images=decoded_images or None,
+                model_id=selected_model_id,
             )
 
         try:
@@ -583,6 +680,7 @@ def create_app(
                 session_id=session_id,
                 paper_ids=paper_ids,
                 images=decoded_images or None,
+                model_id=selected_model_id,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -590,7 +688,7 @@ def create_app(
             return InvocationResponse(
                 response="",
                 session_id=session_id,
-                model_id=cfg.active_model_id,
+                model_id=resolved_model_id,
                 error="Agent invocation timed out.",
                 timestamp_ms=int(time.time() * 1000),
             )
@@ -598,7 +696,7 @@ def create_app(
             return InvocationResponse(
                 response="",
                 session_id=session_id,
-                model_id=cfg.active_model_id,
+                model_id=resolved_model_id,
                 error=f"Agent invocation failed ({type(exc).__name__}): {exc}",
                 timestamp_ms=int(time.time() * 1000),
             )
@@ -606,7 +704,7 @@ def create_app(
         return InvocationResponse(
             response=output.answer,
             session_id=output.session_id,
-            model_id=cfg.active_model_id,
+            model_id=output.model_id or resolved_model_id,
             structured_answer=output.structured_answer,
             visuals=output.visuals,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
@@ -641,12 +739,19 @@ def create_app(
         )
         user_id = payload.user_id or "anonymous"
         paper_ids = payload.paper_ids or payload.metadata.get("paper_ids")
+        try:
+            selected_model_id = normalize_selectable_model_id(
+                payload.model_id or payload.metadata.get("model_id")
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _sse_stream_response(
             prompt=prompt,
             user_id=user_id,
             session_id=session_id,
             paper_ids=paper_ids,
             images=decoded_images or None,
+            model_id=selected_model_id,
         )
 
     @app.get("/config")
@@ -865,7 +970,110 @@ def create_app(
         deleted = await store.adelete(paper_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        with contextlib.suppress(Exception):
+            facts.delete_facts_for_paper(paper_id)
         return {"deleted": True, "paper_id": paper_id}
+
+    @app.get("/feed", response_model=FeedResponse)
+    async def get_feed(
+        topic: str | None = None,
+        saved_only: bool = False,
+        include_unverified: bool | None = None,
+        limit: int = 40,
+        user_id: str = "anonymous",
+    ) -> FeedResponse:
+        """Return personalized Qualia-style paper-backed knowledge feed."""
+        profile = interests.get_profile(user_id)
+        all_papers = await store.alist_papers()
+        if not profile.interests and all_papers:
+            seed_topics: list[str] = []
+            for p in all_papers[:12]:
+                if user_id == "anonymous" or user_id in p.added_by_user_ids:
+                    seed_topics.extend(extract_topics_from_paper(p))
+            if seed_topics:
+                profile = interests.record_passive_signals(
+                    user_id,
+                    list(dict.fromkeys(seed_topics))[:10],
+                    source="paper",
+                )
+        all_facts = facts.list_facts(limit=400)
+        verified_count = sum(1 for f in all_facts if f.verification_status == "verified")
+        papers_with_facts_ids = {f.paper_id for f in all_facts}
+        papers_with_facts = sum(1 for p in all_papers if p.paper_id in papers_with_facts_ids)
+        effective_include_unverified = (
+            include_unverified if include_unverified is not None else (verified_count == 0)
+        )
+        ranked = rank_feed_facts(
+            all_facts,
+            profile,
+            topic_filter=topic,
+            saved_only=saved_only,
+            include_unverified=effective_include_unverified,
+            limit=max(1, min(limit, 100)),
+        )
+        return FeedResponse(
+            items=ranked,
+            profile=profile,
+            total_verified_facts=verified_count,
+            papers_total=len(all_papers),
+            papers_with_facts=papers_with_facts,
+            papers_needing_backfill=max(0, len(all_papers) - papers_with_facts),
+        )
+
+    @app.post("/feed/backfill", response_model=BackfillFactsResult)
+    async def backfill_feed_facts(payload: BackfillFactsRequest | None = None) -> BackfillFactsResult:
+        """Extract & verify 2-5 PaperFacts for existing library papers missing facts."""
+        req = payload or BackfillFactsRequest()
+        return await system.backfill_facts(
+            paper_ids=req.paper_ids,
+            limit=req.limit,
+            force=req.force,
+            http_client=http_client,
+        )
+
+    @app.post("/feed/{fact_id}/feedback", response_model=UserInterestProfile)
+    async def feed_fact_feedback(
+        fact_id: str,
+        payload: FactFeedbackRequest,
+        user_id: str = "anonymous",
+    ) -> UserInterestProfile:
+        """Save, like, or dismiss a fact card and reinforce/dampen its topics in user interests."""
+        fact = facts.get_fact(fact_id)
+        if fact is None:
+            raise HTTPException(status_code=404, detail=f"Fact '{fact_id}' not found.")
+        return interests.record_fact_feedback(user_id, fact, payload.action)
+
+    @app.get("/interests", response_model=UserInterestProfile)
+    async def get_interests(user_id: str = "anonymous") -> UserInterestProfile:
+        """Return the user's explicit and passively inferred interest profile."""
+        return interests.get_profile(user_id)
+
+    @app.post("/interests", response_model=UserInterestProfile)
+    async def add_interest(
+        payload: AddInterestRequest,
+        user_id: str = "anonymous",
+    ) -> UserInterestProfile:
+        """Add or boost an explicit user area of interest."""
+        return interests.add_explicit_interest(user_id, payload.label, pinned=payload.pinned)
+
+    @app.patch("/interests/{slug}", response_model=UserInterestProfile)
+    async def update_interest(
+        slug: str,
+        payload: UpdateInterestRequest,
+        user_id: str = "anonymous",
+    ) -> UserInterestProfile:
+        """Pin, unpin, mute, or unmute a user interest."""
+        return interests.update_interest(
+            user_id,
+            slug,
+            pinned=payload.pinned,
+            muted=payload.muted,
+        )
+
+    @app.delete("/interests/{slug}", response_model=UserInterestProfile)
+    async def delete_interest(slug: str, user_id: str = "anonymous") -> UserInterestProfile:
+        """Remove a topic from the user's interest profile."""
+        return interests.remove_interest(user_id, slug)
 
     @app.get("/traces", response_model=list[ExecutionTraceRecord])
     async def list_traces(limit: int = 50) -> list[ExecutionTraceRecord]:

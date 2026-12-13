@@ -1,0 +1,1204 @@
+"""Paper-backed Knowledge Feed: verified atomic PaperFacts, User Interest Profiles, and ranking.
+
+Storage follows the existing single-table pattern on ``SessionsTable`` (and local JSON for dev/tests):
+- Global verified facts (shared across all users, deduplicated per paper):
+    PK = ``FACT#GLOBAL``
+    SK = ``FACT#<created_at_ms:013d>#<fact_id>``
+    GSI1PK = ``PAPER_FACT#<paper_id>``
+    GSI1SK = ``FACT#<fact_id>``
+- Strictly user-isolated interest profiles & feed state:
+    PK = ``USER#<user_id>``
+    SK = ``PROFILE#INTERESTS``
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+import threading
+import time
+import uuid
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Literal
+
+import boto3
+from boto3.dynamodb.conditions import Key
+from pydantic import BaseModel, Field, field_validator
+
+from paper_core.models import (
+    CausalStrength,
+    PaperMetadata,
+    _normalize_study_design,
+)
+
+InterestSource = Literal["explicit", "paper", "chat", "feedback"]
+FactVerificationStatus = Literal["verified", "unverified", "rejected"]
+VisualTheme = Literal[
+    "nutrition",
+    "medicine",
+    "neuroscience",
+    "ai",
+    "climate",
+    "psychology",
+    "biology",
+    "physics",
+    "editorial",
+]
+
+STUDY_DESIGN_LABELS: dict[str, str] = {
+    "meta_analysis": "Meta-Analysis",
+    "causal_experiment": "Randomized Trial",
+    "quasi_experimental": "Quasi-Experimental",
+    "correlational": "Observational",
+    "benchmark_simulation": "Benchmark / Simulation",
+    "qualitative_case_study": "Case Study",
+    "theoretical_review": "Review / Theory",
+}
+
+_THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
+    (
+        "nutrition",
+        (
+            "nutrition",
+            "protein",
+            "diet",
+            "dietary",
+            "meal",
+            "glucose",
+            "blood sugar",
+            "glycemic",
+            "metabolic",
+            "metabolism",
+            "fasting",
+            "micronutrient",
+            "vitamin",
+            "supplement",
+            "gut",
+            "microbiome",
+            "fiber",
+            "calorie",
+            "lipid",
+            "insulin",
+            "food",
+            "caffeine",
+            "creatine",
+            "omega",
+        ),
+    ),
+    (
+        "neuroscience",
+        (
+            "neuroscience",
+            "brain",
+            "neural",
+            "cognitive",
+            "cognition",
+            "sleep",
+            "memory",
+            "dopamine",
+            "synap",
+            "cortex",
+            "alzheimer",
+            "neuro",
+            "circadian",
+        ),
+    ),
+    (
+        "medicine",
+        (
+            "clinical",
+            "patient",
+            "cardiovascular",
+            "cancer",
+            "oncology",
+            "therapy",
+            "drug",
+            "vaccine",
+            "longevity",
+            "aging",
+            "biomarker",
+            "hospital",
+            "mortality",
+            "disease",
+            "diabetes",
+            "hypertension",
+            "immun",
+            "health",
+            "exercise",
+            "vo2",
+        ),
+    ),
+    (
+        "ai",
+        (
+            "llm",
+            "language model",
+            "transformer",
+            "machine learning",
+            "deep learning",
+            "reinforcement learning",
+            "agent",
+            "retrieval",
+            "rag",
+            "embedding",
+            "reasoning",
+            "diffusion",
+            "neural network",
+            "benchmark",
+            "artificial intelligence",
+            "ai",
+            "nlp",
+            "vision",
+        ),
+    ),
+    (
+        "climate",
+        (
+            "climate",
+            "carbon",
+            "solar",
+            "battery",
+            "renewable",
+            "energy",
+            "emission",
+            "ocean",
+            "atmosphere",
+            "ecology",
+            "sustainability",
+        ),
+    ),
+    (
+        "psychology",
+        (
+            "psychology",
+            "behavioral",
+            "behavior",
+            "habit",
+            "stress",
+            "anxiety",
+            "depression",
+            "wellbeing",
+            "motivation",
+            "decision making",
+            "social",
+            "mindfulness",
+        ),
+    ),
+    (
+        "biology",
+        (
+            "genomic",
+            "gene",
+            "crispr",
+            "rna",
+            "dna",
+            "cell",
+            "cellular",
+            "protein folding",
+            "molecular",
+            "microbiology",
+            "evolution",
+            "biology",
+        ),
+    ),
+    (
+        "physics",
+        (
+            "quantum",
+            "physics",
+            "material",
+            "superconduct",
+            "photon",
+            "astro",
+            "semiconductor",
+            "thermodynamic",
+        ),
+    ),
+)
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "about",
+        "across",
+        "after",
+        "again",
+        "against",
+        "also",
+        "among",
+        "analysis",
+        "and",
+        "another",
+        "answer",
+        "approach",
+        "are",
+        "based",
+        "between",
+        "both",
+        "can",
+        "compare",
+        "could",
+        "data",
+        "does",
+        "effect",
+        "effects",
+        "english",
+        "evaluate",
+        "everyday",
+        "evidence",
+        "explain",
+        "finding",
+        "findings",
+        "for",
+        "from",
+        "give",
+        "have",
+        "here",
+        "how",
+        "idea",
+        "impact",
+        "into",
+        "limitations",
+        "main",
+        "many",
+        "method",
+        "methods",
+        "model",
+        "more",
+        "most",
+        "only",
+        "other",
+        "over",
+        "paper",
+        "papers",
+        "plain",
+        "please",
+        "question",
+        "research",
+        "result",
+        "results",
+        "review",
+        "sample",
+        "show",
+        "simple",
+        "size",
+        "some",
+        "strong",
+        "studies",
+        "study",
+        "summarize",
+        "summary",
+        "tell",
+        "than",
+        "that",
+        "their",
+        "them",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "through",
+        "under",
+        "using",
+        "very",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "with",
+        "would",
+        "your",
+    }
+)
+
+_KNOWN_DOMAIN_PHRASES: tuple[str, ...] = (
+    "nutrition",
+    "protein",
+    "blood sugar",
+    "glycemic control",
+    "metabolic health",
+    "intermittent fasting",
+    "gut microbiome",
+    "longevity",
+    "sleep",
+    "cardiovascular health",
+    "exercise physiology",
+    "strength training",
+    "neuroscience",
+    "cognitive health",
+    "mental health",
+    "clinical trials",
+    "machine learning",
+    "large language models",
+    "multi-agent systems",
+    "retrieval augmented generation",
+    "reinforcement learning",
+    "ai safety",
+    "climate science",
+    "renewable energy",
+    "biotechnology",
+    "genomics",
+    "immunology",
+    "oncology",
+    "psychology",
+    "behavioral science",
+)
+
+MAX_USER_INTERESTS = 60
+MAX_FEEDBACK_IDS = 500
+
+
+def normalize_topic_slug(raw: str) -> str:
+    """Convert any topic label into a stable lowercase kebab-case slug."""
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (raw or "").strip().lower()).strip("-")
+    return cleaned[:64]
+
+
+def prettify_topic_label(raw: str) -> str:
+    """Format a topic label cleanly for UI display while preserving acronyms."""
+    text = " ".join((raw or "").replace("_", " ").replace("-", " ").split()).strip()
+    if not text:
+        return ""
+    acronyms = {"ai", "llm", "llms", "rag", "ml", "nlp", "rct", "rcts", "dna", "rna", "vo2", "mri", "glp"}
+    words: list[str] = []
+    for token in text.split():
+        low = token.lower()
+        if low in acronyms:
+            words.append(low.upper())
+        elif any(ch.isupper() for ch in token[1:]):
+            words.append(token)
+        else:
+            words.append(token.capitalize())
+    return " ".join(words)[:64]
+
+
+def infer_visual_theme(topics: list[str], text: str = "") -> VisualTheme:
+    """Pick an atmospheric Qualia-style editorial visual theme from topics and text."""
+    haystack = " ".join([*(topics or []), text or ""]).lower()
+    best_theme: VisualTheme = "editorial"
+    best_hits = 0
+    for theme, keywords in _THEME_KEYWORDS:
+        hits = sum(1 for kw in keywords if kw in haystack)
+        if hits > best_hits:
+            best_hits = hits
+            best_theme = theme
+    return best_theme
+
+
+def format_short_citation(
+    *,
+    authors: list[str] | None = None,
+    journal: str = "",
+    publication_year: int | None = None,
+    fallback_title: str = "",
+) -> str:
+    """Build a crisp uppercase citation line like ``KHALIL ET AL., AM J CLIN NUTR, 2023``."""
+    parts: list[str] = []
+    clean_authors = [a.strip() for a in (authors or []) if a and a.strip()]
+    if clean_authors:
+        first = clean_authors[0]
+        if "," in first:
+            surname = first.split(",", 1)[0].strip()
+        else:
+            tokens = first.split()
+            if (
+                len(tokens) >= 2
+                and len(tokens[-1].rstrip(".")) <= 2
+                and tokens[-1].rstrip(".").isalpha()
+            ):
+                surname = tokens[0].strip()
+            else:
+                surname = tokens[-1].strip()
+        surname = re.sub(r"[^A-Za-z0-9\-']", "", surname) or first[:24]
+        if len(clean_authors) > 1:
+            parts.append(f"{surname.upper()} ET AL.")
+        else:
+            parts.append(surname.upper())
+    elif fallback_title.strip():
+        parts.append(fallback_title.strip()[:36].upper())
+
+    clean_journal = " ".join((journal or "").split()).strip()
+    if clean_journal:
+        parts.append(clean_journal[:42].upper())
+
+    if publication_year and 1900 <= publication_year <= 2100:
+        parts.append(str(publication_year))
+
+    return ", ".join(parts) if parts else "RESEARCH ARCHIVE"
+
+
+def extract_topics_from_paper(paper: PaperMetadata) -> list[str]:
+    """Extract clean interest topic labels from an ingested paper's analysis/title."""
+    topics: list[str] = []
+    seen: set[str] = set()
+    analysis = paper.analysis
+    if analysis and analysis.topics:
+        for raw in analysis.topics[:8]:
+            slug = normalize_topic_slug(raw)
+            if slug and slug not in seen and len(slug) >= 2:
+                seen.add(slug)
+                topics.append(prettify_topic_label(raw))
+    if len(topics) < 2 and paper.title:
+        lower_title = paper.title.lower()
+        for phrase in _KNOWN_DOMAIN_PHRASES:
+            if phrase in lower_title:
+                slug = normalize_topic_slug(phrase)
+                if slug not in seen:
+                    seen.add(slug)
+                    topics.append(prettify_topic_label(phrase))
+    return topics[:6]
+
+
+def extract_topics_from_chat_turn(
+    prompt: str,
+    *,
+    cited_papers: list[PaperMetadata] | None = None,
+    known_topics: list[str] | None = None,
+) -> list[str]:
+    """Passively infer user topic interests from a chat question and its cited papers."""
+    inferred: list[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str) -> None:
+        slug = normalize_topic_slug(label)
+        if not slug or slug in seen or slug in _STOPWORDS or len(slug) < 3:
+            return
+        seen.add(slug)
+        inferred.append(prettify_topic_label(label))
+
+    # 1. Topics from papers actually cited/evaluated in the assistant's response (highest signal)
+    for paper in (cited_papers or [])[:4]:
+        for t in extract_topics_from_paper(paper)[:3]:
+            _add(t)
+
+    # 2. Match user prompt against known domain taxonomy and existing corpus topics
+    lower_prompt = f" {' '.join((prompt or '').lower().split())} "
+    candidates = [*_KNOWN_DOMAIN_PHRASES, *(known_topics or [])]
+    for phrase in candidates:
+        cleaned = " ".join(phrase.lower().split())
+        if len(cleaned) < 3:
+            continue
+        if re.search(rf"\b{re.escape(cleaned)}\b", lower_prompt):
+            _add(phrase)
+
+    return inferred[:6]
+
+
+class PaperFact(BaseModel):
+    """Atomic, paper-backed knowledge card designed for the Qualia-style editorial timeline."""
+
+    fact_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:14])
+    paper_id: str
+    paper_title: str
+    framing: str = ""
+    claim_text: str
+    highlight_phrase: str = ""
+    citation_short: str = ""
+    study_design: CausalStrength = "correlational"
+    study_design_label: str = ""
+    evidence_rating: int = Field(default=3, ge=1, le=5)
+    proves_causation: bool = False
+    sample_size: str = ""
+    key_caveat: str = ""
+    evidence_quote: str = ""
+    citation_pages: list[int] = Field(default_factory=list)
+    topics: list[str] = Field(default_factory=list)
+    visual_asset_id: str | None = None
+    visual_theme: VisualTheme = "editorial"
+    verification_status: FactVerificationStatus = "unverified"
+    verification_probability: float = 0.0
+    verification_confidence: float = 0.0
+    verification_model_id: str = ""
+    created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+
+    @field_validator("study_design", mode="before")
+    @classmethod
+    def _v_design(cls, value: object) -> str:
+        return _normalize_study_design(value)
+
+    @field_validator("evidence_rating", mode="before")
+    @classmethod
+    def _v_rating(cls, value: object) -> int:
+        try:
+            num = int(round(float(value)))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 3
+        return max(1, min(5, num))
+
+    def ensure_defaults(self) -> PaperFact:
+        """Normalize derived display fields like study_design_label and visual_theme."""
+        design_label = self.study_design_label.strip() or STUDY_DESIGN_LABELS.get(
+            self.study_design, "Research Study"
+        )
+        theme = self.visual_theme
+        if theme == "editorial":
+            theme = infer_visual_theme(self.topics, f"{self.paper_title} {self.claim_text}")
+        clean_topics: list[str] = []
+        seen: set[str] = set()
+        for t in self.topics:
+            slug = normalize_topic_slug(t)
+            if slug and slug not in seen:
+                seen.add(slug)
+                clean_topics.append(prettify_topic_label(t))
+        return self.model_copy(
+            update={
+                "study_design_label": design_label,
+                "visual_theme": theme,
+                "topics": clean_topics[:8],
+            }
+        )
+
+
+class UserInterest(BaseModel):
+    """Single user area of interest, either explicitly added or passively inferred over time."""
+
+    slug: str
+    label: str
+    source: InterestSource = "explicit"
+    weight: float = Field(default=1.0, ge=0.05, le=20.0)
+    pinned: bool = False
+    muted: bool = False
+    signal_count: int = Field(default=1, ge=1)
+    created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+    updated_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+
+
+class UserInterestProfile(BaseModel):
+    """Strictly user-scoped interest profile and feed interaction state."""
+
+    interests: list[UserInterest] = Field(default_factory=list)
+    saved_fact_ids: list[str] = Field(default_factory=list)
+    liked_fact_ids: list[str] = Field(default_factory=list)
+    dismissed_fact_ids: list[str] = Field(default_factory=list)
+    updated_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+
+
+class FeedFactCard(PaperFact):
+    """Personalized view of a PaperFact served to a user's timeline."""
+
+    relevance_score: float = 0.0
+    matched_interests: list[str] = Field(default_factory=list)
+    saved: bool = False
+    liked: bool = False
+    visual_image_url: str = ""
+
+
+class FeedResponse(BaseModel):
+    """Full personalized Knowledge Feed payload returned by GET /api/feed."""
+
+    items: list[FeedFactCard] = Field(default_factory=list)
+    profile: UserInterestProfile = Field(default_factory=UserInterestProfile)
+    total_verified_facts: int = 0
+    papers_total: int = 0
+    papers_with_facts: int = 0
+    papers_needing_backfill: int = 0
+
+
+class BackfillFactsResult(BaseModel):
+    """Summary returned after backfilling PaperFact cards for existing library papers."""
+
+    papers_scanned: int = 0
+    papers_processed: int = 0
+    papers_skipped_existing: int = 0
+    facts_created: int = 0
+    facts_verified: int = 0
+    facts_rejected: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Personalized Feed Ranking
+# ---------------------------------------------------------------------------
+
+_DESIGN_RIGOR_BONUS: dict[str, float] = {
+    "meta_analysis": 1.0,
+    "causal_experiment": 0.9,
+    "quasi_experimental": 0.65,
+    "benchmark_simulation": 0.55,
+    "correlational": 0.4,
+    "theoretical_review": 0.35,
+    "qualitative_case_study": 0.25,
+}
+
+
+def effective_interest_weight(interest: UserInterest, now_ms: int | None = None) -> float:
+    """Compute time-decayed weight for an interest (explicit/pinned interests do not decay)."""
+    if interest.muted:
+        return 0.0
+    if interest.pinned or interest.source == "explicit":
+        return interest.weight * (1.35 if interest.pinned else 1.0)
+    now = now_ms or int(time.time() * 1000)
+    age_days = max(0.0, (now - interest.updated_at_ms) / 86_400_000.0)
+    decay = math.pow(0.5, age_days / 45.0)
+    return interest.weight * decay
+
+
+def _tokenize_for_match(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]{3,}", (text or "").lower())
+        if tok not in _STOPWORDS
+    }
+
+
+def rank_feed_facts(
+    facts: list[PaperFact],
+    profile: UserInterestProfile,
+    *,
+    topic_filter: str | None = None,
+    saved_only: bool = False,
+    include_unverified: bool = False,
+    limit: int = 40,
+    now_ms: int | None = None,
+) -> list[FeedFactCard]:
+    """Rank global PaperFacts for a user's evolving interest profile with diversity interleaving."""
+    now = now_ms or int(time.time() * 1000)
+    saved_set = set(profile.saved_fact_ids)
+    liked_set = set(profile.liked_fact_ids)
+    dismissed_set = set(profile.dismissed_fact_ids)
+    muted_slugs = {i.slug for i in profile.interests if i.muted}
+    active_interests = [i for i in profile.interests if not i.muted]
+    filter_slug = normalize_topic_slug(topic_filter or "")
+
+    scored: list[tuple[float, FeedFactCard]] = []
+    for raw_fact in facts:
+        fact = raw_fact.ensure_defaults()
+        if fact.fact_id in dismissed_set and not saved_only:
+            continue
+        if fact.verification_status == "rejected":
+            continue
+        if not include_unverified and fact.verification_status != "verified":
+            continue
+        if saved_only and fact.fact_id not in saved_set:
+            continue
+
+        fact_slugs = {normalize_topic_slug(t) for t in fact.topics if normalize_topic_slug(t)}
+        fact_slugs.add(normalize_topic_slug(fact.visual_theme))
+        fact_tokens = _tokenize_for_match(
+            f"{' '.join(fact.topics)} {fact.paper_title} {fact.claim_text} {fact.framing}"
+        )
+
+        if filter_slug:
+            filter_tokens = _tokenize_for_match(topic_filter or "")
+            if filter_slug not in fact_slugs and not (filter_tokens and filter_tokens <= fact_tokens):
+                continue
+
+        # Suppress facts whose primary topics are explicitly muted (unless explicitly filtered/saved)
+        if muted_slugs and not saved_only and not filter_slug and (fact_slugs & muted_slugs):
+            continue
+
+        interest_score = 0.0
+        matched_labels: list[str] = []
+        for interest in active_interests:
+            eff_w = effective_interest_weight(interest, now)
+            if eff_w <= 0.0:
+                continue
+            i_tokens = _tokenize_for_match(interest.label)
+            if interest.slug in fact_slugs:
+                interest_score += eff_w * 2.2
+                matched_labels.append(interest.label)
+            elif i_tokens and (i_tokens & fact_tokens):
+                overlap = len(i_tokens & fact_tokens) / max(1, len(i_tokens))
+                if overlap >= 0.5:
+                    interest_score += eff_w * (1.2 * overlap)
+                    matched_labels.append(interest.label)
+
+        rigor_score = (
+            (fact.evidence_rating / 5.0) * 1.1
+            + _DESIGN_RIGOR_BONUS.get(fact.study_design, 0.4) * 0.7
+            + (fact.verification_probability * 0.6)
+        )
+        age_days = max(0.0, (now - fact.created_at_ms) / 86_400_000.0)
+        freshness_score = math.pow(0.5, age_days / 21.0) * 0.85
+        saved_boost = 0.25 if fact.fact_id in saved_set else 0.0
+
+        total_score = round(interest_score + rigor_score + freshness_score + saved_boost, 4)
+        visual_url = (
+            f"/api/papers/{fact.paper_id}/visuals/{fact.visual_asset_id}"
+            if fact.visual_asset_id
+            else ""
+        )
+        card = FeedFactCard(
+            **fact.model_dump(),
+            relevance_score=total_score,
+            matched_interests=list(dict.fromkeys(matched_labels))[:3],
+            saved=fact.fact_id in saved_set,
+            liked=fact.fact_id in liked_set,
+            visual_image_url=visual_url,
+        )
+        scored.append((total_score, card))
+
+    scored.sort(key=lambda pair: (pair[0], pair[1].created_at_ms), reverse=True)
+
+    # Diversity pass: avoid placing multiple facts from the same paper back-to-back
+    result: list[FeedFactCard] = []
+    remaining = [card for _, card in scored]
+    last_paper_id = ""
+    while remaining and len(result) < limit:
+        picked_idx = 0
+        if last_paper_id and len(remaining) > 1:
+            for idx, cand in enumerate(remaining[:8]):
+                if cand.paper_id != last_paper_id:
+                    picked_idx = idx
+                    break
+        chosen = remaining.pop(picked_idx)
+        result.append(chosen)
+        last_paper_id = chosen.paper_id
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# FactStore (Global Shared Paper Facts)
+# ---------------------------------------------------------------------------
+
+
+class FactStore(ABC):
+    """Persistence contract for shared paper-backed facts."""
+
+    @abstractmethod
+    def save_facts_for_paper(self, paper_id: str, facts: list[PaperFact]) -> list[PaperFact]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_facts(self, limit: int = 200) -> list[PaperFact]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_fact(self, fact_id: str) -> PaperFact | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def delete_facts_for_paper(self, paper_id: str) -> int:
+        raise NotImplementedError
+
+
+class LocalFactStore(FactStore):
+    """Filesystem-backed global FactStore for local development and tests."""
+
+    def __init__(self, data_dir: str | Path) -> None:
+        self._root = Path(data_dir) / "facts"
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+    def _paper_path(self, paper_id: str) -> Path:
+        safe = "".join(ch for ch in paper_id if ch.isalnum() or ch in ("-", "_"))
+        if not safe:
+            safe = hashlib.sha256(paper_id.encode("utf-8")).hexdigest()[:24]
+        return self._root / f"{safe}.json"
+
+    def save_facts_for_paper(self, paper_id: str, facts: list[PaperFact]) -> list[PaperFact]:
+        normalized = [f.model_copy(update={"paper_id": paper_id}).ensure_defaults() for f in facts]
+        with self._lock:
+            path = self._paper_path(paper_id)
+            payload = {"paper_id": paper_id, "facts": [f.model_dump() for f in normalized]}
+            import json
+
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return normalized
+
+    def list_facts(self, limit: int = 200) -> list[PaperFact]:
+        import json
+
+        with self._lock:
+            all_facts: list[PaperFact] = []
+            for path in self._root.glob("*.json"):
+                try:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    for item in raw.get("facts") or []:
+                        all_facts.append(PaperFact.model_validate(item).ensure_defaults())
+                except Exception:
+                    continue
+            all_facts.sort(key=lambda f: f.created_at_ms, reverse=True)
+            return all_facts[:limit]
+
+    def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
+        import json
+
+        with self._lock:
+            path = self._paper_path(paper_id)
+            if not path.is_file():
+                return []
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                return [
+                    PaperFact.model_validate(item).ensure_defaults()
+                    for item in (raw.get("facts") or [])
+                ]
+            except Exception:
+                return []
+
+    def get_fact(self, fact_id: str) -> PaperFact | None:
+        for fact in self.list_facts(limit=1000):
+            if fact.fact_id == fact_id:
+                return fact
+        return None
+
+    def delete_facts_for_paper(self, paper_id: str) -> int:
+        with self._lock:
+            existing = self.list_facts_for_paper(paper_id)
+            path = self._paper_path(paper_id)
+            if path.is_file():
+                path.unlink()
+            return len(existing)
+
+
+class DynamoDBFactStore(FactStore):
+    """Single-table DynamoDB FactStore backed by ``SessionsTable`` (PK/SK + GSI1)."""
+
+    def __init__(self, table_name: str, *, region_name: str = "us-east-1") -> None:
+        ddb = boto3.resource("dynamodb", region_name=region_name)
+        self._table = ddb.Table(table_name)
+
+    def save_facts_for_paper(self, paper_id: str, facts: list[PaperFact]) -> list[PaperFact]:
+        self.delete_facts_for_paper(paper_id)
+        normalized = [f.model_copy(update={"paper_id": paper_id}).ensure_defaults() for f in facts]
+        with self._table.batch_writer() as batch:
+            for fact in normalized:
+                batch.put_item(
+                    Item={
+                        "PK": "FACT#GLOBAL",
+                        "SK": f"FACT#{fact.created_at_ms:013d}#{fact.fact_id}",
+                        "GSI1PK": f"PAPER_FACT#{paper_id}",
+                        "GSI1SK": f"FACT#{fact.fact_id}",
+                        "fact_id": fact.fact_id,
+                        "paper_id": paper_id,
+                        "payload": fact.model_dump_json(),
+                    }
+                )
+        return normalized
+
+    def list_facts(self, limit: int = 200) -> list[PaperFact]:
+        resp = self._table.query(
+            KeyConditionExpression=Key("PK").eq("FACT#GLOBAL"),
+            ScanIndexForward=False,
+            Limit=limit,
+        )
+        facts: list[PaperFact] = []
+        for item in resp.get("Items") or []:
+            payload = item.get("payload")
+            if isinstance(payload, str) and payload:
+                try:
+                    facts.append(PaperFact.model_validate_json(payload).ensure_defaults())
+                except Exception:
+                    continue
+        return facts
+
+    def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
+        resp = self._table.query(
+            IndexName="GSI1",
+            KeyConditionExpression=Key("GSI1PK").eq(f"PAPER_FACT#{paper_id}"),
+        )
+        facts: list[PaperFact] = []
+        for item in resp.get("Items") or []:
+            payload = item.get("payload")
+            if isinstance(payload, str) and payload:
+                try:
+                    facts.append(PaperFact.model_validate_json(payload).ensure_defaults())
+                except Exception:
+                    continue
+        facts.sort(key=lambda f: f.created_at_ms, reverse=True)
+        return facts
+
+    def get_fact(self, fact_id: str) -> PaperFact | None:
+        for fact in self.list_facts(limit=500):
+            if fact.fact_id == fact_id:
+                return fact
+        return None
+
+    def delete_facts_for_paper(self, paper_id: str) -> int:
+        resp = self._table.query(
+            IndexName="GSI1",
+            KeyConditionExpression=Key("GSI1PK").eq(f"PAPER_FACT#{paper_id}"),
+        )
+        items = resp.get("Items") or []
+        if not items:
+            return 0
+        with self._table.batch_writer() as batch:
+            for item in items:
+                batch.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
+        return len(items)
+
+
+# ---------------------------------------------------------------------------
+# InterestStore (Strictly User-Scoped Interest Profiles & Feed State)
+# ---------------------------------------------------------------------------
+
+
+def _apply_topic_signals(
+    profile: UserInterestProfile,
+    topics: list[str],
+    *,
+    source: InterestSource,
+    weight_delta: float,
+    pinned: bool | None = None,
+    muted: bool | None = None,
+    now_ms: int | None = None,
+) -> UserInterestProfile:
+    now = now_ms or int(time.time() * 1000)
+    by_slug: dict[str, UserInterest] = {item.slug: item for item in profile.interests}
+
+    for raw in topics:
+        slug = normalize_topic_slug(raw)
+        label = prettify_topic_label(raw)
+        if not slug or not label:
+            continue
+        existing = by_slug.get(slug)
+        if existing is not None:
+            new_weight = max(0.1, min(20.0, existing.weight + weight_delta))
+            # Explicit always overrides passive source labels
+            new_source: InterestSource = (
+                "explicit"
+                if (existing.source == "explicit" or source == "explicit")
+                else source
+            )
+            by_slug[slug] = existing.model_copy(
+                update={
+                    "label": label if source == "explicit" else existing.label,
+                    "source": new_source,
+                    "weight": round(new_weight, 3),
+                    "pinned": existing.pinned if pinned is None else pinned,
+                    "muted": existing.muted if muted is None else muted,
+                    "signal_count": existing.signal_count + 1,
+                    "updated_at_ms": now,
+                }
+            )
+        else:
+            initial_weight = max(0.25, min(20.0, weight_delta if weight_delta > 0 else 0.5))
+            by_slug[slug] = UserInterest(
+                slug=slug,
+                label=label,
+                source=source,
+                weight=round(initial_weight, 3),
+                pinned=bool(pinned) if pinned is not None else False,
+                muted=bool(muted) if muted is not None else False,
+                signal_count=1,
+                created_at_ms=now,
+                updated_at_ms=now,
+            )
+
+    items = list(by_slug.values())
+    items.sort(
+        key=lambda it: (
+            0 if it.muted else 1,
+            1 if it.pinned else 0,
+            1 if it.source == "explicit" else 0,
+            effective_interest_weight(it, now),
+            it.updated_at_ms,
+        ),
+        reverse=True,
+    )
+    if len(items) > MAX_USER_INTERESTS:
+        # Keep all explicit/pinned/muted items and top passive items up to cap
+        protected = [it for it in items if it.pinned or it.source == "explicit" or it.muted]
+        passive = [it for it in items if it not in protected]
+        slots = max(0, MAX_USER_INTERESTS - len(protected))
+        items = [*protected[:MAX_USER_INTERESTS], *passive[:slots]]
+
+    return profile.model_copy(update={"interests": items, "updated_at_ms": now})
+
+
+class InterestStore(ABC):
+    """Persistence contract for strictly user-isolated interest profiles & feed feedback."""
+
+    @abstractmethod
+    def get_profile(self, user_id: str) -> UserInterestProfile:
+        raise NotImplementedError
+
+    @abstractmethod
+    def save_profile(self, user_id: str, profile: UserInterestProfile) -> UserInterestProfile:
+        raise NotImplementedError
+
+    def add_explicit_interest(
+        self,
+        user_id: str,
+        label: str,
+        *,
+        pinned: bool = False,
+    ) -> UserInterestProfile:
+        profile = self.get_profile(user_id)
+        updated = _apply_topic_signals(
+            profile,
+            [label],
+            source="explicit",
+            weight_delta=2.0,
+            pinned=pinned,
+            muted=False,
+        )
+        return self.save_profile(user_id, updated)
+
+    def update_interest(
+        self,
+        user_id: str,
+        slug: str,
+        *,
+        pinned: bool | None = None,
+        muted: bool | None = None,
+    ) -> UserInterestProfile:
+        profile = self.get_profile(user_id)
+        norm_slug = normalize_topic_slug(slug)
+        now = int(time.time() * 1000)
+        new_items: list[UserInterest] = []
+        for item in profile.interests:
+            if item.slug == norm_slug:
+                new_items.append(
+                    item.model_copy(
+                        update={
+                            "pinned": item.pinned if pinned is None else pinned,
+                            "muted": item.muted if muted is None else muted,
+                            "updated_at_ms": now,
+                        }
+                    )
+                )
+            else:
+                new_items.append(item)
+        updated = profile.model_copy(update={"interests": new_items, "updated_at_ms": now})
+        return self.save_profile(user_id, updated)
+
+    def remove_interest(self, user_id: str, slug: str) -> UserInterestProfile:
+        profile = self.get_profile(user_id)
+        norm_slug = normalize_topic_slug(slug)
+        remaining = [item for item in profile.interests if item.slug != norm_slug]
+        updated = profile.model_copy(
+            update={"interests": remaining, "updated_at_ms": int(time.time() * 1000)}
+        )
+        return self.save_profile(user_id, updated)
+
+    def record_passive_signals(
+        self,
+        user_id: str,
+        topics: list[str],
+        *,
+        source: Literal["paper", "chat", "feedback"],
+        weight_delta: float | None = None,
+    ) -> UserInterestProfile:
+        if not topics or not (user_id or "").strip():
+            return self.get_profile(user_id)
+        default_delta = {"paper": 0.9, "chat": 0.5, "feedback": 0.6}[source]
+        profile = self.get_profile(user_id)
+        updated = _apply_topic_signals(
+            profile,
+            topics,
+            source=source,
+            weight_delta=default_delta if weight_delta is None else weight_delta,
+        )
+        return self.save_profile(user_id, updated)
+
+    def record_fact_feedback(
+        self,
+        user_id: str,
+        fact: PaperFact,
+        action: Literal["save", "unsave", "like", "unlike", "dismiss"],
+    ) -> UserInterestProfile:
+        profile = self.get_profile(user_id)
+        saved = list(profile.saved_fact_ids)
+        liked = list(profile.liked_fact_ids)
+        dismissed = list(profile.dismissed_fact_ids)
+        topic_delta = 0.0
+
+        if action == "save":
+            if fact.fact_id not in saved:
+                saved.insert(0, fact.fact_id)
+            dismissed = [fid for fid in dismissed if fid != fact.fact_id]
+            topic_delta = 0.65
+        elif action == "unsave":
+            saved = [fid for fid in saved if fid != fact.fact_id]
+        elif action == "like":
+            if fact.fact_id not in liked:
+                liked.insert(0, fact.fact_id)
+            dismissed = [fid for fid in dismissed if fid != fact.fact_id]
+            topic_delta = 0.55
+        elif action == "unlike":
+            liked = [fid for fid in liked if fid != fact.fact_id]
+        elif action == "dismiss":
+            if fact.fact_id not in dismissed:
+                dismissed.insert(0, fact.fact_id)
+            liked = [fid for fid in liked if fid != fact.fact_id]
+            topic_delta = -0.35
+
+        updated = profile.model_copy(
+            update={
+                "saved_fact_ids": saved[:MAX_FEEDBACK_IDS],
+                "liked_fact_ids": liked[:MAX_FEEDBACK_IDS],
+                "dismissed_fact_ids": dismissed[:MAX_FEEDBACK_IDS],
+                "updated_at_ms": int(time.time() * 1000),
+            }
+        )
+        if topic_delta != 0.0 and fact.topics:
+            updated = _apply_topic_signals(
+                updated,
+                fact.topics[:4],
+                source="feedback",
+                weight_delta=topic_delta,
+            )
+        return self.save_profile(user_id, updated)
+
+
+class LocalInterestStore(InterestStore):
+    """Filesystem-backed InterestStore partitioned by hashed user_id."""
+
+    def __init__(self, data_dir: str | Path) -> None:
+        self._root = Path(data_dir) / "interests"
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+
+    def _profile_path(self, user_id: str) -> Path:
+        digest = hashlib.sha256((user_id or "anonymous").encode("utf-8")).hexdigest()[:24]
+        return self._root / f"{digest}.json"
+
+    def get_profile(self, user_id: str) -> UserInterestProfile:
+        with self._lock:
+            path = self._profile_path(user_id)
+            if not path.is_file():
+                return UserInterestProfile()
+            try:
+                return UserInterestProfile.model_validate_json(path.read_text(encoding="utf-8"))
+            except Exception:
+                return UserInterestProfile()
+
+    def save_profile(self, user_id: str, profile: UserInterestProfile) -> UserInterestProfile:
+        with self._lock:
+            path = self._profile_path(user_id)
+            path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
+            return profile
+
+
+class DynamoDBInterestStore(InterestStore):
+    """Single-table DynamoDB InterestStore partitioned by ``PK = USER#<user_id>``."""
+
+    def __init__(self, table_name: str, *, region_name: str = "us-east-1") -> None:
+        ddb = boto3.resource("dynamodb", region_name=region_name)
+        self._table = ddb.Table(table_name)
+
+    def get_profile(self, user_id: str) -> UserInterestProfile:
+        resp = self._table.get_item(
+            Key={"PK": f"USER#{user_id}", "SK": "PROFILE#INTERESTS"}
+        )
+        item = resp.get("Item")
+        if not item:
+            return UserInterestProfile()
+        payload = item.get("payload")
+        if isinstance(payload, str) and payload:
+            try:
+                return UserInterestProfile.model_validate_json(payload)
+            except Exception:
+                return UserInterestProfile()
+        return UserInterestProfile()
+
+    def save_profile(self, user_id: str, profile: UserInterestProfile) -> UserInterestProfile:
+        self._table.put_item(
+            Item={
+                "PK": f"USER#{user_id}",
+                "SK": "PROFILE#INTERESTS",
+                "updated_at_ms": profile.updated_at_ms,
+                "payload": profile.model_dump_json(),
+            }
+        )
+        return profile
