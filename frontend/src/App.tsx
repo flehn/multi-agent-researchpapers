@@ -886,10 +886,7 @@ export function App() {
           </div>
           <div>
             <h1>Paper Q&amp;A</h1>
-            <p className="subtitle">
-              Plain-English explanations backed by your research library · Causal &amp; study-rigor
-              ratings
-            </p>
+            <p className="subtitle">Plain-English Research Archive</p>
           </div>
         </div>
         <div className="topbar-actions">
@@ -917,7 +914,7 @@ export function App() {
               className={view === "rag_evals" ? "seg-btn active" : "seg-btn"}
               onClick={() => setView("rag_evals")}
             >
-              rag_evals
+              RAG Evals
             </button>
             <button
               id="tab-observability"
@@ -1040,44 +1037,42 @@ export function App() {
               </button>
             </div>
 
-            {chats.length > 0 && (
-              <div className="paper-search-box">
-                <svg
-                  className="paper-search-icon"
-                  viewBox="0 0 18 18"
-                  width="14"
-                  height="14"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.6" />
-                  <path
-                    d="M12.2 12.2L15.5 15.5"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                  />
-                </svg>
-                <input
-                  id="input-chat-search"
-                  type="text"
-                  placeholder="Filter your chats..."
-                  value={chatSearch}
-                  onChange={(e) => setChatSearch(e.target.value)}
-                  aria-label="Filter your chats"
+            <div className="paper-search-box">
+              <svg
+                className="paper-search-icon"
+                viewBox="0 0 18 18"
+                width="14"
+                height="14"
+                fill="none"
+                aria-hidden="true"
+              >
+                <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+                <path
+                  d="M12.2 12.2L15.5 15.5"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
                 />
-                {chatSearch && (
-                  <button
-                    type="button"
-                    className="search-clear-btn"
-                    onClick={() => setChatSearch("")}
-                    aria-label="Clear chat filter"
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            )}
+              </svg>
+              <input
+                id="input-chat-search"
+                type="text"
+                placeholder="Search chats..."
+                value={chatSearch}
+                onChange={(e) => setChatSearch(e.target.value)}
+                aria-label="Search chats"
+              />
+              {chatSearch && (
+                <button
+                  type="button"
+                  className="search-clear-btn"
+                  onClick={() => setChatSearch("")}
+                  aria-label="Clear chat filter"
+                >
+                  ×
+                </button>
+              )}
+            </div>
 
             <div className="chat-list">
               {chatsLoading && chats.length === 0 ? (
@@ -1210,71 +1205,170 @@ export function App() {
 
             <div className="messages">
               {messages.length === 0 ? (
-                <div className="welcome-state">
-                  <div className="welcome-kicker">Plain-English Science Reader</div>
-                  <h2 className="welcome-title">
-                    Ask any question. Get a clear answer — and see how solid the science really is.
-                  </h2>
-                  <p className="welcome-copy">
-                    Every answer is written in simple everyday English with zero assumed background
-                    knowledge, streamed live as the agent thinks and reads your papers, and paired
-                    with visual study-quality cards rating causation vs. correlation, participant
-                    count, approach, findings, and limitations.
-                  </p>
+                <div className="editorial-welcome">
+                  <div className="editorial-hero">
+                    <img
+                      src="/images/hero-atelier.jpg"
+                      alt="Minimalist architectural study gallery bathed in afternoon light"
+                      className="editorial-hero-img"
+                    />
+                    <div className="editorial-hero-scrim" aria-hidden="true" />
 
-                  <div className="welcome-pillars">
-                    <div className="pillar-item">
-                      <strong>Simple English First</strong>
-                      <span>Step-by-step walkthroughs, analogies, and plain-English glossary.</span>
-                    </div>
-                    <div className="pillar-item">
-                      <strong>Causal vs. Correlational</strong>
-                      <span>Clear badges showing whether studies prove cause or only a link.</span>
-                    </div>
-                    <div className="pillar-item">
-                      <strong>Search &amp; Read Originals</strong>
-                      <span>Search your library by text and open the actual paper document.</span>
-                    </div>
-                  </div>
+                    <div className="editorial-hero-top">
+                      <div className="editorial-hero-copy">
+                        <span className="editorial-kicker">Plain-English Science Reader</span>
+                        <h2 className="editorial-hero-title">
+                          Ask any question.
+                          <br />
+                          <em>See how solid the science really is.</em>
+                        </h2>
+                        <p className="editorial-hero-lead">
+                          Clear everyday explanations streamed live from your research library,
+                          paired with study-rigor appraisals distinguishing causation from
+                          correlation.
+                        </p>
+                      </div>
 
-                  {papers.length > 0 ? (
-                    <div className="starter-prompts">
-                      <span className="starter-label">Try asking about your library:</span>
-                      <div className="followup-chips">
-                        {STARTER_PROMPTS.map((starter) => (
-                          <button
-                            key={starter}
-                            type="button"
-                            className="followup-chip"
-                            disabled={loading}
-                            onClick={() => void submitQuestion(starter)}
-                          >
-                            <span>{starter}</span>
-                            <svg
-                              viewBox="0 0 16 16"
-                              width="13"
-                              height="13"
-                              fill="none"
-                              aria-hidden="true"
-                            >
+                      <button
+                        type="button"
+                        className="editorial-circle-cta"
+                        onClick={() => setView("papers")}
+                        title="Open Research Papers Library"
+                        aria-label="Open Research Papers Library"
+                      >
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+                          <path
+                            d="M7 17L17 7M17 7H9M17 7V15"
+                            stroke="currentColor"
+                            strokeWidth="1.25"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      </button>
+                    </div>
+
+                    <div className="editorial-glass-bar">
+                      <button
+                        type="button"
+                        className="editorial-glass-tile"
+                        onClick={() => questionInputRef.current?.focus()}
+                      >
+                        <span className="editorial-glass-tile-left">
+                          <span className="editorial-glass-icon" aria-hidden="true">
+                            <svg viewBox="0 0 18 18" width="13" height="13" fill="none">
                               <path
-                                d="M3.5 8H12.5M9 4.5L12.5 8L9 11.5"
+                                d="M5.5 4L14 9L5.5 14V4Z"
                                 stroke="currentColor"
-                                strokeWidth="1.5"
-                                strokeLinecap="round"
+                                strokeWidth="1.25"
                                 strokeLinejoin="round"
                               />
                             </svg>
-                          </button>
-                        ))}
-                      </div>
+                          </span>
+                          <span>
+                            <span className="editorial-glass-title">Start an Inquiry</span>
+                            <span className="editorial-glass-sub">
+                              Ask a question or paste a figure below
+                            </span>
+                          </span>
+                        </span>
+                        <span className="editorial-glass-arrow" aria-hidden="true">
+                          →
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="editorial-glass-tile"
+                        onClick={() => setView("papers")}
+                      >
+                        <span className="editorial-glass-tile-left">
+                          <span className="editorial-glass-icon" aria-hidden="true">
+                            <svg viewBox="0 0 18 18" width="13" height="13" fill="none">
+                              <path
+                                d="M3.5 4.5H14.5M3.5 9H14.5M3.5 13.5H10"
+                                stroke="currentColor"
+                                strokeWidth="1.25"
+                                strokeLinecap="round"
+                              />
+                            </svg>
+                          </span>
+                          <span>
+                            <span className="editorial-glass-title">Research Library</span>
+                            <span className="editorial-glass-sub">
+                              {papers.length} {papers.length === 1 ? "paper" : "papers"} indexed ·
+                              Browse or add
+                            </span>
+                          </span>
+                        </span>
+                        <span className="editorial-glass-arrow" aria-hidden="true">
+                          →
+                        </span>
+                      </button>
                     </div>
-                  ) : (
-                    <p className="welcome-hint">
-                      Start by uploading a PDF or screenshot on the left, pasting a paper link, or
-                      pasting an image right into chat below.
-                    </p>
-                  )}
+                  </div>
+
+                  <div className="editorial-inquiries">
+                    <div className="editorial-section-label">
+                      <span>Suggested Inquiries</span>
+                      <span>
+                        {papers.length > 0
+                          ? `Grounded in ${papers.length} ${papers.length === 1 ? "paper" : "papers"}`
+                          : "Add papers or ask directly"}
+                      </span>
+                    </div>
+                    <div className="editorial-prompt-grid">
+                      {STARTER_PROMPTS.map((starter, idx) => (
+                        <button
+                          key={starter}
+                          type="button"
+                          className="editorial-prompt-tile"
+                          disabled={loading}
+                          onClick={() => {
+                            if (papers.length > 0) {
+                              void submitQuestion(starter);
+                            } else {
+                              setPrompt(starter);
+                              questionInputRef.current?.focus();
+                            }
+                          }}
+                        >
+                          <span className="editorial-prompt-num">0{idx + 1}</span>
+                          <span className="editorial-prompt-text">{starter}</span>
+                          <span className="editorial-prompt-foot">
+                            <span>{papers.length > 0 ? "Ask now" : "Use prompt"}</span>
+                            <span aria-hidden="true">↗</span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="editorial-pillars">
+                    <div className="editorial-pillar">
+                      <span className="editorial-pillar-index">01</span>
+                      <strong>Simple English First</strong>
+                      <span>
+                        Step-by-step walkthroughs, everyday analogies, and a plain-English glossary.
+                      </span>
+                    </div>
+                    <div className="editorial-pillar">
+                      <span className="editorial-pillar-index">02</span>
+                      <strong>Causal vs. Correlational</strong>
+                      <span>
+                        Clear methodological rigor ratings showing whether studies test cause or
+                        only association.
+                      </span>
+                    </div>
+                    <div className="editorial-pillar">
+                      <span className="editorial-pillar-index">03</span>
+                      <strong>Primary Source Verification</strong>
+                      <span>
+                        Inspect original figures, full text, and claim-level verification against
+                        your documents.
+                      </span>
+                    </div>
+                  </div>
                 </div>
               ) : (
                 messages.map((msg) => {

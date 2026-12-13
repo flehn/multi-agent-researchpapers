@@ -1,42 +1,59 @@
 :root {
   color-scheme: light;
-  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-display: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+  --font-serif: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  --bg: #f6f5f0;
-  --panel: #ffffff;
-  --surface-soft: #faf9f5;
-  --surface-tint: #f1efe8;
-  --border: #e6e2d8;
-  --border-strong: #d4cfc3;
+  --bg: #f3f1ec;
+  --panel: #fbfaf8;
+  --panel-pure: #ffffff;
+  --surface-soft: #f6f4ef;
+  --surface-tint: #ece9e2;
+  --border: #e5e2da;
+  --border-strong: #cbc6bc;
 
-  --text: #181b20;
-  --text-secondary: #374151;
-  --muted: #626a76;
+  --obsidian: #141413;
+  --obsidian-soft: #22211f;
+  --obsidian-muted: #9e9a92;
 
-  --accent: #0f766e;
-  --accent-hover: #115e59;
-  --accent-soft: #edf8f6;
-  --accent-border: #bfe5df;
+  --text: #141413;
+  --text-secondary: #484641;
+  --muted: #7f7b73;
 
-  --good: #15803d;
-  --good-bg: #eefaf2;
-  --good-border: #bfe8cb;
+  --accent: #141413;
+  --accent-hover: #2d2c29;
+  --accent-soft: #efede8;
+  --accent-border: #d4cfc6;
 
-  --warn: #b45309;
-  --warn-bg: #fef9ec;
-  --warn-border: #f3dba1;
+  --good: #2d5a43;
+  --good-bg: #eef4f0;
+  --good-border: #cadcd0;
 
-  --danger: #be123c;
-  --danger-bg: #fff2f4;
-  --danger-border: #f7c7d1;
+  --warn: #8c562c;
+  --warn-bg: #f8f2eb;
+  --warn-border: #e4d2bf;
 
-  --info: #1d4ed8;
-  --info-bg: #eff6ff;
-  --info-border: #c7ddfe;
+  --danger: #8e2c32;
+  --danger-bg: #faf0f1;
+  --danger-border: #e6c6c8;
 
-  --shadow-sm: 0 1px 2px rgba(24, 27, 32, 0.04);
-  --shadow-card: 0 1px 2px rgba(24, 27, 32, 0.04), 0 8px 24px -16px rgba(24, 27, 32, 0.14);
+  --info: #36495c;
+  --info-bg: #eff3f6;
+  --info-border: #ccd7e2;
+
+  --glass-light: rgba(251, 250, 248, 0.78);
+  --glass-light-border: rgba(255, 255, 255, 0.52);
+  --glass-dark: rgba(18, 18, 17, 0.46);
+  --glass-dark-border: rgba(255, 255, 255, 0.16);
+
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+
+  --shadow-sm: 0 1px 2px rgba(20, 20, 19, 0.03);
+  --shadow-card: 0 1px 3px rgba(20, 20, 19, 0.04), 0 14px 32px -24px rgba(20, 20, 19, 0.16);
+  --shadow-glass: 0 18px 42px -26px rgba(20, 20, 19, 0.28);
 }
 
 * {
@@ -59,10 +76,13 @@ select {
 }
 
 button:focus-visible,
-input:focus-visible,
 select:focus-visible {
+  outline: 1px solid var(--obsidian);
+  outline-offset: 2px;
+}
+
+input:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.18);
 }
 
 /* Shell & Topbar */

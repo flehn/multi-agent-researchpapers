@@ -1,0 +1,1707 @@
+/* ============================================================================
+   Timeless Minimalist Editorial Design System
+   Warm alabaster, matte obsidian, travertine hairlines, frosted glass,
+   editorial serif display typography, and pure black-line search inputs.
+   ============================================================================ */
+
+/* Global Typography & Subtle Tactile Scrollbars */
+html,
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+::selection {
+  background: rgba(20, 20, 19, 0.14);
+  color: var(--obsidian);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(20, 20, 19, 0.16);
+  border-radius: 0;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(20, 20, 19, 0.32);
+}
+
+/* ============================================================================
+   SIGNATURE SEARCH & QUERY INPUTS — PURE BLACK BOTTOM LINE ONLY
+   No top/left/right border, no box background, no radius, no glow ring.
+   ============================================================================ */
+.paper-search-box,
+.papers-page-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  background: transparent;
+}
+
+.paper-search-icon {
+  position: absolute;
+  left: 0.1rem;
+  color: var(--obsidian);
+  opacity: 0.72;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
+.paper-search-box:focus-within .paper-search-icon {
+  opacity: 1;
+}
+
+.paper-search-box input,
+.papers-page-search input,
+.viewer-find-bar input,
+.obs-filters input[type="search"],
+.obs-filters input[type="text"],
+.rag-runner-bar input[type="text"],
+.rag-list-head input[type="search"],
+.rag-filter-bar input[type="search"],
+.rag-inline-search,
+.composer input[type="text"],
+.link-form input {
+  appearance: none;
+  -webkit-appearance: none;
+  border: none !important;
+  border-bottom: 1px solid #111110 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+  color: var(--obsidian);
+  font-weight: 400;
+  letter-spacing: -0.005em;
+  transition: border-bottom-color 0.18s ease, opacity 0.18s ease;
+}
+
+.paper-search-box input::placeholder,
+.viewer-find-bar input::placeholder,
+.obs-filters input::placeholder,
+.rag-runner-bar input::placeholder,
+.rag-list-head input::placeholder,
+.rag-filter-bar input::placeholder,
+.rag-inline-search::placeholder,
+.composer input[type="text"]::placeholder,
+.link-form input::placeholder {
+  color: var(--muted);
+  font-weight: 300;
+}
+
+.paper-search-box input:focus,
+.paper-search-box input:focus-visible,
+.papers-page-search input:focus,
+.viewer-find-bar input:focus,
+.obs-filters input[type="search"]:focus,
+.obs-filters input[type="text"]:focus,
+.rag-runner-bar input[type="text"]:focus,
+.rag-list-head input[type="search"]:focus,
+.rag-filter-bar input[type="search"]:focus,
+.rag-inline-search:focus,
+.composer input[type="text"]:focus,
+.link-form input:focus {
+  border-bottom: 1.5px solid #000000 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+.paper-search-box input {
+  padding: 0.48rem 1.8rem 0.48rem 1.65rem;
+  font-size: 0.84rem;
+}
+
+.viewer-find-bar input {
+  padding: 0.44rem 0.25rem;
+  font-size: 0.84rem;
+}
+
+.obs-filters input[type="search"],
+.obs-filters input[type="text"],
+.rag-list-head input[type="search"],
+.rag-filter-bar input[type="search"],
+.rag-inline-search {
+  padding: 0.42rem 0.25rem;
+  font-size: 0.82rem;
+}
+
+.rag-runner-bar input[type="text"] {
+  padding: 0.52rem 0.25rem;
+  font-size: 0.86rem;
+}
+
+.link-form input {
+  padding: 0.48rem 0.2rem;
+  font-size: 0.83rem;
+}
+
+.composer input[type="text"] {
+  padding: 0.62rem 0.2rem;
+  font-size: 0.94rem;
+}
+
+.search-clear-btn {
+  right: 0;
+  border-radius: 0;
+  color: var(--obsidian);
+  opacity: 0.55;
+  padding: 0.15rem 0.3rem;
+}
+
+.search-clear-btn:hover {
+  background: transparent;
+  opacity: 1;
+}
+
+/* ============================================================================
+   TOPBAR — AIRY ARCHITECTURAL HEADER & UNDERLINE NAVIGATION
+   ============================================================================ */
+.shell {
+  background: var(--bg);
+}
+
+.topbar {
+  padding: 0 1.85rem;
+  min-height: 64px;
+  background: rgba(251, 250, 248, 0.88);
+  backdrop-filter: blur(20px) saturate(135%);
+  -webkit-backdrop-filter: blur(20px) saturate(135%);
+  border-bottom: 1px solid var(--border);
+  box-shadow: none;
+}
+
+.brand-block {
+  gap: 0.85rem;
+}
+
+.brand-mark {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-xs);
+  background: var(--obsidian);
+  color: #faf9f7;
+  border: 1px solid var(--obsidian);
+  transition: transform 0.2s ease;
+}
+
+.brand-block:hover .brand-mark {
+  transform: translateY(-1px);
+}
+
+.topbar h1 {
+  font-family: var(--font-serif);
+  font-size: 1.48rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1.05;
+  color: var(--obsidian);
+}
+
+.subtitle {
+  margin: 0.16rem 0 0;
+  font-size: 0.66rem;
+  font-weight: 400;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.topbar-actions {
+  gap: 1.1rem;
+}
+
+/* Topbar Editorial Tab Navigation (hairline underline instead of boxy pill) */
+.topbar .seg-group {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  gap: 0.35rem;
+  overflow: visible;
+}
+
+.topbar .seg-btn {
+  position: relative;
+  padding: 1.25rem 0.72rem;
+  font-size: 0.8rem;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  background: transparent;
+  border-radius: 0;
+  transition: color 0.18s ease;
+}
+
+.topbar .seg-btn:hover {
+  color: var(--obsidian);
+}
+
+.topbar .seg-btn.active {
+  background: transparent;
+  color: var(--obsidian);
+  font-weight: 500;
+}
+
+.topbar .seg-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 0.65rem;
+  right: 0.65rem;
+  bottom: 0;
+  height: 1.5px;
+  background: var(--obsidian);
+}
+
+.tab-count-badge {
+  margin-left: 0.3rem;
+  padding: 0.04rem 0.36rem;
+  border-radius: var(--radius-xs);
+  font-size: 0.66rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface-tint);
+  color: var(--text-secondary);
+}
+
+.topbar .seg-btn.active .tab-count-badge {
+  background: var(--obsidian);
+  color: #faf9f7;
+}
+
+.err-badge {
+  background: var(--danger);
+  color: #fff;
+  font-size: 0.64rem;
+  font-weight: 600;
+  padding: 0.06rem 0.38rem;
+  border-radius: var(--radius-xs);
+}
+
+/* Sub-page segmented controls (clean minimalist hairline) */
+.seg-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--panel);
+}
+
+.seg-btn {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  padding: 0.42rem 0.82rem;
+  transition: color 0.16s ease, background-color 0.16s ease;
+}
+
+.seg-btn:hover {
+  color: var(--obsidian);
+}
+
+.seg-btn.active {
+  background: var(--obsidian);
+  color: #faf9f7;
+  font-weight: 500;
+}
+
+.seg-btn.active .tab-count-badge {
+  background: rgba(255, 255, 255, 0.18);
+  color: #faf9f7;
+}
+
+/* ============================================================================
+   ARCHITECTURAL BUTTONS
+   ============================================================================ */
+.btn {
+  border-radius: var(--radius-xs);
+  padding: 0.48rem 1rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, transform 0.12s ease;
+}
+
+.btn-sm {
+  padding: 0.36rem 0.74rem;
+  font-size: 0.74rem;
+}
+
+.btn.primary {
+  background: var(--obsidian);
+  color: #faf9f7;
+  border-color: var(--obsidian);
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: var(--obsidian-soft);
+  border-color: var(--obsidian-soft);
+}
+
+.btn.secondary {
+  background: transparent;
+  color: var(--obsidian);
+  border-color: var(--border-strong);
+}
+
+.btn.secondary:hover:not(:disabled) {
+  background: var(--surface-tint);
+  border-color: var(--obsidian);
+}
+
+.text-toggle-btn {
+  color: var(--obsidian);
+  font-size: 0.74rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  border-radius: var(--radius-xs);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--border-strong);
+}
+
+.text-toggle-btn:hover {
+  background: transparent;
+  text-decoration-color: var(--obsidian);
+}
+
+/* ============================================================================
+   WORKSPACE 3-COLUMN ARCHITECTURE & LEFT SIDEBAR
+   ============================================================================ */
+.workspace {
+  grid-template-columns: 300px minmax(0, 1fr);
+  background: var(--bg);
+}
+
+.workspace.with-sidewindow {
+  grid-template-columns: 276px minmax(0, 1fr) 356px;
+}
+
+.sidebar {
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  padding: 1.35rem 1.25rem;
+  gap: 1.1rem;
+}
+
+.sidebar-head {
+  padding-bottom: 0.35rem;
+}
+
+.sidebar h2 {
+  font-family: var(--font-sans);
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.sidebar-empty {
+  padding: 1.2rem 0.2rem;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-top: 1px solid var(--border);
+}
+
+.sidebar-empty .muted {
+  font-size: 0.81rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.chat-list {
+  gap: 0.15rem;
+}
+
+.chat-item {
+  border: none;
+  border-left: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  border-bottom: 1px solid rgba(229, 226, 218, 0.55);
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.chat-item:hover {
+  background: var(--surface-soft);
+  border-color: transparent;
+  border-bottom-color: var(--border);
+}
+
+.chat-item.active {
+  background: var(--surface-tint);
+  border-left-color: var(--obsidian);
+  border-bottom-color: var(--border);
+}
+
+.chat-item-btn {
+  padding: 0.72rem 0.65rem;
+  gap: 0.28rem;
+}
+
+.chat-item-title {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--obsidian);
+}
+
+.chat-item.active .chat-item-title {
+  color: var(--obsidian);
+  font-weight: 600;
+}
+
+.chat-item-meta {
+  font-size: 0.69rem;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.sidebar-library-footer {
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.sidebar-library-info strong {
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--obsidian);
+}
+
+/* ============================================================================
+   CHAT PANE & SCOPE BAR
+   ============================================================================ */
+.chat-pane {
+  background: var(--bg);
+}
+
+.chat-scope {
+  padding: 0.65rem 1.85rem;
+  font-size: 0.76rem;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  background: rgba(251, 250, 248, 0.65);
+}
+
+.scope-left strong {
+  color: var(--obsidian);
+  font-weight: 500;
+}
+
+.scope-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--obsidian);
+}
+
+.sidewindow-toggle.active {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #faf9f7;
+}
+
+.sidewindow-toggle.active .tab-count-badge {
+  background: rgba(255, 255, 255, 0.2);
+  color: #faf9f7;
+}
+
+.messages {
+  padding: 1.25rem 1.75rem 1.35rem;
+  gap: 1.35rem;
+}
+
+/* ============================================================================
+   EDITORIAL WELCOME STAGE (Inspired by Villa Aphrodite & Penggembara Senja)
+   ============================================================================ */
+.editorial-welcome {
+  width: 100%;
+  max-width: 920px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1.3rem;
+  animation: cardIn 0.35s ease-out;
+}
+
+.editorial-hero {
+  position: relative;
+  min-height: 304px;
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: var(--obsidian);
+  box-shadow: var(--shadow-glass);
+}
+
+.editorial-hero-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 45%;
+  transform: scale(1.01);
+  transition: transform 1.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.editorial-hero:hover .editorial-hero-img {
+  transform: scale(1.035);
+}
+
+.editorial-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    112deg,
+    rgba(16, 15, 14, 0.78) 0%,
+    rgba(16, 15, 14, 0.44) 52%,
+    rgba(16, 15, 14, 0.16) 100%
+  );
+  pointer-events: none;
+}
+
+.editorial-hero-top {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 2rem;
+  padding: 1.9rem 2.2rem 1.45rem;
+}
+
+.editorial-hero-copy {
+  flex: 1;
+  min-width: 0;
+  max-width: 500px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.editorial-kicker {
+  font-size: 0.66rem;
+  font-weight: 500;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: rgba(250, 249, 247, 0.74);
+}
+
+.editorial-hero-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: clamp(1.85rem, 2.5vw, 2.55rem);
+  font-weight: 400;
+  line-height: 1.09;
+  letter-spacing: -0.015em;
+  color: #faf9f7;
+}
+
+.editorial-hero-title em {
+  font-style: italic;
+  font-weight: 400;
+  color: rgba(250, 249, 247, 0.92);
+}
+
+.editorial-hero-lead {
+  margin: 0.1rem 0 0;
+  font-size: 0.85rem;
+  font-weight: 300;
+  line-height: 1.56;
+  color: rgba(250, 249, 247, 0.8);
+  max-width: 46ch;
+}
+
+/* Signature Villa Aphrodite Hairline Circular Action Button */
+.editorial-circle-cta {
+  flex-shrink: 0;
+  width: 52px;
+  height: 52px;
+  border-radius: 999px;
+  border: 1px solid rgba(250, 249, 247, 0.48);
+  background: rgba(20, 20, 19, 0.26);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #faf9f7;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.22s ease, border-color 0.22s ease, transform 0.22s ease;
+}
+
+.editorial-circle-cta:hover {
+  background: rgba(250, 249, 247, 0.16);
+  border-color: #faf9f7;
+  transform: scale(1.05);
+}
+
+/* Signature Penggembara Senja Frosted Glass Bottom Action Bar */
+.editorial-glass-bar {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(18, 18, 17, 0.42);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+}
+
+.editorial-glass-tile {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #faf9f7;
+  padding: 1.15rem 1.75rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.2s ease;
+}
+
+.editorial-glass-tile + .editorial-glass-tile {
+  border-left: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.editorial-glass-tile:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.editorial-glass-tile-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.78rem;
+  min-width: 0;
+}
+
+.editorial-glass-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #faf9f7;
+}
+
+.editorial-glass-title {
+  display: block;
+  font-size: 0.84rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: #faf9f7;
+}
+
+.editorial-glass-sub {
+  display: block;
+  margin-top: 0.12rem;
+  font-size: 0.72rem;
+  font-weight: 300;
+  color: rgba(250, 249, 247, 0.68);
+}
+
+.editorial-glass-arrow {
+  color: rgba(250, 249, 247, 0.65);
+  transition: transform 0.2s ease, color 0.2s ease;
+}
+
+.editorial-glass-tile:hover .editorial-glass-arrow {
+  color: #faf9f7;
+  transform: translateX(3px);
+}
+
+/* Suggested Inquiries Row (Hairline Architectural Grid) */
+.editorial-inquiries {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.editorial-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.editorial-prompt-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.editorial-prompt-tile {
+  text-align: left;
+  padding: 1rem 1.1rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  color: var(--obsidian);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.85rem;
+  transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.16s ease;
+}
+
+.editorial-prompt-tile:hover:not(:disabled) {
+  border-color: var(--obsidian);
+  background: var(--panel-pure);
+  transform: translateY(-1px);
+}
+
+.editorial-prompt-num {
+  font-size: 0.66rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.editorial-prompt-text {
+  font-size: 0.82rem;
+  font-weight: 400;
+  line-height: 1.48;
+  color: var(--obsidian);
+}
+
+.editorial-prompt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.7rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.editorial-prompt-tile:hover .editorial-prompt-foot {
+  color: var(--obsidian);
+}
+
+/* Numbered 3-Column Editorial Index */
+.editorial-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.5rem;
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--border);
+}
+
+.editorial-pillar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+}
+
+.editorial-pillar-index {
+  font-family: var(--font-serif);
+  font-size: 1.05rem;
+  font-style: italic;
+  color: var(--muted);
+}
+
+.editorial-pillar strong {
+  font-size: 0.82rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--obsidian);
+}
+
+.editorial-pillar span {
+  font-size: 0.77rem;
+  font-weight: 300;
+  line-height: 1.52;
+  color: var(--muted);
+}
+
+/* ============================================================================
+   CHAT MESSAGES & COMPOSER (OBSIDIAN BUBBLE + BLACK LINE INPUT)
+   ============================================================================ */
+.user-bubble {
+  border-radius: var(--radius-sm);
+  background: var(--obsidian);
+  color: #faf9f7;
+  padding: 0.82rem 1.15rem;
+  font-size: 0.91rem;
+  font-weight: 400;
+  line-height: 1.56;
+  box-shadow: var(--shadow-sm);
+}
+
+.fallback-card,
+.answer-card {
+  background: var(--panel-pure);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  box-shadow: var(--shadow-sm);
+}
+
+.role {
+  color: var(--obsidian);
+  letter-spacing: 0.14em;
+  font-weight: 500;
+}
+
+.composer-wrap {
+  background: rgba(251, 250, 248, 0.92);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-top: 1px solid var(--border);
+}
+
+.composer {
+  padding: 1rem 1.85rem 1.15rem;
+  background: transparent;
+  gap: 1rem;
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.attach-btn {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--obsidian);
+  padding: 0.48rem 0.85rem;
+  font-size: 0.76rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.attach-btn:hover {
+  border-color: var(--obsidian);
+  color: var(--obsidian);
+  background: var(--surface-tint);
+}
+
+.ask-btn {
+  padding: 0.52rem 1.45rem;
+  text-transform: uppercase;
+  font-size: 0.74rem;
+  letter-spacing: 0.1em;
+}
+
+/* ============================================================================
+   ANSWER VIEW — MUSEUM-GRADE RESEARCH MONOGRAPH
+   ============================================================================ */
+.verdict-header {
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.verdict-kicker,
+.section-kicker,
+.rigor-cell-kicker {
+  letter-spacing: 0.14em;
+  font-weight: 500;
+  font-size: 0.67rem;
+}
+
+.verdict-short-answer {
+  font-family: var(--font-serif);
+  font-size: 1.55rem;
+  font-weight: 500;
+  line-height: 1.28;
+  letter-spacing: -0.01em;
+  color: var(--obsidian);
+}
+
+.eval-card {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--panel-pure);
+}
+
+.eval-card.expanded {
+  border-color: var(--border-strong);
+}
+
+.eval-paper-title {
+  font-family: var(--font-serif);
+  font-size: 1.2rem;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+}
+
+.analogy-callout {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--obsidian);
+  background: var(--surface-soft);
+}
+
+.followup-chip {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--obsidian);
+  font-size: 0.8rem;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.followup-chip:hover:not(:disabled) {
+  border-color: var(--obsidian);
+  background: var(--panel-pure);
+  color: var(--obsidian);
+}
+
+.activity-panel {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.activity-panel.is-streaming {
+  background: var(--panel-pure);
+  border-color: var(--obsidian);
+}
+
+.live-tag {
+  border-radius: var(--radius-xs);
+  background: var(--obsidian);
+  color: #faf9f7;
+  letter-spacing: 0.1em;
+}
+
+/* ============================================================================
+   RIGHT SIDEWINDOW — OBSIDIAN & ALABASTER EDITORIAL DRAWER (IMG_5192)
+   ============================================================================ */
+.sidewindow {
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+}
+
+.sidewindow-head {
+  padding: 0.85rem 1rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.sidewindow-body {
+  padding: 1.05rem;
+}
+
+.sidewindow-empty {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  padding: 1.35rem 1.1rem;
+}
+
+.sidewindow-empty strong {
+  font-family: var(--font-serif);
+  font-size: 1.15rem;
+  font-weight: 500;
+  color: var(--obsidian);
+}
+
+.sidewindow-card {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--panel-pure);
+  padding: 0.9rem 1rem;
+}
+
+.sidewindow-card.obsidian-card {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #faf9f7;
+}
+
+.sidewindow-card.obsidian-card .layer-pill {
+  background: rgba(255, 255, 255, 0.12);
+  color: #faf9f7;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.sidewindow-card.obsidian-card .muted-sm {
+  color: var(--obsidian-muted);
+}
+
+.sidewindow-card.obsidian-card .sidewindow-kv dt {
+  color: var(--obsidian-muted);
+  letter-spacing: 0.14em;
+}
+
+.sidewindow-card.obsidian-card .sidewindow-kv dd,
+.sidewindow-card.obsidian-card .sidewindow-kv code {
+  color: #faf9f7;
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+}
+
+/* ============================================================================
+   PAPERS LIBRARY PAGE — TRAVERTINE EDITORIAL HERO & BLACK-LINE SEARCH
+   ============================================================================ */
+.papers-page {
+  padding: 1.65rem 2rem 2.75rem;
+  background: var(--bg);
+}
+
+.papers-page-inner {
+  max-width: 1320px;
+  gap: 1.65rem;
+}
+
+.papers-editorial-hero {
+  position: relative;
+  min-height: 235px;
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  padding: 1.65rem 1.85rem;
+  gap: 1.25rem;
+  background: var(--obsidian);
+  box-shadow: var(--shadow-card);
+}
+
+.papers-editorial-hero-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 42%;
+}
+
+.papers-editorial-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    98deg,
+    rgba(18, 18, 17, 0.62) 0%,
+    rgba(18, 18, 17, 0.25) 56%,
+    rgba(18, 18, 17, 0.08) 100%
+  );
+  pointer-events: none;
+}
+
+/* Floating Frosted Glass Architectural Plate (Villa Aphrodite motif) */
+.papers-glass-plate {
+  position: relative;
+  z-index: 2;
+  max-width: 600px;
+  padding: 1.45rem 1.75rem;
+  background: rgba(251, 250, 248, 0.82);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.56);
+  border-radius: var(--radius-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.papers-glass-kicker {
+  font-size: 0.65rem;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.papers-glass-plate h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 2rem;
+  font-weight: 500;
+  line-height: 1.08;
+  letter-spacing: -0.015em;
+  color: var(--obsidian);
+}
+
+.papers-glass-plate p {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.54;
+  color: var(--text-secondary);
+}
+
+.papers-hero-metrics {
+  position: relative;
+  z-index: 2;
+  display: inline-flex;
+  align-items: stretch;
+  background: rgba(18, 18, 17, 0.56);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius-xs);
+  color: #faf9f7;
+}
+
+.papers-hero-metric {
+  padding: 0.85rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  min-width: 106px;
+}
+
+.papers-hero-metric + .papers-hero-metric {
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.papers-hero-metric-val {
+  font-family: var(--font-serif);
+  font-size: 1.7rem;
+  font-weight: 400;
+  line-height: 1;
+  font-variant-numeric: lining-nums tabular-nums;
+  font-feature-settings: "lnum" 1, "tnum" 1;
+}
+
+.papers-hero-metric-lbl {
+  font-size: 0.64rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(250, 249, 247, 0.68);
+}
+
+.papers-selection-bar {
+  border-radius: var(--radius-xs);
+  background: var(--obsidian);
+  border: 1px solid var(--obsidian);
+  color: #faf9f7;
+  padding: 0.65rem 1rem;
+  justify-content: space-between;
+}
+
+.papers-selection-bar .btn.primary {
+  background: #faf9f7;
+  color: var(--obsidian);
+  border-color: #faf9f7;
+}
+
+.papers-selection-bar .text-toggle-btn {
+  color: rgba(250, 249, 247, 0.75);
+}
+
+.papers-ingest-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: 1.35rem 1.3rem;
+  box-shadow: none;
+  gap: 0.85rem;
+}
+
+.papers-ingest-card h3 {
+  font-family: var(--font-serif);
+  font-size: 1.35rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--obsidian);
+}
+
+.ingest-box {
+  padding: 0;
+  border: none;
+  background: transparent;
+  gap: 0.9rem;
+}
+
+.upload-dropzone {
+  padding: 1rem 0.95rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--panel-pure);
+  color: var(--obsidian);
+}
+
+.upload-dropzone:hover:not(.is-busy) {
+  background: var(--surface-soft);
+  border-color: var(--obsidian);
+}
+
+.upload-dropzone.is-drag-over {
+  background: var(--surface-tint);
+  border-color: var(--obsidian);
+  box-shadow: none;
+}
+
+.upload-dropzone-icon {
+  border-radius: var(--radius-xs);
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #faf9f7;
+}
+
+.upload-dropzone-title {
+  color: var(--obsidian);
+  font-weight: 500;
+}
+
+.ingest-job-card,
+.ingest-job-card.status-running {
+  border-radius: var(--radius-xs);
+  background: var(--panel-pure);
+  border-color: var(--border-strong);
+}
+
+.ingest-progress-fill.is-animated {
+  background: linear-gradient(90deg, var(--obsidian) 0%, #6f6c65 50%, var(--obsidian) 100%);
+  background-size: 200% 100%;
+}
+
+.ingest-type-badge {
+  border-radius: var(--radius-xs);
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #faf9f7;
+}
+
+.papers-toolbar {
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border);
+  gap: 1.25rem;
+}
+
+.papers-toolbar .seg-group {
+  border: none;
+  background: transparent;
+  gap: 1.1rem;
+}
+
+.papers-toolbar .seg-btn {
+  position: relative;
+  padding: 0.45rem 0;
+  font-size: 0.82rem;
+  background: transparent;
+  color: var(--muted);
+}
+
+.papers-toolbar .seg-btn.active {
+  background: transparent;
+  color: var(--obsidian);
+  font-weight: 500;
+}
+
+.papers-toolbar .seg-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--obsidian);
+}
+
+.paper-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: 1.15rem 1.2rem;
+  background: var(--panel-pure);
+  transition: border-color 0.18s ease, transform 0.16s ease, box-shadow 0.18s ease;
+}
+
+.paper-card:hover {
+  border-color: var(--obsidian);
+  box-shadow: var(--shadow-card);
+  transform: translateY(-1px);
+}
+
+.paper-card.selected {
+  border-color: var(--obsidian);
+  background: var(--surface-soft);
+  box-shadow: inset 2px 0 0 var(--obsidian);
+}
+
+.paper-title-btn {
+  font-family: var(--font-serif);
+  font-size: 1.18rem;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--obsidian);
+}
+
+.paper-title-btn:hover {
+  color: var(--text-secondary);
+}
+
+.pill,
+.paper-mine-badge,
+.study-type-chip,
+.topic-tag {
+  border-radius: var(--radius-xs);
+}
+
+.pill {
+  background: var(--surface-tint);
+  color: var(--obsidian);
+  letter-spacing: 0.08em;
+  font-weight: 500;
+}
+
+.paper-mine-badge {
+  background: var(--obsidian);
+  color: #faf9f7;
+  border-color: var(--obsidian);
+  font-weight: 500;
+}
+
+.paper-open-btn {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--obsidian);
+  font-weight: 500;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.paper-open-btn:hover {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #faf9f7;
+}
+
+.papers-empty-state {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  padding: 2.8rem 1.8rem;
+}
+
+/* ============================================================================
+   PAPER VIEWER MODAL
+   ============================================================================ */
+.viewer-backdrop {
+  background: rgba(16, 16, 15, 0.62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.viewer-modal {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--panel-pure);
+}
+
+.viewer-title {
+  font-family: var(--font-serif);
+  font-size: 1.45rem;
+  font-weight: 500;
+}
+
+.viewer-find-bar {
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.find-count {
+  color: var(--obsidian);
+}
+
+/* ============================================================================
+   OBSERVABILITY, RAG EVALS & ARCHITECTURE PAGES — UNIFIED EDITORIAL POLISH
+   ============================================================================ */
+.obs-root,
+.arch-page {
+  background: var(--bg);
+  padding: 1.5rem 2rem 2.25rem;
+}
+
+.kpi-card,
+.rag-runner-bar,
+.rag-filter-bar,
+.rag-chunk-card,
+.rag-section-card,
+.trace-list,
+.trace-detail {
+  border-radius: var(--radius-xs);
+  border-color: var(--border);
+  background: var(--panel-pure);
+}
+
+.kpi-label {
+  font-size: 0.67rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.kpi-value {
+  font-family: var(--font-serif);
+  font-size: 1.65rem;
+  font-weight: 500;
+  color: var(--obsidian);
+  font-variant-numeric: lining-nums tabular-nums;
+  font-feature-settings: "lnum" 1, "tnum" 1;
+}
+
+.infra-config-panel {
+  border-radius: var(--radius-xs);
+  border-color: var(--border);
+  background: var(--panel-pure);
+}
+
+.layer-pill {
+  border-radius: var(--radius-xs);
+  background: var(--surface-tint);
+  border: 1px solid var(--border);
+  color: var(--obsidian);
+  font-weight: 500;
+  letter-spacing: 0.05em;
+}
+
+.layer-pill.tool {
+  background: var(--surface-soft);
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.layer-pill.middleware {
+  background: var(--info-bg);
+  border-color: var(--info-border);
+  color: var(--info);
+}
+
+.layer-pill.decision,
+.layer-pill.thinking {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.layer-pill.skill,
+.layer-pill.skill-activated {
+  background: var(--good-bg);
+  border-color: var(--good-border);
+  color: var(--good);
+}
+
+.obs-filters input[type="search"] {
+  min-width: 265px;
+}
+
+.obs-filters select,
+.rag-runner-bar select,
+.rag-filter-bar select {
+  border: none;
+  border-bottom: 1px solid var(--border-strong);
+  border-radius: 0;
+  background: transparent;
+  padding: 0.42rem 0.35rem;
+  color: var(--obsidian);
+}
+
+.obs-filters select:focus,
+.rag-runner-bar select:focus,
+.rag-filter-bar select:focus {
+  border-bottom-color: var(--obsidian);
+}
+
+.wf-bar-rerank,
+.rag-col-rerank {
+  border-top-color: var(--obsidian);
+}
+
+.wf-bar-rerank {
+  background: var(--warn);
+}
+
+.trace-row {
+  border-radius: var(--radius-xs);
+}
+
+.trace-row.active {
+  border-color: var(--obsidian);
+  background: var(--surface-tint);
+}
+
+/* Architecture Editorial Hero Banner */
+.arch-editorial-banner {
+  position: relative;
+  min-height: 168px;
+  border-radius: var(--radius-xs);
+  overflow: hidden;
+  display: flex;
+  align-items: flex-end;
+  padding: 1.45rem 1.75rem;
+  background: var(--obsidian);
+}
+
+.arch-editorial-banner-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 48%;
+}
+
+.arch-editorial-banner-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    96deg,
+    rgba(16, 16, 15, 0.84) 0%,
+    rgba(16, 16, 15, 0.46) 58%,
+    rgba(16, 16, 15, 0.18) 100%
+  );
+  pointer-events: none;
+}
+
+.arch-editorial-banner-copy {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-width: 720px;
+}
+
+.arch-page-title {
+  font-family: var(--font-serif);
+  font-size: 1.95rem;
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  color: #faf9f7;
+}
+
+.arch-page-subtitle {
+  color: rgba(250, 249, 247, 0.78);
+  font-weight: 300;
+  font-size: 0.84rem;
+}
+
+.arch-scenario-card {
+  border-radius: var(--radius-xs);
+  border-color: var(--border);
+  background: var(--panel-pure);
+  box-shadow: none;
+}
+
+.arch-scenario-card:hover {
+  border-color: var(--obsidian);
+  box-shadow: var(--shadow-card);
+}
+
+.arch-scenario-card.active {
+  border-color: var(--obsidian);
+  background: var(--obsidian);
+  color: #faf9f7;
+  box-shadow: var(--shadow-card);
+}
+
+.arch-scenario-card.active .arch-scenario-title {
+  color: #faf9f7;
+}
+
+.arch-scenario-card.active .arch-scenario-action,
+.arch-scenario-card.active .arch-scenario-meta {
+  color: var(--obsidian-muted);
+}
+
+.arch-scenario-title {
+  font-family: var(--font-serif);
+  font-size: 1.12rem;
+  font-weight: 500;
+}
+
+.arch-scenario-badge {
+  border-radius: var(--radius-xs);
+}
+
+.arch-svg-edge.is-active {
+  stroke: var(--obsidian);
+}
+
+.arch-step-btn.active {
+  background: rgba(20, 20, 19, 0.1);
+}
+
+.wf-bar-embed {
+  background: var(--obsidian);
+}
+
+/* ============================================================================
+   RESPONSIVE ADAPTATIONS
+   ============================================================================ */
+@media (max-width: 980px) {
+  .topbar {
+    padding: 0.6rem 1.1rem;
+    flex-wrap: wrap;
+  }
+
+  .topbar .seg-btn {
+    padding: 0.6rem 0.55rem;
+  }
+
+  .editorial-prompt-grid,
+  .editorial-pillars {
+    grid-template-columns: 1fr;
+  }
+
+  .editorial-glass-bar {
+    grid-template-columns: 1fr;
+  }
+
+  .editorial-glass-tile + .editorial-glass-tile {
+    border-left: none;
+    border-top: 1px solid rgba(255, 255, 255, 0.16);
+  }
+
+  .papers-editorial-hero {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .messages {
+    padding: 1.2rem 1.1rem 1.5rem;
+  }
+
+  .composer {
+    padding: 0.85rem 1.1rem;
+  }
+}
+
+@media (max-width: 760px) {
+  .workspace,
+  .workspace.with-sidewindow {
+    grid-template-columns: 1fr;
+  }
+
+  .sidebar {
+    display: none;
+  }
+
+  .editorial-hero-top {
+    padding: 1.65rem 1.5rem 1.35rem;
+  }
+
+  .editorial-circle-cta {
+    display: none;
+  }
+}

@@ -123,20 +123,46 @@ export function PapersPage({
   return (
     <main className="papers-page" aria-label="Research Papers Library">
       <div className="papers-page-inner">
-        <div className="papers-page-header">
-          <div>
+        <div className="papers-editorial-hero">
+          <img
+            src="/images/papers-archive.jpg"
+            alt="Minimalist travertine research library gallery"
+            className="papers-editorial-hero-img"
+          />
+          <div className="papers-editorial-hero-scrim" aria-hidden="true" />
+
+          <div className="papers-glass-plate">
+            <span className="papers-glass-kicker">Curated Knowledge Repository</span>
             <h2>Research Papers Library</h2>
-            <p className="muted-sm">
+            <p>
               Browse and search your own added papers or explore the entire shared library. Every
               paper is anonymously available to all users.
             </p>
           </div>
-          {selectedPaperIds.length > 0 && (
-            <div className="papers-selection-bar">
-              <span>
-                <strong>{selectedPaperIds.length}</strong>{" "}
-                {selectedPaperIds.length === 1 ? "paper" : "papers"} selected for chat
-              </span>
+
+          <div className="papers-hero-metrics" aria-label="Library overview">
+            <div className="papers-hero-metric">
+              <span className="papers-hero-metric-val">{papers.length}</span>
+              <span className="papers-hero-metric-lbl">Total</span>
+            </div>
+            <div className="papers-hero-metric">
+              <span className="papers-hero-metric-val">{myPapers.length}</span>
+              <span className="papers-hero-metric-lbl">Added by You</span>
+            </div>
+            <div className="papers-hero-metric">
+              <span className="papers-hero-metric-val">{selectedPaperIds.length}</span>
+              <span className="papers-hero-metric-lbl">In Scope</span>
+            </div>
+          </div>
+        </div>
+
+        {selectedPaperIds.length > 0 && (
+          <div className="papers-selection-bar">
+            <span>
+              <strong>{selectedPaperIds.length}</strong>{" "}
+              {selectedPaperIds.length === 1 ? "paper" : "papers"} selected for chat
+            </span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: "0.75rem" }}>
               <button
                 type="button"
                 className="btn primary btn-sm"
@@ -148,8 +174,8 @@ export function PapersPage({
                 Clear
               </button>
             </div>
-          )}
-        </div>
+          </div>
+        )}
 
         <div className="papers-page-layout">
           <section className="papers-ingest-col" aria-label="Add paper">
@@ -210,11 +236,11 @@ export function PapersPage({
                   fill="none"
                   aria-hidden="true"
                 >
-                  <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.6" />
+                  <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
                   <path
                     d="M12.2 12.2L15.5 15.5"
                     stroke="currentColor"
-                    strokeWidth="1.6"
+                    strokeWidth="1.25"
                     strokeLinecap="round"
                   />
                 </svg>
@@ -223,8 +249,8 @@ export function PapersPage({
                   type="text"
                   placeholder={
                     scope === "mine"
-                      ? "Search your added papers by title, topic, or text..."
-                      : "Search all available papers by title, topic, or text..."
+                      ? "Search your added papers..."
+                      : "Search papers by title, topic, or text..."
                   }
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}

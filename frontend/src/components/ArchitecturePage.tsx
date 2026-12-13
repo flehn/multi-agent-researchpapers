@@ -30,12 +30,12 @@ interface CurveGeometry {
 }
 
 const TONE_HEX: Record<PacketTone, { stroke: string; fill: string; soft: string; text: string }> = {
-  teal: { stroke: "#0f766e", fill: "#0f766e", soft: "#edf8f6", text: "#0f766e" },
-  blue: { stroke: "#1d4ed8", fill: "#1d4ed8", soft: "#eff6ff", text: "#1d4ed8" },
-  amber: { stroke: "#b45309", fill: "#d97706", soft: "#fef9ec", text: "#b45309" },
-  green: { stroke: "#15803d", fill: "#16a34a", soft: "#eefaf2", text: "#15803d" },
-  crimson: { stroke: "#be123c", fill: "#e11d48", soft: "#fff2f4", text: "#be123c" },
-  slate: { stroke: "#475569", fill: "#475569", soft: "#f1f5f9", text: "#334155" },
+  teal: { stroke: "#141413", fill: "#141413", soft: "#efede8", text: "#141413" },
+  blue: { stroke: "#36495c", fill: "#36495c", soft: "#eff3f6", text: "#36495c" },
+  amber: { stroke: "#8c562c", fill: "#8c562c", soft: "#f8f2eb", text: "#8c562c" },
+  green: { stroke: "#2d5a43", fill: "#2d5a43", soft: "#eef4f0", text: "#2d5a43" },
+  crimson: { stroke: "#8e2c32", fill: "#8e2c32", soft: "#faf0f1", text: "#8e2c32" },
+  slate: { stroke: "#5c5952", fill: "#5c5952", soft: "#f1efe9", text: "#484641" },
 };
 
 const BASE_STEP_DURATION_MS = 3200;
@@ -485,13 +485,21 @@ export function ArchitecturePage() {
     <main className="arch-page" id="architecture-page">
       {/* Header & Scenario Picker */}
       <section className="arch-hero">
-        <div className="arch-hero-copy">
-          <h2 className="arch-page-title">System Architecture & Live Flow Simulator</h2>
-          <p className="arch-page-subtitle">
-            Explore the full AWS Bedrock AgentCore + Strands multi-agent research architecture. Pick a
-            scenario below to animate live requests, parallel hybrid RAG, S3 presigned uploads, and
-            external MCP paper discovery—or click any service node to inspect its internals.
-          </p>
+        <div className="arch-editorial-banner">
+          <img
+            src="/images/architecture-monolith.jpg"
+            alt="Minimalist obsidian and travertine architectural monolith sculpture"
+            className="arch-editorial-banner-img"
+          />
+          <div className="arch-editorial-banner-scrim" aria-hidden="true" />
+          <div className="arch-editorial-banner-copy">
+            <span className="editorial-kicker">AWS Bedrock AgentCore · Strands Multi-Agent</span>
+            <h2 className="arch-page-title">System Architecture &amp; Live Flow Simulator</h2>
+            <p className="arch-page-subtitle">
+              Select a scenario below to animate live requests, parallel hybrid RAG, S3 presigned
+              uploads, and external MCP paper discovery—or inspect any service node directly.
+            </p>
+          </div>
         </div>
 
         <div className="arch-scenario-grid" role="tablist" aria-label="Architecture simulation scenarios">
@@ -593,7 +601,7 @@ export function ArchitecturePage() {
                   <feDropShadow dx="0" dy="2" stdDeviation="3" floodColor="#181b20" floodOpacity="0.06" />
                 </filter>
                 <filter id="node-active-shadow" x="-15%" y="-15%" width="130%" height="135%">
-                  <feDropShadow dx="0" dy="4" stdDeviation="6" floodColor="#0f766e" floodOpacity="0.16" />
+                  <feDropShadow dx="0" dy="4" stdDeviation="6" floodColor="#141413" floodOpacity="0.16" />
                 </filter>
               </defs>
 

@@ -120,7 +120,7 @@ export const ARCH_ZONES: ArchZone[] = [
     y: 20,
     width: 224,
     height: 310,
-    accent: "#0f766e",
+    accent: "#141413",
   },
   {
     id: "edge_api",
@@ -130,7 +130,7 @@ export const ARCH_ZONES: ArchZone[] = [
     y: 20,
     width: 236,
     height: 310,
-    accent: "#1d4ed8",
+    accent: "#36495c",
   },
   {
     id: "compute",
@@ -140,7 +140,7 @@ export const ARCH_ZONES: ArchZone[] = [
     y: 20,
     width: 318,
     height: 310,
-    accent: "#0f766e",
+    accent: "#2d5a43",
   },
   {
     id: "models",
@@ -150,7 +150,7 @@ export const ARCH_ZONES: ArchZone[] = [
     y: 20,
     width: 270,
     height: 650,
-    accent: "#b45309",
+    accent: "#8c562c",
   },
   {
     id: "storage",

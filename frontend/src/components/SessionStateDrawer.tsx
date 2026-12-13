@@ -147,7 +147,7 @@ export function SessionStateDrawer({
           )
         ) : (
           <div className="sidewindow-stack">
-            <div className="sidewindow-card">
+            <div className="sidewindow-card obsidian-card">
               <div className="sidewindow-card-head">
                 <span className="layer-pill">Session</span>
                 <span className="muted-sm">
