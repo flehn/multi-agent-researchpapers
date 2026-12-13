@@ -61,10 +61,13 @@ from paper_core.feed import (
     extract_topics_from_paper,
     rank_feed_facts,
 )
+from paper_core.image_store import GeneratedImageStore, build_generated_image_store
 from paper_core.logging_config import configure_service_logging
 from paper_core.models import (
     AVAILABLE_MAIN_MODELS,
     DEFAULT_MAIN_MODEL_ID,
+    ImageGenerationRequest,
+    ImageGenerationResponse,
     PaperMetadata,
     normalize_selectable_model_id,
     sanitize_paper_for_user,
@@ -277,6 +280,7 @@ def create_app(
     batch_job_store: BatchJobStore | None = None,
     fact_store: FactStore | None = None,
     interest_store: InterestStore | None = None,
+    image_store: GeneratedImageStore | None = None,
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
     auto_crawl_references: bool | None = None,
@@ -404,6 +408,13 @@ def create_app(
         )
     else:
         chats = LocalChatStore(os.getenv("DATA_DIR", "./data"))
+
+    images: GeneratedImageStore = image_store or build_generated_image_store(
+        backend="aws" if os.getenv("PAPERS_S3_BUCKET", "").strip() else "local",
+        data_dir=os.getenv("DATA_DIR", "./data"),
+        s3_bucket=os.getenv("PAPERS_S3_BUCKET", ""),
+        region_name=region,
+    )
 
     if batch_job_store is not None:
         batch_jobs = batch_job_store
@@ -1703,6 +1714,66 @@ def create_app(
                 "title": payload.title,
             },
             session_id=f"link-{uuid.uuid4()}",
+        )
+
+    @app.post("/api/images/generate", response_model=ImageGenerationResponse)
+    @app.post("/images/generate", response_model=ImageGenerationResponse)
+    async def generate_image_endpoint(
+        payload: ImageGenerationRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> ImageGenerationResponse:
+        """Generate an explanatory visual or knowledge-card background via image_generation_agent."""
+        user = _authenticate(authorization, x_origin_verify)
+        session_id = payload.session_id or f"img-{uuid.uuid4()}"
+        resp = _invoke_runtime(
+            {
+                "action": "generate_image",
+                "user_id": payload.user_id or user.user_id,
+                "session_id": session_id,
+                "prompt": payload.prompt,
+                "style": payload.style,
+                "aspect_ratio": payload.aspect_ratio,
+                "resolution": payload.resolution,
+                "output_format": payload.output_format,
+                "context": payload.context,
+                "max_iterations": payload.max_iterations,
+                "include_b64": payload.include_b64,
+            },
+            session_id=session_id,
+        )
+        generated = resp.get("generated_image")
+        if not isinstance(generated, dict):
+            detail = resp.get("error") or resp.get("response") or "Image generation failed."
+            raise HTTPException(status_code=502, detail=str(detail))
+        outcome = ImageGenerationResponse.model_validate(generated)
+        if outcome.status != "generated":
+            raise HTTPException(
+                status_code=502,
+                detail=outcome.error or outcome.message or "Image generation failed.",
+            )
+        return outcome
+
+    @app.get("/api/images/{image_id}")
+    @app.get("/images/{image_id}")
+    def get_generated_image(
+        image_id: str,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> Response:
+        """Serve a persisted generated image from S3/local storage with immutable caching."""
+        _authenticate(authorization, x_origin_verify)
+        found = images.get(image_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Generated image '{image_id}' not found.")
+        raw_bytes, media_type = found
+        return Response(
+            content=raw_bytes,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.get("/api/papers", response_model=list[PaperMetadata])

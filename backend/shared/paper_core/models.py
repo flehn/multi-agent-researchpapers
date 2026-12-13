@@ -404,3 +404,62 @@ class IngestionResult(BaseModel):
     method: str = ""
     message: str = ""
     warnings: list[str] = Field(default_factory=list)
+
+
+ImageStyle = Literal["auto", "explanatory", "knowledge_card"]
+
+
+class ImageGenerationAttempt(BaseModel):
+    """Metadata for a single OpenRouter FLUX generation attempt during iterative refinement."""
+
+    image_id: str
+    attempt: int = Field(..., ge=1)
+    prompt: str
+    aspect_ratio: str = "16:9"
+    resolution: str = "1K"
+    mime_type: str = "image/png"
+    bytes_size: int = 0
+    cost_usd: float | None = None
+    reference_image_id: str | None = None
+
+
+class ImageGenerationRequest(BaseModel):
+    """Service-agnostic request to generate an explanatory visual or knowledge-card background."""
+
+    prompt: str = Field(..., min_length=3, max_length=4000)
+    style: ImageStyle = "auto"
+    aspect_ratio: str = Field(default="16:9", max_length=16)
+    resolution: str = Field(default="1K", max_length=16)
+    output_format: Literal["webp", "png", "jpeg"] = "webp"
+    context: str = Field(default="", max_length=4000)
+    max_iterations: int | None = Field(default=None, ge=1, le=6)
+    include_b64: bool = False
+    session_id: str | None = None
+    user_id: str | None = None
+
+
+class ImageGenerationResponse(BaseModel):
+    """Structured output from the Image Generation Specialist Agent."""
+
+    status: Literal["generated", "failed"]
+    image_id: str = ""
+    mime_type: str = "image/webp"
+    storage_key: str = ""
+    image_url: str = ""
+    image_b64: str = ""
+    image_data_url: str = ""
+    caption: str = ""
+    prompt_used: str = ""
+    style: ImageStyle = "auto"
+    aspect_ratio: str = "16:9"
+    resolution: str = "1K"
+    attempts: int = 0
+    quality_score: int | None = Field(default=None, ge=1, le=5)
+    critique: str = ""
+    message: str = ""
+    flux_model: str = "black-forest-labs/flux-3-image"
+    critic_model: str = ""
+    total_cost_usd: float = 0.0
+    history: list[ImageGenerationAttempt] = Field(default_factory=list)
+    error: str | None = None
+

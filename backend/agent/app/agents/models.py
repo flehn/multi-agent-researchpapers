@@ -136,13 +136,25 @@ class ModelProviderFactory:
 
     def build(
         self,
-        role: Literal["orchestrator", "download_agent", "reference_crawler"] = "orchestrator",
+        role: Literal[
+            "orchestrator",
+            "download_agent",
+            "reference_crawler",
+            "image_agent",
+        ] = "orchestrator",
         *,
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,
         model_id_override: str | None = None,
     ) -> Model:
-        temperature = 0.1 if role in {"download_agent", "reference_crawler"} else 0.2
+        if role in {"download_agent", "reference_crawler"}:
+            temperature = 0.1
+        elif role == "image_agent":
+            temperature = 0.4
+            if model_id_override is None and self.settings.image_agent_model_id.strip():
+                model_id_override = self.settings.image_agent_model_id.strip()
+        else:
+            temperature = 0.2
 
         is_openrouter_specialist = (
             (role == "download_agent" and self.settings.download_agent_provider == "openrouter")

@@ -25,7 +25,10 @@ from paper_core.feed import (
     extract_topics_from_chat_turn,
     extract_topics_from_paper,
 )
+from paper_core.image_store import GeneratedImageStore, build_generated_image_store
 from paper_core.models import (
+    ImageGenerationResponse,
+    ImageStyle,
     IngestionResult,
     PaperMetadata,
     StructuredAnswer,
@@ -71,6 +74,10 @@ from app.agents.download_agent import (
     run_paper_download_agent,
 )
 from app.agents.fact_extractor import extract_and_verify_paper_facts
+from app.agents.image_agent import (
+    build_generate_image_tool,
+    run_image_generation_agent,
+)
 from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.reference_crawler_agent import (
@@ -244,6 +251,7 @@ class AgentSystemFactory:
         chat_store: ChatStore | None = None,
         fact_store: FactStore | None = None,
         interest_store: InterestStore | None = None,
+        image_store: GeneratedImageStore | None = None,
         session_storage: Storage[Any, Any] | None = None,
         model_factory: ModelProviderFactory | None = None,
         decision_service: DecisionService | None = None,
@@ -262,6 +270,12 @@ class AgentSystemFactory:
         self.chat_store = chat_store
         self.fact_store = fact_store
         self.interest_store = interest_store
+        self.image_store: GeneratedImageStore = image_store or build_generated_image_store(
+            backend=settings.paper_store_backend,
+            data_dir=settings.data_dir,
+            s3_bucket=settings.papers_s3_bucket,
+            region_name=settings.aws_region,
+        )
         self.session_storage = session_storage or create_session_storage(settings, paper_store)
         self.model_factory = model_factory or ModelProviderFactory(settings)
         self.decision_service: DecisionService = decision_service or GeminiDecisionService(
@@ -508,6 +522,15 @@ class AgentSystemFactory:
                     max_notebook_size_bytes=self.settings.notebook_max_size_bytes,
                 )
             )
+        if self.settings.enable_image_agent:
+            tools.append(
+                build_generate_image_tool(
+                    settings=self.settings,
+                    model_factory=self.model_factory,
+                    image_store=self.image_store,
+                    http_client=http_client,
+                )
+            )
         if self._paper_search_mcp_client is not None:
             tools.append(self._paper_search_mcp_client)
         # Strict isolation guard: only attach python_repl when backed by a real isolated Sandbox
@@ -524,7 +547,7 @@ class AgentSystemFactory:
         wm: SharedWorkingMemory,
         *,
         trace_id: str,
-        action: Literal["ask", "ingest_link", "ingest_upload"],
+        action: Literal["ask", "ingest_link", "ingest_upload", "generate_image"],
         status: Literal["ok", "rejected", "paywalled", "error"],
         started_at_ms: int,
         session_id: str = "",
@@ -662,7 +685,8 @@ class AgentSystemFactory:
             "one, and follow any pre-activated skill instructions below.\n"
             "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
             "MCP tools for external academic search (arXiv, PubMed, Semantic Scholar, etc.) and "
-            "distinguish stored vs. external papers. Use `present_answer` for structured UI cards."
+            "distinguish stored vs. external papers. Use `present_answer` for structured UI cards.\n"
+            "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`."
         )
 
         if stash_workspace is not None:
@@ -951,6 +975,65 @@ class AgentSystemFactory:
                     "reference_crawler_model": outcome.model_used,
                     "discovered_references_count": len(outcome.discovered_references),
                     "depth": depth,
+                },
+            )
+        )
+        return outcome
+
+    async def generate_image(
+        self,
+        *,
+        prompt: str,
+        style: ImageStyle = "auto",
+        aspect_ratio: str = "",
+        resolution: str = "",
+        output_format: str = "",
+        context: str = "",
+        max_iterations: int | None = None,
+        include_b64: bool = False,
+        session_id: str = "",
+        user_id: str = "anonymous",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> ImageGenerationResponse:
+        """Directly invoke the dedicated ``image_generation_agent`` (FLUX 3 + VLM critique)."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        outcome = await run_image_generation_agent(
+            settings=self.settings,
+            model_factory=self.model_factory,
+            prompt=prompt,
+            style=style,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            output_format=output_format,
+            context=context,
+            max_iterations=max_iterations,
+            include_b64=include_b64,
+            user_id=user_id,
+            http_client=http_client,
+            image_store=self.image_store,
+            parent_wm=wm,
+        )
+        self._save_trace(
+            self._build_trace_record(
+                wm,
+                trace_id=trace_id,
+                action="generate_image",
+                status="ok" if outcome.status == "generated" else "error",
+                started_at_ms=started_ms,
+                session_id=session_id,
+                user_id=user_id,
+                input_summary=prompt[:200],
+                output_summary=outcome.caption or outcome.message[:200],
+                error=outcome.error,
+                metrics={
+                    "flux_model": outcome.flux_model,
+                    "critic_model": outcome.critic_model,
+                    "attempts": outcome.attempts,
+                    "quality_score": outcome.quality_score,
+                    "total_cost_usd": outcome.total_cost_usd,
+                    "style": outcome.style,
                 },
             )
         )
@@ -2975,14 +3058,21 @@ class AgentSystemFactory:
             for item in structured_answer.visuals:
                 _add(item)
 
-        # 2. Figures/graphs explicitly inspected via read_paper(paper_id, asset_id=...)
+        # 2. Images explicitly created via the image_generation_agent subagent
+        for raw in list(wm.get("generated_visuals") or []):
+            if isinstance(raw, dict):
+                v = _coerce(raw)
+                if v is not None:
+                    _add(v)
+
+        # 3. Figures/graphs explicitly inspected via read_paper(paper_id, asset_id=...)
         for raw in list(wm.get("viewed_visuals") or []):
             if isinstance(raw, dict):
                 v = _coerce(raw)
                 if v is not None:
                     _add(v)
 
-        # 3. Figures/graphs retrieved via multimodal search (MemoryManager or search_papers)
+        # 4. Figures/graphs retrieved via multimodal search (MemoryManager or search_papers)
         for raw in list(wm.get("matched_visuals") or []):
             if isinstance(raw, dict):
                 v = _coerce(raw)
@@ -3325,6 +3415,7 @@ class AgentSystemFactory:
             "todo_write": "Updating ingestion checklist",
             "read": "Inspecting staged paper in Stash",
             "acquire_paper": "Downloading & verifying paper via paper_download_agent",
+            "generate_image": "Generating & visually critiquing image via image_generation_agent",
             "python_repl": "Running Python in isolated sandbox",
             "skills": "Loading agent skill",
         }
@@ -3338,6 +3429,12 @@ class AgentSystemFactory:
             url = str(tool_input.get("url") or "").strip()
             target = title or url
             return f"Acquiring '{target[:90]}'" if target else "Acquiring paper"
+        if tool_name == "generate_image":
+            req = str(tool_input.get("request") or "").strip()
+            style = str(tool_input.get("style") or "auto").strip()
+            if req:
+                return f"[{style}] {req[:90]}"
+            return f"Generating {style} image"
         if tool_name == "search_papers":
             query = str(tool_input.get("query") or "").strip()
             mode = str(tool_input.get("mode") or "hybrid").strip()

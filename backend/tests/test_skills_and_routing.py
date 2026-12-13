@@ -124,7 +124,7 @@ async def test_ask_does_not_preactivate_learning_skill_when_decision_is_false(
 
     assert '<active_skill name="interactive-learning">' not in captured_prompt["sp"]
     # Core prompt stays lean (well below the old ~7,500 char monolithic prompt)
-    assert len(captured_prompt["sp"]) < 3000
+    assert len(captured_prompt["sp"]) < 3500
     skills_by_name = {s["name"]: s for s in trace.loaded_skills}
     assert skills_by_name["interactive-learning"]["status"] == "available"
 

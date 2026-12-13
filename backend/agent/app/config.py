@@ -167,6 +167,20 @@ class Settings(BaseSettings):
     reference_crawler_max_total_tokens: int = Field(default=96000, ge=256)
     reference_crawler_timeout_seconds: float = Field(default=150.0, gt=1.0)
 
+    # Dedicated Image Generation Specialist Agent (VLM critic + OpenRouter FLUX 3 tool)
+    enable_image_agent: bool = True
+    image_agent_openrouter_url: str = "https://openrouter.ai/api/v1/images"
+    image_agent_flux_model_id: str = "black-forest-labs/flux-3-image"
+    image_agent_model_id: str = ""
+    image_agent_default_resolution: str = "1K"
+    image_agent_default_aspect_ratio: str = "16:9"
+    image_agent_default_output_format: Literal["webp", "png", "jpeg"] = "webp"
+    image_agent_max_iterations: int = Field(default=3, ge=1, le=6)
+    image_agent_max_turns: int = Field(default=10, ge=1, le=20)
+    image_agent_max_tool_calls: int = Field(default=12, ge=1, le=30)
+    image_agent_max_total_tokens: int = Field(default=96000, ge=256)
+    image_agent_timeout_seconds: float = Field(default=180.0, gt=1.0)
+
     # Bundled + custom skill directories for Strands AgentSkills
     enable_default_skills: bool = True
     agent_skills_dirs: str = ""
@@ -272,6 +286,12 @@ class Settings(BaseSettings):
                     f"depth<={self.reference_crawler_max_depth}, max_papers={self.reference_crawler_max_papers}, "
                     f"max_refs={self.reference_crawler_max_refs_per_paper})"
                     if self.enable_reference_crawler
+                    else "disabled"
+                ),
+                "image_agent": (
+                    f"dedicated image_generation_agent (critic={self.image_agent_model_id or self.active_model_id}, "
+                    f"generator={self.image_agent_flux_model_id}, max_iterations={self.image_agent_max_iterations})"
+                    if self.enable_image_agent
                     else "disabled"
                 ),
                 "python_repl": (

@@ -14,10 +14,10 @@ from pydantic import BaseModel, Field
 
 
 class ExecutionTraceRecord(BaseModel):
-    """Complete trace of a single agent action (ask, ingest_link, ingest_upload)."""
+    """Complete trace of a single agent action (ask, ingest_link, ingest_upload, generate_image)."""
 
     trace_id: str
-    action: Literal["ask", "ingest_link", "ingest_upload"]
+    action: Literal["ask", "ingest_link", "ingest_upload", "generate_image"]
     status: Literal["ok", "rejected", "paywalled", "error"]
     started_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
     duration_ms: int = 0
