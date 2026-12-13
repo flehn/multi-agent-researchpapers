@@ -401,3 +401,31 @@ def test_cdk_json_preserves_prod_cloudfront_auth_and_cors_origins() -> None:
         },
     )
 
+
+def test_agentcore_runtime_env_vars_stay_within_aws_50_limit() -> None:
+    """AWS::BedrockAgentCore::Runtime enforces a hard maximum of 50 EnvironmentVariables."""
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "prod",
+            "search_engine_backend": "qdrant",
+            "search_engine_url": "http://qdrant.internal:6333",
+            "nemotron_secret_name": "prod_openrouter_api_key_research_papers",
+            "nemotron_sagemaker_endpoint": "nemotron-embed-endpoint",
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+            "auth_callback_urls": ["https://papers.example.com"],
+            "auth_logout_urls": ["https://papers.example.com"],
+        },
+        env=TEST_ENV,
+    )
+    stacks = {stack.stack_name: stack for stack in app.node.children}
+    ac_tpl = Template.from_stack(stacks["paper-qa-prod-agentcore"])
+    runtimes = ac_tpl.find_resources("AWS::BedrockAgentCore::Runtime")
+    assert len(runtimes) == 1
+    runtime_props = next(iter(runtimes.values()))["Properties"]
+    env_vars = runtime_props["EnvironmentVariables"]
+    assert len(env_vars) <= 50, (
+        f"AWS::BedrockAgentCore::Runtime allows at most 50 EnvironmentVariables, got {len(env_vars)}"
+    )
+

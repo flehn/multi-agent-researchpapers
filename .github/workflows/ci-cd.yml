@@ -339,7 +339,8 @@ jobs:
             --require-approval never \
             -c project_name=paper-qa \
             -c environment="${DEPLOY_ENV}" \
-            -c model_provider=gemini \
+            -c model_provider=openrouter \
+            -c openrouter_model_id=meta/muse-ember-1.1:free \
             -c gemini_model_id=gemini-4-neon \
             -c gemini_thinking_level=low \
             -c gemini_secret_name=prod_gemini_api_key_research_papers \
