@@ -232,39 +232,17 @@ class AgentCoreStack(Stack):
             )
         )
 
+        # AWS::BedrockAgentCore::Runtime enforces a hard maximum of 50 EnvironmentVariables.
+        # Only pass dynamic AWS resource references, CDK-configurable overrides, and values
+        # that differ from backend/agent/app/config.py Settings defaults; static feature flags,
+        # loop budgets, and specialist agent defaults live in Settings.
         runtime_env: dict[str, str] = {
             "AWS_REGION": self.region,
             "MODEL_PROVIDER": config.model_provider,
             "OPENROUTER_MODEL_ID": config.openrouter_model_id,
             "GEMINI_MODEL_ID": config.gemini_model_id,
             "GEMINI_THINKING_LEVEL": config.gemini_thinking_level,
-            "GEMINI_DECISION_MODEL_ID": "gemini-decision-1",
-            "ENABLE_DECISION_MODEL": "true",
-            "ENABLE_WEB_SEARCH": "true",
-            "ENABLE_WEB_FETCH": "true",
             "ENABLE_NOTEBOOK": "true",
-            "ENABLE_PAPER_SEARCH_MCP": "true",
-            "PAPER_SEARCH_MCP_TRANSPORT": "stdio",
-            "ENABLE_TODOS": "true",
-            "ENABLE_STASH": "true",
-            "STASH_MOUNT_NAME": "papers",
-            "STASH_STORAGE_PREFIX": "/tmp/paper-stash",
-            "MAX_TOOL_CALLS_PER_INVOCATION": "200",
-            "INGESTION_MAX_TURNS": "20",
-            "INGESTION_MAX_TOOL_CALLS": "200",
-            "INGESTION_MAX_TOTAL_TOKENS": "256000",
-            "INGESTION_REQUEST_TIMEOUT_SECONDS": "300",
-            "ENABLE_DOWNLOAD_AGENT": "true",
-            "DOWNLOAD_AGENT_PROVIDER": "openrouter",
-            "DOWNLOAD_AGENT_MODEL_ID": "meta/muse-ember-1.1:free",
-            "DOWNLOAD_AGENT_FALLBACK_MODEL_ID": "thinkingmachines/inkling-2-mini",
-            "ENABLE_REFERENCE_CRAWLER": "true",
-            "REFERENCE_CRAWLER_PROVIDER": "openrouter",
-            "REFERENCE_CRAWLER_MODEL_ID": "meta/muse-ember-1.1:free",
-            "REFERENCE_CRAWLER_FALLBACK_MODEL_ID": "thinkingmachines/inkling-2-mini",
-            "REFERENCE_CRAWLER_MAX_DEPTH": "3",
-            "REFERENCE_CRAWLER_MAX_PAPERS": "50",
-            "REFERENCE_CRAWLER_MAX_REFS_PER_PAPER": "20",
             "ENABLE_PYTHON_REPL": "true" if config.enable_code_interpreter else "false",
             "SANDBOX_BACKEND": "agentcore" if config.enable_code_interpreter else "none",
             "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": config.code_interpreter_id,
