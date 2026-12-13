@@ -2,6 +2,7 @@ import { ClipboardEvent, FormEvent, useCallback, useEffect, useMemo, useRef, use
 import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
 import { AnswerView } from "./components/AnswerView";
 import { ArchitecturePage } from "./components/ArchitecturePage";
+import { AuthMode, AuthView } from "./components/AuthView";
 import {
   IngestionJobState,
   applyIngestionStreamEvent,
@@ -34,16 +35,17 @@ import {
   uploadPaperStream,
 } from "./lib/api";
 import {
+  clearSession,
   expireSession,
+  getAuthConfig,
   getStoredAccessToken,
   handleOAuthCallback,
   isCognitoConfigured,
+  isDirectCognitoConfigured,
   scheduleTokenExpiration,
-  startCognitoLogin,
-  startCognitoLogout,
-  startCognitoSignup,
   subscribeSessionExpired,
 } from "./lib/auth";
+import { cognitoGlobalSignOut } from "./lib/cognitoIdp";
 
 const MAX_CHAT_IMAGES = 4;
 const MAX_CHAT_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -252,12 +254,41 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
   return msg;
 }
 
-type AppView = "workspace" | "papers" | "rag_evals" | "observability" | "architecture";
+type AppView =
+  | "workspace"
+  | "papers"
+  | "rag_evals"
+  | "observability"
+  | "architecture"
+  | "login"
+  | "register"
+  | "forgot_password";
 
 function resolveViewFromLocation(): AppView {
   const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
   const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
   const queryPage = new URLSearchParams(window.location.search).get("page")?.toLowerCase() ?? "";
+  if (path === "/login" || hash === "login" || queryPage === "login") {
+    return "login";
+  }
+  if (
+    path === "/register" ||
+    path === "/signup" ||
+    hash === "register" ||
+    hash === "signup" ||
+    queryPage === "register"
+  ) {
+    return "register";
+  }
+  if (
+    path === "/forgot-password" ||
+    path === "/forgot_password" ||
+    hash === "forgot-password" ||
+    hash === "forgot_password" ||
+    queryPage === "forgot_password"
+  ) {
+    return "forgot_password";
+  }
   if (path === "/papers" || hash === "papers" || queryPage === "papers") {
     return "papers";
   }
@@ -291,7 +322,8 @@ export function App() {
   const [view, setViewState] = useState<AppView>(() => resolveViewFromLocation());
   const setView = useCallback((next: AppView) => {
     setViewState(next);
-    const targetHash = next === "workspace" ? "" : `#/${next}`;
+    const hashSegment = next === "forgot_password" ? "forgot-password" : next;
+    const targetHash = next === "workspace" ? "" : `#/${hashSegment}`;
     if (window.location.hash !== targetHash) {
       window.history.replaceState(
         null,
@@ -864,6 +896,48 @@ export function App() {
     await submitQuestion(prompt, pendingImages);
   }
 
+  function handleAuthenticated(token: string) {
+    setAccessToken(token);
+    setError(null);
+    setView("workspace");
+    void refreshPapers(token);
+    void refreshChats(token);
+  }
+
+  function handleSignOut() {
+    const tokenToRevoke = accessToken;
+    streamAbortRef.current?.abort();
+    ingestionAbortRef.current?.abort();
+    clearSession();
+    setAccessToken(null);
+    setPapers([]);
+    setChats([]);
+    setMessages([]);
+    setSessionNotebooks({});
+    setSessionState({});
+    setSessionStash({});
+    setSelectedPaperIds([]);
+    setViewingPaperId(null);
+    setError(null);
+    void cognitoGlobalSignOut(getAuthConfig(), tokenToRevoke);
+    setView("login");
+  }
+
+  if (view === "login" || view === "register" || view === "forgot_password") {
+    return (
+      <AuthView
+        mode={view as AuthMode}
+        brandName="Paper Q&A"
+        brandSubtitle="Plain-English Research Archive"
+        onModeChange={(nextMode) => setView(nextMode)}
+        onAuthenticated={handleAuthenticated}
+        onBack={() => setView("workspace")}
+      />
+    );
+  }
+
+  const authAvailable = cognitoReady || isDirectCognitoConfigured();
+
   return (
     <div className="shell">
       <header className="topbar">
@@ -935,29 +1009,30 @@ export function App() {
             </button>
           </div>
 
-          {cognitoReady &&
-            (accessToken ? (
-              <button type="button" className="btn secondary" onClick={startCognitoLogout}>
-                Sign out
+          {accessToken ? (
+            <button type="button" className="btn secondary" onClick={handleSignOut}>
+              Sign out
+            </button>
+          ) : (
+            <>
+              <button
+                id="btn-open-register"
+                type="button"
+                className="btn secondary"
+                onClick={() => setView("register")}
+              >
+                Register
               </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn secondary"
-                  onClick={() => void startCognitoSignup()}
-                >
-                  Sign up
-                </button>
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={() => void startCognitoLogin()}
-                >
-                  Sign in
-                </button>
-              </>
-            ))}
+              <button
+                id="btn-open-login"
+                type="button"
+                className={authAvailable ? "btn primary" : "btn secondary"}
+                onClick={() => setView("login")}
+              >
+                Sign in
+              </button>
+            </>
+          )}
 
           {view === "workspace" && (
             <button

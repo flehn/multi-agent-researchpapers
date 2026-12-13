@@ -33,6 +33,11 @@ export function isCognitoConfigured(): boolean {
   return Boolean(cfg.userPoolId && cfg.clientId && cfg.domain);
 }
 
+export function isDirectCognitoConfigured(): boolean {
+  const cfg = getAuthConfig();
+  return Boolean(cfg.userPoolId && cfg.clientId);
+}
+
 function parseJwtPayload(token: string): Record<string, unknown> | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -75,6 +80,12 @@ export function getStoredAccessToken(): string | null {
     return null;
   }
   return token;
+}
+
+export function storeAccessToken(token: string): void {
+  sessionStorage.setItem(TOKEN_KEY, token);
+  sessionStorage.removeItem(PKCE_VERIFIER_KEY);
+  sessionExpiryNotified = false;
 }
 
 export function clearSession(): void {
