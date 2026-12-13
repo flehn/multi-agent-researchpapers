@@ -295,3 +295,36 @@ def write_paper_to_stash(
         "metadata_path": str(metadata_path),
         "pdf_path": pdf_path,
     }
+
+
+def write_references_to_stash(
+    workspace: StashWorkspace,
+    *,
+    paper_id: str,
+    title: str,
+    references_text: str,
+    candidates: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Offload a paper's raw references section and parsed candidate JSON into Stash."""
+    safe_key = re.sub(r"[^A-Za-z0-9_-]", "_", paper_id).strip("_")[:64] or "paper"
+    ref_dir = workspace.papers_dir / f"refs_{safe_key}"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+
+    refs_md_path = ref_dir / "references.md"
+    refs_md = (
+        f"# References for: {title}\n\n"
+        f"- **paper_id**: `{paper_id}`\n"
+        f"- **detected_candidates**: {len(candidates)}\n\n"
+        f"## Raw References Section\n\n"
+        f"{references_text.strip() or '(No explicit references section text extracted.)'}\n"
+    )
+    refs_md_path.write_text(refs_md, encoding="utf-8")
+
+    candidates_path = ref_dir / "references_candidates.json"
+    candidates_path.write_text(json.dumps(candidates, indent=2), encoding="utf-8")
+
+    return {
+        "dir": str(ref_dir),
+        "references_md_path": str(refs_md_path),
+        "candidates_json_path": str(candidates_path),
+    }

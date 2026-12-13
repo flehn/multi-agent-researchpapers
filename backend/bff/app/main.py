@@ -25,6 +25,7 @@ from paper_core.batch_jobs import (
     DynamoDBBatchJobStore,
     LocalBatchJobStore,
     build_batch_job_payload_for_sqs,
+    build_crawl_references_payload_for_sqs,
 )
 from paper_core.chats import (
     ChatDetail,
@@ -153,6 +154,12 @@ class BatchIngestRequest(BaseModel):
     max_items: int = Field(default=500, ge=1, le=500)
 
 
+class ReferenceCrawlRequest(BaseModel):
+    max_depth: int | None = Field(default=None, ge=1, le=6)
+    max_papers: int | None = Field(default=None, ge=1, le=500)
+    max_refs_per_paper: int | None = Field(default=None, ge=1, le=100)
+
+
 class RagEvalSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
     mode: Literal["hybrid", "semantic", "keyword"] = "hybrid"
@@ -272,6 +279,7 @@ def create_app(
     interest_store: InterestStore | None = None,
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
+    auto_crawl_references: bool | None = None,
 ) -> FastAPI:
     logger = configure_service_logging("bff")
     region = aws_region or os.getenv("AWS_REGION", "us-east-1")
@@ -290,6 +298,14 @@ def create_app(
         if origin_verify_secret is not None
         else os.getenv("ORIGIN_VERIFY_SECRET", "")
     )
+    enable_auto_crawl = (
+        auto_crawl_references
+        if auto_crawl_references is not None
+        else os.getenv("AUTO_CRAWL_REFERENCES", "true").lower() == "true"
+    )
+    default_crawl_max_depth = max(1, min(int(os.getenv("CRAWL_MAX_DEPTH", "3")), 6))
+    default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "50")), 500))
+    default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "20")), 100))
     verifier = jwt_verifier or CognitoJwtVerifier(
         region=region,
         user_pool_id=(
@@ -1039,6 +1055,389 @@ def create_app(
             max_items=max(1, min(max_items, 500)),
         )
 
+    def _schedule_local_reference_crawl_worker(
+        job: BatchIngestionJob,
+        *,
+        paper_id: str,
+        paper_title: str = "",
+        depth: int = 0,
+    ) -> None:
+        """Local/dev fallback when SQS is not configured: recursive multi-hop reference crawler."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run_crawl() -> None:
+            sem = asyncio.Semaphore(batch_max_concurrency)
+            frontier: asyncio.Queue[tuple[str, str, int]] = asyncio.Queue()
+            await frontier.put((paper_id, paper_title, depth))
+            visited_papers: set[str] = set()
+
+            while not frontier.empty():
+                if batch_jobs.is_job_cancelled(job.job_id):
+                    break
+                cur_pid, cur_title, cur_depth = await frontier.get()
+                if not cur_pid or cur_pid in visited_papers or cur_depth >= job.max_depth:
+                    continue
+                visited_papers.add(cur_pid)
+
+                try:
+                    crawl_resp = await asyncio.to_thread(
+                        _invoke_runtime,
+                        {
+                            "action": "crawl_references",
+                            "user_id": job.user_id,
+                            "paper_id": cur_pid,
+                            "depth": cur_depth,
+                            "max_refs_per_paper": job.max_refs_per_paper,
+                        },
+                        f"crawl-{job.job_id}-{cur_pid}",
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "local_reference_crawl_failed job_id=%s paper_id=%s err=%s",
+                        job.job_id,
+                        cur_pid,
+                        exc,
+                    )
+                    batch_jobs.mark_paper_crawled(job.job_id, cur_pid)
+                    continue
+
+                crawl_res = crawl_resp.get("crawl_result") or {}
+                discovered = list(crawl_res.get("discovered_references") or [])
+                resolved_title = str(crawl_res.get("paper_title") or cur_title or "")
+
+                by_doi, by_arxiv, by_url, by_title = _find_existing_match_map()
+                candidates: list[BatchPaperItem] = []
+                now_ms = int(time.time() * 1000)
+                for raw in discovered:
+                    if not isinstance(raw, dict):
+                        continue
+                    c_url = str(raw.get("url") or "").strip()
+                    c_title = str(raw.get("title") or "").strip()[:240]
+                    c_doi = normalize_doi(str(raw.get("doi") or ""))
+                    c_arxiv = normalize_arxiv_id(str(raw.get("arxiv_id") or "") or c_url)
+                    if not (c_url or c_doi or c_arxiv or len(c_title) >= 12):
+                        continue
+
+                    existing: PaperMetadata | None = None
+                    if c_doi and c_doi in by_doi:
+                        existing = by_doi[c_doi]
+                    elif c_arxiv and c_arxiv in by_arxiv:
+                        existing = by_arxiv[c_arxiv]
+                    elif c_url and c_url.rstrip("/").lower() in by_url:
+                        existing = by_url[c_url.rstrip("/").lower()]
+                    elif c_title and len(normalize_title(c_title)) >= 12:
+                        existing = by_title.get(normalize_title(c_title))
+
+                    notes = (
+                        f"Cited by: {resolved_title}"
+                        if resolved_title
+                        else f"Depth {cur_depth + 1} reference"
+                    )
+                    if existing is not None:
+                        candidates.append(
+                            BatchPaperItem(
+                                index=0,
+                                url=c_url,
+                                title=c_title or existing.title,
+                                doi=c_doi,
+                                arxiv_id=c_arxiv,
+                                notes=notes[:300],
+                                depth=cur_depth + 1,
+                                parent_paper_id=cur_pid,
+                                parent_title=resolved_title[:240],
+                                status="duplicate",
+                                paper_id=existing.paper_id,
+                                saved_title=existing.title,
+                                message="Already in paper library (skipped download).",
+                                updated_at_ms=now_ms,
+                            )
+                        )
+                    else:
+                        candidates.append(
+                            BatchPaperItem(
+                                index=0,
+                                url=c_url,
+                                title=c_title,
+                                doi=c_doi,
+                                arxiv_id=c_arxiv,
+                                notes=notes[:300],
+                                depth=cur_depth + 1,
+                                parent_paper_id=cur_pid,
+                                parent_title=resolved_title[:240],
+                                status="queued",
+                                message=f"Queued from depth-{cur_depth} references...",
+                                updated_at_ms=now_ms,
+                            )
+                        )
+
+                appended = batch_jobs.append_items(
+                    job.job_id,
+                    candidates,
+                    crawled_paper_id=cur_pid,
+                )
+                to_download = [it for it in appended if it.status == "queued"]
+                if not to_download:
+                    continue
+
+                async def _acquire_one(item: BatchPaperItem) -> tuple[str | None, str, int]:
+                    async with sem:
+                        if batch_jobs.is_job_cancelled(job.job_id):
+                            batch_jobs.update_item(
+                                job.job_id,
+                                item.item_id,
+                                index=item.index,
+                                status="cancelled",
+                                message="Crawl stopped by user.",
+                            )
+                            return None, "", item.depth
+                        batch_jobs.update_item(
+                            job.job_id,
+                            item.item_id,
+                            index=item.index,
+                            status="processing",
+                            message="Downloading and verifying paper...",
+                        )
+                        try:
+                            resp = await asyncio.to_thread(
+                                _invoke_runtime,
+                                {
+                                    "action": "acquire_paper",
+                                    "user_id": job.user_id,
+                                    "url": item.url,
+                                    "title": item.title,
+                                    "doi": item.doi,
+                                    "prompt": item.notes,
+                                },
+                                f"crawl-{job.job_id}-{item.item_id}",
+                            )
+                            ingestion = resp.get("ingestion") or {}
+                            paper = resp.get("paper") or {}
+                            if (
+                                not paper
+                                and isinstance(resp.get("ingested_papers"), list)
+                                and resp["ingested_papers"]
+                            ):
+                                paper = resp["ingested_papers"][0] or {}
+                            saved_pid = str(paper.get("paper_id") or "") or None
+                            saved_title = str(paper.get("title") or "") or None
+                            msg = str(
+                                ingestion.get("message")
+                                or resp.get("response")
+                                or resp.get("error")
+                                or ""
+                            ).strip()
+                            ing_status = str(ingestion.get("status") or "").lower().strip()
+                            if ing_status == "ingested" or saved_pid:
+                                lower_msg = msg.lower()
+                                final_st: Literal[
+                                    "saved", "duplicate", "paywalled", "rejected", "failed"
+                                ] = (
+                                    "duplicate"
+                                    if (
+                                        "already exists" in lower_msg
+                                        or "duplicate" in lower_msg
+                                        or "already in library" in lower_msg
+                                    )
+                                    else "saved"
+                                )
+                            elif ing_status == "paywalled":
+                                final_st = "paywalled"
+                            elif ing_status == "rejected":
+                                final_st = "rejected"
+                            else:
+                                final_st = "failed"
+                            batch_jobs.update_item(
+                                job.job_id,
+                                item.item_id,
+                                index=item.index,
+                                status=final_st,
+                                message=msg or f"Finished with status: {final_st}",
+                                paper_id=saved_pid,
+                                saved_title=saved_title,
+                            )
+                            if final_st == "saved" and saved_pid:
+                                return saved_pid, saved_title or item.title, item.depth
+                            return None, "", item.depth
+                        except Exception as exc:
+                            batch_jobs.update_item(
+                                job.job_id,
+                                item.item_id,
+                                index=item.index,
+                                status="failed",
+                                message=f"Acquisition error ({type(exc).__name__}): {exc}",
+                            )
+                            return None, "", item.depth
+
+                results = await asyncio.gather(*(_acquire_one(it) for it in to_download))
+                for saved_pid, saved_title, item_depth in results:
+                    if (
+                        saved_pid
+                        and item_depth < job.max_depth
+                        and not batch_jobs.is_job_cancelled(job.job_id)
+                    ):
+                        await frontier.put((saved_pid, saved_title, item_depth))
+
+        task = loop.create_task(_run_crawl())
+        background_tasks_registry.add(task)
+        task.add_done_callback(background_tasks_registry.discard)
+
+    def _start_reference_crawl_job(
+        *,
+        paper_id: str,
+        paper_title: str,
+        user_id: str,
+        max_depth: int | None = None,
+        max_papers: int | None = None,
+        max_refs_per_paper: int | None = None,
+    ) -> BatchIngestionJob:
+        """Create a durable recursive reference-crawl job and dispatch hop 0 to SQS or local worker."""
+        eff_depth = max_depth if max_depth is not None else default_crawl_max_depth
+        eff_papers = max_papers if max_papers is not None else default_crawl_max_papers
+        eff_refs = max_refs_per_paper if max_refs_per_paper is not None else default_crawl_max_refs
+        label = f"References: {paper_title[:90]}" if paper_title else f"References: {paper_id}"
+
+        job = batch_jobs.create_job(
+            BatchIngestionJob(
+                user_id=user_id,
+                filename=label,
+                job_type="reference_crawl",
+                seed_paper_id=paper_id,
+                seed_paper_title=paper_title,
+                max_depth=eff_depth,
+                max_papers=eff_papers,
+                max_refs_per_paper=eff_refs,
+                max_concurrency=batch_max_concurrency,
+                status="running",
+            )
+        )
+        if sqs is not None and ingestion_queue_url:
+            msg_body = build_crawl_references_payload_for_sqs(
+                job,
+                paper_id=paper_id,
+                paper_title=paper_title,
+                depth=0,
+            )
+            sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=msg_body)
+            logger.info(
+                "reference_crawl_enqueued_sqs job_id=%s seed_paper=%s max_depth=%d max_papers=%d",
+                job.job_id,
+                paper_id,
+                eff_depth,
+                eff_papers,
+            )
+        else:
+            _schedule_local_reference_crawl_worker(
+                job,
+                paper_id=paper_id,
+                paper_title=paper_title,
+                depth=0,
+            )
+            logger.info(
+                "reference_crawl_started_local job_id=%s seed_paper=%s max_depth=%d max_papers=%d",
+                job.job_id,
+                paper_id,
+                eff_depth,
+                eff_papers,
+            )
+        return job
+
+    def _invoke_upload_stream_with_auto_crawl(
+        payload_dict: dict[str, Any],
+        *,
+        session_id: str,
+        user_id: str,
+    ) -> StreamingResponse:
+        """Proxy an upload SSE stream and auto-trigger a background reference crawl when saved."""
+        base_response = _invoke_runtime_stream(payload_dict, session_id=session_id)
+        if not enable_auto_crawl:
+            return base_response
+
+        async def _tapped_stream() -> Any:
+            buffer = ""
+            crawl_started = False
+            async for raw_chunk in base_response.body_iterator:
+                chunk_bytes = (
+                    raw_chunk if isinstance(raw_chunk, bytes) else str(raw_chunk).encode("utf-8")
+                )
+                text = chunk_bytes.decode("utf-8", errors="replace")
+                buffer += text
+                while "\n\n" in buffer:
+                    frame, buffer = buffer.split("\n\n", 1)
+                    if not frame.strip():
+                        continue
+                    data_lines = [
+                        ln[5:].lstrip()
+                        for ln in frame.splitlines()
+                        if ln.startswith("data:")
+                    ]
+                    emitted_modified = False
+                    if data_lines and not crawl_started:
+                        try:
+                            parsed = json.loads("\n".join(data_lines))
+                        except Exception:
+                            parsed = None
+                        if (
+                            isinstance(parsed, dict)
+                            and parsed.get("type") == "done"
+                            and parsed.get("status") == "ingested"
+                        ):
+                            paper_obj = parsed.get("paper")
+                            if not paper_obj and isinstance(parsed.get("papers"), list) and parsed["papers"]:
+                                paper_obj = parsed["papers"][0]
+                            if (
+                                isinstance(paper_obj, dict)
+                                and paper_obj.get("paper_id")
+                                and not str(paper_obj.get("content_type") or "")
+                                .lower()
+                                .startswith("image/")
+                            ):
+                                crawl_started = True
+                                try:
+                                    crawl_job = _start_reference_crawl_job(
+                                        paper_id=str(paper_obj["paper_id"]),
+                                        paper_title=str(paper_obj.get("title") or ""),
+                                        user_id=user_id,
+                                    )
+                                    now_ms = int(time.time() * 1000)
+                                    created_ev = {
+                                        "type": "batch_job_created",
+                                        "job": crawl_job.model_dump(mode="json"),
+                                        "timestamp_ms": now_ms,
+                                    }
+                                    yield (
+                                        f"event: batch_job_created\n"
+                                        f"data: {json.dumps(created_ev)}\n\n"
+                                    ).encode()
+                                    parsed["batch_job"] = crawl_job.model_dump(mode="json")
+                                    yield (
+                                        f"event: done\n"
+                                        f"data: {json.dumps(parsed)}\n\n"
+                                    ).encode()
+                                    emitted_modified = True
+                                except Exception as exc:
+                                    logger.warning(
+                                        "auto_reference_crawl_trigger_failed paper_id=%s err=%s",
+                                        paper_obj.get("paper_id"),
+                                        exc,
+                                    )
+                    if not emitted_modified:
+                        yield f"{frame}\n\n".encode()
+            if buffer.strip():
+                yield buffer.encode("utf-8")
+
+        return StreamingResponse(
+            _tapped_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.get("/api/ingestion-jobs", response_model=list[BatchIngestionJob])
     @app.get("/ingestion-jobs", response_model=list[BatchIngestionJob])
     def list_ingestion_jobs(
@@ -1046,7 +1445,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[BatchIngestionJob]:
-        """List recent batch reading-list ingestion jobs for the current user."""
+        """List recent batch reading-list & reference-crawl jobs for the current user."""
         user = _authenticate(authorization, x_origin_verify)
         return batch_jobs.list_jobs(user_id=user.user_id, limit=max(1, min(limit, 50)))
 
@@ -1057,12 +1456,49 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> BatchIngestionJob:
-        """Return live per-paper progress for a batch ingestion job."""
+        """Return live per-paper progress for a batch ingestion or reference-crawl job."""
         _authenticate(authorization, x_origin_verify)
         job = batch_jobs.get_job(job_id, include_items=True)
         if job is None:
             raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
         return job
+
+    @app.post("/api/ingestion-jobs/{job_id}/cancel", response_model=BatchIngestionJob)
+    @app.post("/ingestion-jobs/{job_id}/cancel", response_model=BatchIngestionJob)
+    def cancel_ingestion_job(
+        job_id: str,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> BatchIngestionJob:
+        """Stop/cancel a running batch ingestion or recursive reference-crawl job."""
+        _authenticate(authorization, x_origin_verify)
+        job = batch_jobs.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
+        return job
+
+    @app.post("/api/papers/{paper_id}/crawl-references", response_model=BatchIngestionJob)
+    @app.post("/papers/{paper_id}/crawl-references", response_model=BatchIngestionJob)
+    async def trigger_paper_reference_crawl(
+        paper_id: str,
+        payload: ReferenceCrawlRequest | None = None,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> BatchIngestionJob:
+        """Start a recursive background reference crawl from an existing library paper."""
+        user = _authenticate(authorization, x_origin_verify)
+        doc = store.get(paper_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        req = payload or ReferenceCrawlRequest()
+        return _start_reference_crawl_job(
+            paper_id=doc.metadata.paper_id,
+            paper_title=doc.metadata.title,
+            user_id=user.user_id,
+            max_depth=req.max_depth,
+            max_papers=req.max_papers,
+            max_refs_per_paper=req.max_refs_per_paper,
+        )
 
     @app.post("/api/papers/ingest-staged", response_model=PaperMetadata)
     @app.post("/papers/ingest-staged", response_model=PaperMetadata)
@@ -1090,7 +1526,15 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Upload ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
-        return sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
+        saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
+        if enable_auto_crawl:
+            with contextlib.suppress(Exception):
+                _start_reference_crawl_job(
+                    paper_id=saved_meta.paper_id,
+                    paper_title=saved_meta.title,
+                    user_id=user.user_id,
+                )
+        return saved_meta
 
     @app.post("/api/papers/ingest-staged/stream")
     @app.post("/papers/ingest-staged/stream")
@@ -1130,7 +1574,7 @@ def create_app(
             except Exception as exc:
                 logger.warning("Failed staged reading-list precheck (%s); falling back to runtime", exc)
 
-        return _invoke_runtime_stream(
+        return _invoke_upload_stream_with_auto_crawl(
             {
                 "action": "ingest_s3",
                 "user_id": user.user_id,
@@ -1140,6 +1584,7 @@ def create_app(
                 "title": payload.title,
             },
             session_id=f"ingest-{uuid.uuid4()}",
+            user_id=user.user_id,
         )
 
     @app.post("/api/papers/upload", response_model=PaperMetadata)
@@ -1169,7 +1614,15 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Upload ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
-        return sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
+        saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
+        if enable_auto_crawl:
+            with contextlib.suppress(Exception):
+                _start_reference_crawl_job(
+                    paper_id=saved_meta.paper_id,
+                    paper_title=saved_meta.title,
+                    user_id=user.user_id,
+                )
+        return saved_meta
 
     @app.post("/api/papers/upload/stream")
     @app.post("/papers/upload/stream")
@@ -1197,7 +1650,7 @@ def create_app(
                     user_id=user.user_id,
                 )
                 return _batch_job_sse_response(job)
-        return _invoke_runtime_stream(
+        return _invoke_upload_stream_with_auto_crawl(
             {
                 "action": "ingest_upload",
                 "user_id": user.user_id,
@@ -1207,6 +1660,7 @@ def create_app(
                 "file_b64": base64.b64encode(raw_bytes).decode("ascii"),
             },
             session_id=f"upload-{uuid.uuid4()}",
+            user_id=user.user_id,
         )
 
     @app.post("/api/papers/link", response_model=PaperMetadata)

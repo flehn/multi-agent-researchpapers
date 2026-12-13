@@ -10,6 +10,7 @@ interface PapersPageProps {
   ingestionJob: IngestionJobState | null;
   batchJobs: BatchIngestionJob[];
   onDismissBatchJob: (jobId: string) => void;
+  onCancelBatchJob?: (jobId: string) => void;
   linkUrl: string;
   fileInputRef: RefObject<HTMLInputElement | null>;
   onLinkUrlChange: (url: string) => void;
@@ -54,6 +55,7 @@ export function PapersPage({
   ingestionJob,
   batchJobs,
   onDismissBatchJob,
+  onCancelBatchJob,
   linkUrl,
   fileInputRef,
   onLinkUrlChange,
@@ -194,6 +196,7 @@ export function PapersPage({
                 job={ingestionJob}
                 batchJobs={batchJobs}
                 onDismissBatchJob={onDismissBatchJob}
+                onCancelBatchJob={onCancelBatchJob}
                 linkUrl={linkUrl}
                 onLinkUrlChange={onLinkUrlChange}
                 fileInputRef={fileInputRef}

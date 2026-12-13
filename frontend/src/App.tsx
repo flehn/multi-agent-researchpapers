@@ -30,6 +30,7 @@ import {
   VisualEvidence,
   addPaperLinkStream,
   askPapersStream,
+  cancelIngestionJob,
   deleteChat,
   deletePaper,
   getApiCallLogs,
@@ -722,6 +723,10 @@ export function App() {
       } else if (outcome.status === "ingested" && outcome.paper) {
         const primary = outcome.paper;
         setPapers((prev) => [primary, ...prev.filter((p) => p.paper_id !== primary.paper_id)]);
+        if (outcome.batchJob) {
+          const crawlJob = outcome.batchJob;
+          setBatchJobs((prev) => [crawlJob, ...prev.filter((j) => j.job_id !== crawlJob.job_id)]);
+        }
         // Refresh catalog so multi-paper extractions (e.g. from a screenshot of URLs) all appear
         await refreshPapers(accessToken);
       }
@@ -1221,6 +1226,17 @@ export function App() {
           onDismissBatchJob={(jobId) =>
             setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
           }
+          onCancelBatchJob={(jobId) => {
+            void cancelIngestionJob(jobId, accessToken)
+              .then((updated) => {
+                setBatchJobs((prev) =>
+                  prev.map((j) => (j.job_id === updated.job_id ? updated : j))
+                );
+              })
+              .catch(() => {
+                /* ignore transient cancel failure; next poll reconciles */
+              });
+          }}
           linkUrl={linkUrl}
           fileInputRef={fileInputRef}
           onLinkUrlChange={setLinkUrl}

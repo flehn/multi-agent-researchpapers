@@ -73,6 +73,10 @@ from app.agents.download_agent import (
 from app.agents.fact_extractor import extract_and_verify_paper_facts
 from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.models import ModelProviderFactory
+from app.agents.reference_crawler_agent import (
+    ReferenceCrawlerResult,
+    run_reference_crawler_agent,
+)
 from app.agents.tool_names import (
     assert_unique_tool_names,
     tool_name_of,
@@ -909,6 +913,48 @@ class AgentSystemFactory:
             message=dl_result.message or "Paper was not saved.",
             warnings=dl_result.warnings,
         )
+
+    async def crawl_paper_references(
+        self,
+        *,
+        paper_id: str,
+        depth: int = 0,
+        max_refs_per_paper: int | None = None,
+        user_id: str = "anonymous",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> ReferenceCrawlerResult:
+        """Invoke the dedicated ``reference_crawler_agent`` (OpenRouter + Stash + Todos)."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        outcome = await run_reference_crawler_agent(
+            settings=self.settings,
+            model_factory=self.model_factory,
+            paper_store=self.paper_store,
+            paper_id=paper_id,
+            depth=depth,
+            max_refs_per_paper=max_refs_per_paper,
+            user_id=user_id,
+            http_client=http_client,
+        )
+        self._save_trace(
+            self._build_trace_record(
+                wm,
+                trace_id=trace_id,
+                action="ingest_link",
+                status="ok" if outcome.status in {"completed", "no_references"} else "error",
+                started_at_ms=started_ms,
+                input_summary=f"crawl_references:{paper_id} (depth={depth})",
+                output_summary=outcome.message[:500],
+                error=None if outcome.status in {"completed", "no_references"} else outcome.message,
+                metrics={
+                    "reference_crawler_model": outcome.model_used,
+                    "discovered_references_count": len(outcome.discovered_references),
+                    "depth": depth,
+                },
+            )
+        )
+        return outcome
 
     async def ingest_link(
         self,

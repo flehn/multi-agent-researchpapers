@@ -467,6 +467,7 @@ interface IngestionPanelProps {
   job: IngestionJobState | null;
   batchJobs?: BatchIngestionJob[];
   onDismissBatchJob?: (jobId: string) => void;
+  onCancelBatchJob?: (jobId: string) => void;
   linkUrl: string;
   onLinkUrlChange: (url: string) => void;
   fileInputRef: RefObject<HTMLInputElement | null>;
@@ -483,6 +484,7 @@ export function IngestionPanel({
   job,
   batchJobs = [],
   onDismissBatchJob,
+  onCancelBatchJob,
   linkUrl,
   onLinkUrlChange,
   fileInputRef,
@@ -879,6 +881,7 @@ export function IngestionPanel({
               batchJob={bj}
               onOpenPaper={onOpenPaper}
               onAskPaper={onAskPaper}
+              onCancel={onCancelBatchJob ? () => onCancelBatchJob(bj.job_id) : undefined}
               onDismiss={onDismissBatchJob ? () => onDismissBatchJob(bj.job_id) : undefined}
             />
           ))}
@@ -892,40 +895,52 @@ function BatchJobQueueCard({
   batchJob,
   onOpenPaper,
   onAskPaper,
+  onCancel,
   onDismiss,
 }: {
   batchJob: BatchIngestionJob;
   onOpenPaper: (paperId: string) => void;
   onAskPaper: (paperId: string) => void;
+  onCancel?: () => void;
   onDismiss?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [filter, setFilter] = useState<"all" | "active" | "saved" | "issues">("all");
 
+  const isRefCrawl = batchJob.job_type === "reference_crawl";
+  const cancelledCount = batchJob.cancelled_count ?? 0;
   const finishedCount =
     batchJob.saved_count +
     batchJob.duplicate_count +
     batchJob.paywalled_count +
     batchJob.rejected_count +
-    batchJob.failed_count;
+    batchJob.failed_count +
+    cancelledCount;
+  const isActive = batchJob.status === "queued" || batchJob.status === "running";
   const pct =
     batchJob.total_items > 0
       ? Math.min(100, Math.round((finishedCount / batchJob.total_items) * 100))
-      : 100;
-  const isActive = batchJob.status === "queued" || batchJob.status === "running";
+      : isActive
+        ? 8
+        : 100;
 
   const filteredItems = batchJob.items.filter((item: BatchPaperItem) => {
     if (filter === "active") return item.status === "processing" || item.status === "queued";
     if (filter === "saved") return item.status === "saved" || item.status === "duplicate";
     if (filter === "issues") {
-      return item.status === "paywalled" || item.status === "rejected" || item.status === "failed";
+      return (
+        item.status === "paywalled" ||
+        item.status === "rejected" ||
+        item.status === "failed" ||
+        item.status === "cancelled"
+      );
     }
     return true;
   });
 
   const statusTone = isActive
     ? "running"
-    : batchJob.status === "failed"
+    : batchJob.status === "failed" || batchJob.status === "cancelled"
       ? "failed"
       : "ingested";
 
@@ -933,21 +948,44 @@ function BatchJobQueueCard({
     <div className={`ingest-card status-${statusTone}`}>
       <div className="ingest-card-head">
         <div className="ingest-card-title-row">
-          <span className="ingest-type-badge">QUEUE</span>
+          <span className="ingest-type-badge">{isRefCrawl ? "REF CRAWL" : "QUEUE"}</span>
           <div className="ingest-card-titles">
             <div className="ingest-card-label" title={batchJob.filename}>
               {batchJob.filename}
             </div>
             <div className="ingest-card-sub">
-              {finishedCount} / {batchJob.total_items} processed · {batchJob.max_concurrency} concurrent workers
-              {batchJob.skipped_non_paper_count > 0
-                ? ` · ${batchJob.skipped_non_paper_count} non-paper skipped`
-                : ""}
+              {isRefCrawl ? (
+                <>
+                  {batchJob.status === "cancelled"
+                    ? "Crawl stopped"
+                    : batchJob.total_items === 0 && isActive
+                      ? "Extracting references with meta/muse-ember-1.1..."
+                      : `${finishedCount} / ${batchJob.total_items} processed`}
+                  {` · Depth ${batchJob.current_depth ?? 0}/${batchJob.max_depth ?? 3} · max ${batchJob.max_papers ?? 50} papers`}
+                </>
+              ) : (
+                <>
+                  {finishedCount} / {batchJob.total_items} processed · {batchJob.max_concurrency} concurrent workers
+                  {batchJob.skipped_non_paper_count > 0
+                    ? ` · ${batchJob.skipped_non_paper_count} non-paper skipped`
+                    : ""}
+                </>
+              )}
             </div>
           </div>
         </div>
         <div className="ingest-card-actions">
           <span className="ingest-elapsed">{pct}%</span>
+          {isActive && onCancel && (
+            <button
+              type="button"
+              className="ingest-mini-btn"
+              onClick={onCancel}
+              aria-label={isRefCrawl ? "Stop reference crawl" : "Stop batch queue"}
+            >
+              {isRefCrawl ? "Stop Crawl" : "Stop"}
+            </button>
+          )}
           {!isActive && onDismiss && (
             <button
               type="button"
@@ -1001,6 +1039,11 @@ function BatchJobQueueCard({
         {batchJob.rejected_count + batchJob.failed_count > 0 && (
           <span className="ingest-mini-btn" style={{ cursor: "default" }}>
             Failed/Rejected: {batchJob.rejected_count + batchJob.failed_count}
+          </span>
+        )}
+        {cancelledCount > 0 && (
+          <span className="ingest-mini-btn" style={{ cursor: "default" }}>
+            Cancelled: {cancelledCount}
           </span>
         )}
       </div>

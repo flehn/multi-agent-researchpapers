@@ -74,13 +74,18 @@ class ModelProviderFactory:
     def resolve_effective_model(
         self,
         *,
-        role: Literal["orchestrator", "download_agent"] = "orchestrator",
+        role: Literal["orchestrator", "download_agent", "reference_crawler"] = "orchestrator",
         model_id_override: str | None = None,
     ) -> tuple[ModelProviderName, str]:
         """Resolve (provider, model_id) for the given role and optional per-request override."""
         if role == "download_agent":
             if self.settings.download_agent_provider == "openrouter":
                 target = (model_id_override or self.settings.download_agent_model_id).strip()
+                return infer_provider_for_model_id(target, default_provider="openrouter"), target
+            return self.settings.resolve_model(model_id_override)
+        if role == "reference_crawler":
+            if self.settings.reference_crawler_provider == "openrouter":
+                target = (model_id_override or self.settings.reference_crawler_model_id).strip()
                 return infer_provider_for_model_id(target, default_provider="openrouter"), target
             return self.settings.resolve_model(model_id_override)
         return self.settings.resolve_model(model_id_override)
@@ -131,28 +136,40 @@ class ModelProviderFactory:
 
     def build(
         self,
-        role: Literal["orchestrator", "download_agent"] = "orchestrator",
+        role: Literal["orchestrator", "download_agent", "reference_crawler"] = "orchestrator",
         *,
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,
         model_id_override: str | None = None,
     ) -> Model:
-        temperature = 0.1 if role == "download_agent" else 0.2
+        temperature = 0.1 if role in {"download_agent", "reference_crawler"} else 0.2
 
-        if role == "download_agent" and self.settings.download_agent_provider == "openrouter":
+        is_openrouter_specialist = (
+            (role == "download_agent" and self.settings.download_agent_provider == "openrouter")
+            or (
+                role == "reference_crawler"
+                and self.settings.reference_crawler_provider == "openrouter"
+            )
+        )
+        if is_openrouter_specialist:
             openrouter_key = self._resolve_openrouter_api_key()
             if openrouter_key:
-                primary_id = (model_id_override or self.settings.download_agent_model_id).strip()
-                fallback_id = (
-                    ""
-                    if model_id_override
-                    else self.settings.download_agent_fallback_model_id.strip()
-                )
+                if role == "reference_crawler":
+                    default_primary = self.settings.reference_crawler_model_id
+                    default_fallback = self.settings.reference_crawler_fallback_model_id.strip()
+                    base_url = self.settings.reference_crawler_base_url
+                else:
+                    default_primary = self.settings.download_agent_model_id
+                    default_fallback = self.settings.download_agent_fallback_model_id.strip()
+                    base_url = self.settings.download_agent_base_url
+
+                primary_id = (model_id_override or default_primary).strip()
+                fallback_id = "" if model_id_override else default_fallback
                 return self._build_openrouter_model(
                     model_id=primary_id,
                     temperature=temperature,
                     fallback_model_id=fallback_id,
-                    base_url=self.settings.download_agent_base_url,
+                    base_url=base_url,
                 )
 
         effective_provider, effective_model_id = self.resolve_effective_model(

@@ -86,6 +86,7 @@ class InvocationRequest(BaseModel):
         "ingest_s3",
         "acquire_paper",
         "backfill_facts",
+        "crawl_references",
     ] = "ask"
     prompt: str | None = Field(default=None, max_length=32000)
     stream: bool = False
@@ -94,6 +95,9 @@ class InvocationRequest(BaseModel):
     title: str | None = None
     authors: str | None = None
     doi: str | None = None
+    paper_id: str | None = None
+    depth: int = Field(default=0, ge=0, le=10)
+    max_refs_per_paper: int | None = Field(default=None, ge=1, le=100)
     filename: str | None = None
     content_type: str | None = None
     file_b64: str | None = None
@@ -122,6 +126,7 @@ class InvocationResponse(BaseModel):
     ingested_papers: list[PaperMetadata] = Field(default_factory=list)
     ingestion: IngestionResult | None = None
     backfill: BackfillFactsResult | None = None
+    crawl_result: dict[str, Any] | None = None
     error: str | None = None
     timestamp_ms: int
 
@@ -531,6 +536,42 @@ def create_app(
                 ],
                 ingestion=outcome,
                 error=None if outcome.status == "ingested" else outcome.message,
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "crawl_references":
+            if not payload.paper_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="paper_id is required for crawl_references.",
+                )
+            crawl = await system.crawl_paper_references(
+                paper_id=payload.paper_id,
+                depth=payload.depth,
+                max_refs_per_paper=payload.max_refs_per_paper,
+                user_id=user_id,
+                http_client=http_client,
+            )
+            crawl_payload = {
+                "status": crawl.status,
+                "paper_id": crawl.paper_id,
+                "paper_title": crawl.paper_title,
+                "depth": crawl.depth,
+                "model_used": crawl.model_used,
+                "message": crawl.message,
+                "discovered_references": [
+                    ref.model_dump(mode="json") for ref in crawl.discovered_references
+                ],
+                "saved_paper_ids": crawl.saved_paper_ids,
+                "stash_paths": crawl.stash_paths,
+                "stop_reason": crawl.stop_reason,
+            }
+            return InvocationResponse(
+                response=crawl.message,
+                session_id=session_id,
+                model_id=crawl.model_used or cfg.reference_crawler_model_id,
+                crawl_result=crawl_payload,
+                error=None if crawl.status in {"completed", "no_references"} else crawl.message,
                 timestamp_ms=int(time.time() * 1000),
             )
 

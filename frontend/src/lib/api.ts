@@ -648,7 +648,8 @@ export type BatchPaperItemStatus =
   | "duplicate"
   | "paywalled"
   | "rejected"
-  | "failed";
+  | "failed"
+  | "cancelled";
 
 export interface BatchPaperItem {
   item_id: string;
@@ -658,6 +659,9 @@ export interface BatchPaperItem {
   doi: string;
   arxiv_id: string;
   notes: string;
+  depth?: number;
+  parent_paper_id?: string | null;
+  parent_title?: string;
   status: BatchPaperItemStatus;
   paper_id?: string | null;
   saved_title?: string | null;
@@ -669,7 +673,22 @@ export interface BatchIngestionJob {
   job_id: string;
   user_id: string;
   filename: string;
-  status: "queued" | "running" | "completed" | "completed_with_errors" | "failed";
+  job_type?: "reading_list" | "reference_crawl";
+  seed_paper_id?: string | null;
+  seed_paper_title?: string;
+  max_depth?: number;
+  max_papers?: number;
+  max_refs_per_paper?: number;
+  current_depth?: number;
+  cancelled?: boolean;
+  crawled_paper_ids?: string[];
+  status:
+    | "queued"
+    | "running"
+    | "completed"
+    | "completed_with_errors"
+    | "failed"
+    | "cancelled";
   created_at_ms: number;
   updated_at_ms: number;
   max_concurrency: number;
@@ -681,6 +700,7 @@ export interface BatchIngestionJob {
   paywalled_count: number;
   rejected_count: number;
   failed_count: number;
+  cancelled_count?: number;
   skipped_non_paper_count: number;
   truncated_count: number;
   items: BatchPaperItem[];
@@ -1360,6 +1380,36 @@ export async function getIngestionJob(
       method: "GET",
       headers: authHeaders(token),
     }
+  );
+}
+
+export async function cancelIngestionJob(
+  jobId: string,
+  token: string | null
+): Promise<BatchIngestionJob> {
+  return tracedFetch<BatchIngestionJob>(
+    `/ingestion-jobs/${encodeURIComponent(jobId)}/cancel`,
+    {
+      method: "POST",
+      headers: authHeaders(token),
+    }
+  );
+}
+
+export async function triggerPaperReferenceCrawl(
+  paperId: string,
+  token: string | null,
+  options?: { max_depth?: number; max_papers?: number; max_refs_per_paper?: number }
+): Promise<BatchIngestionJob> {
+  const body = JSON.stringify(options ?? {});
+  return tracedFetch<BatchIngestionJob>(
+    `/papers/${encodeURIComponent(paperId)}/crawl-references`,
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
   );
 }
 

@@ -153,6 +153,20 @@ class Settings(BaseSettings):
     download_agent_max_total_tokens: int = Field(default=64000, ge=256)
     download_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
 
+    # Dedicated Reference Crawler Agent (OpenRouter meta/muse-ember-1.1:free + Stash + Todos)
+    enable_reference_crawler: bool = True
+    reference_crawler_provider: Literal["openrouter", "default"] = "openrouter"
+    reference_crawler_base_url: str = "https://openrouter.ai/api/v1"
+    reference_crawler_model_id: str = "meta/muse-ember-1.1:free"
+    reference_crawler_fallback_model_id: str = "thinkingmachines/inkling-2-mini"
+    reference_crawler_max_depth: int = Field(default=3, ge=1, le=6)
+    reference_crawler_max_papers: int = Field(default=50, ge=1, le=500)
+    reference_crawler_max_refs_per_paper: int = Field(default=20, ge=1, le=100)
+    reference_crawler_max_turns: int = Field(default=12, ge=1, le=30)
+    reference_crawler_max_tool_calls: int = Field(default=40, ge=1, le=120)
+    reference_crawler_max_total_tokens: int = Field(default=96000, ge=256)
+    reference_crawler_timeout_seconds: float = Field(default=150.0, gt=1.0)
+
     # Bundled + custom skill directories for Strands AgentSkills
     enable_default_skills: bool = True
     agent_skills_dirs: str = ""
@@ -250,6 +264,14 @@ class Settings(BaseSettings):
                     f"dedicated paper_download_agent ({self.download_agent_provider}: "
                     f"{self.download_agent_model_id}, fallback={self.download_agent_fallback_model_id})"
                     if self.enable_download_agent
+                    else "disabled"
+                ),
+                "reference_crawler": (
+                    f"dedicated reference_crawler_agent ({self.reference_crawler_provider}: "
+                    f"{self.reference_crawler_model_id}, fallback={self.reference_crawler_fallback_model_id}, "
+                    f"depth<={self.reference_crawler_max_depth}, max_papers={self.reference_crawler_max_papers}, "
+                    f"max_refs={self.reference_crawler_max_refs_per_paper})"
+                    if self.enable_reference_crawler
                     else "disabled"
                 ),
                 "python_repl": (

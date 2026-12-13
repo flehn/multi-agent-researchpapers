@@ -1,0 +1,314 @@
+"""Deterministic extraction of bibliographic references from research papers.
+
+Parses the ``References`` / ``Bibliography`` / ``Works Cited`` section of an ingested
+paper to produce structured ``ReferenceCandidate`` records (DOI, arXiv ID, URL, title,
+authors, year) suitable for offloading to Strands Stash and feeding into the
+``reference_crawler_agent``.
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field
+
+from paper_core.dynamodb_store import normalize_arxiv_id, normalize_doi, normalize_title
+from paper_core.reading_list import _is_non_paper_url
+
+# Section heading patterns for reference lists (markdown headings or plain PDF lines).
+_REF_HEADING_RE = re.compile(
+    r"^(?:\s*#{1,6}\s+|\s*\d+(?:\.\d+)*\.?\s+|\s*)"
+    r"(?:references|bibliography|works\s+cited|literature\s+cited|cited\s+literature)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Stop headings that sometimes appear after references (e.g., Appendix / Supplementary).
+_POST_REF_HEADING_RE = re.compile(
+    r"^(?:\s*#{1,6}\s+|\s*)(?:appendix(?:\s+[a-z0-9]+)?|supplementary\s+material|acknowledg(?:e)?ments?)\b.*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Numbered citation start: "[1] ..." or "1. ..." or "(1) ..."
+_NUMBERED_REF_START_RE = re.compile(r"^\s*(?:\[(\d{1,4})\]|(\d{1,4})\.\s+|\((\d{1,4})\)\s+)")
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
+_DOI_RE = re.compile(
+    r"(?:doi[:\s]+|https?://(?:dx\.)?doi\.org/)(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)",
+    re.IGNORECASE,
+)
+_BARE_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
+_ARXIV_RE = re.compile(r"\barxiv[:\s]+(\d{4}\.\d{4,5})(?:v\d+)?\b", re.IGNORECASE)
+_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+_QUOTED_TITLE_RE = re.compile(r'["“]([^"”]{12,240})["”]')
+
+
+class ReferenceCandidate(BaseModel):
+    """Single bibliographic reference extracted from a paper's reference list."""
+
+    title: str = ""
+    authors: str = ""
+    year: str = ""
+    doi: str = ""
+    arxiv_id: str = ""
+    url: str = ""
+    raw_citation: str = ""
+
+
+class ReferenceExtractionResult(BaseModel):
+    """Result of deterministic reference section extraction."""
+
+    references_section_text: str = ""
+    candidates: list[ReferenceCandidate] = Field(default_factory=list)
+    total_detected: int = 0
+    truncated_count: int = 0
+
+
+def _clean_url(raw: str) -> str:
+    return raw.strip().rstrip(".,;:!?)]}>\"'")
+
+
+def _extract_title_from_citation(entry: str) -> str:
+    """Heuristically extract a paper title from a raw bibliographic citation string."""
+    quoted = _QUOTED_TITLE_RE.search(entry)
+    if quoted:
+        return re.sub(r"\s+", " ", quoted.group(1)).strip(" .,:;")
+
+    # Strip leading numbering like "[12] " or "12. "
+    body = _NUMBERED_REF_START_RE.sub("", entry).strip()
+    # Remove URLs and DOI suffixes to avoid picking them as title.
+    body_no_urls = _URL_RE.sub("", body)
+    body_no_urls = _DOI_RE.sub("", body_no_urls)
+    body_no_urls = _ARXIV_RE.sub("", body_no_urls)
+
+    # Split on ". " segments; in standard academic styles (APA/IEEE/ACM/NeurIPS):
+    #   Authors. (Year). Title. Venue.
+    #   Authors. Title. In Proceedings..., Year.
+    segments = [seg.strip(" ,;:") for seg in re.split(r"\.\s+", body_no_urls) if seg.strip()]
+    best = ""
+    for idx, seg in enumerate(segments):
+        # Skip pure year segments like "(2023)" or "2023"
+        if re.fullmatch(r"\(?(?:19|20)\d{2}[a-z]?\)?", seg):
+            continue
+        # First segment is usually authors if there are >= 2 segments and it contains commas/initials
+        if idx == 0 and len(segments) >= 2 and ("," in seg or " and " in seg.lower()):
+            continue
+        if len(seg) < 12 or len(seg) > 260:
+            continue
+        lower = seg.lower()
+        if lower.startswith(("in ", "proceedings of ", "journal of ", "ieee ", "acm ", "pp.", "vol.")):
+            continue
+        # Strip leading "(2023) " if APA style attached year to title
+        cleaned = re.sub(r"^\(?(?:19|20)\d{2}[a-z]?\)?[\s.:-]+", "", seg).strip()
+        if len(cleaned) >= 12:
+            best = cleaned
+            break
+
+    if not best and segments:
+        # Fallback: pick longest plausible non-author segment
+        for seg in segments:
+            cleaned = re.sub(r"^\(?(?:19|20)\d{2}[a-z]?\)?[\s.:-]+", "", seg).strip()
+            if 15 <= len(cleaned) <= 240:
+                best = cleaned
+                break
+    return re.sub(r"\s+", " ", best).strip(" .,:;")[:240]
+
+
+def _extract_authors_from_citation(entry: str) -> str:
+    body = _NUMBERED_REF_START_RE.sub("", entry).strip()
+    # Often authors precede "(2023)" or first ". "
+    m = re.match(r"^([^.(\n]{3,160})(?:\s*\((?:19|20)\d{2}[a-z]?\)|\.\s+)", body)
+    if m:
+        candidate = re.sub(r"\s+", " ", m.group(1)).strip(" ,;:")
+        if len(candidate) >= 3 and not candidate.lower().startswith("http"):
+            return candidate[:160]
+    return ""
+
+
+def candidate_dedup_keys(
+    *,
+    doi: str = "",
+    arxiv_id: str = "",
+    url: str = "",
+    title: str = "",
+) -> set[str]:
+    """Compute canonical deduplication keys for a paper/reference candidate."""
+    keys: set[str] = set()
+    ndoi = normalize_doi(doi)
+    if ndoi:
+        keys.add(f"doi:{ndoi}")
+    narxiv = normalize_arxiv_id(arxiv_id or url)
+    if narxiv:
+        keys.add(f"arxiv:{narxiv}")
+    nurl = _clean_url(url).rstrip("/").lower()
+    if nurl:
+        keys.add(f"url:{nurl}")
+    ntitle = normalize_title(title)
+    if len(ntitle) >= 12:
+        keys.add(f"title:{ntitle}")
+    return keys
+
+
+def extract_references_section(full_text: str) -> str:
+    """Locate and return the References / Bibliography section of a paper."""
+    if not full_text or not full_text.strip():
+        return ""
+
+    matches = list(_REF_HEADING_RE.finditer(full_text))
+    if matches:
+        # Use the last matching heading (to skip table of contents mentions).
+        start = matches[-1].start()
+        tail = full_text[start:]
+        # Trim trailing appendix if it appears well after the references start.
+        post = _POST_REF_HEADING_RE.search(tail[200:])
+        if post:
+            tail = tail[: 200 + post.start()]
+        return tail.strip()
+
+    # Fallback: take the last 25% of the paper (capped at 40k chars) where references usually live.
+    tail_len = min(40_000, max(4_000, len(full_text) // 4))
+    return full_text[-tail_len:].strip()
+
+
+def _split_reference_entries(section_text: str) -> list[str]:
+    """Split a references section into individual citation entries."""
+    lines = [line.rstrip() for line in section_text.splitlines()]
+    # Skip the heading line itself if present.
+    if lines and _REF_HEADING_RE.match(lines[0]):
+        lines = lines[1:]
+
+    entries: list[str] = []
+    current: list[str] = []
+
+    def _flush() -> None:
+        if current:
+            joined = re.sub(r"\s+", " ", " ".join(current)).strip()
+            if len(joined) >= 20:
+                entries.append(joined)
+            current.clear()
+
+    numbered_count = sum(1 for ln in lines if _NUMBERED_REF_START_RE.match(ln))
+    use_numbered = numbered_count >= 2
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if not use_numbered:
+                _flush()
+            continue
+        # Skip page markers inserted by our PDF parser (e.g. "## Page 12" or "--- Page 12 ---")
+        if re.match(r"^(?:##\s*Page\s+\d+|---\s*Page\s+\d+\s*---|Page\s+\d+)$", stripped, re.IGNORECASE):
+            continue
+        if use_numbered and _NUMBERED_REF_START_RE.match(stripped):
+            _flush()
+            current.append(stripped)
+        elif not use_numbered and current and re.match(r"^[A-Z][a-zA-Z'-]+,\s+[A-Z]", stripped):
+            # New author-year entry starting with "Surname, F."
+            _flush()
+            current.append(stripped)
+        else:
+            current.append(stripped)
+    _flush()
+    return entries
+
+
+def extract_reference_candidates(
+    full_text: str,
+    *,
+    max_refs: int = 20,
+    exclude_keys: set[str] | None = None,
+) -> ReferenceExtractionResult:
+    """Extract up to ``max_refs`` structured, deduplicated reference candidates from a paper."""
+    section_text = extract_references_section(full_text)
+    if not section_text:
+        return ReferenceExtractionResult()
+
+    raw_entries = _split_reference_entries(section_text)
+    seen: set[str] = set(exclude_keys or set())
+    scored: list[tuple[int, int, ReferenceCandidate]] = []
+
+    for idx, entry in enumerate(raw_entries):
+        urls = [_clean_url(u) for u in _URL_RE.findall(entry)]
+        paper_url = ""
+        for u in urls:
+            if not _is_non_paper_url(u):
+                parsed = urlparse(u)
+                if parsed.scheme in {"http", "https"} and parsed.netloc:
+                    paper_url = u
+                    break
+
+        doi = ""
+        doi_m = _DOI_RE.search(entry) or _BARE_DOI_RE.search(entry)
+        if doi_m:
+            doi = normalize_doi(doi_m.group(1))
+
+        arxiv_id = ""
+        arxiv_m = _ARXIV_RE.search(entry)
+        if arxiv_m:
+            arxiv_id = normalize_arxiv_id(arxiv_m.group(1))
+        elif paper_url:
+            arxiv_id = normalize_arxiv_id(paper_url)
+
+        # If the citation explicitly links only to non-paper hosts (e.g. YouTube, X/Twitter)
+        # and has no DOI or arXiv ID, skip it as a non-paper reference.
+        if urls and not paper_url and not doi and not arxiv_id:
+            continue
+
+        if not paper_url and arxiv_id:
+            paper_url = f"https://arxiv.org/abs/{arxiv_id}"
+        elif not paper_url and doi:
+            paper_url = f"https://doi.org/{doi}"
+
+        title = _extract_title_from_citation(entry)
+        authors = _extract_authors_from_citation(entry)
+        year_m = _YEAR_RE.search(entry)
+        year = year_m.group(1) if year_m else ""
+
+        if not (doi or arxiv_id or paper_url or len(title) >= 16):
+            continue
+
+        keys = candidate_dedup_keys(doi=doi, arxiv_id=arxiv_id, url=paper_url, title=title)
+        if keys and (keys & seen):
+            continue
+        seen.update(keys)
+
+        # Prioritize directly resolvable citations (arXiv/DOI/URL) while preserving citation order.
+        priority = 0
+        if arxiv_id:
+            priority += 3
+        if doi:
+            priority += 2
+        if paper_url:
+            priority += 1
+        if len(title) >= 20:
+            priority += 1
+
+        scored.append(
+            (
+                priority,
+                -idx,
+                ReferenceCandidate(
+                    title=title,
+                    authors=authors,
+                    year=year,
+                    doi=doi,
+                    arxiv_id=arxiv_id,
+                    url=paper_url,
+                    raw_citation=entry[:600],
+                ),
+            )
+        )
+
+    # Sort by priority descending, preserving original reference order for ties.
+    scored.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
+    total_detected = len(scored)
+    cap = max(1, min(max_refs, 100))
+    selected = [cand for _, _, cand in scored[:cap]]
+    truncated = max(0, total_detected - len(selected))
+
+    return ReferenceExtractionResult(
+        references_section_text=section_text,
+        candidates=selected,
+        total_detected=total_detected,
+        truncated_count=truncated,
+    )

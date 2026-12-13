@@ -22,6 +22,7 @@ BatchPaperItemStatus = Literal[
     "paywalled",
     "rejected",
     "failed",
+    "cancelled",
 ]
 
 BatchJobStatus = Literal[
@@ -30,15 +31,18 @@ BatchJobStatus = Literal[
     "completed",
     "completed_with_errors",
     "failed",
+    "cancelled",
 ]
 
+BatchJobType = Literal["reading_list", "reference_crawl"]
+
 TERMINAL_ITEM_STATUSES: frozenset[str] = frozenset(
-    {"saved", "duplicate", "paywalled", "rejected", "failed"}
+    {"saved", "duplicate", "paywalled", "rejected", "failed", "cancelled"}
 )
 
 
 class BatchPaperItem(BaseModel):
-    """Single paper entry inside a batch reading-list ingestion job."""
+    """Single paper entry inside a batch reading-list or recursive reference-crawl job."""
 
     item_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:10])
     index: int
@@ -47,6 +51,9 @@ class BatchPaperItem(BaseModel):
     doi: str = ""
     arxiv_id: str = ""
     notes: str = ""
+    depth: int = 0
+    parent_paper_id: str | None = None
+    parent_title: str = ""
     status: BatchPaperItemStatus = "queued"
     paper_id: str | None = None
     saved_title: str | None = None
@@ -55,11 +62,20 @@ class BatchPaperItem(BaseModel):
 
 
 class BatchIngestionJob(BaseModel):
-    """Top-level batch ingestion job tracking up to hundreds of queued research papers."""
+    """Top-level batch ingestion or recursive reference-crawl job tracking queued research papers."""
 
     job_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     user_id: str = "anonymous"
     filename: str = "reading-list.md"
+    job_type: BatchJobType = "reading_list"
+    seed_paper_id: str | None = None
+    seed_paper_title: str = ""
+    max_depth: int = 3
+    max_papers: int = 50
+    max_refs_per_paper: int = 20
+    current_depth: int = 0
+    cancelled: bool = False
+    crawled_paper_ids: list[str] = Field(default_factory=list)
     status: BatchJobStatus = "queued"
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
     updated_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
@@ -72,6 +88,7 @@ class BatchIngestionJob(BaseModel):
     paywalled_count: int = 0
     rejected_count: int = 0
     failed_count: int = 0
+    cancelled_count: int = 0
     skipped_non_paper_count: int = 0
     truncated_count: int = 0
     items: list[BatchPaperItem] = Field(default_factory=list)
@@ -88,17 +105,27 @@ def recompute_job_summary(job: BatchIngestionJob) -> BatchIngestionJob:
         "paywalled": 0,
         "rejected": 0,
         "failed": 0,
+        "cancelled": 0,
     }
-    latest_ms = job.created_at_ms
+    latest_ms = max(job.created_at_ms, job.updated_at_ms)
+    max_seen_depth = job.current_depth
     for it in items:
         counts[it.status] = counts.get(it.status, 0) + 1
         if it.updated_at_ms > latest_ms:
             latest_ms = it.updated_at_ms
+        if it.depth > max_seen_depth:
+            max_seen_depth = it.depth
 
     total = len(items)
     in_flight = counts["queued"] + counts["processing"]
-    if total == 0:
-        status: BatchJobStatus = "completed"
+    if job.cancelled:
+        status: BatchJobStatus = "cancelled"
+    elif total == 0:
+        # Reference-crawl jobs start with 0 items while the seed paper's references are extracted.
+        if job.job_type == "reference_crawl" and not job.crawled_paper_ids:
+            status = "running"
+        else:
+            status = "completed"
     elif in_flight > 0:
         status = "running" if (counts["processing"] > 0 or in_flight < total) else "queued"
     elif counts["failed"] > 0:
@@ -112,6 +139,7 @@ def recompute_job_summary(job: BatchIngestionJob) -> BatchIngestionJob:
     return job.model_copy(
         update={
             "status": status,
+            "current_depth": max_seen_depth,
             "updated_at_ms": latest_ms,
             "total_items": total,
             "queued_count": counts["queued"],
@@ -121,13 +149,14 @@ def recompute_job_summary(job: BatchIngestionJob) -> BatchIngestionJob:
             "paywalled_count": counts["paywalled"],
             "rejected_count": counts["rejected"],
             "failed_count": counts["failed"],
+            "cancelled_count": counts["cancelled"],
             "items": items,
         }
     )
 
 
 class BatchJobStore(ABC):
-    """Persistence contract for batch ingestion jobs and per-paper item states."""
+    """Persistence contract for batch ingestion and reference-crawl jobs."""
 
     @abstractmethod
     def create_job(self, job: BatchIngestionJob) -> BatchIngestionJob:
@@ -153,6 +182,33 @@ class BatchJobStore(ABC):
         paper_id: str | None = None,
         saved_title: str | None = None,
     ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def cancel_job(self, job_id: str) -> BatchIngestionJob | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def is_job_cancelled(self, job_id: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def append_items(
+        self,
+        job_id: str,
+        candidates: list[BatchPaperItem],
+        *,
+        crawled_paper_id: str | None = None,
+    ) -> list[BatchPaperItem]:
+        """Deduplicate and append new crawl items up to ``job.max_papers``.
+
+        Returns only the items actually appended (assigned sequential ``index`` values).
+        Returns an empty list if the job is missing, cancelled, or at budget.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def mark_paper_crawled(self, job_id: str, paper_id: str) -> None:
         raise NotImplementedError
 
 
@@ -240,6 +296,137 @@ class LocalBatchJobStore(BatchJobStore):
             job = recompute_job_summary(job.model_copy(update={"items": updated_items}))
             path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
 
+    def cancel_job(self, job_id: str) -> BatchIngestionJob | None:
+        with self._lock:
+            path = self._path(job_id)
+            if not path.exists():
+                return None
+            job = BatchIngestionJob.model_validate_json(path.read_text(encoding="utf-8"))
+            now_ms = int(time.time() * 1000)
+            updated_items: list[BatchPaperItem] = []
+            for it in job.items:
+                if it.status == "queued":
+                    updated_items.append(
+                        it.model_copy(
+                            update={
+                                "status": "cancelled",
+                                "message": "Crawl stopped by user.",
+                                "updated_at_ms": now_ms,
+                            }
+                        )
+                    )
+                else:
+                    updated_items.append(it)
+            job = recompute_job_summary(
+                job.model_copy(
+                    update={
+                        "cancelled": True,
+                        "updated_at_ms": now_ms,
+                        "items": updated_items,
+                    }
+                )
+            )
+            path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+            return job
+
+    def is_job_cancelled(self, job_id: str) -> bool:
+        with self._lock:
+            path = self._path(job_id)
+            if not path.exists():
+                return True
+            job = BatchIngestionJob.model_validate_json(path.read_text(encoding="utf-8"))
+            return bool(job.cancelled)
+
+    def append_items(
+        self,
+        job_id: str,
+        candidates: list[BatchPaperItem],
+        *,
+        crawled_paper_id: str | None = None,
+    ) -> list[BatchPaperItem]:
+        from paper_core.references import candidate_dedup_keys
+
+        with self._lock:
+            path = self._path(job_id)
+            if not path.exists():
+                return []
+            job = BatchIngestionJob.model_validate_json(path.read_text(encoding="utf-8"))
+            crawled = list(job.crawled_paper_ids)
+            if crawled_paper_id and crawled_paper_id not in crawled:
+                crawled.append(crawled_paper_id)
+
+            if job.cancelled:
+                job = recompute_job_summary(job.model_copy(update={"crawled_paper_ids": crawled}))
+                path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+                return []
+
+            existing_keys: set[str] = set()
+            if job.seed_paper_title:
+                existing_keys |= candidate_dedup_keys(title=job.seed_paper_title)
+            for it in job.items:
+                existing_keys |= candidate_dedup_keys(
+                    doi=it.doi, arxiv_id=it.arxiv_id, url=it.url, title=it.title or (it.saved_title or "")
+                )
+
+            budget_remaining = max(0, job.max_papers - len(job.items))
+            next_index = max((it.index for it in job.items), default=-1) + 1
+            now_ms = int(time.time() * 1000)
+            appended: list[BatchPaperItem] = []
+
+            for cand in candidates:
+                if len(appended) >= budget_remaining:
+                    break
+                if cand.depth > job.max_depth:
+                    continue
+                keys = candidate_dedup_keys(
+                    doi=cand.doi, arxiv_id=cand.arxiv_id, url=cand.url, title=cand.title
+                )
+                if keys and (keys & existing_keys):
+                    continue
+                existing_keys |= keys
+                item = cand.model_copy(
+                    update={
+                        "index": next_index,
+                        "updated_at_ms": now_ms,
+                    }
+                )
+                next_index += 1
+                appended.append(item)
+
+            all_items = [*job.items, *appended]
+            job = recompute_job_summary(
+                job.model_copy(
+                    update={
+                        "items": all_items,
+                        "crawled_paper_ids": crawled,
+                        "updated_at_ms": now_ms,
+                    }
+                )
+            )
+            path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+            return appended
+
+    def mark_paper_crawled(self, job_id: str, paper_id: str) -> None:
+        if not paper_id:
+            return
+        with self._lock:
+            path = self._path(job_id)
+            if not path.exists():
+                return
+            job = BatchIngestionJob.model_validate_json(path.read_text(encoding="utf-8"))
+            crawled = list(job.crawled_paper_ids)
+            if paper_id not in crawled:
+                crawled.append(paper_id)
+                job = recompute_job_summary(
+                    job.model_copy(
+                        update={
+                            "crawled_paper_ids": crawled,
+                            "updated_at_ms": int(time.time() * 1000),
+                        }
+                    )
+                )
+                path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+
 
 class DynamoDBBatchJobStore(BatchJobStore):
     """DynamoDB-backed BatchJobStore reusing the sessions single-table (PK/SK + GSI1 + TTL).
@@ -282,6 +469,8 @@ class DynamoDBBatchJobStore(BatchJobStore):
                     "GSI1SK": f"TS#{normalized.created_at_ms:013d}#{normalized.job_id}",
                     "job_id": normalized.job_id,
                     "user_id": normalized.user_id,
+                    "cancelled": normalized.cancelled,
+                    "crawled_paper_ids": list(normalized.crawled_paper_ids),
                     "expires_at": expires_at,
                     "job_meta_json": meta_payload,
                 }
@@ -314,7 +503,17 @@ class DynamoDBBatchJobStore(BatchJobStore):
             for row in resp.get("Items", []):
                 sk = str(row.get("SK", ""))
                 if sk == "META" and row.get("job_meta_json"):
-                    meta_job = BatchIngestionJob.model_validate_json(row["job_meta_json"])
+                    parsed_meta = BatchIngestionJob.model_validate_json(row["job_meta_json"])
+                    meta_overlay: dict[str, Any] = {}
+                    if "cancelled" in row:
+                        meta_overlay["cancelled"] = bool(row["cancelled"])
+                    if "crawled_paper_ids" in row and isinstance(row["crawled_paper_ids"], list):
+                        meta_overlay["crawled_paper_ids"] = [str(p) for p in row["crawled_paper_ids"]]
+                    if "updated_at_ms" in row and row["updated_at_ms"] is not None:
+                        meta_overlay["updated_at_ms"] = int(row["updated_at_ms"])
+                    meta_job = (
+                        parsed_meta.model_copy(update=meta_overlay) if meta_overlay else parsed_meta
+                    )
                 elif sk.startswith("ITEM#") and row.get("item_json"):
                     parsed = BatchPaperItem.model_validate_json(row["item_json"])
                     # Overlay top-level updated fields if updated via UpdateItem
@@ -407,11 +606,129 @@ class DynamoDBBatchJobStore(BatchJobStore):
             ExpressionAttributeValues=expr_values,
         )
 
+    def cancel_job(self, job_id: str) -> BatchIngestionJob | None:
+        job = self.get_job(job_id, include_items=True)
+        if job is None:
+            return None
+        now_ms = int(time.time() * 1000)
+        self._table.update_item(
+            Key={"PK": self.job_pk(job_id), "SK": "META"},
+            UpdateExpression="SET cancelled = :c, updated_at_ms = :ts",
+            ExpressionAttributeValues={":c": True, ":ts": now_ms},
+        )
+        for it in job.items:
+            if it.status == "queued":
+                self.update_item(
+                    job_id,
+                    it.item_id,
+                    index=it.index,
+                    status="cancelled",
+                    message="Crawl stopped by user.",
+                )
+        return self.get_job(job_id, include_items=True)
+
+    def is_job_cancelled(self, job_id: str) -> bool:
+        resp = self._table.get_item(Key={"PK": self.job_pk(job_id), "SK": "META"})
+        row = resp.get("Item")
+        if not row:
+            return True
+        if "cancelled" in row:
+            return bool(row["cancelled"])
+        if row.get("job_meta_json"):
+            parsed = BatchIngestionJob.model_validate_json(row["job_meta_json"])
+            return bool(parsed.cancelled)
+        return False
+
+    def append_items(
+        self,
+        job_id: str,
+        candidates: list[BatchPaperItem],
+        *,
+        crawled_paper_id: str | None = None,
+    ) -> list[BatchPaperItem]:
+        from paper_core.references import candidate_dedup_keys
+
+        job = self.get_job(job_id, include_items=True)
+        if job is None:
+            return []
+
+        if crawled_paper_id:
+            self.mark_paper_crawled(job_id, crawled_paper_id)
+
+        if job.cancelled:
+            return []
+
+        existing_keys: set[str] = set()
+        if job.seed_paper_title:
+            existing_keys |= candidate_dedup_keys(title=job.seed_paper_title)
+        for it in job.items:
+            existing_keys |= candidate_dedup_keys(
+                doi=it.doi, arxiv_id=it.arxiv_id, url=it.url, title=it.title or (it.saved_title or "")
+            )
+
+        budget_remaining = max(0, job.max_papers - len(job.items))
+        next_index = max((it.index for it in job.items), default=-1) + 1
+        now_ms = int(time.time() * 1000)
+        expires_at = int(time.time()) + self._ttl_days * 86400
+        appended: list[BatchPaperItem] = []
+
+        for cand in candidates:
+            if len(appended) >= budget_remaining:
+                break
+            if cand.depth > job.max_depth:
+                continue
+            keys = candidate_dedup_keys(
+                doi=cand.doi, arxiv_id=cand.arxiv_id, url=cand.url, title=cand.title
+            )
+            if keys and (keys & existing_keys):
+                continue
+            existing_keys |= keys
+            item = cand.model_copy(update={"index": next_index, "updated_at_ms": now_ms})
+            next_index += 1
+            appended.append(item)
+
+        if appended:
+            with self._table.batch_writer() as writer:
+                for item in appended:
+                    writer.put_item(
+                        Item={
+                            "PK": self.job_pk(job_id),
+                            "SK": self.item_sk(item.index, item.item_id),
+                            "job_id": job_id,
+                            "item_id": item.item_id,
+                            "index": item.index,
+                            "status": item.status,
+                            "expires_at": expires_at,
+                            "item_json": item.model_dump_json(),
+                        }
+                    )
+        return appended
+
+    def mark_paper_crawled(self, job_id: str, paper_id: str) -> None:
+        if not paper_id:
+            return
+        job = self.get_job(job_id, include_items=False)
+        if job is None:
+            return
+        crawled = list(job.crawled_paper_ids)
+        if paper_id not in crawled:
+            crawled.append(paper_id)
+            self._table.update_item(
+                Key={"PK": self.job_pk(job_id), "SK": "META"},
+                UpdateExpression="SET crawled_paper_ids = :cids, updated_at_ms = :ts",
+                ExpressionAttributeValues={
+                    ":cids": crawled,
+                    ":ts": int(time.time() * 1000),
+                },
+            )
+
 
 def build_batch_job_payload_for_sqs(job: BatchIngestionJob, item: BatchPaperItem) -> str:
     """Serialize a single queued paper item as an SQS message body for the Lambda worker."""
     return json.dumps(
         {
+            "task_type": "acquire_paper",
+            "job_type": job.job_type,
             "job_id": job.job_id,
             "item_id": item.item_id,
             "index": item.index,
@@ -421,6 +738,37 @@ def build_batch_job_payload_for_sqs(job: BatchIngestionJob, item: BatchPaperItem
             "doi": item.doi,
             "arxiv_id": item.arxiv_id,
             "notes": item.notes,
+            "depth": item.depth,
+            "max_depth": job.max_depth,
+            "max_papers": job.max_papers,
+            "max_refs_per_paper": job.max_refs_per_paper,
+            "parent_paper_id": item.parent_paper_id,
+            "parent_title": item.parent_title,
+            "enqueued_at_ms": int(time.time() * 1000),
+        }
+    )
+
+
+def build_crawl_references_payload_for_sqs(
+    job: BatchIngestionJob,
+    *,
+    paper_id: str,
+    paper_title: str = "",
+    depth: int = 0,
+) -> str:
+    """Serialize a reference-extraction hop task as an SQS message body for the Lambda worker."""
+    return json.dumps(
+        {
+            "task_type": "crawl_references",
+            "job_type": "reference_crawl",
+            "job_id": job.job_id,
+            "user_id": job.user_id,
+            "paper_id": paper_id,
+            "paper_title": paper_title,
+            "depth": depth,
+            "max_depth": job.max_depth,
+            "max_papers": job.max_papers,
+            "max_refs_per_paper": job.max_refs_per_paper,
             "enqueued_at_ms": int(time.time() * 1000),
         }
     )

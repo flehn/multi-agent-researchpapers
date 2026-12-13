@@ -258,6 +258,13 @@ class AgentCoreStack(Stack):
             "DOWNLOAD_AGENT_PROVIDER": "openrouter",
             "DOWNLOAD_AGENT_MODEL_ID": "meta/muse-ember-1.1:free",
             "DOWNLOAD_AGENT_FALLBACK_MODEL_ID": "thinkingmachines/inkling-2-mini",
+            "ENABLE_REFERENCE_CRAWLER": "true",
+            "REFERENCE_CRAWLER_PROVIDER": "openrouter",
+            "REFERENCE_CRAWLER_MODEL_ID": "meta/muse-ember-1.1:free",
+            "REFERENCE_CRAWLER_FALLBACK_MODEL_ID": "thinkingmachines/inkling-2-mini",
+            "REFERENCE_CRAWLER_MAX_DEPTH": "3",
+            "REFERENCE_CRAWLER_MAX_PAPERS": "50",
+            "REFERENCE_CRAWLER_MAX_REFS_PER_PAPER": "20",
             "ENABLE_PYTHON_REPL": "true" if config.enable_code_interpreter else "false",
             "SANDBOX_BACKEND": "agentcore" if config.enable_code_interpreter else "none",
             "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": config.code_interpreter_id,
@@ -373,10 +380,12 @@ class AgentCoreStack(Stack):
                 environment={
                     "DYNAMODB_TABLE_NAME": sessions_table.table_name,
                     "AGENT_RUNTIME_ARN": self.runtime.attr_agent_runtime_arn,
+                    "INGESTION_QUEUE_URL": ingestion_queue.queue_url,
                 },
                 log_retention=logs.RetentionDays.ONE_MONTH,
             )
             sessions_table.grant_read_write_data(self.batch_ingestion_worker)
+            ingestion_queue.grant_send_messages(self.batch_ingestion_worker)
             self.batch_ingestion_worker.add_to_role_policy(
                 iam.PolicyStatement(
                     sid="InvokeAgentCoreRuntime",
