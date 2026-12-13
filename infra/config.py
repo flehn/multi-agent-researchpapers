@@ -41,9 +41,13 @@ class PlatformConfig:
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
+    enable_container_insights: bool = False
 
     max_azs: int = 2
     nat_gateways: int = 1
+    bff_cpu: int = 256
+    bff_memory_mib: int = 512
+    bff_min_capacity: int = 1
     agentcore_network_mode: str = "VPC"
     model_provider: str = "openrouter"
     openrouter_model_id: str = "meta/muse-ember-1.1:free"
@@ -129,8 +133,14 @@ class PlatformConfig:
             enable_vpc_endpoints=_as_bool(
                 scope.node.try_get_context("enable_vpc_endpoints"), is_prod
             ),
+            enable_container_insights=_as_bool(
+                scope.node.try_get_context("enable_container_insights"), False
+            ),
             max_azs=int(scope.node.try_get_context("max_azs") or (3 if is_prod else 2)),
             nat_gateways=int(scope.node.try_get_context("nat_gateways") or (2 if is_prod else 1)),
+            bff_cpu=int(scope.node.try_get_context("bff_cpu") or 256),
+            bff_memory_mib=int(scope.node.try_get_context("bff_memory_mib") or 512),
+            bff_min_capacity=max(1, int(scope.node.try_get_context("bff_min_capacity") or 1)),
             agentcore_network_mode=str(
                 scope.node.try_get_context("agentcore_network_mode") or "VPC"
             ).upper(),

@@ -100,16 +100,22 @@ class EdgeStack(Stack):
             "EdgeCluster",
             cluster_name=f"{config.prefix}-edge-cluster",
             vpc=vpc,
-            container_insights_v2=ecs.ContainerInsights.ENHANCED
-            if config.is_prod
-            else ecs.ContainerInsights.ENABLED,
+            container_insights_v2=(
+                (
+                    ecs.ContainerInsights.ENHANCED
+                    if config.is_prod
+                    else ecs.ContainerInsights.ENABLED
+                )
+                if config.enable_container_insights
+                else ecs.ContainerInsights.DISABLED
+            ),
         )
 
         task_def = ecs.FargateTaskDefinition(
             self,
             "BffTaskDef",
-            cpu=512,
-            memory_limit_mib=1024,
+            cpu=config.bff_cpu,
+            memory_limit_mib=config.bff_memory_mib,
             runtime_platform=ecs.RuntimePlatform(
                 cpu_architecture=ecs.CpuArchitecture.ARM64,
                 operating_system_family=ecs.OperatingSystemFamily.LINUX,
@@ -281,12 +287,12 @@ class EdgeStack(Stack):
             "BffService",
             cluster=cluster,
             task_definition=task_def,
-            desired_count=2 if config.is_prod else 1,
+            desired_count=config.bff_min_capacity,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
         )
 
         scaling = service.auto_scale_task_count(
-            min_capacity=2 if config.is_prod else 1,
+            min_capacity=config.bff_min_capacity,
             max_capacity=10 if config.is_prod else 4,
         )
         scaling.scale_on_cpu_utilization(
