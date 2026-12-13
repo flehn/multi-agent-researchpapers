@@ -497,11 +497,13 @@ export type IngestionStreamEvent =
     }
   | { type: "warning"; message: string; timestamp_ms?: number }
   | { type: "paper_saved"; paper: PaperMetadata; count: number; timestamp_ms?: number }
+  | { type: "batch_job_created"; job: BatchIngestionJob; timestamp_ms?: number }
   | {
       type: "done";
-      status: "ingested" | "rejected" | "paywalled" | "failed";
+      status: "ingested" | "queued" | "rejected" | "paywalled" | "failed";
       paper?: PaperMetadata | null;
       papers?: PaperMetadata[];
+      batch_job?: BatchIngestionJob | null;
       resolved_url?: string | null;
       method?: string;
       message?: string;
@@ -518,6 +520,51 @@ export type IngestionStreamEvent =
       timestamp_ms?: number;
     };
 
+export type BatchPaperItemStatus =
+  | "queued"
+  | "processing"
+  | "saved"
+  | "duplicate"
+  | "paywalled"
+  | "rejected"
+  | "failed";
+
+export interface BatchPaperItem {
+  item_id: string;
+  index: number;
+  url: string;
+  title: string;
+  doi: string;
+  arxiv_id: string;
+  notes: string;
+  status: BatchPaperItemStatus;
+  paper_id?: string | null;
+  saved_title?: string | null;
+  message: string;
+  updated_at_ms: number;
+}
+
+export interface BatchIngestionJob {
+  job_id: string;
+  user_id: string;
+  filename: string;
+  status: "queued" | "running" | "completed" | "completed_with_errors" | "failed";
+  created_at_ms: number;
+  updated_at_ms: number;
+  max_concurrency: number;
+  total_items: number;
+  queued_count: number;
+  processing_count: number;
+  saved_count: number;
+  duplicate_count: number;
+  paywalled_count: number;
+  rejected_count: number;
+  failed_count: number;
+  skipped_non_paper_count: number;
+  truncated_count: number;
+  items: BatchPaperItem[];
+}
+
 export interface IngestionTodoItem {
   content: string;
   activeForm: string;
@@ -525,9 +572,10 @@ export interface IngestionTodoItem {
 }
 
 export interface IngestionStreamResult {
-  status: "ingested" | "rejected" | "paywalled" | "failed";
+  status: "ingested" | "queued" | "rejected" | "paywalled" | "failed";
   paper: PaperMetadata | null;
   papers: PaperMetadata[];
+  batchJob?: BatchIngestionJob | null;
   message: string;
   warnings: string[];
   durationMs?: number;
@@ -692,6 +740,7 @@ async function consumeIngestionSseStream(params: {
         status: parsed.status ?? (donePaper ? "ingested" : "failed"),
         paper: donePaper,
         papers: donePapers,
+        batchJob: parsed.batch_job ?? null,
         message: parsed.message ?? "",
         warnings: doneWarnings,
         durationMs: parsed.duration_ms,
@@ -1165,6 +1214,32 @@ export async function uploadPaper(
     throw new Error(result.message || "Upload failed");
   }
   return result.paper;
+}
+
+export async function listIngestionJobs(
+  token: string | null,
+  limit = 10
+): Promise<BatchIngestionJob[]> {
+  return tracedFetch<BatchIngestionJob[]>(
+    `/ingestion-jobs?limit=${encodeURIComponent(String(limit))}`,
+    {
+      method: "GET",
+      headers: authHeaders(token),
+    }
+  );
+}
+
+export async function getIngestionJob(
+  jobId: string,
+  token: string | null
+): Promise<BatchIngestionJob> {
+  return tracedFetch<BatchIngestionJob>(
+    `/ingestion-jobs/${encodeURIComponent(jobId)}`,
+    {
+      method: "GET",
+      headers: authHeaders(token),
+    }
+  );
 }
 
 export async function addPaperLink(

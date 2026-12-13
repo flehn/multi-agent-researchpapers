@@ -37,6 +37,7 @@ class PlatformConfig:
     enable_agentcore_memory: bool = False
     enable_agentcore_gateway: bool = False
     enable_async_ingestion: bool = False
+    async_ingestion_max_concurrency: int = 10
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
@@ -114,6 +115,9 @@ class PlatformConfig:
             ),
             enable_async_ingestion=_as_bool(
                 scope.node.try_get_context("enable_async_ingestion"), is_prod
+            ),
+            async_ingestion_max_concurrency=max(
+                2, min(50, int(scope.node.try_get_context("async_ingestion_max_concurrency") or 10))
             ),
             enable_code_interpreter=_as_bool(
                 scope.node.try_get_context("enable_code_interpreter"), True

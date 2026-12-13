@@ -48,6 +48,7 @@ def build_app(
         papers_bucket=data.papers_bucket,
         oidc_discovery_url=auth.oidc_discovery_url,
         allowed_client_ids=[auth.web_client.user_pool_client_id],
+        ingestion_queue=data.ingestion_queue,
         env=resolved_env,
     )
 

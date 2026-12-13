@@ -152,10 +152,10 @@ class DataStack(Stack):
                 queue_name=f"{config.prefix}-ingestion-queue",
                 encryption=sqs.QueueEncryption.SQS_MANAGED,
                 enforce_ssl=True,
-                visibility_timeout=Duration.minutes(5),
+                visibility_timeout=Duration.minutes(6),
                 retention_period=Duration.days(4),
                 dead_letter_queue=sqs.DeadLetterQueue(
-                    max_receive_count=3,
+                    max_receive_count=2,
                     queue=self.ingestion_dlq,
                 ),
                 removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,

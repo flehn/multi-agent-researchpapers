@@ -253,6 +253,7 @@ class EdgeStack(Stack):
             bff_env["ORIGIN_VERIFY_SECRET"] = config.origin_verify_secret
         if ingestion_queue is not None:
             bff_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
+            bff_env["ASYNC_INGESTION_MAX_CONCURRENCY"] = str(config.async_ingestion_max_concurrency)
         if config.nemotron_secret_name:
             bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:

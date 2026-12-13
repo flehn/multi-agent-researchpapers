@@ -139,7 +139,7 @@ jobs:
           if has_match '^(frontend/|\.github/workflows/ci-cd\.yml$)'; then
             RUN_FE="true"
           fi
-          if has_match '^infra/'; then
+          if has_match '^(infra/|backend/worker/)'; then
             D_INFRA="true"
           fi
           if has_match '^(backend/agent/|backend/shared/|backend/\.dockerignore$)'; then

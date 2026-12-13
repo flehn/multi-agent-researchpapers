@@ -30,6 +30,7 @@ from paper_core.parser import (
     search_open_access_pdf,
     validate_http_url,
 )
+from paper_core.reading_list import is_reading_list_document
 from paper_core.search_engine import RetrievalTelemetry
 from paper_core.traces import ExecutionTraceRecord, TraceStore
 from strands import Agent
@@ -1059,13 +1060,22 @@ class AgentSystemFactory:
                     message=gate_decision.reason,
                 )
 
+            is_reading_list = (
+                not is_pdf
+                and not is_image
+                and is_reading_list_document(
+                    doc.full_text, filename=filename, content_type=content_type
+                )[0]
+            )
+            enable_multi_paper = is_image or is_reading_list
+
             stash_workspace: StashWorkspace | None = (
                 await asyncio.to_thread(
                     prepare_stash_workspace,
                     self.settings,
                     session_id=f"ingest-upload-{trace_id}",
                 )
-                if is_image
+                if enable_multi_paper
                 else None
             )
             tools = self._with_ingestion_notebook(
@@ -1074,13 +1084,13 @@ class AgentSystemFactory:
                     staged_doc=doc,
                     staged_raw=raw_bytes,
                     staged_filename=filename,
-                    allow_url_tools=is_image,
+                    allow_url_tools=enable_multi_paper,
                     http_client=http_client,
                     added_by_user_id=user_id,
                     stash_workspace=stash_workspace,
                 )
             )
-            if is_image and self.settings.enable_download_agent and stash_workspace is not None:
+            if enable_multi_paper and self.settings.enable_download_agent and stash_workspace is not None:
                 tools = [
                     *tools,
                     build_acquire_paper_tool(
@@ -1095,10 +1105,10 @@ class AgentSystemFactory:
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
-                enable_web_search=self.settings.enable_web_search if is_image else False,
+                enable_web_search=self.settings.enable_web_search if enable_multi_paper else False,
                 preactivated_skills=["paper-ingestion"],
-                max_tool_calls=self.settings.ingestion_max_tool_calls if is_image else None,
-                enable_todos=is_image,
+                max_tool_calls=self.settings.ingestion_max_tool_calls if enable_multi_paper else None,
+                enable_todos=enable_multi_paper,
                 stash_workspace=stash_workspace,
             )
 
@@ -1147,6 +1157,14 @@ class AgentSystemFactory:
                         }
                     },
                 ]
+            elif is_reading_list:
+                excerpt = doc.full_text[:120000]
+                prompt_input = (
+                    f"Evaluate this uploaded reading list (filename: {filename}) using your "
+                    "`paper-ingestion` skill. Do NOT reject it for being a reading list — "
+                    "record all distinct research papers with `todo_write` and acquire them "
+                    f"concurrently via `acquire_paper`.\n\n{excerpt}"
+                )
             else:
                 excerpt = doc.full_text[:48000]
                 prompt_input = (
@@ -1156,10 +1174,10 @@ class AgentSystemFactory:
                 )
 
             limits: Limits = {
-                "turns": self.settings.ingestion_max_turns if is_image else 4,
+                "turns": self.settings.ingestion_max_turns if enable_multi_paper else 4,
                 "total_tokens": (
                     self.settings.ingestion_max_total_tokens
-                    if is_image
+                    if enable_multi_paper
                     else self.settings.max_total_tokens
                 ),
             }
@@ -1172,7 +1190,7 @@ class AgentSystemFactory:
                     ),
                     timeout=(
                         self.settings.ingestion_request_timeout_seconds
-                        if is_image
+                        if enable_multi_paper
                         else self.settings.request_timeout_seconds
                     ),
                 )
@@ -1673,13 +1691,22 @@ class AgentSystemFactory:
                 }
                 return
 
+            is_reading_list = (
+                not is_pdf
+                and not is_image
+                and is_reading_list_document(
+                    doc.full_text, filename=filename, content_type=content_type
+                )[0]
+            )
+            enable_multi_paper = is_image or is_reading_list
+
             stash_workspace: StashWorkspace | None = (
                 await asyncio.to_thread(
                     prepare_stash_workspace,
                     self.settings,
                     session_id=f"ingest-upload-{trace_id}",
                 )
-                if is_image
+                if enable_multi_paper
                 else None
             )
             tools = self._with_ingestion_notebook(
@@ -1688,14 +1715,14 @@ class AgentSystemFactory:
                     staged_doc=doc,
                     staged_raw=raw_bytes,
                     staged_filename=filename,
-                    allow_url_tools=is_image,
+                    allow_url_tools=enable_multi_paper,
                     http_client=http_client,
                     on_progress=_on_progress,
                     added_by_user_id=user_id,
                     stash_workspace=stash_workspace,
                 )
             )
-            if is_image and self.settings.enable_download_agent and stash_workspace is not None:
+            if enable_multi_paper and self.settings.enable_download_agent and stash_workspace is not None:
                 tools = [
                     *tools,
                     build_acquire_paper_tool(
@@ -1711,10 +1738,10 @@ class AgentSystemFactory:
             agent = self._build_paper_agent(
                 tools=tools,
                 working_memory=wm,
-                enable_web_search=self.settings.enable_web_search if is_image else False,
+                enable_web_search=self.settings.enable_web_search if enable_multi_paper else False,
                 preactivated_skills=["paper-ingestion"],
-                max_tool_calls=self.settings.ingestion_max_tool_calls if is_image else None,
-                enable_todos=is_image,
+                max_tool_calls=self.settings.ingestion_max_tool_calls if enable_multi_paper else None,
+                enable_todos=enable_multi_paper,
                 stash_workspace=stash_workspace,
             )
 
@@ -1763,6 +1790,14 @@ class AgentSystemFactory:
                         }
                     },
                 ]
+            elif is_reading_list:
+                excerpt = doc.full_text[:120000]
+                prompt_input = (
+                    f"Evaluate this uploaded reading list (filename: {filename}) using your "
+                    "`paper-ingestion` skill. Do NOT reject it for being a reading list — "
+                    "record all distinct research papers with `todo_write` and acquire them "
+                    f"concurrently via `acquire_paper`.\n\n{excerpt}"
+                )
             else:
                 excerpt = doc.full_text[:48000]
                 prompt_input = (
@@ -1778,22 +1813,26 @@ class AgentSystemFactory:
                 "message": (
                     "Analyzing image & resolving full paper with VLM agent..."
                     if is_image
-                    else ("Reading full PDF with VLM agent..." if is_pdf else "Analyzing document with VLM agent...")
+                    else (
+                        "Resolving reading list papers with download agent..."
+                        if is_reading_list
+                        else ("Reading full PDF with VLM agent..." if is_pdf else "Analyzing document with VLM agent...")
+                    )
                 ),
                 "timestamp_ms": int(time.time() * 1000),
             }
 
             limits: Limits = {
-                "turns": self.settings.ingestion_max_turns if is_image else 4,
+                "turns": self.settings.ingestion_max_turns if enable_multi_paper else 4,
                 "total_tokens": (
                     self.settings.ingestion_max_total_tokens
-                    if is_image
+                    if enable_multi_paper
                     else self.settings.max_total_tokens
                 ),
             }
             effective_deadline = (
                 time.monotonic() + self.settings.ingestion_request_timeout_seconds
-                if is_image
+                if enable_multi_paper
                 else deadline
             )
             try:

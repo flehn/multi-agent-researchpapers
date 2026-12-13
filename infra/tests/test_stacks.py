@@ -271,6 +271,25 @@ def test_hardened_defaults_and_async_sqs_ingestion() -> None:
             )
         },
     )
+    # BatchIngestionWorker Lambda is wired to SQS with MaximumConcurrency=10 and partial batch failures
+    ac_tpl.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "FunctionName": "paper-qa-prod-batch-ingestion-worker",
+            "Runtime": "python3.12",
+            "Handler": "ingestion_worker.handler",
+            "Timeout": 300,
+            "MemorySize": 256,
+        },
+    )
+    ac_tpl.has_resource_properties(
+        "AWS::Lambda::EventSourceMapping",
+        {
+            "BatchSize": 1,
+            "FunctionResponseTypes": ["ReportBatchItemFailures"],
+            "ScalingConfig": {"MaximumConcurrency": 10},
+        },
+    )
 
     # DataStack creates SQS ingestion queue + DLQ and removes unused DynamoDB stream
     data_tpl = Template.from_stack(stacks["paper-qa-prod-data"])

@@ -2,20 +2,24 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from aws_cdk import CfnOutput, RemovalPolicy, Stack
+from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_bedrockagentcore as bedrockagentcore
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_iam as iam
+from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_lambda_event_sources as lambda_event_sources
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_secretsmanager as secretsmanager
+from aws_cdk import aws_sqs as sqs
 from config import PlatformConfig
 from constructs import Construct
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DOCKER_CONTEXT = REPO_ROOT / "backend"
+WORKER_CODE_DIR = REPO_ROOT / "backend" / "worker"
 
 
 class AgentCoreStack(Stack):
@@ -35,6 +39,7 @@ class AgentCoreStack(Stack):
         papers_bucket: s3.IBucket,
         oidc_discovery_url: str,
         allowed_client_ids: list[str],
+        ingestion_queue: sqs.IQueue | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -347,3 +352,49 @@ class AgentCoreStack(Stack):
                 ),
             )
             CfnOutput(self, "AgentGatewayArn", value=self.gateway.attr_gateway_arn)
+
+        self.batch_ingestion_worker: lambda_.Function | None = None
+        if ingestion_queue is not None:
+            self.batch_ingestion_worker = lambda_.Function(
+                self,
+                "BatchIngestionWorker",
+                function_name=f"{config.prefix}-batch-ingestion-worker",
+                description=(
+                    f"SQS-triggered batch paper ingestion dispatcher for {config.prefix} "
+                    f"(max concurrency {config.async_ingestion_max_concurrency})"
+                ),
+                runtime=lambda_.Runtime.PYTHON_3_12,
+                handler="ingestion_worker.handler",
+                code=lambda_.Code.from_asset(str(WORKER_CODE_DIR)),
+                memory_size=256,
+                timeout=Duration.minutes(5),
+                environment={
+                    "DYNAMODB_TABLE_NAME": sessions_table.table_name,
+                    "AGENT_RUNTIME_ARN": self.runtime.attr_agent_runtime_arn,
+                },
+                log_retention=logs.RetentionDays.ONE_MONTH,
+            )
+            sessions_table.grant_read_write_data(self.batch_ingestion_worker)
+            self.batch_ingestion_worker.add_to_role_policy(
+                iam.PolicyStatement(
+                    sid="InvokeAgentCoreRuntime",
+                    actions=["bedrock-agentcore:InvokeAgentRuntime"],
+                    resources=[
+                        self.runtime.attr_agent_runtime_arn,
+                        f"{self.runtime.attr_agent_runtime_arn}/*",
+                    ],
+                )
+            )
+            self.batch_ingestion_worker.add_event_source(
+                lambda_event_sources.SqsEventSource(
+                    ingestion_queue,
+                    batch_size=1,
+                    max_concurrency=config.async_ingestion_max_concurrency,
+                    report_batch_item_failures=True,
+                )
+            )
+            CfnOutput(
+                self,
+                "BatchIngestionWorkerArn",
+                value=self.batch_ingestion_worker.function_arn,
+            )

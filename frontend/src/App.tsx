@@ -17,6 +17,7 @@ import { SessionStateDrawer } from "./components/SessionStateDrawer";
 import { VisualGallery } from "./components/VisualGallery";
 import {
   AgentStreamEvent,
+  BatchIngestionJob,
   ChatImageAttachment,
   ChatSummary,
   InvocationDecisions,
@@ -29,7 +30,9 @@ import {
   deletePaper,
   getApiCallLogs,
   getChat,
+  getIngestionJob,
   listChats,
+  listIngestionJobs,
   listPapers,
   subscribeApiCallLogs,
   uploadPaperStream,
@@ -365,6 +368,7 @@ export function App() {
 
   const [linkUrl, setLinkUrl] = useState("");
   const [ingestionJob, setIngestionJob] = useState<IngestionJobState | null>(null);
+  const [batchJobs, setBatchJobs] = useState<BatchIngestionJob[]>([]);
   const ingesting = ingestionJob?.status === "running";
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -576,6 +580,74 @@ export function App() {
     };
   }, [clearIngestionPreviewUrl]);
 
+  // Load recent batch reading-list jobs so active queues survive page refreshes.
+  useEffect(() => {
+    if (cognitoReady && !accessToken) return;
+    let cancelled = false;
+    listIngestionJobs(accessToken, 5)
+      .then((jobs) => {
+        if (cancelled) return;
+        const activeOrRecent = jobs.filter(
+          (j) =>
+            j.status === "queued" ||
+            j.status === "running" ||
+            Date.now() - j.updated_at_ms < 30 * 60 * 1000
+        );
+        if (activeOrRecent.length > 0) {
+          setBatchJobs(activeOrRecent);
+        }
+      })
+      .catch(() => {
+        // Non-critical: ignore when backend doesn't support batch jobs yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, cognitoReady]);
+
+  const activeBatchJobIds = useMemo(
+    () =>
+      batchJobs
+        .filter((j) => j.status === "queued" || j.status === "running")
+        .map((j) => j.job_id)
+        .join(","),
+    [batchJobs]
+  );
+
+  // Poll active batch jobs every 3 seconds and refresh papers as new ones finish saving.
+  useEffect(() => {
+    if (!activeBatchJobIds) return;
+    const ids = activeBatchJobIds.split(",").filter(Boolean);
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void Promise.all(
+        ids.map((id) => getIngestionJob(id, accessToken).catch(() => null))
+      ).then((updatedList) => {
+        if (cancelled) return;
+        const valid = updatedList.filter((j): j is BatchIngestionJob => j !== null);
+        if (valid.length === 0) return;
+        let savedIncreased = false;
+        setBatchJobs((prev) =>
+          prev.map((existing) => {
+            const fresh = valid.find((u) => u.job_id === existing.job_id);
+            if (!fresh) return existing;
+            if (fresh.saved_count > existing.saved_count) {
+              savedIncreased = true;
+            }
+            return fresh;
+          })
+        );
+        if (savedIncreased) {
+          void refreshPapers(accessToken);
+        }
+      });
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeBatchJobIds, accessToken, refreshPapers]);
+
   async function handleFileUpload(file: File | undefined) {
     if (!file || ingesting) return;
     setError(null);
@@ -605,9 +677,18 @@ export function App() {
             const saved = ev.paper;
             setPapers((prev) => [saved, ...prev.filter((p) => p.paper_id !== saved.paper_id)]);
           }
+          if (ev.type === "batch_job_created" && ev.job) {
+            const created = ev.job;
+            setBatchJobs((prev) => [created, ...prev.filter((j) => j.job_id !== created.job_id)]);
+          }
         },
       });
-      if (outcome.status === "ingested" && outcome.paper) {
+      if (outcome.status === "queued" && outcome.batchJob) {
+        const created = outcome.batchJob;
+        setBatchJobs((prev) => [created, ...prev.filter((j) => j.job_id !== created.job_id)]);
+        // Hand off display cleanly to the durable Batch Queue card
+        setIngestionJob(null);
+      } else if (outcome.status === "ingested" && outcome.paper) {
         const primary = outcome.paper;
         setPapers((prev) => [primary, ...prev.filter((p) => p.paper_id !== primary.paper_id)]);
         // Refresh catalog so multi-paper extractions (e.g. from a screenshot of URLs) all appear
@@ -1079,6 +1160,10 @@ export function App() {
           accessToken={accessToken}
           cognitoReady={cognitoReady}
           ingestionJob={ingestionJob}
+          batchJobs={batchJobs}
+          onDismissBatchJob={(jobId) =>
+            setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
+          }
           linkUrl={linkUrl}
           fileInputRef={fileInputRef}
           onLinkUrlChange={setLinkUrl}

@@ -1,5 +1,11 @@
 import { DragEvent, FormEvent, RefObject, useEffect, useState } from "react";
-import { IngestionStreamEvent, IngestionTodoItem, PaperMetadata } from "../lib/api";
+import {
+  BatchIngestionJob,
+  BatchPaperItem,
+  IngestionStreamEvent,
+  IngestionTodoItem,
+  PaperMetadata,
+} from "../lib/api";
 import { InlineMarkdown } from "./MarkdownText";
 
 export type IngestionStepStatus = "pending" | "active" | "done" | "error";
@@ -37,7 +43,7 @@ export interface IngestionJobState {
   url?: string;
   startedAtMs: number;
   finishedAtMs?: number;
-  status: "running" | "ingested" | "rejected" | "paywalled" | "failed" | "cancelled";
+  status: "running" | "queued" | "ingested" | "rejected" | "paywalled" | "failed" | "cancelled";
   progress: number;
   headline: string;
   subDetail?: string;
@@ -365,7 +371,36 @@ export function applyIngestionStreamEvent(
     };
   }
 
+  if (ev.type === "batch_job_created") {
+    return {
+      ...job,
+      status: "queued",
+      progress: 100,
+      finishedAtMs: ev.timestamp_ms ?? Date.now(),
+      headline: `Queued ${ev.job.queued_count} paper(s) for background processing`,
+      subDetail: `${ev.job.total_items} links found · up to ${ev.job.max_concurrency} concurrent workers`,
+      steps: job.steps.map((s) => ({ ...s, status: "done" })),
+      logs: appendLog(
+        job.logs,
+        `Queued ${ev.job.queued_count} paper(s) from ${ev.job.filename} (${ev.job.duplicate_count} already in library)`,
+        "ok",
+        ev.timestamp_ms
+      ),
+    };
+  }
+
   if (ev.type === "done") {
+    if (ev.status === "queued") {
+      return {
+        ...job,
+        status: "queued",
+        finishedAtMs: ev.timestamp_ms ?? Date.now(),
+        progress: 100,
+        headline: ev.message || "Reading list queued for concurrent processing",
+        message: ev.message,
+        steps: job.steps.map((s) => ({ ...s, status: "done" })),
+      };
+    }
     const ok = ev.status === "ingested";
     const isPartial = Boolean(ev.partial);
     const mergedPapers =
@@ -430,6 +465,8 @@ export function applyIngestionStreamEvent(
 
 interface IngestionPanelProps {
   job: IngestionJobState | null;
+  batchJobs?: BatchIngestionJob[];
+  onDismissBatchJob?: (jobId: string) => void;
   linkUrl: string;
   onLinkUrlChange: (url: string) => void;
   fileInputRef: RefObject<HTMLInputElement | null>;
@@ -444,6 +481,8 @@ interface IngestionPanelProps {
 
 export function IngestionPanel({
   job,
+  batchJobs = [],
+  onDismissBatchJob,
   linkUrl,
   onLinkUrlChange,
   fileInputRef,
@@ -831,6 +870,245 @@ export function IngestionPanel({
           )}
         </div>
       )}
+
+      {batchJobs.length > 0 && (
+        <div className="batch-jobs-stack" style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
+          {batchJobs.map((bj) => (
+            <BatchJobQueueCard
+              key={bj.job_id}
+              batchJob={bj}
+              onOpenPaper={onOpenPaper}
+              onAskPaper={onAskPaper}
+              onDismiss={onDismissBatchJob ? () => onDismissBatchJob(bj.job_id) : undefined}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BatchJobQueueCard({
+  batchJob,
+  onOpenPaper,
+  onAskPaper,
+  onDismiss,
+}: {
+  batchJob: BatchIngestionJob;
+  onOpenPaper: (paperId: string) => void;
+  onAskPaper: (paperId: string) => void;
+  onDismiss?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [filter, setFilter] = useState<"all" | "active" | "saved" | "issues">("all");
+
+  const finishedCount =
+    batchJob.saved_count +
+    batchJob.duplicate_count +
+    batchJob.paywalled_count +
+    batchJob.rejected_count +
+    batchJob.failed_count;
+  const pct =
+    batchJob.total_items > 0
+      ? Math.min(100, Math.round((finishedCount / batchJob.total_items) * 100))
+      : 100;
+  const isActive = batchJob.status === "queued" || batchJob.status === "running";
+
+  const filteredItems = batchJob.items.filter((item: BatchPaperItem) => {
+    if (filter === "active") return item.status === "processing" || item.status === "queued";
+    if (filter === "saved") return item.status === "saved" || item.status === "duplicate";
+    if (filter === "issues") {
+      return item.status === "paywalled" || item.status === "rejected" || item.status === "failed";
+    }
+    return true;
+  });
+
+  const statusTone = isActive
+    ? "running"
+    : batchJob.status === "failed"
+      ? "failed"
+      : "ingested";
+
+  return (
+    <div className={`ingest-card status-${statusTone}`}>
+      <div className="ingest-card-head">
+        <div className="ingest-card-title-row">
+          <span className="ingest-type-badge">QUEUE</span>
+          <div className="ingest-card-titles">
+            <div className="ingest-card-label" title={batchJob.filename}>
+              {batchJob.filename}
+            </div>
+            <div className="ingest-card-sub">
+              {finishedCount} / {batchJob.total_items} processed · {batchJob.max_concurrency} concurrent workers
+              {batchJob.skipped_non_paper_count > 0
+                ? ` · ${batchJob.skipped_non_paper_count} non-paper skipped`
+                : ""}
+            </div>
+          </div>
+        </div>
+        <div className="ingest-card-actions">
+          <span className="ingest-elapsed">{pct}%</span>
+          {!isActive && onDismiss && (
+            <button
+              type="button"
+              className="ingest-mini-btn"
+              onClick={onDismiss}
+              aria-label="Dismiss batch queue"
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="ingest-progress-track" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+        <div className="ingest-progress-fill" style={{ width: `${Math.max(isActive ? 4 : pct, pct)}%` }} />
+      </div>
+
+      <div
+        className="batch-job-counters"
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "6px",
+          marginTop: "8px",
+          fontSize: "12px",
+        }}
+      >
+        <span className="ingest-mini-btn" style={{ cursor: "default" }}>
+          Saved: {batchJob.saved_count}
+        </span>
+        {batchJob.processing_count > 0 && (
+          <span className="ingest-mini-btn accent" style={{ cursor: "default" }}>
+            Processing: {batchJob.processing_count}
+          </span>
+        )}
+        {batchJob.queued_count > 0 && (
+          <span className="ingest-mini-btn" style={{ cursor: "default" }}>
+            Queued: {batchJob.queued_count}
+          </span>
+        )}
+        {batchJob.duplicate_count > 0 && (
+          <span className="ingest-mini-btn" style={{ cursor: "default" }}>
+            Already in library: {batchJob.duplicate_count}
+          </span>
+        )}
+        {batchJob.paywalled_count > 0 && (
+          <span className="ingest-mini-btn" style={{ cursor: "default" }}>
+            Paywalled: {batchJob.paywalled_count}
+          </span>
+        )}
+        {batchJob.rejected_count + batchJob.failed_count > 0 && (
+          <span className="ingest-mini-btn" style={{ cursor: "default" }}>
+            Failed/Rejected: {batchJob.rejected_count + batchJob.failed_count}
+          </span>
+        )}
+      </div>
+
+      <div className="ingest-log-section" style={{ marginTop: "8px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="text-toggle-btn ingest-log-toggle"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded
+              ? "Hide queued papers"
+              : `Inspect ${batchJob.total_items} papers in queue`}
+          </button>
+          {expanded && (
+            <div style={{ display: "flex", gap: "4px" }}>
+              {(["all", "active", "saved", "issues"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  className={`ingest-mini-btn${filter === tab ? " accent" : ""}`}
+                  onClick={() => setFilter(tab)}
+                >
+                  {tab === "all"
+                    ? "All"
+                    : tab === "active"
+                      ? "Active"
+                      : tab === "saved"
+                        ? "Saved"
+                        : "Issues"}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {expanded && (
+          <div
+            className="ingest-log-body"
+            style={{ maxHeight: "280px", overflowY: "auto", marginTop: "8px" }}
+          >
+            <ul className="ingest-log-list">
+              {filteredItems.map((item) => {
+                const displayTitle = item.saved_title || item.title || item.url || item.doi || `Paper #${item.index + 1}`;
+                const badge =
+                  item.status === "saved"
+                    ? "SAVED"
+                    : item.status === "processing"
+                      ? "RUNNING"
+                      : item.status === "queued"
+                        ? "QUEUED"
+                        : item.status === "duplicate"
+                          ? "EXISTS"
+                          : item.status.toUpperCase();
+                return (
+                  <li
+                    key={item.item_id}
+                    className="ingest-log-item"
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: "8px",
+                      padding: "4px 0",
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <span className="ingest-type-badge" style={{ marginRight: "6px" }}>
+                        {badge}
+                      </span>
+                      <span title={item.url || displayTitle}>{displayTitle}</span>
+                      {item.message && item.status !== "queued" && (
+                        <div style={{ fontSize: "11px", opacity: 0.72, marginTop: "2px" }}>
+                          {item.message}
+                        </div>
+                      )}
+                    </div>
+                    {item.paper_id && (
+                      <div className="ingest-saved-btns" style={{ flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="ingest-mini-btn"
+                          onClick={() => onOpenPaper(item.paper_id!)}
+                        >
+                          Open
+                        </button>
+                        <button
+                          type="button"
+                          className="ingest-mini-btn accent"
+                          onClick={() => onAskPaper(item.paper_id!)}
+                        >
+                          Ask
+                        </button>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+              {filteredItems.length === 0 && (
+                <li className="ingest-log-item" style={{ opacity: 0.7 }}>
+                  No papers in this filter.
+                </li>
+              )}
+            </ul>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

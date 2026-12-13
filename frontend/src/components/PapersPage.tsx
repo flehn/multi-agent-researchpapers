@@ -1,5 +1,5 @@
 import { FormEvent, RefObject, useEffect, useMemo, useState } from "react";
-import { PaperMetadata, PaperScope, PaperSearchHit, searchPapers } from "../lib/api";
+import { BatchIngestionJob, PaperMetadata, PaperScope, PaperSearchHit, searchPapers } from "../lib/api";
 import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
 
 interface PapersPageProps {
@@ -8,6 +8,8 @@ interface PapersPageProps {
   accessToken: string | null;
   cognitoReady: boolean;
   ingestionJob: IngestionJobState | null;
+  batchJobs: BatchIngestionJob[];
+  onDismissBatchJob: (jobId: string) => void;
   linkUrl: string;
   fileInputRef: RefObject<HTMLInputElement | null>;
   onLinkUrlChange: (url: string) => void;
@@ -50,6 +52,8 @@ export function PapersPage({
   accessToken,
   cognitoReady,
   ingestionJob,
+  batchJobs,
+  onDismissBatchJob,
   linkUrl,
   fileInputRef,
   onLinkUrlChange,
@@ -182,12 +186,14 @@ export function PapersPage({
             <div className="papers-ingest-card">
               <h3>Add a Paper</h3>
               <p className="muted-sm">
-                Upload a PDF, screenshot of links, or paste an arXiv / journal URL. Papers you add
-                appear under <strong>My Added Papers</strong> and become available in the shared
-                library without showing your identity.
+                Upload a PDF, Markdown reading list (.md with paper links), screenshot of links, or
+                paste an arXiv / journal URL. Papers you add appear under <strong>My Added Papers</strong>{" "}
+                and become available in the shared library without showing your identity.
               </p>
               <IngestionPanel
                 job={ingestionJob}
+                batchJobs={batchJobs}
+                onDismissBatchJob={onDismissBatchJob}
                 linkUrl={linkUrl}
                 onLinkUrlChange={onLinkUrlChange}
                 fileInputRef={fileInputRef}

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -16,6 +18,14 @@ from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from paper_core.auth import AuthenticatedUser, CognitoJwtVerifier, verify_origin_secret
+from paper_core.batch_jobs import (
+    BatchIngestionJob,
+    BatchJobStore,
+    BatchPaperItem,
+    DynamoDBBatchJobStore,
+    LocalBatchJobStore,
+    build_batch_job_payload_for_sqs,
+)
 from paper_core.chats import (
     ChatDetail,
     ChatStore,
@@ -27,6 +37,9 @@ from paper_core.dynamodb_store import (
     DynamoDBPaperStore,
     create_aws_dynamodb_paper_store,
     create_local_dynamodb_paper_store,
+    normalize_arxiv_id,
+    normalize_doi,
+    normalize_title,
 )
 from paper_core.embedder import (
     DEFAULT_NEMOTRON_DIMENSIONS,
@@ -37,6 +50,11 @@ from paper_core.embedder import (
 from paper_core.logging_config import configure_service_logging
 from paper_core.models import PaperMetadata, sanitize_paper_for_user
 from paper_core.rag_evals import RagSearchTrace
+from paper_core.reading_list import (
+    extract_reading_list_candidates,
+    is_reading_list_document,
+    is_text_reading_list_file,
+)
 from paper_core.reranker import (
     DEFAULT_OPENROUTER_RERANK_MODEL,
     DEFAULT_OPENROUTER_RERANK_URL,
@@ -105,6 +123,14 @@ class AsyncIngestRequest(BaseModel):
     filename: str = Field(default="paper.pdf", max_length=255)
     content_type: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=300)
+
+
+class BatchIngestRequest(BaseModel):
+    s3_key: str | None = Field(default=None, max_length=512)
+    text: str | None = Field(default=None, max_length=2_000_000)
+    filename: str = Field(default="reading-list.md", max_length=255)
+    content_type: str | None = Field(default="text/markdown", max_length=120)
+    max_items: int = Field(default=500, ge=1, le=500)
 
 
 class RagEvalSearchRequest(BaseModel):
@@ -201,6 +227,7 @@ def create_app(
     paper_store: PaperStore | None = None,
     trace_store: TraceStore | None = None,
     chat_store: ChatStore | None = None,
+    batch_job_store: BatchJobStore | None = None,
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
 ) -> FastAPI:
@@ -319,6 +346,21 @@ def create_app(
         )
     else:
         chats = LocalChatStore(os.getenv("DATA_DIR", "./data"))
+
+    if batch_job_store is not None:
+        batch_jobs = batch_job_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        batch_jobs = DynamoDBBatchJobStore(
+            table_name=os.environ["DYNAMODB_TABLE_NAME"],
+            region_name=region,
+        )
+    else:
+        batch_jobs = LocalBatchJobStore(os.getenv("DATA_DIR", "./data"))
+
+    batch_max_concurrency = max(
+        1, min(50, int(os.getenv("ASYNC_INGESTION_MAX_CONCURRENCY", "10")))
+    )
+    background_tasks_registry: set[asyncio.Task[Any]] = set()
 
     app = FastAPI(
         title="Paper Q&A Edge BFF",
@@ -590,6 +632,362 @@ def create_app(
         sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=message_body)
         return {"status": "queued", "job_id": job_id}
 
+    def _find_existing_match_map() -> tuple[
+        dict[str, PaperMetadata],
+        dict[str, PaperMetadata],
+        dict[str, PaperMetadata],
+        dict[str, PaperMetadata],
+    ]:
+        by_doi: dict[str, PaperMetadata] = {}
+        by_arxiv: dict[str, PaperMetadata] = {}
+        by_url: dict[str, PaperMetadata] = {}
+        by_title: dict[str, PaperMetadata] = {}
+        try:
+            existing = store.list_papers()
+        except Exception:
+            existing = []
+        for meta in existing:
+            meta_doi = normalize_doi(meta.doi) or normalize_doi(meta.source_ref)
+            if meta_doi:
+                by_doi.setdefault(meta_doi, meta)
+            meta_arxiv = (
+                normalize_arxiv_id(meta.arxiv_id)
+                or normalize_arxiv_id(meta.doi)
+                or normalize_arxiv_id(meta.source_ref)
+            )
+            if meta_arxiv:
+                by_arxiv.setdefault(meta_arxiv, meta)
+            norm_src = (meta.source_ref or "").strip().rstrip("/").lower()
+            if norm_src:
+                by_url.setdefault(norm_src, meta)
+            norm_t = normalize_title(meta.title)
+            if len(norm_t) >= 12:
+                by_title.setdefault(norm_t, meta)
+        return by_doi, by_arxiv, by_url, by_title
+
+    def _schedule_local_batch_worker(job: BatchIngestionJob, queued_items: list[BatchPaperItem]) -> None:
+        """Local/dev fallback when SQS is not configured: process up to `batch_max_concurrency` concurrently."""
+        if not queued_items:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run_batch() -> None:
+            sem = asyncio.Semaphore(batch_max_concurrency)
+
+            async def _process_one(item: BatchPaperItem) -> None:
+                async with sem:
+                    batch_jobs.update_item(
+                        job.job_id,
+                        item.item_id,
+                        index=item.index,
+                        status="processing",
+                        message="Downloading and verifying paper...",
+                    )
+                    try:
+                        resp = await asyncio.to_thread(
+                            _invoke_runtime,
+                            {
+                                "action": "acquire_paper",
+                                "user_id": job.user_id,
+                                "url": item.url,
+                                "title": item.title,
+                                "doi": item.doi,
+                                "prompt": item.notes,
+                            },
+                            f"batch-{job.job_id}-{item.item_id}",
+                        )
+                        ingestion = resp.get("ingestion") or {}
+                        paper = resp.get("paper") or {}
+                        if not paper and isinstance(resp.get("ingested_papers"), list) and resp["ingested_papers"]:
+                            paper = resp["ingested_papers"][0] or {}
+                        paper_id = str(paper.get("paper_id") or "") or None
+                        saved_title = str(paper.get("title") or "") or None
+                        msg = str(
+                            ingestion.get("message") or resp.get("response") or resp.get("error") or ""
+                        ).strip()
+                        ing_status = str(ingestion.get("status") or "").lower().strip()
+                        if ing_status == "ingested" or paper_id:
+                            lower_msg = msg.lower()
+                            final_status: Literal["saved", "duplicate", "paywalled", "rejected", "failed"] = (
+                                "duplicate"
+                                if ("already exists" in lower_msg or "duplicate" in lower_msg)
+                                else "saved"
+                            )
+                        elif ing_status == "paywalled":
+                            final_status = "paywalled"
+                        elif ing_status == "rejected":
+                            final_status = "rejected"
+                        else:
+                            final_status = "failed"
+                        batch_jobs.update_item(
+                            job.job_id,
+                            item.item_id,
+                            index=item.index,
+                            status=final_status,
+                            message=msg or f"Finished with status: {final_status}",
+                            paper_id=paper_id,
+                            saved_title=saved_title,
+                        )
+                    except Exception as exc:
+                        batch_jobs.update_item(
+                            job.job_id,
+                            item.item_id,
+                            index=item.index,
+                            status="failed",
+                            message=f"Acquisition error ({type(exc).__name__}): {exc}",
+                        )
+
+            await asyncio.gather(*(_process_one(it) for it in queued_items))
+
+        task = loop.create_task(_run_batch())
+        background_tasks_registry.add(task)
+        task.add_done_callback(background_tasks_registry.discard)
+
+    def _create_and_enqueue_batch_job(
+        *,
+        text: str,
+        filename: str,
+        user_id: str,
+        max_items: int = 500,
+    ) -> BatchIngestionJob:
+        extraction = extract_reading_list_candidates(text, max_items=max_items)
+        if not extraction.candidates:
+            raise HTTPException(
+                status_code=422,
+                detail="No research paper links, DOIs, or arXiv IDs were found in this document.",
+            )
+
+        by_doi, by_arxiv, by_url, by_title = _find_existing_match_map()
+        now_ms = int(time.time() * 1000)
+        items: list[BatchPaperItem] = []
+        queued_items: list[BatchPaperItem] = []
+
+        for idx, cand in enumerate(extraction.candidates):
+            existing: PaperMetadata | None = None
+            if cand.doi and cand.doi in by_doi:
+                existing = by_doi[cand.doi]
+            elif cand.arxiv_id and cand.arxiv_id in by_arxiv:
+                existing = by_arxiv[cand.arxiv_id]
+            elif cand.url and cand.url.strip().rstrip("/").lower() in by_url:
+                existing = by_url[cand.url.strip().rstrip("/").lower()]
+            elif cand.title and len(normalize_title(cand.title)) >= 12:
+                existing = by_title.get(normalize_title(cand.title))
+
+            if existing is not None:
+                items.append(
+                    BatchPaperItem(
+                        index=idx,
+                        url=cand.url,
+                        title=cand.title or existing.title,
+                        doi=cand.doi,
+                        arxiv_id=cand.arxiv_id,
+                        notes=cand.notes,
+                        status="duplicate",
+                        paper_id=existing.paper_id,
+                        saved_title=existing.title,
+                        message="Already in paper library (skipped download).",
+                        updated_at_ms=now_ms,
+                    )
+                )
+            else:
+                item = BatchPaperItem(
+                    index=idx,
+                    url=cand.url,
+                    title=cand.title,
+                    doi=cand.doi,
+                    arxiv_id=cand.arxiv_id,
+                    notes=cand.notes,
+                    status="queued",
+                    message="Queued for download...",
+                    updated_at_ms=now_ms,
+                )
+                items.append(item)
+                queued_items.append(item)
+
+        job = batch_jobs.create_job(
+            BatchIngestionJob(
+                user_id=user_id,
+                filename=filename,
+                max_concurrency=batch_max_concurrency,
+                skipped_non_paper_count=extraction.skipped_non_paper_count,
+                truncated_count=extraction.truncated_count,
+                items=items,
+            )
+        )
+
+        if queued_items:
+            if sqs is not None and ingestion_queue_url:
+                # SQS send_message_batch accepts up to 10 entries per API call.
+                for start in range(0, len(queued_items), 10):
+                    chunk = queued_items[start : start + 10]
+                    entries = [
+                        {
+                            "Id": f"item-{it.index}",
+                            "MessageBody": build_batch_job_payload_for_sqs(job, it),
+                        }
+                        for it in chunk
+                    ]
+                    if hasattr(sqs, "send_message_batch"):
+                        sqs.send_message_batch(QueueUrl=ingestion_queue_url, Entries=entries)
+                    else:
+                        for entry in entries:
+                            sqs.send_message(
+                                QueueUrl=ingestion_queue_url,
+                                MessageBody=entry["MessageBody"],
+                            )
+                logger.info(
+                    "batch_job_enqueued_sqs job_id=%s total=%d queued=%d duplicates=%d",
+                    job.job_id,
+                    job.total_items,
+                    len(queued_items),
+                    job.duplicate_count,
+                )
+            else:
+                _schedule_local_batch_worker(job, queued_items)
+                logger.info(
+                    "batch_job_started_local job_id=%s total=%d queued=%d duplicates=%d concurrency=%d",
+                    job.job_id,
+                    job.total_items,
+                    len(queued_items),
+                    job.duplicate_count,
+                    batch_max_concurrency,
+                )
+        return job
+
+    def _batch_job_sse_response(job: BatchIngestionJob) -> StreamingResponse:
+        now_ms = int(time.time() * 1000)
+        summary_msg = (
+            f"Queued {job.queued_count} paper(s) from {job.filename} "
+            f"(max {job.max_concurrency} concurrent workers"
+            + (f", {job.duplicate_count} already in library" if job.duplicate_count else "")
+            + (
+                f", {job.skipped_non_paper_count} non-paper link(s) skipped"
+                if job.skipped_non_paper_count
+                else ""
+            )
+            + ")."
+        )
+        events = [
+            {
+                "type": "stage",
+                "stage": "complete",
+                "progress": 100,
+                "message": summary_msg,
+                "timestamp_ms": now_ms,
+            },
+            {
+                "type": "batch_job_created",
+                "job": job.model_dump(mode="json"),
+                "timestamp_ms": now_ms,
+            },
+            {
+                "type": "done",
+                "status": "queued",
+                "paper": None,
+                "papers": [],
+                "batch_job": job.model_dump(mode="json"),
+                "resolved_url": None,
+                "method": "batch_queue",
+                "message": summary_msg,
+                "warnings": [],
+                "duration_ms": 0,
+                "timestamp_ms": now_ms,
+            },
+        ]
+
+        def _gen() -> Iterator[bytes]:
+            for ev in events:
+                yield f"data: {json.dumps(ev)}\n\n".encode()
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/papers/ingest-batch", response_model=BatchIngestionJob, status_code=202)
+    @app.post("/papers/ingest-batch", response_model=BatchIngestionJob, status_code=202)
+    async def ingest_batch_reading_list(
+        payload: BatchIngestRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> BatchIngestionJob:
+        """Extract all paper links from a markdown/text reading list and enqueue them for concurrent processing."""
+        user = _authenticate(authorization, x_origin_verify)
+        text = payload.text or ""
+        if not text and payload.s3_key:
+            if not payload.s3_key.startswith("staging/"):
+                raise HTTPException(status_code=400, detail="Invalid staged S3 key.")
+            if not isinstance(store, DynamoDBPaperStore) or not store.supports_staged_s3_upload:
+                raise HTTPException(status_code=501, detail="Staged S3 reads are not enabled.")
+            try:
+                raw_bytes = await asyncio.to_thread(store.get_staged_bytes, payload.s3_key)
+                text = raw_bytes.decode("utf-8", errors="replace")
+            finally:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(store.delete_staged_object, payload.s3_key)
+        if not text.strip():
+            raise HTTPException(status_code=400, detail="Either text or a valid staged s3_key is required.")
+        return _create_and_enqueue_batch_job(
+            text=text,
+            filename=payload.filename,
+            user_id=user.user_id,
+            max_items=payload.max_items,
+        )
+
+    @app.post("/api/papers/upload-batch", response_model=BatchIngestionJob, status_code=202)
+    @app.post("/papers/upload-batch", response_model=BatchIngestionJob, status_code=202)
+    async def upload_batch_reading_list(
+        file: Annotated[UploadFile, File(...)],
+        max_items: Annotated[int, Form()] = 500,
+        authorization: Annotated[str | None, Header()] = None,
+        x_origin_verify: Annotated[str | None, Header()] = None,
+    ) -> BatchIngestionJob:
+        """Upload a markdown/text reading list directly and enqueue all paper links."""
+        user = _authenticate(authorization, x_origin_verify)
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        text = raw_bytes.decode("utf-8", errors="replace")
+        return _create_and_enqueue_batch_job(
+            text=text,
+            filename=file.filename or "reading-list.md",
+            user_id=user.user_id,
+            max_items=max(1, min(max_items, 500)),
+        )
+
+    @app.get("/api/ingestion-jobs", response_model=list[BatchIngestionJob])
+    @app.get("/ingestion-jobs", response_model=list[BatchIngestionJob])
+    def list_ingestion_jobs(
+        limit: int = 10,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> list[BatchIngestionJob]:
+        """List recent batch reading-list ingestion jobs for the current user."""
+        user = _authenticate(authorization, x_origin_verify)
+        return batch_jobs.list_jobs(user_id=user.user_id, limit=max(1, min(limit, 50)))
+
+    @app.get("/api/ingestion-jobs/{job_id}", response_model=BatchIngestionJob)
+    @app.get("/ingestion-jobs/{job_id}", response_model=BatchIngestionJob)
+    def get_ingestion_job(
+        job_id: str,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> BatchIngestionJob:
+        """Return live per-paper progress for a batch ingestion job."""
+        _authenticate(authorization, x_origin_verify)
+        job = batch_jobs.get_job(job_id, include_items=True)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
+        return job
+
     @app.post("/api/papers/ingest-staged", response_model=PaperMetadata)
     @app.post("/papers/ingest-staged", response_model=PaperMetadata)
     def ingest_staged_paper(
@@ -620,7 +1018,7 @@ def create_app(
 
     @app.post("/api/papers/ingest-staged/stream")
     @app.post("/papers/ingest-staged/stream")
-    def ingest_staged_paper_stream(
+    async def ingest_staged_paper_stream(
         payload: IngestStagedRequest,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -629,6 +1027,33 @@ def create_app(
         user = _authenticate(authorization, x_origin_verify)
         if not payload.s3_key.startswith("staging/"):
             raise HTTPException(status_code=400, detail="Invalid staged S3 key.")
+        # Automatically route markdown/text reading lists (2+ paper links) into the batch queue
+        # so 100+ link files are never rejected or timed out by AgentCore/ALB limits.
+        if (
+            is_text_reading_list_file(payload.filename, payload.content_type)
+            and isinstance(store, DynamoDBPaperStore)
+            and store.supports_staged_s3_upload
+        ):
+            try:
+                raw_bytes = await asyncio.to_thread(store.get_staged_bytes, payload.s3_key)
+                decoded = raw_bytes.decode("utf-8", errors="replace")
+                is_list, _ = is_reading_list_document(
+                    decoded, filename=payload.filename, content_type=payload.content_type
+                )
+                if is_list:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(store.delete_staged_object, payload.s3_key)
+                    job = _create_and_enqueue_batch_job(
+                        text=decoded,
+                        filename=payload.filename,
+                        user_id=user.user_id,
+                    )
+                    return _batch_job_sse_response(job)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.warning("Failed staged reading-list precheck (%s); falling back to runtime", exc)
+
         return _invoke_runtime_stream(
             {
                 "action": "ingest_s3",
@@ -683,11 +1108,24 @@ def create_app(
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
+        filename = file.filename or "paper.pdf"
+        if is_text_reading_list_file(filename, file.content_type):
+            decoded = raw_bytes.decode("utf-8", errors="replace")
+            is_list, _ = is_reading_list_document(
+                decoded, filename=filename, content_type=file.content_type
+            )
+            if is_list:
+                job = _create_and_enqueue_batch_job(
+                    text=decoded,
+                    filename=filename,
+                    user_id=user.user_id,
+                )
+                return _batch_job_sse_response(job)
         return _invoke_runtime_stream(
             {
                 "action": "ingest_upload",
                 "user_id": user.user_id,
-                "filename": file.filename or "paper.pdf",
+                "filename": filename,
                 "content_type": file.content_type,
                 "title": title,
                 "file_b64": base64.b64encode(raw_bytes).decode("ascii"),
