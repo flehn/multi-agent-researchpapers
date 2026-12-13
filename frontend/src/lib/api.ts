@@ -2138,6 +2138,8 @@ export interface RagEvalOverview {
   };
   database_structure: RagEvalDatabaseStructure;
   documents: RagEvalDocument[];
+  total_chunks?: number;
+  chunks_truncated?: boolean;
   chunks: RagEvalChunk[];
   bm25_index: RagEvalBm25Index;
   search_latency_summary: {
@@ -2157,11 +2159,24 @@ export interface RagEvalOverview {
 
 export async function getRagEvalsOverview(
   token: string | null,
-  opts?: { paperId?: string; searchLimit?: number }
+  opts?: {
+    paperId?: string;
+    searchLimit?: number;
+    includeChunks?: boolean;
+    chunkLimit?: number;
+    includeVectors?: boolean;
+  }
 ): Promise<RagEvalOverview> {
   const params = new URLSearchParams();
   if (opts?.paperId) params.set("paper_id", opts.paperId);
   if (opts?.searchLimit) params.set("search_limit", String(opts.searchLimit));
+  if (opts?.includeChunks !== undefined) {
+    params.set("include_chunks", opts.includeChunks ? "true" : "false");
+  }
+  if (opts?.chunkLimit) params.set("chunk_limit", String(opts.chunkLimit));
+  if (opts?.includeVectors !== undefined) {
+    params.set("include_vectors", opts.includeVectors ? "true" : "false");
+  }
   const qs = params.toString() ? `?${params.toString()}` : "";
   return tracedFetch<RagEvalOverview>(`/rag-evals/overview${qs}`, {
     headers: authHeaders(token),

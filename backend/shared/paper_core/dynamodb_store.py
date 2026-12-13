@@ -265,13 +265,17 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
 
     async def _vector_search(self, query: str, target: int) -> tuple[list[MemoryEntry], float]:
         t0 = time.perf_counter()
-        if self._allowed is None and self._excluded is None and self._tenant_id is None:
-            entries = await self._inner.search(query, {"max_search_results": min(100, target)})
-            return entries, round((time.perf_counter() - t0) * 1000.0, 2)
-        overfetch = min(100, max(target * 5, 25))
-        entries = await self._inner.search(query, {"max_search_results": overfetch})
-        filtered = [e for e in entries if self._passes(e.metadata)][:target]
-        return filtered, round((time.perf_counter() - t0) * 1000.0, 2)
+        try:
+            if self._allowed is None and self._excluded is None and self._tenant_id is None:
+                entries = await self._inner.search(query, {"max_search_results": min(100, target)})
+                return entries, round((time.perf_counter() - t0) * 1000.0, 2)
+            overfetch = min(100, max(target * 5, 25))
+            entries = await self._inner.search(query, {"max_search_results": overfetch})
+            filtered = [e for e in entries if self._passes(e.metadata)][:target]
+            return filtered, round((time.perf_counter() - t0) * 1000.0, 2)
+        except Exception:
+            logger.warning("Vector search failed; continuing without dense hits.", exc_info=True)
+            return [], round((time.perf_counter() - t0) * 1000.0, 2)
 
     async def _bm25_search_explained(
         self, query: str
@@ -314,8 +318,14 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self,
         vector_entries: list[MemoryEntry],
         lexical_hits: list[tuple[LexicalDocument, float]] | list[tuple[LexicalDocument, float, dict[str, Any]]],
+        *,
+        query: str = "",
     ) -> list[MemoryEntry]:
-        """Union dense + sparse hits, dedupe by key, and order by RRF."""
+        """Union dense + sparse hits, dedupe by key, and order by RRF.
+
+        Applies a soft 0.35x down-weight to References / Bibliography / Acknowledgments chunks
+        unless the query explicitly asks about references or citations.
+        """
         merged: dict[str, dict[str, Any]] = {}
         vector_keys: list[str] = []
         for entry in vector_entries:
@@ -347,6 +357,23 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             meta["_bm25_score"] = round(float(score), 6)
 
         fused = reciprocal_rank_fusion([vector_keys, lexical_keys], k=self._rrf_k)
+        q_lower = query.lower()
+        wants_refs = any(
+            kw in q_lower for kw in ("reference", "citation", "bibliography", "cited", "acknowledg")
+        )
+        if not wants_refs:
+            for key, item in merged.items():
+                meta = item["metadata"]
+                sec = str(meta.get("section") or "").strip().lower()
+                if meta.get("is_reference") is True or sec in (
+                    "references",
+                    "bibliography",
+                    "works cited",
+                    "acknowledgments",
+                    "acknowledgements",
+                ):
+                    fused[key] = fused.get(key, 0.0) * 0.35
+
         ordered = sorted(merged, key=lambda key: fused.get(key, 0.0), reverse=True)
         results: list[MemoryEntry] = []
         for key in ordered:
@@ -399,6 +426,10 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
     def _should_skip_rerank(self, candidates: list[MemoryEntry]) -> str:
         if self._reranker is None:
             return "disabled"
+        if self.mode == "keyword":
+            return "keyword_mode"
+        if self._trace_source == "ui_search":
+            return "ui_search"
         if len(candidates) <= 1:
             return "single_candidate"
         if self._rerank_skip_margin > 0.0 and len(candidates) >= 2:
@@ -417,6 +448,9 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
     ) -> tuple[list[MemoryEntry], RagSearchTrace]:
         """Run retrieval and return both hits and a complete ``RagSearchTrace``."""
         t_start = time.perf_counter()
+        # Strip internal scope instructions injected by the orchestrator so they don't pollute embeddings.
+        if "[User paper scope filter:" in query:
+            query = query.split("[User paper scope filter:", 1)[0].strip() or query
         requested = int((options or {}).get("max_search_results") or self.max_search_results or 5)
         mode = self.mode
         telemetry = RetrievalTelemetry(
@@ -454,7 +488,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             telemetry.sparse_ms = sparse_ms
             telemetry.embed_cache_hit = bool(getattr(self._embedder, "last_cache_hit", False))
             t_fuse = time.perf_counter()
-            candidates = self._fuse(vector_entries, lexical_hits)
+            candidates = self._fuse(vector_entries, lexical_hits, query=query)
             telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
         elif mode == "keyword":
             (
@@ -465,7 +499,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 bm25_score_ms,
             ) = await self._bm25_search_explained(query)
             t_fuse = time.perf_counter()
-            candidates = self._fuse([], lexical_hits)
+            candidates = self._fuse([], lexical_hits, query=query)
             telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
         else:
             vector_entries, telemetry.dense_ms = await self._vector_search(query, vector_target)
@@ -515,6 +549,13 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 logger.warning(
                     "Reranker exceeded %.1f ms latency budget; falling back to RRF order.",
                     self._rerank_budget_ms,
+                )
+            except Exception:
+                telemetry.rerank_skipped = True
+                telemetry.rerank_skip_reason = "error"
+                logger.warning(
+                    "Reranker raised an error; falling back to RRF/vector order.",
+                    exc_info=True,
                 )
             telemetry.rerank_ms = round((time.perf_counter() - t_rr) * 1000.0, 2)
 
@@ -990,8 +1031,12 @@ class DynamoDBPaperStore(PaperStore):
                 "page_number": chunk.page_number,
                 "chunk_index": chunk.chunk_index,
             }
+            if chunk.page_end and chunk.page_end > chunk.page_number:
+                chunk_meta["page_end"] = chunk.page_end
             if chunk.section:
                 chunk_meta["section"] = chunk.section
+            if chunk.is_reference:
+                chunk_meta["is_reference"] = True
             entries.append((key, chunk.formatted_text, chunk_meta))
         return entries
 
@@ -1889,12 +1934,18 @@ class DynamoDBPaperStore(PaperStore):
         *,
         paper_id: str | None = None,
         search_limit: int = 40,
+        include_chunks: bool = True,
+        chunk_limit: int | None = None,
+        include_vectors: bool = False,
     ) -> dict[str, Any]:
         """Return full live RAG evaluation snapshot (DB structure, docs, chunks, BM25, latencies, searches)."""
         return await build_rag_evals_overview(
             self,
             paper_id=paper_id,
             search_limit=search_limit,
+            include_chunks=include_chunks,
+            chunk_limit=chunk_limit,
+            include_vectors=include_vectors,
         )
 
     async def asearch_papers(
@@ -1915,6 +1966,7 @@ class DynamoDBPaperStore(PaperStore):
             max_search_results=max_results,
             tenant_id=tenant_id,
             trace_source="ui_search",
+            record_trace=False,
         )
         ordered_ids: list[str] = []
         seen_ids: set[str] = set()
@@ -2022,9 +2074,18 @@ class DynamoDBPaperStore(PaperStore):
         *,
         paper_id: str | None = None,
         search_limit: int = 40,
+        include_chunks: bool = True,
+        chunk_limit: int | None = None,
+        include_vectors: bool = False,
     ) -> dict[str, Any]:
         return _run_sync(
-            self.abuild_rag_evals_overview(paper_id=paper_id, search_limit=search_limit)
+            self.abuild_rag_evals_overview(
+                paper_id=paper_id,
+                search_limit=search_limit,
+                include_chunks=include_chunks,
+                chunk_limit=chunk_limit,
+                include_vectors=include_vectors,
+            )
         )
 
     # --- Presigned S3 staging & direct download URL helpers ---

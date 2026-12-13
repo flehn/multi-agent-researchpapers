@@ -440,6 +440,8 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
   const [chunkPaperFilter, setChunkPaperFilter] = useState<string>("all");
   const [chunkTypeFilter, setChunkTypeFilter] = useState<string>("all");
   const [chunkSearch, setChunkSearch] = useState("");
+  const [chunksLoading, setChunksLoading] = useState(false);
+  const [loadedChunkScope, setLoadedChunkScope] = useState<string | null>(null);
 
   // BM25 tab state
   const [vocabFilter, setVocabFilter] = useState("");
@@ -452,8 +454,12 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
     setLoading(true);
     setError(null);
     try {
-      const data = await getRagEvalsOverview(accessToken, { searchLimit: 60 });
+      const data = await getRagEvalsOverview(accessToken, {
+        searchLimit: 25,
+        includeChunks: false,
+      });
       setOverview(data);
+      setLoadedChunkScope(null);
       setSelectedSearchId((prev) => prev ?? data.recent_searches[0]?.search_id ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load RAG evals overview");
@@ -465,6 +471,48 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
   useEffect(() => {
     void refreshOverview();
   }, [refreshOverview]);
+
+  useEffect(() => {
+    if (subTab !== "chunks") return;
+    if (cognitoReady && !accessToken) return;
+    if (loadedChunkScope === chunkPaperFilter) return;
+    let cancelled = false;
+    setChunksLoading(true);
+    void getRagEvalsOverview(accessToken, {
+      paperId: chunkPaperFilter !== "all" ? chunkPaperFilter : undefined,
+      searchLimit: 1,
+      includeChunks: true,
+      chunkLimit: chunkPaperFilter !== "all" ? 500 : 250,
+    })
+      .then((data) => {
+        if (cancelled) return;
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                chunks: data.chunks,
+                chunks_truncated: data.chunks_truncated,
+                total_chunks:
+                  chunkPaperFilter === "all"
+                    ? (data.total_chunks ?? data.chunks.length)
+                    : (prev.total_chunks ?? data.total_chunks ?? data.chunks.length),
+              }
+            : data
+        );
+        setLoadedChunkScope(chunkPaperFilter);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load embedding chunks");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setChunksLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [subTab, chunkPaperFilter, loadedChunkScope, accessToken, cognitoReady]);
 
   async function handleRunEvalSearch(event: FormEvent) {
     event.preventDefault();
@@ -586,7 +634,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
         <div className="kpi-card">
           <span className="kpi-label">Embedding / BM25 Chunks</span>
           <strong className="kpi-value">
-            {overview?.chunks.length ?? 0}
+            {overview?.total_chunks ?? overview?.chunks.length ?? 0}
             <span className="kpi-sub">
               {" "}
               · V:{totalVectorChunks} · B:{totalLexicalChunks}
@@ -655,7 +703,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
             className={subTab === "chunks" ? "seg-btn active" : "seg-btn"}
             onClick={() => setSubTab("chunks")}
           >
-            Embedding Chunks &amp; Metadata ({overview?.chunks.length ?? 0})
+            Embedding Chunks &amp; Metadata ({overview?.total_chunks ?? overview?.chunks.length ?? 0})
           </button>
           <button
             id="rag-tab-database"
@@ -1019,6 +1067,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
               <option value="profile">profile</option>
               <option value="multimodal_profile">multimodal_profile</option>
               <option value="page">page</option>
+              <option value="visual_figure">visual_figure</option>
             </select>
 
             <input
@@ -1029,11 +1078,18 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
             />
 
             <span className="muted-sm">
-              Showing {filteredChunks.length} of {overview?.chunks.length ?? 0} chunks
+              {chunksLoading
+                ? "Loading chunks…"
+                : `Showing ${filteredChunks.length} of ${overview?.chunks.length ?? 0} loaded` +
+                  (overview?.chunks_truncated
+                    ? ` (${overview.total_chunks ?? 0} total — select a paper to inspect all)`
+                    : "")}
             </span>
           </div>
 
-          {filteredChunks.length === 0 ? (
+          {chunksLoading && filteredChunks.length === 0 ? (
+            <p className="muted">Loading embedding chunks…</p>
+          ) : filteredChunks.length === 0 ? (
             <p className="muted">
               No embedding chunks match the current filter. Ingest a paper in Workspace to see its
               embedded profile &amp; page chunks here.

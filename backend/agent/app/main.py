@@ -1276,11 +1276,18 @@ def create_app(
     async def get_rag_evals_overview(
         paper_id: str | None = None,
         search_limit: int = 40,
+        include_chunks: bool = True,
+        chunk_limit: int | None = None,
+        include_vectors: bool = False,
     ) -> dict[str, Any]:
         """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
         return await store.abuild_rag_evals_overview(
             paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
             search_limit=max(1, min(search_limit, 100)),
+            include_chunks=include_chunks,
+            chunk_limit=capped_chunk_limit,
+            include_vectors=include_vectors,
         )
 
     @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])

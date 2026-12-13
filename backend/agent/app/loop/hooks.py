@@ -228,10 +228,41 @@ def extract_session_state(agent: Any, invocation_state: Any = None) -> dict[str,
             snapshot["conversation"] = conv_info
 
     if isinstance(invocation_state, dict):
+        skip_keys = {
+            "working_memory",
+            "system_prompt",
+            "agent",
+            "model",
+            "event_loop_cycle_trace",
+            "event_loop_cycle_span",
+        }
         ctx: dict[str, Any] = {}
         for k, v in invocation_state.items():
             key_str = str(k)
-            if key_str == "working_memory":
+            if key_str in skip_keys:
+                continue
+            if key_str == "messages" and isinstance(v, list):
+                ctx["messages_summary"] = {
+                    "count": len(v),
+                    "roles": [
+                        str(m.get("role", "?"))
+                        for m in v[-12:]
+                        if isinstance(m, dict)
+                    ],
+                }
+                continue
+            if key_str == "tool_config" and isinstance(v, dict):
+                tools_list = v.get("tools") if isinstance(v.get("tools"), list) else []
+                tool_names = []
+                for item in tools_list:
+                    if isinstance(item, dict):
+                        spec = item.get("toolSpec")
+                        if isinstance(spec, dict) and spec.get("name"):
+                            tool_names.append(str(spec["name"]))
+                ctx["tool_config_summary"] = {
+                    "tool_count": len(tools_list),
+                    "tool_names": tool_names[:40],
+                }
                 continue
             ctx[key_str] = _json_safe_preview(v)
         if ctx:
@@ -377,16 +408,68 @@ class AgentLoopTracerPlugin(Plugin):
             ]
             wm.record_trace(self.agent_name, "hook", "BeforeToolsEvent", tools=tool_names)
 
+    @staticmethod
+    def _summarize_tool_input(raw_input: Any) -> dict[str, Any] | None:
+        if not isinstance(raw_input, dict) or not raw_input:
+            return None
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(raw_input.items()):
+            if idx >= 8:
+                out["..."] = f"+{len(raw_input) - idx} more"
+                break
+            if isinstance(v, str):
+                out[str(k)] = v if len(v) <= 220 else f"{v[:220]}..."
+            elif isinstance(v, (int, float, bool)) or v is None:
+                out[str(k)] = v
+            elif isinstance(v, list):
+                out[str(k)] = [
+                    (x[:80] + "...") if isinstance(x, str) and len(x) > 80 else x
+                    for x in v[:6]
+                ] if len(v) <= 6 else f"[{len(v)} items]"
+            else:
+                s = str(v)
+                out[str(k)] = s if len(s) <= 160 else f"{s[:160]}..."
+        return out
+
+    @staticmethod
+    def _summarize_tool_result(result: Any) -> str:
+        if not isinstance(result, dict):
+            return ""
+        content = result.get("content")
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if isinstance(block.get("text"), str) and block["text"].strip():
+                parts.append(block["text"].strip())
+            elif "json" in block and block["json"] is not None:
+                parts.append(str(block["json"]))
+            elif "image" in block:
+                parts.append("[image]")
+            elif "document" in block:
+                parts.append("[document]")
+        joined = " ".join(parts).strip()
+        if len(joined) > 320:
+            return f"{joined[:320]}..."
+        return joined
+
     @hook
     def on_before_tool_call(self, event: BeforeToolCallEvent) -> None:
         wm = self._resolve_wm(event)
         if wm is not None:
+            tool_input = self._summarize_tool_input(event.tool_use.get("input"))
+            extra: dict[str, Any] = {"cycle": self._model_cycle}
+            if tool_input is not None:
+                extra["tool_input"] = tool_input
             wm.record_trace(
                 self.agent_name,
                 "hook",
                 "BeforeToolCallEvent",
                 tool_name=event.tool_use.get("name"),
                 tool_use_id=event.tool_use.get("toolUseId"),
+                **extra,
             )
 
     @hook
@@ -394,6 +477,13 @@ class AgentLoopTracerPlugin(Plugin):
         wm = self._resolve_wm(event)
         if wm is not None:
             tool_name = event.tool_use.get("name")
+            preview = self._summarize_tool_result(event.result)
+            extra: dict[str, Any] = {
+                "cycle": self._model_cycle,
+                "tool_use_id": event.tool_use.get("toolUseId"),
+            }
+            if preview:
+                extra["result_preview"] = preview
             wm.record_trace(
                 self.agent_name,
                 "hook",
@@ -401,6 +491,7 @@ class AgentLoopTracerPlugin(Plugin):
                 tool_name=tool_name,
                 status=event.result.get("status"),
                 duration_s=round(event.duration, 4) if event.duration is not None else None,
+                **extra,
             )
             if tool_name in {"skills", "notebook"}:
                 self._sync_agent_context(event, wm)

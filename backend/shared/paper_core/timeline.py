@@ -226,6 +226,39 @@ def _classify_log_level(msg: str) -> TimelineLevel:
     return "info"
 
 
+_NOISE_LOG_PATTERNS = (
+    "No CORE API key provided",
+    "be rate-limited or return limited",
+    "No DOAJ API key provided",
+    "use public access with rate limits",
+    "requests/hour). Get a free API key at:",
+    "https://doaj.org/apply-for-api-key",
+    "PAPER_SEARCH_MCP_UNPAYWALL_EMAIL",
+    "PAYWALL_EMAIL not configured",
+    "Unpaywall fallback will be skipped",
+    "You can request free access at",
+    "https://unpaywall.org/products/api",
+    "Processing request of type",
+    "ListToolsRequest",
+    "Creating Strands MetricsClient",
+    "Invalid HTTP request received",
+    "httpx2: HTTP Request:",
+    '"GET /api/traces',
+    '"GET /api/ingestion-jobs',
+    '"GET /api/rag-evals',
+    '"GET /api/config',
+)
+
+
+def _is_noisy_cloudwatch_line(msg: str) -> bool:
+    stripped = msg.strip()
+    if not stripped or stripped in ("results.", "INFO", "WARNING"):
+        return True
+    if any(pat in stripped for pat in _PING_PATTERNS):
+        return True
+    return any(pat in stripped for pat in _NOISE_LOG_PATTERNS)
+
+
 def _parse_cloudwatch_events(
     raw_events: list[dict[str, Any]],
     *,
@@ -240,7 +273,7 @@ def _parse_cloudwatch_events(
         ev = raw_events[i]
         msg = str(ev.get("message") or "").strip()
         ts_ms = int(ev.get("timestamp") or started_at_ms)
-        if not msg or any(pat in msg for pat in _PING_PATTERNS):
+        if _is_noisy_cloudwatch_line(msg):
             i += 1
             continue
 

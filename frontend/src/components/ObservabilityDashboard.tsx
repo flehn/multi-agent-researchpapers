@@ -15,6 +15,7 @@ import {
   subscribeApiCallLogs,
 } from "../lib/api";
 import { getAuthConfig, isCognitoConfigured } from "../lib/auth";
+import { ExecutionStoryView } from "./ExecutionStoryView";
 
 interface Props {
   accessToken: string | null;
@@ -368,6 +369,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap | null>(null);
   const [apiLogs, setApiLogs] = useState<ApiCallLog[]>(() => getApiCallLogs());
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const [traceDetailTab, setTraceDetailTab] = useState<
+    "story" | "timeline" | "context" | "raw"
+  >("story");
 
   const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "issues">("all");
   const [actionFilter, setActionFilter] = useState<string>("all");
@@ -810,7 +814,41 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   </div>
                 </div>
 
+                <div className="trace-detail-tabs" role="tablist" aria-label="Trace inspection view">
+                  <button
+                    type="button"
+                    className={traceDetailTab === "story" ? "seg-btn active" : "seg-btn"}
+                    onClick={() => setTraceDetailTab("story")}
+                  >
+                    Execution Story
+                  </button>
+                  <button
+                    type="button"
+                    className={traceDetailTab === "timeline" ? "seg-btn active" : "seg-btn"}
+                    onClick={() => setTraceDetailTab("timeline")}
+                  >
+                    Timeline &amp; Logs{timeline ? ` (${timeline.entries.length})` : ""}
+                  </button>
+                  <button
+                    type="button"
+                    className={traceDetailTab === "context" ? "seg-btn active" : "seg-btn"}
+                    onClick={() => setTraceDetailTab("context")}
+                  >
+                    Context &amp; Skills ({selectedTraceSkills.length})
+                  </button>
+                  <button
+                    type="button"
+                    className={traceDetailTab === "raw" ? "seg-btn active" : "seg-btn"}
+                    onClick={() => setTraceDetailTab("raw")}
+                  >
+                    Raw Events &amp; Metrics ({(selectedTrace.events ?? []).length})
+                  </button>
+                </div>
+
+                {traceDetailTab === "story" && <ExecutionStoryView trace={selectedTrace} />}
+
                 {/* End-to-End Timeline (Trace + CloudWatch Logs) */}
+                {traceDetailTab === "timeline" && (
                 <details className="detail-section trace-inspector-panel" open>
                   <summary className="trace-panel-summary">
                     <span className="trace-panel-title">
@@ -932,11 +970,14 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     ) : null}
                   </div>
                 </details>
+                )}
 
+                {traceDetailTab === "context" && (
+                <>
                 {/* System Prompt */}
                 <details
                   className="detail-section trace-inspector-panel"
-                  open={Boolean(selectedTraceSystemPrompt)}
+                  open={false}
                 >
                   <summary className="trace-panel-summary">
                     <span className="trace-panel-title">System Prompt</span>
@@ -1272,7 +1313,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     )}
                   </div>
                 </details>
+                </>
+                )}
 
+                {(traceDetailTab === "story" || traceDetailTab === "raw") && (
+                <>
                 {selectedTraceDecisionSteps.length > 0 && (
                   <div className="detail-section">
                     <strong>
@@ -1371,7 +1416,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     </div>
                   );
                 })()}
+                </>
+                )}
 
+                {traceDetailTab === "raw" && (
+                <>
                 {Object.keys(selectedTrace.metrics ?? {}).length > 0 && (
                   <details className="detail-section">
                     <summary>Metrics (JSON)</summary>
@@ -1433,6 +1482,8 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     })}
                   </div>
                 </div>
+                </>
+                )}
               </>
             )}
           </div>

@@ -291,6 +291,13 @@ class AgentSystemFactory:
             if paper_search_mcp_client is _UNSET
             else paper_search_mcp_client
         )
+        if self._paper_search_mcp_client is not None and callable(
+            getattr(self._paper_search_mcp_client, "add_consumer", None)
+        ):
+            # Keep the MCP subprocess & cached tool list warm across requests instead of
+            # tearing down and respawning python -m paper_search_mcp.server on every turn (4-8s).
+            with contextlib.suppress(Exception):
+                self._paper_search_mcp_client.add_consumer("paper_qa_factory_keepalive")
 
     async def extract_and_store_facts_for_paper(
         self,
@@ -3840,6 +3847,9 @@ class AgentSystemFactory:
                     )
             input_summary = f"{prompt} (+{len(images)} image(s))" if images else prompt
 
+            output_summary = (answer or "").strip()
+            if not output_summary and structured_answer is not None:
+                output_summary = (structured_answer.short_answer or "").strip()
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -3850,7 +3860,7 @@ class AgentSystemFactory:
                     session_id=session_id,
                     user_id=user_id,
                     input_summary=input_summary,
-                    output_summary=answer,
+                    output_summary=output_summary,
                     metrics=metrics_summary,
                 )
             )

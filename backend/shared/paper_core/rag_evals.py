@@ -159,14 +159,22 @@ def _unmarshal_ddb_meta(attr: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-async def _inspect_raw_memory_items(store: DynamoDBPaperStore) -> dict[str, dict[str, Any]]:
-    """Query the ``library/papers`` partition directly to extract vector metadata, dimensions, and storage flags.
+async def _inspect_raw_memory_items(
+    store: DynamoDBPaperStore,
+    *,
+    include_vectors: bool = False,
+    include_data: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Query the ``library/papers`` partition directly to extract chunk metadata and storage flags.
 
-    Falls back gracefully to ``memory_storage.list()`` + ``read()`` if raw DynamoDB Query inspection fails.
+    Excludes the large 2048-d ``vector`` attribute via ``ProjectionExpression`` by default so
+    overview inspection stays sub-second and avoids Fargate OOM / 502s as the library grows.
+    Falls back gracefully to ``memory_storage.list()`` + ``read()`` if raw DynamoDB Query fails.
     """
     mem_storage = store.memory_storage
     table_name = getattr(mem_storage, "_table_name", "")
     vector_attr = getattr(mem_storage, "_vector_attribute", "vector")
+    embedder_dims = int(getattr(store.embedder, "dimensions", None) or 0)
     key_prefix = f"memory/{store.memory_store.name}/"
     partition = mem_storage.partition_key(f"{key_prefix}0")
     full_prefix = f"{mem_storage.prefix}{key_prefix}"
@@ -177,10 +185,27 @@ async def _inspect_raw_memory_items(store: DynamoDBPaperStore) -> dict[str, dict
 
         def _query_all() -> list[dict[str, Any]]:
             rows: list[dict[str, Any]] = []
+            expr_names: dict[str, str] = {
+                "#pk": "pk",
+                "#sk": "sk",
+                "#k": "k",
+                "#meta": "meta",
+                "#z": "z",
+                "#s3": "s3",
+            }
+            proj_fields = ["#pk", "#sk", "#k", "#meta", "#z", "#s3"]
+            if include_data:
+                expr_names["#data"] = "data"
+                proj_fields.append("#data")
+            if include_vectors:
+                expr_names["#vec"] = vector_attr
+                proj_fields.append("#vec")
+
             kwargs: dict[str, Any] = {
                 "TableName": table_name,
                 "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
-                "ExpressionAttributeNames": {"#pk": "pk", "#sk": "sk"},
+                "ProjectionExpression": ", ".join(proj_fields),
+                "ExpressionAttributeNames": expr_names,
                 "ExpressionAttributeValues": {
                     ":pk": {"S": partition},
                     ":sk": {"S": key_prefix},
@@ -202,22 +227,29 @@ async def _inspect_raw_memory_items(store: DynamoDBPaperStore) -> dict[str, dict
             if not rel_key.startswith(key_prefix):
                 continue
 
-            vec_list = item.get(vector_attr, {}).get("L")
-            vector_dims = len(vec_list) if isinstance(vec_list, list) else 0
+            meta_dict = _unmarshal_ddb_meta(item.get("meta"))
+            vec_list = item.get(vector_attr, {}).get("L") if include_vectors else None
             vector_preview: list[float] = []
             vector_l2_norm: float | None = None
-            if isinstance(vec_list, list) and vec_list:
-                nums = [float(elem["N"]) for elem in vec_list if isinstance(elem, dict) and "N" in elem]
-                if nums:
-                    vector_preview = [round(v, 5) for v in nums[:8]]
-                    vector_l2_norm = round(math.sqrt(sum(v * v for v in nums)), 5)
+            if include_vectors:
+                vector_dims = len(vec_list) if isinstance(vec_list, list) else 0
+                if isinstance(vec_list, list) and vec_list:
+                    nums = [float(elem["N"]) for elem in vec_list if isinstance(elem, dict) and "N" in elem]
+                    if nums:
+                        vector_preview = [round(v, 5) for v in nums[:8]]
+                        vector_l2_norm = round(math.sqrt(sum(v * v for v in nums)), 5)
+                has_vector = vector_dims > 0
+            else:
+                meta_dims = meta_dict.get("vector_dimensions")
+                vector_dims = int(meta_dims) if isinstance(meta_dims, (int, float)) and meta_dims > 0 else embedder_dims
+                has_vector = vector_dims > 0
 
             compressed = item.get("z", {}).get("BOOL") is True
             s3_offloaded = item.get("s3", {}).get("BOOL") is True
-            raw_data = item.get("data", {}).get("B")
+            raw_data = item.get("data", {}).get("B") if include_data else None
             stored_bytes = len(raw_data) if isinstance(raw_data, (bytes, bytearray, memoryview)) else 0
             text_content: str | None = None
-            if isinstance(raw_data, (bytes, bytearray, memoryview)):
+            if include_data and isinstance(raw_data, (bytes, bytearray, memoryview)):
                 with contextlib.suppress(Exception):
                     plain = gzip.decompress(bytes(raw_data)) if compressed else bytes(raw_data)
                     text_content = plain.decode("utf-8", errors="replace")
@@ -227,8 +259,8 @@ async def _inspect_raw_memory_items(store: DynamoDBPaperStore) -> dict[str, dict
                 "full_key": full_key,
                 "pk": item.get("pk", {}).get("S", partition),
                 "sk": item.get("sk", {}).get("S", rel_key),
-                "metadata": _unmarshal_ddb_meta(item.get("meta")),
-                "has_vector": vector_dims > 0,
+                "metadata": meta_dict,
+                "has_vector": has_vector,
                 "vector_dimensions": vector_dims,
                 "vector_l2_norm": vector_l2_norm,
                 "vector_preview": vector_preview,
@@ -347,6 +379,9 @@ async def build_rag_evals_overview(
     *,
     paper_id: str | None = None,
     search_limit: int = 40,
+    include_chunks: bool = True,
+    chunk_limit: int | None = None,
+    include_vectors: bool = False,
 ) -> dict[str, Any]:
     """Collect live database structure, documents, embedding chunks, BM25 index, latency, and searches."""
     from paper_core.dynamodb_store import (
@@ -361,10 +396,9 @@ async def build_rag_evals_overview(
 
     t_total = time.perf_counter()
 
-    # 1. Documents + catalog prefix listing
-    t_cat = time.perf_counter()
-    papers, meta_keys, doc_keys, raw_keys, memkeys_keys, lexical_keys, lexical_ver_raw = (
-        await asyncio.gather(
+    async def _load_catalog() -> tuple[Any, float]:
+        t0 = time.perf_counter()
+        res = await asyncio.gather(
             store.alist_papers(),
             store.catalog_storage.list("meta/"),
             store.catalog_storage.list("doc/"),
@@ -373,23 +407,40 @@ async def build_rag_evals_overview(
             store.catalog_storage.list(LEXICAL_PREFIX),
             store.catalog_storage.read(LEXICAL_VERSION_KEY),
         )
+        return res, round((time.perf_counter() - t0) * 1000, 2)
+
+    async def _load_memory() -> tuple[dict[str, dict[str, Any]], float]:
+        t0 = time.perf_counter()
+        res = await _inspect_raw_memory_items(
+            store,
+            include_vectors=include_vectors,
+            include_data=include_chunks,
+        )
+        return res, round((time.perf_counter() - t0) * 1000, 2)
+
+    async def _load_bm25() -> tuple[BM25Index, float]:
+        t0 = time.perf_counter()
+        res = await store._load_bm25_index()
+        return res, round((time.perf_counter() - t0) * 1000, 2)
+
+    async def _load_searches() -> tuple[list[RagSearchTrace], float]:
+        t0 = time.perf_counter()
+        res = await store.alist_rag_searches(limit=search_limit)
+        return res, round((time.perf_counter() - t0) * 1000, 2)
+
+    (
+        ((papers, meta_keys, doc_keys, raw_keys, memkeys_keys, lexical_keys, lexical_ver_raw), catalog_list_ms),
+        (memory_items, memory_inspect_ms),
+        (bm25_index, bm25_load_ms),
+        (recent_searches, searches_load_ms),
+        search_keys,
+    ) = await asyncio.gather(
+        _load_catalog(),
+        _load_memory(),
+        _load_bm25(),
+        _load_searches(),
+        store.rag_search_store._storage.list(RAG_SEARCH_PREFIX),
     )
-    catalog_list_ms = round((time.perf_counter() - t_cat) * 1000, 2)
-
-    # 2. Raw vector memory items in DynamoDB
-    t_mem = time.perf_counter()
-    memory_items = await _inspect_raw_memory_items(store)
-    memory_inspect_ms = round((time.perf_counter() - t_mem) * 1000, 2)
-
-    # 3. BM25 index load & corpus stats
-    t_bm25 = time.perf_counter()
-    bm25_index: BM25Index = await store._load_bm25_index()
-    bm25_load_ms = round((time.perf_counter() - t_bm25) * 1000, 2)
-
-    # 4. Recent RAG search traces
-    t_searches = time.perf_counter()
-    recent_searches = await store.alist_rag_searches(limit=search_limit)
-    searches_load_ms = round((time.perf_counter() - t_searches) * 1000, 2)
 
     # Index lexical documents by key so we can unify vector + BM25 views of every chunk
     lexical_by_key = {doc.key: doc for doc in bm25_index.documents}
@@ -401,6 +452,7 @@ async def build_rag_evals_overview(
     per_paper_chunk_chars: dict[str, int] = {}
 
     chunks: list[dict[str, Any]] = []
+    matching_chunk_count = 0
     for key in all_chunk_keys:
         mem_info = memory_items.get(key)
         lex_doc = lexical_by_key.get(key)
@@ -426,6 +478,10 @@ async def build_rag_evals_overview(
             per_paper_chunk_chars[pid] = per_paper_chunk_chars.get(pid, 0) + len(content)
 
         if paper_id and pid != paper_id:
+            continue
+
+        matching_chunk_count += 1
+        if not include_chunks:
             continue
 
         bm25_doc_stats = bm25_index.inspect_document(key, top_terms_limit=20) if lex_doc else None
@@ -466,6 +522,10 @@ async def build_rag_evals_overview(
             c["key"],
         )
     )
+    chunks_truncated = False
+    if include_chunks and chunk_limit is not None and chunk_limit > 0 and len(chunks) > chunk_limit:
+        chunks = chunks[:chunk_limit]
+        chunks_truncated = True
 
     documents_payload: list[dict[str, Any]] = []
     for paper in papers:
@@ -488,7 +548,6 @@ async def build_rag_evals_overview(
     s3_prefix = getattr(base_storage, "_s3_prefix", "agent-storage/")
     compressed_enabled = bool(getattr(base_storage, "_compress", False))
     ttl_attr = getattr(base_storage, "_ttl_attribute", "expireAt")
-    search_keys = await store.rag_search_store._storage.list(RAG_SEARCH_PREFIX)
 
     database_structure = {
         "storage_engine": "strands-dynamodb-storage (DynamoDBStorage + DynamoDBMemoryStore)",
@@ -609,6 +668,8 @@ async def build_rag_evals_overview(
         },
         "database_structure": database_structure,
         "documents": documents_payload,
+        "total_chunks": matching_chunk_count,
+        "chunks_truncated": chunks_truncated,
         "chunks": chunks,
         "bm25_index": bm25_payload,
         "search_latency_summary": summarize_search_latencies(recent_searches),
