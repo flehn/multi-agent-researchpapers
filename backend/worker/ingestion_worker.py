@@ -191,6 +191,8 @@ def process_record(
         response = agentcore_client.invoke_agent_runtime(
             agentRuntimeArn=agent_runtime_arn,
             runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="application/json",
             payload=json.dumps(payload).encode("utf-8"),
         )
         raw_body = response["response"].read().decode("utf-8")

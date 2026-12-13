@@ -206,6 +206,8 @@ def test_lambda_worker_processes_records_and_reports_only_transient_failures() -
 
         def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
+            assert kwargs.get("contentType") == "application/json"
+            assert kwargs.get("accept") == "application/json"
             payload = json.loads(kwargs["payload"].decode("utf-8"))
             if "saved" in payload["url"]:
                 body = json.dumps(
