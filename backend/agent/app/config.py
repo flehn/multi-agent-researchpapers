@@ -115,14 +115,14 @@ class Settings(BaseSettings):
     # Agent loop limits & Strands auto-summary context compaction
     orchestrator_max_turns: int = Field(default=8, ge=1, le=30)
     max_total_tokens: int = Field(default=128000, ge=256)
-    max_tool_calls_per_invocation: int = Field(default=16, ge=1, le=100)
+    max_tool_calls_per_invocation: int = Field(default=200, ge=1, le=500)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
     context_compression_threshold: float = Field(default=0.15, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
 
     # Multi-paper ingestion loop budgets (reading lists, conference schedules, multi-paper posters)
     ingestion_max_turns: int = Field(default=20, ge=1, le=50)
-    ingestion_max_tool_calls: int = Field(default=64, ge=1, le=200)
+    ingestion_max_tool_calls: int = Field(default=200, ge=1, le=500)
     ingestion_max_total_tokens: int = Field(default=256000, ge=256)
     ingestion_request_timeout_seconds: float = Field(default=300.0, gt=1.0)
 
