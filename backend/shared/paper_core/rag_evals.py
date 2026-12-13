@@ -374,6 +374,71 @@ def summarize_search_latencies(searches: list[RagSearchTrace]) -> dict[str, Any]
     }
 
 
+async def _inspect_memory_from_memkeys(store: DynamoDBPaperStore) -> dict[str, dict[str, Any]]:
+    """Fast O(papers) memory key manifest read avoiding 1MB-paginated vector partition scans."""
+    import json as _json
+
+    embedder_dims = int(getattr(store.embedder, "dimensions", None) or 0)
+    mem_storage = store.memory_storage
+    key_prefix = f"memory/{store.memory_store.name}/"
+    partition = mem_storage.partition_key(f"{key_prefix}0")
+    mem_keys, fact_keys = await asyncio.gather(
+        store.catalog_storage.list("memkeys/"),
+        store.catalog_storage.list("factmemkeys/"),
+    )
+    all_manifest_keys = [*mem_keys, *fact_keys]
+    if not all_manifest_keys:
+        return {}
+    payloads = await asyncio.gather(*(store.catalog_storage.read(k) for k in all_manifest_keys))
+    inspected: dict[str, dict[str, Any]] = {}
+    for mkey, raw in zip(all_manifest_keys, payloads, strict=True):
+        if not raw:
+            continue
+        pid = mkey.split("/", 1)[-1].removesuffix(".json")
+        try:
+            keys = _json.loads(raw.decode("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(keys, list):
+            continue
+        for rel_key in keys:
+            if not isinstance(rel_key, str) or not rel_key:
+                continue
+            inspected[rel_key] = {
+                "key": rel_key,
+                "full_key": f"{mem_storage.prefix}{rel_key}",
+                "pk": partition,
+                "sk": rel_key,
+                "metadata": {"paper_id": pid},
+                "has_vector": True,
+                "vector_dimensions": embedder_dims,
+                "vector_l2_norm": None,
+                "vector_preview": [],
+                "stored_bytes": 0,
+                "compressed": bool(getattr(mem_storage, "_compress", False)),
+                "s3_offloaded": False,
+                "content": None,
+            }
+    return inspected
+
+
+def _serialize_search_trace(trace: RagSearchTrace, *, compact: bool = False) -> dict[str, Any]:
+    data = trace.model_dump()
+    if not compact:
+        return data
+    for list_key in ("vector_results", "bm25_results", "rrf_results", "reranked_results"):
+        hits = data.get(list_key)
+        if not isinstance(hits, list):
+            continue
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            content = hit.get("content")
+            if isinstance(content, str) and len(content) > 280:
+                hit["content"] = f"{content[:280]}..."
+    return data
+
+
 async def build_rag_evals_overview(
     store: DynamoDBPaperStore,
     *,
@@ -382,6 +447,7 @@ async def build_rag_evals_overview(
     include_chunks: bool = True,
     chunk_limit: int | None = None,
     include_vectors: bool = False,
+    compact_searches: bool = False,
 ) -> dict[str, Any]:
     """Collect live database structure, documents, embedding chunks, BM25 index, latency, and searches."""
     from paper_core.dynamodb_store import (
@@ -411,11 +477,14 @@ async def build_rag_evals_overview(
 
     async def _load_memory() -> tuple[dict[str, dict[str, Any]], float]:
         t0 = time.perf_counter()
-        res = await _inspect_raw_memory_items(
-            store,
-            include_vectors=include_vectors,
-            include_data=include_chunks,
-        )
+        if not include_chunks and not include_vectors:
+            res = await _inspect_memory_from_memkeys(store)
+        else:
+            res = await _inspect_raw_memory_items(
+                store,
+                include_vectors=include_vectors,
+                include_data=include_chunks,
+            )
         return res, round((time.perf_counter() - t0) * 1000, 2)
 
     async def _load_bm25() -> tuple[BM25Index, float]:
@@ -673,5 +742,8 @@ async def build_rag_evals_overview(
         "chunks": chunks,
         "bm25_index": bm25_payload,
         "search_latency_summary": summarize_search_latencies(recent_searches),
-        "recent_searches": [s.model_dump() for s in recent_searches],
+        "recent_searches": [
+            _serialize_search_trace(s, compact=(compact_searches and idx > 0))
+            for idx, s in enumerate(recent_searches)
+        ],
     }

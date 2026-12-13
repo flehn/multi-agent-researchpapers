@@ -6621,3 +6621,137 @@ input:focus-visible {
 .exec-tool-result-label {
   font-weight: 600;
 }
+
+/* --- Knowledge Feed Fact Description, Per-Term Dropdowns & Lifecycle Badges --- */
+.qualia-meaning-box {
+  margin: 0 0 0.65rem;
+  padding: 0.55rem 0.75rem;
+  border-left: 3px solid var(--accent, #2563eb);
+  border-radius: 0 8px 8px 0;
+  background: var(--surface-subtle, rgba(37, 99, 235, 0.04));
+}
+
+.qualia-meaning-label {
+  display: block;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent, #2563eb);
+  margin-bottom: 0.2rem;
+}
+
+.qualia-plain-desc {
+  margin: 0;
+  font-size: 0.86rem;
+  line-height: 1.52;
+  color: var(--ink, #1e293b);
+}
+
+.qualia-glossary-bar {
+  margin: 0 0 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.qualia-glossary-kicker {
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted, #64748b);
+}
+
+.qualia-term-dropdowns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: flex-start;
+}
+
+.qualia-term-dropdown {
+  border: 1px solid var(--border, #dbe3ee);
+  border-radius: 999px;
+  background: var(--surface-subtle, rgba(15, 23, 42, 0.025));
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.qualia-term-dropdown:hover {
+  border-color: var(--accent, #2563eb);
+}
+
+.qualia-term-dropdown[open] {
+  flex: 1 0 100%;
+  border-radius: 10px;
+  background: var(--surface, #ffffff);
+  border-color: rgba(37, 99, 235, 0.35);
+  padding-bottom: 0.55rem;
+}
+
+.qualia-term-summary {
+  list-style: none;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.26rem 0.65rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--ink, #0f172a);
+  user-select: none;
+}
+
+.qualia-term-summary::-webkit-details-marker {
+  display: none;
+}
+
+.qualia-term-dropdown[open] .qualia-term-summary {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  padding: 0.42rem 0.75rem 0.3rem;
+  color: var(--accent, #1d4ed8);
+}
+
+.qualia-term-chevron {
+  font-size: 0.74rem;
+  color: var(--muted, #64748b);
+  transition: transform 0.15s ease;
+}
+
+.qualia-term-dropdown[open] .qualia-term-chevron {
+  transform: rotate(180deg);
+  color: var(--accent, #1d4ed8);
+}
+
+.qualia-term-meaning {
+  margin: 0.1rem 0.75rem 0;
+  padding-top: 0.35rem;
+  border-top: 1px dashed var(--border, #e2e8f0);
+  font-size: 0.81rem;
+  line-height: 1.5;
+  color: var(--ink-muted, #475569);
+}
+
+.qualia-status-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.16rem 0.5rem;
+  border-radius: 999px;
+}
+
+.qualia-status-pill.updated {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.qualia-status-pill.contested {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.qualia-status-pill.superseded {
+  background: rgba(100, 116, 139, 0.16);
+  color: #475569;
+}

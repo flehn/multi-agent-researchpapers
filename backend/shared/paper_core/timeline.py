@@ -243,10 +243,13 @@ _NOISE_LOG_PATTERNS = (
     "Creating Strands MetricsClient",
     "Invalid HTTP request received",
     "httpx2: HTTP Request:",
+    "UserWarning: context_window_limit",
+    "warnings.warn(",
     '"GET /api/traces',
     '"GET /api/ingestion-jobs',
     '"GET /api/rag-evals',
     '"GET /api/config',
+    '"GET /api/feed',
 )
 
 

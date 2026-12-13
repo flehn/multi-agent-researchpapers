@@ -374,6 +374,17 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 ):
                     fused[key] = fused.get(key, 0.0) * 0.35
 
+        # Boost active verified_fact entries so general queries surface distilled verified facts first;
+        # down-weight superseded facts so outdated claims don't crowd out updated evidence.
+        for key, item in merged.items():
+            meta = item["metadata"]
+            if meta.get("chunk_type") == "verified_fact":
+                status = str(meta.get("fact_status") or "active").lower()
+                if status == "superseded":
+                    fused[key] = fused.get(key, 0.0) * 0.1
+                else:
+                    fused[key] = fused.get(key, 0.0) * 1.18
+
         ordered = sorted(merged, key=lambda key: fused.get(key, 0.0), reverse=True)
         results: list[MemoryEntry] = []
         for key in ordered:
@@ -1208,6 +1219,138 @@ class DynamoDBPaperStore(PaperStore):
                 await self.catalog_storage.delete(self._lexical_key(paper_id))
             with contextlib.suppress(Exception):
                 await self._bump_lexical_version(removed_paper_id=paper_id)
+        await self._delete_fact_memories(paper_id)
+
+    @staticmethod
+    def _fact_memkeys_key(paper_id: str) -> str:
+        return f"factmemkeys/{paper_id}.json"
+
+    @staticmethod
+    def _fact_lexical_key(paper_id: str) -> str:
+        return f"{LEXICAL_PREFIX}facts_{paper_id}.json"
+
+    async def _delete_fact_memories(self, paper_id: str) -> None:
+        raw_keys = await self.catalog_storage.read(self._fact_memkeys_key(paper_id))
+        if raw_keys:
+            try:
+                keys = json.loads(raw_keys.decode("utf-8"))
+            except Exception:
+                keys = []
+            if isinstance(keys, list):
+                for key in keys:
+                    if isinstance(key, str) and key:
+                        with contextlib.suppress(Exception):
+                            await self.memory_storage.delete(key)
+        with contextlib.suppress(Exception):
+            await self.catalog_storage.delete(self._fact_memkeys_key(paper_id))
+        if self.search_engine is None:
+            with contextlib.suppress(Exception):
+                await self.catalog_storage.delete(self._fact_lexical_key(paper_id))
+            with contextlib.suppress(Exception):
+                await self._bump_lexical_version()
+
+    async def aindex_facts_for_paper(self, paper_id: str, facts: list[Any]) -> int:
+        """Embed active verified/unverified PaperFacts into vector + BM25 hybrid retrieval.
+
+        Indexed as ``chunk_type="verified_fact"`` so general user questions can retrieve
+        distilled, citation-backed facts directly alongside source paper chunks.
+        """
+        await self._delete_fact_memories(paper_id)
+        indexable = [
+            f
+            for f in (facts or [])
+            if getattr(f, "verification_status", "") != "rejected"
+            and getattr(f, "fact_status", "active") != "superseded"
+            and str(getattr(f, "claim_text", "") or "").strip()
+        ]
+        if not indexable:
+            return 0
+
+        entries: list[tuple[str, str, dict[str, Any]]] = []
+        seen_keys: set[str] = set()
+        for fact in indexable:
+            fact_id = str(getattr(fact, "fact_id", "") or "")
+            title = str(getattr(fact, "paper_title", "") or "")
+            citation = str(getattr(fact, "citation_short", "") or "")
+            design_label = str(getattr(fact, "study_design_label", "") or "")
+            rating = int(getattr(fact, "evidence_rating", 3) or 3)
+            causal = bool(getattr(fact, "proves_causation", False))
+            status = str(getattr(fact, "fact_status", "active") or "active")
+            claim = str(getattr(fact, "claim_text", "") or "").strip()
+            desc = str(getattr(fact, "plain_description", "") or "").strip()
+            caveat = str(getattr(fact, "key_caveat", "") or "").strip()
+            topics = [str(t) for t in (getattr(fact, "topics", None) or []) if t]
+            supp_ids = [str(p) for p in (getattr(fact, "supporting_paper_ids", None) or [paper_id]) if p]
+
+            lines = [
+                f"Verified Fact | Citation: {citation} | Paper ID: {paper_id} | Title: {title} | "
+                f"Design: {design_label} (Rating {rating}/5, Causation: {'yes' if causal else 'no'}) | Status: {status}",
+                f"Claim: {claim}",
+            ]
+            if desc:
+                lines.append(f"Context: {desc}")
+            if caveat:
+                lines.append(f"Caveat: {caveat}")
+            if topics:
+                lines.append(f"Topics: {', '.join(topics)}")
+            text = "\n".join(lines)
+            key = self._memory_key_for(f"fact:{fact_id}:{text}")
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            meta: dict[str, Any] = {
+                "paper_id": paper_id,
+                "title": title[:240],
+                "chunk_type": "verified_fact",
+                "fact_id": fact_id,
+                "citation_short": citation[:120],
+                "study_design": str(getattr(fact, "study_design", "") or ""),
+                "evidence_rating": rating,
+                "verification_status": str(getattr(fact, "verification_status", "unverified") or "unverified"),
+                "fact_status": status,
+                "supporting_paper_ids": ",".join(supp_ids[:10]),
+            }
+            pages = getattr(fact, "citation_pages", None) or []
+            if pages:
+                meta["page_number"] = int(pages[0])
+            entries.append((key, text, meta))
+
+        if not entries:
+            return 0
+
+        try:
+            vectors = await self._embed_passages([e[1] for e in entries])
+        except Exception:
+            logger.warning("Fact embedding failed for paper %s; facts remain stored in Feed table.", paper_id, exc_info=True)
+            return 0
+
+        stored_keys: list[str] = []
+        lexical_records: list[dict[str, Any]] = []
+        for (key, text, meta), vec in zip(entries, vectors, strict=True):
+            try:
+                await self.memory_storage.write(
+                    key,
+                    text.encode("utf-8"),
+                    vector=vec,
+                    metadata=meta,
+                )
+                stored_keys.append(key)
+                lexical_records.append({"key": key, "content": text, "metadata": meta})
+            except Exception:
+                logger.warning("Failed writing embedded fact %s for paper %s.", key, paper_id, exc_info=True)
+
+        if stored_keys:
+            await self.catalog_storage.write(
+                self._fact_memkeys_key(paper_id),
+                json.dumps(stored_keys).encode("utf-8"),
+            )
+            if self.search_engine is None:
+                await self.catalog_storage.write(
+                    self._fact_lexical_key(paper_id),
+                    json.dumps(lexical_records).encode("utf-8"),
+                )
+                await self._bump_lexical_version()
+        return len(stored_keys)
 
     async def _embed_passages(self, texts: list[str]) -> list[list[float]]:
         batch_fn = getattr(self.embedder, "embed_batch", None)
@@ -1937,6 +2080,7 @@ class DynamoDBPaperStore(PaperStore):
         include_chunks: bool = True,
         chunk_limit: int | None = None,
         include_vectors: bool = False,
+        compact_searches: bool = False,
     ) -> dict[str, Any]:
         """Return full live RAG evaluation snapshot (DB structure, docs, chunks, BM25, latencies, searches)."""
         return await build_rag_evals_overview(
@@ -1946,6 +2090,7 @@ class DynamoDBPaperStore(PaperStore):
             include_chunks=include_chunks,
             chunk_limit=chunk_limit,
             include_vectors=include_vectors,
+            compact_searches=compact_searches,
         )
 
     async def asearch_papers(
@@ -2077,6 +2222,7 @@ class DynamoDBPaperStore(PaperStore):
         include_chunks: bool = True,
         chunk_limit: int | None = None,
         include_vectors: bool = False,
+        compact_searches: bool = False,
     ) -> dict[str, Any]:
         return _run_sync(
             self.abuild_rag_evals_overview(
@@ -2085,6 +2231,7 @@ class DynamoDBPaperStore(PaperStore):
                 include_chunks=include_chunks,
                 chunk_limit=chunk_limit,
                 include_vectors=include_vectors,
+                compact_searches=compact_searches,
             )
         )
 

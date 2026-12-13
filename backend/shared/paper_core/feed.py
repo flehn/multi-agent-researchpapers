@@ -35,6 +35,7 @@ from paper_core.models import (
 
 InterestSource = Literal["explicit", "paper", "chat", "feedback"]
 FactVerificationStatus = Literal["verified", "unverified", "rejected"]
+FactLifecycleStatus = Literal["active", "updated", "contested", "superseded"]
 VisualTheme = Literal[
     "nutrition",
     "medicine",
@@ -487,6 +488,208 @@ def extract_topics_from_chat_turn(
     return inferred[:6]
 
 
+class FactGlossaryTerm(BaseModel):
+    """Plain-English explanation of a technical/scientific term referenced in a PaperFact."""
+
+    term: str
+    plain_meaning: str
+
+
+_STUDY_METHOD_GLOSSARY: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (
+        ("randomized crossover", "randomised crossover"),
+        "Randomized crossover trial",
+        "A clinical experiment where every participant receives both the intervention and the control in a randomized order (separated by a washout period), so each person serves as their own control and individual differences cancel out.",
+    ),
+    (
+        ("bayesian meta-analysis",),
+        "Bayesian meta-analysis",
+        "A statistical synthesis combining data from multiple independent studies using Bayesian probability, producing credible intervals that estimate the direct probability of an effect size given the evidence.",
+    ),
+    (
+        ("meta-analysis",),
+        "Meta-analysis",
+        "A quantitative review that pools data across multiple independent studies on the same question to estimate an overall effect size with higher statistical precision than any single trial.",
+    ),
+    (
+        ("randomized controlled trial", "randomised controlled trial", "rcts", "rct"),
+        "Randomized controlled trial (RCT)",
+        "An experiment that randomly assigns participants to an active intervention or a control group, minimizing bias so differences in outcomes can be attributed to the intervention itself.",
+    ),
+    (
+        ("quasi-experimental",),
+        "Quasi-experimental study",
+        "A study comparing intervention and control groups without full random assignment (for example via natural experiments or matched cohorts), offering stronger causal clues than pure correlation but with some residual confounding risk.",
+    ),
+    (
+        ("observational", "cohort study", "correlational", "cross-sectional"),
+        "Observational study",
+        "A study that tracks people or data without assigning an intervention; it reveals real-world associations, but cannot by itself prove cause and effect because other lifestyle or baseline factors may differ.",
+    ),
+    (
+        ("benchmark evaluation", "benchmark"),
+        "Benchmark evaluation",
+        "A standardized performance test comparing models or algorithms on fixed datasets and metrics under controlled conditions; results depend on how representative those benchmarks are of real-world tasks.",
+    ),
+    (
+        ("theoretical review", "conceptual framework", "literature review"),
+        "Theoretical review",
+        "A scholarly synthesis that organizes prior empirical studies into an overarching framework or model without reporting a single new experiment.",
+    ),
+)
+
+_STUDY_DESIGN_FALLBACK_GLOSSARY: dict[str, tuple[str, str]] = {
+    "meta_analysis": (
+        "Meta-analysis",
+        "A statistical synthesis pooling results from multiple independent studies to produce a more reliable overall estimate than any single study alone.",
+    ),
+    "causal_experiment": (
+        "Randomized controlled trial",
+        "An experimental study where participants are randomly assigned to treatment or control conditions, the gold standard for testing cause and effect.",
+    ),
+    "quasi_experimental": (
+        "Quasi-experimental study",
+        "A study estimating causal effects without full randomization (such as matched cohorts or natural experiments), stronger than simple correlation but more susceptible to confounding than an RCT.",
+    ),
+    "correlational": (
+        "Observational study",
+        "A non-randomized study measuring associations between variables in the real world; useful for spotting patterns, though it cannot alone prove causation.",
+    ),
+    "benchmark_simulation": (
+        "Benchmark evaluation",
+        "A controlled test comparing models or systems on standardized datasets and metrics rather than randomized human trials.",
+    ),
+    "qualitative_case_study": (
+        "Case study",
+        "An in-depth examination of specific instances or participants that offers rich context but limited statistical generalizability.",
+    ),
+    "theoretical_review": (
+        "Theoretical review",
+        "A synthesis of existing research proposing a conceptual model or research agenda rather than presenting new experimental data.",
+    ),
+}
+
+_OUTCOME_GLOSSARY: tuple[tuple[tuple[str, ...], str, str], ...] = (
+    (
+        ("post-meal glucose", "postprandial glucose", "blood sugar peak", "peak glucose"),
+        "Post-meal glucose peak",
+        "The highest blood sugar concentration reached after eating a meal (typically 30–60 minutes post-meal), measured in mg/dL or mmol/L. Lowering this peak means a gentler blood-sugar rise rather than a sharp spike.",
+    ),
+    (
+        ("area under the curve", "glucose auc", "iauc"),
+        "Glucose area under the curve (AUC)",
+        "Total blood sugar exposure over the hours after a meal (combining both how high the spike goes and how long it stays elevated); a lower AUC reflects a smaller overall glycemic load.",
+    ),
+    (
+        ("gastric emptying",),
+        "Gastric emptying rate",
+        "How quickly food moves from the stomach into the small intestine; slower gastric emptying releases carbohydrates more gradually, which helps flatten post-meal blood sugar spikes.",
+    ),
+    (
+        ("glp-1",),
+        "GLP-1 (Glucagon-like peptide-1)",
+        "A gut hormone released after eating that stimulates insulin secretion, slows stomach emptying, and signals fullness to the brain.",
+    ),
+    (
+        ("smd =", "smd:", "standardized mean difference"),
+        "Standardized mean difference (SMD)",
+        "A unit-free effect-size measure expressed in standard deviations so studies using different scales can be pooled; roughly 0.2 is small, 0.5 is moderate, and 0.8+ is large.",
+    ),
+    (
+        ("exact match",),
+        "Exact Match (EM)",
+        "A strict QA accuracy metric counting the percentage of model answers that match the reference ground-truth answer word-for-word.",
+    ),
+    (
+        ("bleu",),
+        "BLEU score",
+        "An automatic machine-translation quality score (0–100) measuring n-gram overlap between a model's output and human reference translations; gains of 1–2+ points are typically noticeable.",
+    ),
+)
+
+_OUTCOME_PRACTICAL_MEANINGS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("post-meal glucose", "postprandial glucose", "blood sugar peak", "peak glucose"),
+        "Reducing the post-meal glucose peak means blood sugar rises more gradually after eating rather than spiking sharply, placing less acute demand on insulin production and supporting steadier energy and metabolic health.",
+    ),
+    (
+        ("area under the curve", "glucose auc", "iauc"),
+        "Lowering glucose AUC means the body experiences less total blood-sugar exposure across the hours after a meal, reducing overall glycemic load.",
+    ),
+    (
+        ("gastric emptying",),
+        "Slower gastric emptying delivers nutrients from the stomach into the bloodstream more gradually, helping prevent abrupt post-meal glucose spikes and prolonging fullness.",
+    ),
+)
+
+
+def _infer_plain_description(existing: str, *, claim_text: str, framing: str) -> str:
+    """Return existing plain_description or synthesize a practical outcome explanation for known biomarkers."""
+    cleaned = " ".join((existing or "").split()).strip()
+    if cleaned:
+        return cleaned
+    haystack = f"{framing} {claim_text}".lower()
+    for triggers, explanation in _OUTCOME_PRACTICAL_MEANINGS:
+        if any(t in haystack for t in triggers):
+            return explanation
+    return ""
+
+
+def _enrich_fact_glossary(
+    existing: list[FactGlossaryTerm],
+    *,
+    claim_text: str,
+    framing: str,
+    study_design: str,
+) -> list[FactGlossaryTerm]:
+    """Ensure every PaperFact explains its study methodology and key recognizable concepts."""
+    out: list[FactGlossaryTerm] = []
+    seen: set[str] = set()
+    for item in existing:
+        key = re.sub(r"[^a-z0-9]+", " ", item.term.lower()).strip()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(item)
+
+    haystack = f"{framing} {claim_text}".lower()
+
+    def _already_covered(label: str, triggers: tuple[str, ...]) -> bool:
+        norm_label = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+        if norm_label in seen:
+            return True
+        for s in seen:
+            if norm_label in s or s in norm_label:
+                return True
+            if any(t in s for t in triggers if len(t) >= 5):
+                return True
+        return False
+
+    # 1. Always guarantee a study-methodology explainer first
+    matched_method = False
+    for triggers, label, meaning in _STUDY_METHOD_GLOSSARY:
+        if any(t in haystack for t in triggers):
+            matched_method = True
+            if not _already_covered(label, triggers):
+                out.insert(0, FactGlossaryTerm(term=label, plain_meaning=meaning))
+                seen.add(re.sub(r"[^a-z0-9]+", " ", label.lower()).strip())
+            break
+    if not matched_method and study_design in _STUDY_DESIGN_FALLBACK_GLOSSARY:
+        label, meaning = _STUDY_DESIGN_FALLBACK_GLOSSARY[study_design]
+        if not _already_covered(label, (label.lower(),)):
+            out.insert(0, FactGlossaryTerm(term=label, plain_meaning=meaning))
+            seen.add(re.sub(r"[^a-z0-9]+", " ", label.lower()).strip())
+
+    # 2. Fill recognized outcome / technical terms if the card has fewer than 5 terms
+    for triggers, label, meaning in _OUTCOME_GLOSSARY:
+        if len(out) >= 5:
+            break
+        if any(t in haystack for t in triggers) and not _already_covered(label, triggers):
+            out.append(FactGlossaryTerm(term=label, plain_meaning=meaning))
+            seen.add(re.sub(r"[^a-z0-9]+", " ", label.lower()).strip())
+
+    return out[:6]
+
+
 class PaperFact(BaseModel):
     """Atomic, paper-backed knowledge card designed for the Qualia-style editorial timeline."""
 
@@ -496,7 +699,11 @@ class PaperFact(BaseModel):
     framing: str = ""
     claim_text: str
     highlight_phrase: str = ""
+    plain_description: str = ""
+    glossary: list[FactGlossaryTerm] = Field(default_factory=list)
     citation_short: str = ""
+    supporting_paper_ids: list[str] = Field(default_factory=list)
+    supporting_citations: list[str] = Field(default_factory=list)
     study_design: CausalStrength = "correlational"
     study_design_label: str = ""
     evidence_rating: int = Field(default=3, ge=1, le=5)
@@ -512,6 +719,12 @@ class PaperFact(BaseModel):
     verification_probability: float = 0.0
     verification_confidence: float = 0.0
     verification_model_id: str = ""
+    fact_status: FactLifecycleStatus = "active"
+    version: int = Field(default=1, ge=1)
+    supersedes_fact_id: str | None = None
+    superseded_by_fact_id: str | None = None
+    contradicting_paper_ids: list[str] = Field(default_factory=list)
+    revision_note: str = ""
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
 
     @field_validator("study_design", mode="before")
@@ -529,7 +742,7 @@ class PaperFact(BaseModel):
         return max(1, min(5, num))
 
     def ensure_defaults(self) -> PaperFact:
-        """Normalize derived display fields like study_design_label and visual_theme."""
+        """Normalize derived display fields like study_design_label, provenance, glossary, and visual_theme."""
         design_label = self.study_design_label.strip() or STUDY_DESIGN_LABELS.get(
             self.study_design, "Research Study"
         )
@@ -543,11 +756,32 @@ class PaperFact(BaseModel):
             if slug and slug not in seen:
                 seen.add(slug)
                 clean_topics.append(prettify_topic_label(t))
+        supporting_ids = list(
+            dict.fromkeys([p for p in ([self.paper_id] + list(self.supporting_paper_ids)) if p])
+        )
+        supporting_cites = list(
+            dict.fromkeys([c for c in ([self.citation_short] + list(self.supporting_citations)) if c])
+        )
+        enriched_glossary = _enrich_fact_glossary(
+            self.glossary,
+            claim_text=self.claim_text,
+            framing=self.framing,
+            study_design=self.study_design,
+        )
+        plain_desc = _infer_plain_description(
+            self.plain_description,
+            claim_text=self.claim_text,
+            framing=self.framing,
+        )
         return self.model_copy(
             update={
                 "study_design_label": design_label,
                 "visual_theme": theme,
                 "topics": clean_topics[:8],
+                "supporting_paper_ids": supporting_ids,
+                "supporting_citations": supporting_cites,
+                "plain_description": plain_desc,
+                "glossary": enriched_glossary,
             }
         )
 
@@ -667,6 +901,8 @@ def rank_feed_facts(
     for raw_fact in facts:
         fact = raw_fact.ensure_defaults()
         if fact.fact_id in dismissed_set and not saved_only:
+            continue
+        if fact.fact_status == "superseded" and not saved_only:
             continue
         if fact.verification_status == "rejected":
             continue

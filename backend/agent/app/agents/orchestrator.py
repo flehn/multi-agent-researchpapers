@@ -331,7 +331,12 @@ class AgentSystemFactory:
             use_llm=use_llm,
         )
         if facts:
-            return self.fact_store.save_facts_for_paper(paper_id, facts)
+            saved = self.fact_store.save_facts_for_paper(paper_id, facts)
+            index_fn = getattr(self.paper_store, "aindex_facts_for_paper", None)
+            if callable(index_fn):
+                with contextlib.suppress(Exception):
+                    await index_fn(paper_id, saved)
+            return saved
         return []
 
     async def _post_ingest_paper_hooks(
@@ -340,6 +345,7 @@ class AgentSystemFactory:
         *,
         user_id: str,
         http_client: httpx.AsyncClient | None = None,
+        wm: SharedWorkingMemory | None = None,
     ) -> None:
         """Fail-open post-ingestion hook: extract verified facts + reinforce passive user interests."""
         for paper in papers:
@@ -354,11 +360,25 @@ class AgentSystemFactory:
                         )
             if self.fact_store is not None:
                 with contextlib.suppress(Exception):
-                    await self.extract_and_store_facts_for_paper(
+                    t0 = time.perf_counter()
+                    extracted = await self.extract_and_store_facts_for_paper(
                         paper.paper_id,
                         force=False,
                         http_client=http_client,
                     )
+                    if wm is not None:
+                        wm.record_trace(
+                            "fact_extractor",
+                            "tool",
+                            "FactExtraction",
+                            paper_id=paper.paper_id,
+                            title=paper.title[:100],
+                            facts_created=len(extracted),
+                            facts_verified=sum(
+                                1 for f in extracted if f.verification_status == "verified"
+                            ),
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+                        )
 
     async def _record_chat_interests(
         self,
@@ -406,8 +426,9 @@ class AgentSystemFactory:
         force: bool = False,
         http_client: httpx.AsyncClient | None = None,
         use_llm: bool = True,
+        max_concurrency: int = 3,
     ) -> BackfillFactsResult:
-        """Generate & verify PaperFact cards for existing library papers missing facts."""
+        """Generate & verify PaperFact cards for existing library papers missing facts (bounded concurrency)."""
         result = BackfillFactsResult()
         if self.fact_store is None:
             return result
@@ -416,31 +437,44 @@ class AgentSystemFactory:
         targets = [p for p in all_papers if allowed_set is None or p.paper_id in allowed_set]
         result.papers_scanned = len(targets)
 
-        processed = 0
+        pending: list[PaperMetadata] = []
         for meta in targets:
-            if processed >= limit:
+            if len(pending) >= limit:
                 break
             if not force and self.fact_store.list_facts_for_paper(meta.paper_id):
                 result.papers_skipped_existing += 1
                 continue
-            try:
-                facts = await self.extract_and_store_facts_for_paper(
-                    meta.paper_id,
-                    force=force,
-                    http_client=http_client,
-                    use_llm=use_llm,
-                )
-                processed += 1
-                result.papers_processed += 1
-                result.facts_created += len(facts)
-                result.facts_verified += sum(
-                    1 for f in facts if f.verification_status == "verified"
-                )
-                result.facts_rejected += sum(
-                    1 for f in facts if f.verification_status == "rejected"
-                )
-            except Exception as exc:
-                result.errors.append(f"{meta.paper_id}: {type(exc).__name__}: {exc}")
+            pending.append(meta)
+
+        sem = asyncio.Semaphore(max(1, min(int(max_concurrency), 5)))
+
+        async def _run_one(meta: PaperMetadata) -> tuple[str, list[Any] | None, str | None]:
+            async with sem:
+                try:
+                    extracted = await self.extract_and_store_facts_for_paper(
+                        meta.paper_id,
+                        force=force,
+                        http_client=http_client,
+                        use_llm=use_llm,
+                    )
+                    return meta.paper_id, extracted, None
+                except Exception as exc:
+                    return meta.paper_id, None, f"{meta.paper_id}: {type(exc).__name__}: {exc}"
+
+        outcomes = await asyncio.gather(*(_run_one(m) for m in pending))
+        for _pid, extracted, err in outcomes:
+            if err is not None:
+                result.errors.append(err)
+                continue
+            facts_list = extracted or []
+            result.papers_processed += 1
+            result.facts_created += len(facts_list)
+            result.facts_verified += sum(
+                1 for f in facts_list if f.verification_status == "verified"
+            )
+            result.facts_rejected += sum(
+                1 for f in facts_list if f.verification_status == "rejected"
+            )
         return result
 
     @staticmethod
@@ -2237,10 +2271,18 @@ class AgentSystemFactory:
                 )
                 if partial_warning:
                     summary_text = f"{summary_text} — {partial_warning}"
+                yield {
+                    "type": "stage",
+                    "stage": "extracting_facts",
+                    "progress": 97,
+                    "message": f"Extracting & verifying key facts for {len(saved_papers)} paper(s)...",
+                    "timestamp_ms": int(time.time() * 1000),
+                }
                 await self._post_ingest_paper_hooks(
                     saved_papers,
                     user_id=user_id,
                     http_client=http_client,
+                    wm=wm,
                 )
                 self._save_trace(
                     self._build_trace_record(
@@ -2685,10 +2727,18 @@ class AgentSystemFactory:
                 )
                 if partial_warning:
                     summary_text = f"{summary_text} — {partial_warning}"
+                yield {
+                    "type": "stage",
+                    "stage": "extracting_facts",
+                    "progress": 97,
+                    "message": f"Extracting & verifying key facts for {len(saved_papers)} paper(s)...",
+                    "timestamp_ms": int(time.time() * 1000),
+                }
                 await self._post_ingest_paper_hooks(
                     saved_papers,
                     user_id=user_id,
                     http_client=http_client,
+                    wm=wm,
                 )
                 self._save_trace(
                     self._build_trace_record(

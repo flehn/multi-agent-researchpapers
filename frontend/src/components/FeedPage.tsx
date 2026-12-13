@@ -206,10 +206,32 @@ export function FeedPage({
     setBackfilling(true);
     setBackfillResult(null);
     setError(null);
+    const aggregate: BackfillFactsResult = {
+      papers_scanned: 0,
+      papers_processed: 0,
+      papers_skipped_existing: 0,
+      facts_created: 0,
+      facts_verified: 0,
+      facts_rejected: 0,
+      errors: [],
+    };
     try {
-      const summary = await backfillFeedFacts(accessToken, { limit: 25, force });
-      setBackfillResult(summary);
-      await loadFeed();
+      const targetBatches = force ? 1 : 8;
+      for (let batchIdx = 0; batchIdx < targetBatches; batchIdx += 1) {
+        const summary = await backfillFeedFacts(accessToken, { limit: 3, force });
+        aggregate.papers_scanned = Math.max(aggregate.papers_scanned, summary.papers_scanned);
+        aggregate.papers_processed += summary.papers_processed;
+        aggregate.papers_skipped_existing = summary.papers_skipped_existing;
+        aggregate.facts_created += summary.facts_created;
+        aggregate.facts_verified += summary.facts_verified;
+        aggregate.facts_rejected += summary.facts_rejected;
+        aggregate.errors.push(...(summary.errors ?? []));
+        setBackfillResult({ ...aggregate });
+        await loadFeed();
+        if (summary.papers_processed < 3) {
+          break;
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Fact backfill failed.");
     } finally {
@@ -599,10 +621,53 @@ export function FeedPage({
 
                 {/* Card Metadata & Action Bar */}
                 <div className="qualia-meta-bar">
+                  {fact.plain_description && (
+                    <div className="qualia-meaning-box">
+                      <span className="qualia-meaning-label">What this means</span>
+                      <p className="qualia-plain-desc">{fact.plain_description}</p>
+                    </div>
+                  )}
+
+                  {fact.glossary && fact.glossary.length > 0 && (
+                    <div className="qualia-glossary-bar" aria-label="Explain key terms">
+                      <span className="qualia-glossary-kicker">Explain terms:</span>
+                      <div className="qualia-term-dropdowns">
+                        {fact.glossary.map((entry, gIdx) => (
+                          <details
+                            key={`${entry.term}-${gIdx}`}
+                            className="qualia-term-dropdown"
+                          >
+                            <summary className="qualia-term-summary">
+                              <span className="qualia-term-label">{entry.term}</span>
+                              <span className="qualia-term-chevron" aria-hidden="true">
+                                ▾
+                              </span>
+                            </summary>
+                            <p className="qualia-term-meaning">{entry.plain_meaning}</p>
+                          </details>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="qualia-meta-tags">
                     {fact.matched_interests.length > 0 && (
                       <span className="qualia-match-pill">
                         Matches: {fact.matched_interests.join(", ")}
+                      </span>
+                    )}
+                    {fact.supporting_paper_ids && fact.supporting_paper_ids.length > 1 && (
+                      <span className="qualia-sample-pill">
+                        Synthesized from {fact.supporting_paper_ids.length} papers
+                      </span>
+                    )}
+                    {fact.fact_status && fact.fact_status !== "active" && (
+                      <span className={`qualia-status-pill ${fact.fact_status}`}>
+                        {fact.fact_status === "updated"
+                          ? `Updated v${fact.version ?? 2}`
+                          : fact.fact_status === "contested"
+                            ? "Contested by newer evidence"
+                            : "Superseded"}
                       </span>
                     )}
                     {fact.proves_causation && (
@@ -638,7 +703,7 @@ export function FeedPage({
                         }))
                       }
                     >
-                      {isExpanded ? "Hide caveats" : "Caveats"}
+                      {isExpanded ? "Hide details" : "Caveats & quote"}
                     </button>
                     <div className="qualia-feedback-group">
                       <button
@@ -677,6 +742,12 @@ export function FeedPage({
                         <span className="qualia-detail-label">Source Paper</span>
                         <span>{fact.paper_title}</span>
                       </div>
+                      {fact.revision_note && (
+                        <div className="qualia-detail-row">
+                          <span className="qualia-detail-label">Evidence Update</span>
+                          <span>{fact.revision_note}</span>
+                        </div>
+                      )}
                       {fact.key_caveat && (
                         <div className="qualia-detail-row">
                           <span className="qualia-detail-label">Key Caveat</span>

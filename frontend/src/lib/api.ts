@@ -171,6 +171,11 @@ export interface UserInterestProfile {
   updated_at_ms: number;
 }
 
+export interface FactGlossaryTerm {
+  term: string;
+  plain_meaning: string;
+}
+
 export interface FeedFactCard {
   fact_id: string;
   paper_id: string;
@@ -178,7 +183,11 @@ export interface FeedFactCard {
   framing: string;
   claim_text: string;
   highlight_phrase: string;
+  plain_description?: string;
+  glossary?: FactGlossaryTerm[];
   citation_short: string;
+  supporting_paper_ids?: string[];
+  supporting_citations?: string[];
   study_design: CausalStrength;
   study_design_label: string;
   evidence_rating: number;
@@ -194,6 +203,12 @@ export interface FeedFactCard {
   verification_probability: number;
   verification_confidence: number;
   verification_model_id: string;
+  fact_status?: "active" | "updated" | "contested" | "superseded";
+  version?: number;
+  supersedes_fact_id?: string | null;
+  superseded_by_fact_id?: string | null;
+  contradicting_paper_ids?: string[];
+  revision_note?: string;
   created_at_ms: number;
   relevance_score: number;
   matched_interests: string[];
@@ -2165,6 +2180,7 @@ export async function getRagEvalsOverview(
     includeChunks?: boolean;
     chunkLimit?: number;
     includeVectors?: boolean;
+    compactSearches?: boolean;
   }
 ): Promise<RagEvalOverview> {
   const params = new URLSearchParams();
@@ -2176,6 +2192,9 @@ export async function getRagEvalsOverview(
   if (opts?.chunkLimit) params.set("chunk_limit", String(opts.chunkLimit));
   if (opts?.includeVectors !== undefined) {
     params.set("include_vectors", opts.includeVectors ? "true" : "false");
+  }
+  if (opts?.compactSearches !== undefined) {
+    params.set("compact_searches", opts.compactSearches ? "true" : "false");
   }
   const qs = params.toString() ? `?${params.toString()}` : "";
   return tracedFetch<RagEvalOverview>(`/rag-evals/overview${qs}`, {

@@ -1279,6 +1279,7 @@ def create_app(
         include_chunks: bool = True,
         chunk_limit: int | None = None,
         include_vectors: bool = False,
+        compact_searches: bool = False,
     ) -> dict[str, Any]:
         """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
         capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
@@ -1288,6 +1289,7 @@ def create_app(
             include_chunks=include_chunks,
             chunk_limit=capped_chunk_limit,
             include_vectors=include_vectors,
+            compact_searches=compact_searches,
         )
 
     @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])

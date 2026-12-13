@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 from paper_core.feed import (
     STUDY_DESIGN_LABELS,
+    FactGlossaryTerm,
     PaperFact,
     extract_topics_from_paper,
     format_short_citation,
@@ -41,26 +42,72 @@ FACT_VERIFICATION_SUPPORTED_THRESHOLD = 0.70
 FACT_VERIFICATION_REJECTED_THRESHOLD = 0.35
 
 _YEAR_RE = re.compile(r"\b(19[89]\d|20[0-3]\d)\b")
+_ARXIV_ID_RE = re.compile(r"(?:arxiv[:/\s]+(?:abs/|pdf/)?)(\d{2})(0[1-9]|1[0-2])\.\d{4,5}", re.IGNORECASE)
+_PUBLISHED_YEAR_RE = re.compile(
+    r"(?:published|accepted|copyright|©|neurips|nips|icml|iclr|acl|emnlp|cvpr|nature|science|lancet|jama|nutrients|ajcn)[^.\n]{0,40}\b(19[89]\d|20[0-2]\d)\b",
+    re.IGNORECASE,
+)
+_REF_OR_APPENDIX_LINE_RE = re.compile(
+    r"^\s*(?:(?:\d+\.?\s+)?(?:references|bibliography|works cited)|appendix\b|a\s+appendix\b)",
+    re.IGNORECASE,
+)
 _QUANT_RE = re.compile(
     r"(?:\b\d+(?:\.\d+)?\s*(?:%|mg/dL|mmol/L|kg|g|mg|ml|mmHg|ms|sec|min|hours?|days?|weeks?|months?|years?|x|fold)\b"
     r"|\bp\s*[<≤=]\s*0?\.\d+\b|\b(?:reduced|increased|improved|lowered|higher|lower|faster|outperformed|decreased)\b)",
     re.IGNORECASE,
 )
+_RESULTS_PAGE_SIGNALS: tuple[tuple[str, float], ...] = (
+    ("table 1", 3.5),
+    ("table 2", 3.0),
+    ("table 3", 2.5),
+    ("results", 2.5),
+    ("experiments", 2.5),
+    ("main findings", 3.0),
+    ("discussion", 2.0),
+    ("conclusion", 2.0),
+    ("95% ci", 2.5),
+    ("p <", 2.0),
+    ("smd", 2.0),
+    ("bleu", 2.0),
+    ("exact match", 2.0),
+    ("accuracy", 1.5),
+    ("subgroup", 2.0),
+    ("meta-regression", 2.0),
+    ("ablation", 1.8),
+    ("outperform", 1.5),
+    ("significant", 1.2),
+)
+_CAUSAL_STUDY_DESIGNS = frozenset({"meta_analysis", "causal_experiment", "quasi_experimental"})
 
 FACT_EXTRACTION_SYSTEM_PROMPT = (
     "You are a scientific editor turning research papers into concise, accurate, "
     "Qualia-style editorial knowledge cards.\n\n"
     "Rules:\n"
-    "- Extract 2 to 5 distinct, atomic, high-value facts directly supported by the paper.\n"
+    "- Extract 2 to 5 distinct, atomic, high-value MAIN findings from the paper's core Results, "
+    "Tables, and Discussion — do NOT produce duplicate paraphrases of the abstract or pull minor "
+    "appendix edge cases when primary results are available.\n"
     "- Every fact MUST start with honest methodological framing (e.g., 'In a meta-analysis of "
     "randomized crossover trials,', 'In a randomized controlled trial of 120 adults,', "
     "'In a benchmark evaluation across 6 datasets,', 'In an observational cohort study,').\n"
-    "- Every fact MUST be 1 crisp sentence (18-38 words) with concrete quantitative findings "
-    "whenever the paper reports numbers.\n"
+    "- Every fact MUST be 1 crisp sentence (18-38 words) with exact quantitative findings "
+    "using ONLY units and numbers reported in the paper (do not invent unit conversions not in the text).\n"
     "- Provide `highlight_phrase`: an EXACT contiguous substring of `claim_text` (6-18 words) "
-    "capturing the bold core takeaway (like 'a protein powder preload before meals reduced "
-    "post-meal blood sugar peak by 25 mg/dL').\n"
-    "- Never exaggerate causation from correlational/observational or animal studies.\n"
+    "capturing the bold core takeaway.\n"
+    "- Provide `plain_description`: 2-3 clear plain-English sentences explicitly explaining WHAT "
+    "the measured outcome means in practical everyday terms (for example, if a biomarker or metric "
+    "increases or decreases, explain what that actually means for health, performance, or real-world "
+    "use and why it matters to a non-specialist reader).\n"
+    "- Provide `glossary`: a list of 2-5 objects `[{\"term\": \"...\", \"plain_meaning\": \"...\"}]` "
+    "that ALWAYS includes: (1) the study methodology mentioned in the framing (e.g., 'Randomized "
+    "crossover trial', 'Bayesian meta-analysis', 'Benchmark evaluation') explaining how it works and "
+    "why its evidence is strong or limited, AND (2) every specialized outcome metric, biomarker, "
+    "statistical term, or technical concept in `claim_text` (e.g., 'Post-meal glucose peak', "
+    "'Standardized mean difference (SMD)', 'Exact Match') explaining what it measures and what "
+    "changing it means in 1-2 crisp sentences each.\n"
+    "- Provide `evidence_quote`: a VERBATIM quote copied directly from `paper_excerpt` supporting the claim.\n"
+    "- Set `proves_causation` to `true` ONLY for randomized experiments, causal meta-analyses of RCTs, "
+    "or quasi-experimental causal designs — NEVER `true` for benchmark evaluations, observational studies, "
+    "or theoretical reviews.\n"
     "- Provide an honest 1-sentence `key_caveat` (sample size, population, duration, or scope limit).\n"
     "- Return STRICT JSON ONLY (an object with key `facts` containing a list of 2-5 objects), "
     "no markdown prose outside JSON."
@@ -72,46 +119,115 @@ def _infer_publication_year(doc: PaperDocument) -> int | None:
     if analysis and analysis.publication_year:
         return analysis.publication_year
     first_page = doc.pages[0].text[:3000] if doc.pages else ""
-    candidates = [int(y) for y in _YEAR_RE.findall(f"{doc.metadata.title} {doc.metadata.source_ref} {first_page}")]
-    valid = [y for y in candidates if 1990 <= y <= 2030]
-    return max(valid) if valid else None
+    header_haystack = f"{doc.metadata.title} {doc.metadata.source_ref} {first_page}"
+
+    # 1. Explicit venue / publication / copyright year on page 1
+    pub_match = _PUBLISHED_YEAR_RE.search(header_haystack)
+    if pub_match:
+        yr = int(pub_match.group(1))
+        if 1990 <= yr <= 2030:
+            return yr
+
+    # 2. arXiv identifier year (e.g. 2005.11401 -> 2020, 2106.09685 -> 2021)
+    arxiv_match = _ARXIV_ID_RE.search(header_haystack)
+    if arxiv_match:
+        yr = 2000 + int(arxiv_match.group(1))
+        if 2007 <= yr <= 2030:
+            return yr
+
+    candidates = [int(y) for y in _YEAR_RE.findall(header_haystack)]
+    valid = [y for y in candidates if 1990 <= y <= 2027]
+    return min(valid) if valid else None
 
 
-def _build_paper_excerpt(doc: PaperDocument, max_chars: int = 22_000) -> str:
-    """Select high-signal pages (beginning + results/conclusion pages) within budget."""
+def _find_references_start_index(doc: PaperDocument) -> int:
+    """Return the 0-based page index where References/Bibliography/Appendix starts (or len(pages))."""
+    total = len(doc.pages)
+    if total <= 3:
+        return total
+    for idx in range(2, total):
+        for line in (doc.pages[idx].text or "").splitlines():
+            if _REF_OR_APPENDIX_LINE_RE.match(line.strip()):
+                return idx
+    return total
+
+
+def _score_results_page(text: str) -> float:
+    """Score a main-body page for how likely it contains primary Results, Tables, or Conclusions."""
+    lower = (text or "").lower()
+    if not lower.strip():
+        return 0.0
+    score = 0.0
+    for kw, weight in _RESULTS_PAGE_SIGNALS:
+        if kw in lower:
+            score += weight
+    # Bonus for dense quantitative results
+    quant_hits = len(_QUANT_RE.findall(text))
+    score += min(4.0, quant_hits * 0.25)
+    return score
+
+
+def _build_paper_excerpt(doc: PaperDocument, max_chars: int = 24_000) -> str:
+    """Select high-signal main-body pages (Abstract/Intro + top Results/Tables/Discussion/Conclusion).
+
+    Explicitly stops before References and Appendix pages so primary paper results are never
+    crowded out by bibliography or appendix tables.
+    """
     if not doc.pages:
         return ""
-    head_parts: list[str] = []
-    tail_parts: list[str] = []
+
+    ref_start = _find_references_start_index(doc)
+    body_pages = doc.pages[:ref_start] if ref_start >= 2 else doc.pages
+
+    selected_indices: list[int] = []
     used = 0
-    head_budget = int(max_chars * 0.65)
-    for page in doc.pages[:4]:
+    head_budget = int(max_chars * 0.38)
+
+    # 1. Include opening pages (Abstract + Introduction, up to pages 1-2)
+    for idx in range(min(2, len(body_pages))):
+        chunk = f"[Page {body_pages[idx].page_number}]\n{body_pages[idx].text.strip()}"
+        if used + len(chunk) <= head_budget or idx == 0:
+            selected_indices.append(idx)
+            used += min(len(chunk), head_budget if idx == 0 else len(chunk))
+
+    # 2. Score remaining main-body pages for Results / Tables / Discussion / Conclusion
+    remaining_budget = max_chars - used
+    if len(body_pages) > len(selected_indices) and remaining_budget > 800:
+        scored_candidates: list[tuple[float, int]] = []
+        for idx in range(len(selected_indices), len(body_pages)):
+            page_score = _score_results_page(body_pages[idx].text)
+            # Slight boost for the final 1-2 pages of the main body (Conclusion / Limitations)
+            if idx >= len(body_pages) - 2:
+                page_score += 1.5
+            scored_candidates.append((page_score, idx))
+        scored_candidates.sort(key=lambda item: (-item[0], item[1]))
+
+        picked_body: list[int] = []
+        for _, idx in scored_candidates:
+            page_len = len(body_pages[idx].text.strip()) + 16
+            if page_len <= remaining_budget:
+                picked_body.append(idx)
+                remaining_budget -= page_len
+            elif remaining_budget > 1200 and not picked_body:
+                picked_body.append(idx)
+                remaining_budget = 0
+            if remaining_budget < 800:
+                break
+        selected_indices.extend(sorted(picked_body))
+
+    parts: list[str] = []
+    budget_left = max_chars
+    for idx in sorted(set(selected_indices)):
+        page = body_pages[idx]
         chunk = f"[Page {page.page_number}]\n{page.text.strip()}"
-        if used + len(chunk) > head_budget:
-            remaining = max(0, head_budget - used)
-            if remaining > 400:
-                head_parts.append(chunk[:remaining])
+        if len(chunk) > budget_left:
+            if budget_left > 500:
+                parts.append(chunk[:budget_left])
             break
-        head_parts.append(chunk)
-        used += len(chunk)
+        parts.append(chunk)
+        budget_left -= len(chunk) + 2
 
-    tail_budget = max_chars - used
-    if len(doc.pages) > 4 and tail_budget > 800:
-        for page in reversed(doc.pages[4:]):
-            lower = page.text.lower()
-            if any(
-                kw in lower
-                for kw in ("result", "discussion", "conclusion", "finding", "table", "limitation")
-            ):
-                chunk = f"[Page {page.page_number}]\n{page.text.strip()}"
-                if len(chunk) <= tail_budget:
-                    tail_parts.append(chunk)
-                    tail_budget -= len(chunk)
-                if tail_budget < 800:
-                    break
-        tail_parts.reverse()
-
-    return "\n\n".join([*head_parts, *tail_parts])
+    return "\n\n".join(parts)
 
 
 def _extract_json_payload(raw_text: str) -> dict[str, Any] | list[Any] | None:
@@ -300,12 +416,14 @@ async def _call_llm_for_fact_candidates(
         "paper_excerpt": excerpt,
     }
     user_prompt = (
-        "Extract 2 to 5 verified, atomic, Qualia-style knowledge facts from the research paper "
+        "Extract 2 to 5 verified, atomic, Qualia-style MAIN knowledge facts from the research paper "
         "below. Output strict JSON with shape:\n"
         '{"facts": [{"framing": "...", "claim_text": "...", "highlight_phrase": "...", '
+        '"plain_description": "2-3 sentences of accessible plain-English context and why this matters.", '
+        '"glossary": [{"term": "technical term", "plain_meaning": "1-sentence plain-English explanation"}], '
         '"citation_short": "AUTHOR ET AL., JOURNAL, YEAR", "study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
-        '"key_caveat": "...", "evidence_quote": "...", "citation_pages": [1], "topics": ["..."]}]}\n\n'
+        '"key_caveat": "...", "evidence_quote": "verbatim quote from paper_excerpt", "citation_pages": [1], "topics": ["..."]}]}\n\n'
         f"PAPER DATA:\n{json.dumps(user_payload, ensure_ascii=False)}"
     )
 
@@ -419,12 +537,31 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
         design = _normalize_study_design(
             item.get("study_design") or (analysis.study_type if analysis else "correlational")
         )
-        proves_causation = bool(
-            item.get("proves_causation")
+        raw_causal = (
+            bool(item.get("proves_causation"))
             if item.get("proves_causation") is not None
             else design in {"meta_analysis", "causal_experiment"}
         )
+        # Never claim causation for benchmark simulations, observational studies, or theoretical reviews.
+        proves_causation = raw_causal and (design in _CAUSAL_STUDY_DESIGNS)
         citation_short = _build_citation_for_doc(doc, str(item.get("citation_short") or ""))
+
+        plain_description = " ".join(str(item.get("plain_description") or "").split()).strip()[:520]
+        raw_glossary = item.get("glossary")
+        glossary: list[FactGlossaryTerm] = []
+        seen_terms: set[str] = set()
+        if isinstance(raw_glossary, list):
+            for entry in raw_glossary[:6]:
+                if not isinstance(entry, dict):
+                    continue
+                term = " ".join(str(entry.get("term") or "").split()).strip()[:80]
+                meaning = " ".join(
+                    str(entry.get("plain_meaning") or entry.get("definition") or "").split()
+                ).strip()[:260]
+                key_t = term.lower()
+                if term and meaning and key_t not in seen_terms:
+                    seen_terms.add(key_t)
+                    glossary.append(FactGlossaryTerm(term=term, plain_meaning=meaning))
 
         fact = PaperFact(
             paper_id=doc.metadata.paper_id,
@@ -432,6 +569,8 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             framing=framing,
             claim_text=claim_text,
             highlight_phrase=highlight,
+            plain_description=plain_description,
+            glossary=glossary,
             citation_short=citation_short,
             study_design=design,
             study_design_label=STUDY_DESIGN_LABELS.get(design, "Research Study"),

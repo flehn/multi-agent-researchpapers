@@ -457,6 +457,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
       const data = await getRagEvalsOverview(accessToken, {
         searchLimit: 25,
         includeChunks: false,
+        compactSearches: true,
       });
       setOverview(data);
       setLoadedChunkScope(null);
@@ -1068,6 +1069,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
               <option value="multimodal_profile">multimodal_profile</option>
               <option value="page">page</option>
               <option value="visual_figure">visual_figure</option>
+              <option value="verified_fact">verified_fact</option>
             </select>
 
             <input

@@ -2157,6 +2157,7 @@ def create_app(
         include_chunks: bool = True,
         chunk_limit: int | None = None,
         include_vectors: bool = False,
+        compact_searches: bool = False,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
@@ -2170,6 +2171,7 @@ def create_app(
             include_chunks=include_chunks,
             chunk_limit=capped_chunk_limit,
             include_vectors=include_vectors,
+            compact_searches=compact_searches,
         )
 
     @app.get("/api/rag-evals/searches", response_model=list[RagSearchTrace])

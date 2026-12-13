@@ -29,7 +29,7 @@ _CAPTION_OR_THEOREM_RE = re.compile(
     r"^(?:table|figure|fig\.?|algorithm|equation|eq\.?|theorem|lemma|proposition|corollary|definition|proof|remark|supplementary\s+(?:table|figure))\s+[\dA-Za-z]",
     re.IGNORECASE,
 )
-_HYPHEN_BREAK_RE = re.compile(r"([A-Za-z])-\s*\n\s*([a-z])")
+_HYPHEN_BREAK_RE = re.compile(r"([A-Za-z])-\s*\n\s*([A-Za-z])")
 _PAGE_NUMBER_LINE_RE = re.compile(r"^\s*(?:[-–—]\s*)?(?:page\s*)?\d{1,4}(?:\s*[-–—])?\s*$", re.IGNORECASE)
 _MATH_OR_NOISE_CHARS = frozenset("≤≥∞=−⩽⩾∈∉∑∏∫√≈≠≡±×÷∂∇∀∃⊂⊃∪∩{}|<>+*^~`\\ΓΔΘΛΞΠΣΦΨΩαβγδεζηθικλμνξπρστυφχψωˆ")
 _KNOWN_SECTIONS = frozenset(
@@ -106,10 +106,10 @@ def clean_page_text(raw_text: str) -> str:
     return text.strip()
 
 
-def detect_section_heading(line: str) -> str | None:
+def detect_section_heading(line: str, *, paper_title: str = "") -> str | None:
     """Detect whether a single trimmed line is a genuine research paper section heading."""
     cleaned = line.strip()
-    if not cleaned or len(cleaned) > 110 or cleaned.endswith((".", ",", ";", ":")):
+    if not cleaned or len(cleaned) > 110 or cleaned.endswith((".", ",", ";", ":", "-")):
         return None
     if "http://" in cleaned.lower() or "https://" in cleaned.lower() or "doi:" in cleaned.lower():
         return None
@@ -118,10 +118,28 @@ def detect_section_heading(line: str) -> str | None:
     if _CAPTION_OR_THEOREM_RE.match(cleaned):
         return None
 
+    # Never treat the paper's own title (often ALL-CAPS on Page 1) as a section heading
+    if paper_title:
+        norm_line = re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()
+        norm_title = re.sub(r"[^a-z0-9]+", " ", paper_title.lower()).strip()
+        if norm_line and norm_title and (
+            norm_line == norm_title or (len(norm_line) >= 16 and norm_line in norm_title)
+        ):
+            return None
+
     md = _MARKDOWN_HEADING_RE.match(cleaned)
     if md:
         candidate = md.group(1).strip().rstrip(":")
-        if candidate and not any(ch in _MATH_OR_NOISE_CHARS for ch in candidate):
+        is_single_hash = cleaned.startswith("# ") and not cleaned.startswith("##")
+        if (
+            candidate
+            and not any(ch in _MATH_OR_NOISE_CHARS for ch in candidate)
+            and (
+                not is_single_hash
+                or candidate.lower() in _KNOWN_SECTIONS
+                or len(candidate.split()) >= 2
+            )
+        ):
             return candidate
         return None
 
@@ -146,8 +164,9 @@ def detect_section_heading(line: str) -> str | None:
 
     if (
         cleaned.isupper()
-        and 6 <= len(cleaned) <= 60
-        and 2 <= len(cleaned.split()) <= 8
+        and 6 <= len(cleaned) <= 55
+        and 2 <= len(cleaned.split()) <= 6
+        and ":" not in cleaned
         and len(alpha_chars) / max(1, len(non_space)) >= 0.75
     ):
         return cleaned.title()
@@ -265,18 +284,26 @@ def chunk_paper_document(
             lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
             if not lines:
                 continue
-            maybe_heading = detect_section_heading(lines[0])
-            if maybe_heading:
-                current_section = maybe_heading
-                body_lines = lines[1:]
-                if not body_lines:
-                    continue
-                para_body = "\n".join(body_lines)
-            else:
-                para_body = "\n".join(lines)
+            accum_lines: list[str] = []
 
-            for piece in _split_long_block(para_body, target):
-                all_units.append((page.page_number, current_section, piece))
+            def _emit_accum(sec_label: str, buf: list[str], p_num: int = page.page_number) -> None:
+                if not buf:
+                    return
+                body = " ".join(buf).strip()
+                if not body:
+                    return
+                for piece in _split_long_block(body, target):
+                    all_units.append((p_num, sec_label, piece))
+
+            for ln in lines:
+                maybe_heading = detect_section_heading(ln, paper_title=meta.title)
+                if maybe_heading:
+                    _emit_accum(current_section, accum_lines)
+                    accum_lines = []
+                    current_section = maybe_heading
+                else:
+                    accum_lines.append(ln)
+            _emit_accum(current_section, accum_lines)
 
     if not all_units:
         return []
