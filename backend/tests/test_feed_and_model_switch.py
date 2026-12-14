@@ -451,3 +451,107 @@ def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> No
     bff_bf = bff_client.post("/api/feed/backfill", json={"limit": 5})
     assert bff_bf.status_code == 200
     assert bff_bf.json()["facts_verified"] == 3
+
+
+def test_bff_public_feed_access_and_protected_routes(tmp_path: Path) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path)
+    fact_store = LocalFactStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+
+    doc = _sample_nutrition_doc()
+    store.save(doc)
+    fact_store.save_facts_for_paper(
+        doc.metadata.paper_id,
+        [
+            PaperFact(
+                fact_id="f-public-1",
+                paper_id=doc.metadata.paper_id,
+                paper_title=doc.metadata.title,
+                framing="In a randomized crossover trial of 48 adults,",
+                claim_text=(
+                    "In a randomized crossover trial of 48 adults, a whey protein preload "
+                    "reduced post-meal glucose peak by 25 mg/dL."
+                ),
+                study_design="causal_experiment",
+                evidence_rating=5,
+                proves_causation=True,
+                topics=["Nutrition", "Blood Sugar"],
+                verification_status="verified",
+                verification_probability=0.96,
+            )
+        ],
+    )
+    interest_store.add_explicit_interest("signed-in-user", "Nutrition", pinned=True)
+
+    class _StrictVerifier:
+        verifies_cryptographically = True
+
+        def authenticate(self, header: str | None) -> AuthenticatedUser:
+            from fastapi import HTTPException
+
+            if header == "Bearer valid-user-token":
+                return AuthenticatedUser(user_id="signed-in-user", email="u@example.com")
+            raise HTTPException(status_code=401, detail="Missing Bearer access token.")
+
+    class _DummyRuntime:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            return {"response": b"{}"}
+
+    origin_secret = "cf-shared-secret-123"
+    bff_app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/test",
+        require_auth=True,
+        origin_verify_secret=origin_secret,
+        jwt_verifier=_StrictVerifier(),  # type: ignore[arg-type]
+        agentcore_client=_DummyRuntime(),
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+    )
+    client = TestClient(bff_app)
+
+    # 1. Origin secret is still enforced on public /api/feed
+    assert client.get("/api/feed").status_code == 403
+
+    # 2. Guest visitor with valid origin header gets 200 OK on /api/feed without Bearer token
+    guest_res = client.get("/api/feed", headers={"X-Origin-Verify": origin_secret})
+    assert guest_res.status_code == 200
+    guest_data = guest_res.json()
+    assert guest_data["total_verified_facts"] == 1
+    assert len(guest_data["items"]) == 1
+    assert guest_data["items"][0]["fact_id"] == "f-public-1"
+    assert guest_data["profile"]["interests"] == []
+
+    # 3. Topic filtering works for guests
+    topic_res = client.get(
+        "/api/feed?topic=Nutrition", headers={"X-Origin-Verify": origin_secret}
+    )
+    assert topic_res.status_code == 200
+    assert len(topic_res.json()["items"]) == 1
+
+    # 4. Signed-in user still receives personalized interest profile on /api/feed
+    authed_res = client.get(
+        "/api/feed",
+        headers={
+            "X-Origin-Verify": origin_secret,
+            "Authorization": "Bearer valid-user-token",
+        },
+    )
+    assert authed_res.status_code == 200
+    assert [i["label"] for i in authed_res.json()["profile"]["interests"]] == ["Nutrition"]
+
+    # 5. Protected endpoints remain 401 without Bearer token
+    for method, path, body in (
+        ("POST", "/api/feed/backfill", {"limit": 5}),
+        ("POST", "/api/feed/f-public-1/feedback", {"action": "save"}),
+        ("GET", "/api/interests", None),
+        ("GET", "/api/papers", None),
+    ):
+        resp = client.request(
+            method,
+            path,
+            json=body,
+            headers={"X-Origin-Verify": origin_secret},
+        )
+        assert resp.status_code == 401, f"{method} {path} should require auth"
+

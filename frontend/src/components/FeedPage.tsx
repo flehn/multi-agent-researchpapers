@@ -17,6 +17,7 @@ interface FeedPageProps {
   cognitoReady: boolean;
   onOpenPaper: (paperId: string) => void;
   onAskAgentAboutFact: (fact: FeedFactCard) => void;
+  onRequireAuth?: () => void;
 }
 
 const STARTER_TOPICS = [
@@ -93,13 +94,17 @@ export function FeedPage({
   cognitoReady,
   onOpenPaper,
   onAskAgentAboutFact,
+  onRequireAuth,
 }: FeedPageProps) {
+  const isGuest = cognitoReady && !accessToken;
+
   const [feed, setFeed] = useState<FeedResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [activeTopic, setActiveTopic] = useState<string | null>(null);
   const [savedOnly, setSavedOnly] = useState(false);
+  const [corpusTopics, setCorpusTopics] = useState<string[]>([]);
   const [newInterest, setNewInterest] = useState("");
   const [addingInterest, setAddingInterest] = useState(false);
   const [showMuted, setShowMuted] = useState(false);
@@ -110,23 +115,45 @@ export function FeedPage({
   const [expandedFactIds, setExpandedFactIds] = useState<Record<string, boolean>>({});
   const [busyFactIds, setBusyFactIds] = useState<Record<string, boolean>>({});
 
+  useEffect(() => {
+    if (isGuest && savedOnly) {
+      setSavedOnly(false);
+    }
+  }, [isGuest, savedOnly]);
+
   const loadFeed = useCallback(async () => {
-    if (cognitoReady && !accessToken) return;
     setLoading(true);
     setError(null);
     try {
       const data = await getFeed(accessToken, {
         topic: activeTopic,
-        savedOnly,
+        savedOnly: isGuest ? false : savedOnly,
         limit: 48,
       });
       setFeed(data);
+      if (!activeTopic && !savedOnly && data.items.length > 0) {
+        const counts = new Map<string, number>();
+        for (const item of data.items) {
+          for (const t of item.topics) {
+            const label = t.trim();
+            if (!label) continue;
+            counts.set(label, (counts.get(label) ?? 0) + 1);
+          }
+        }
+        const sorted = Array.from(counts.entries())
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .map(([label]) => label)
+          .slice(0, 14);
+        if (sorted.length > 0) {
+          setCorpusTopics(sorted);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Knowledge Timeline.");
     } finally {
       setLoading(false);
     }
-  }, [accessToken, cognitoReady, activeTopic, savedOnly]);
+  }, [accessToken, isGuest, activeTopic, savedOnly]);
 
   useEffect(() => {
     void loadFeed();
@@ -243,6 +270,10 @@ export function FeedPage({
     fact: FeedFactCard,
     action: "save" | "unsave" | "like" | "unlike" | "dismiss"
   ) => {
+    if (isGuest) {
+      onRequireAuth?.();
+      return;
+    }
     setBusyFactIds((prev) => ({ ...prev, [fact.fact_id]: true }));
     try {
       const updatedProfile = await sendFactFeedback(fact.fact_id, action, accessToken);
@@ -290,9 +321,18 @@ export function FeedPage({
           <p className="feed-eyebrow">PAPER-BACKED KNOWLEDGE TIMELINE</p>
           <h2>Research Briefings</h2>
           <p className="feed-subtitle">
-            Atomic, evidence-rated findings distilled from your research archive, verified against
-            primary sources by <code>gemini-decision-1</code>, and ranked for your evolving
-            interests.
+            {isGuest ? (
+              <>
+                Atomic, evidence-rated findings distilled from peer-reviewed papers and verified
+                against primary sources by <code>gemini-decision-1</code>.
+              </>
+            ) : (
+              <>
+                Atomic, evidence-rated findings distilled from your research archive, verified
+                against primary sources by <code>gemini-decision-1</code>, and ranked for your
+                evolving interests.
+              </>
+            )}
           </p>
         </div>
 
@@ -314,41 +354,43 @@ export function FeedPage({
             </div>
           </div>
 
-          <div className="feed-filter-controls">
-            <div className="seg-group" role="tablist" aria-label="Feed filter">
+          {!isGuest && (
+            <div className="feed-filter-controls">
+              <div className="seg-group" role="tablist" aria-label="Feed filter">
+                <button
+                  type="button"
+                  className={!savedOnly ? "seg-btn active" : "seg-btn"}
+                  onClick={() => setSavedOnly(false)}
+                >
+                  For You
+                </button>
+                <button
+                  type="button"
+                  className={savedOnly ? "seg-btn active" : "seg-btn"}
+                  onClick={() => setSavedOnly(true)}
+                >
+                  Saved
+                  {(feed?.profile.saved_fact_ids.length ?? 0) > 0 && (
+                    <span className="tab-count-badge">{feed?.profile.saved_fact_ids.length}</span>
+                  )}
+                </button>
+              </div>
               <button
+                id="btn-backfill-facts"
                 type="button"
-                className={!savedOnly ? "seg-btn active" : "seg-btn"}
-                onClick={() => setSavedOnly(false)}
+                className="btn secondary"
+                disabled={backfilling || loading}
+                onClick={() => void handleBackfill(false)}
+                title="Extract & verify 2-5 atomic facts from existing papers that have not been indexed yet"
               >
-                For You
-              </button>
-              <button
-                type="button"
-                className={savedOnly ? "seg-btn active" : "seg-btn"}
-                onClick={() => setSavedOnly(true)}
-              >
-                Saved
-                {(feed?.profile.saved_fact_ids.length ?? 0) > 0 && (
-                  <span className="tab-count-badge">{feed?.profile.saved_fact_ids.length}</span>
-                )}
+                {backfilling
+                  ? "Extracting..."
+                  : feed && feed.papers_needing_backfill > 0
+                    ? `Extract Facts (${feed.papers_needing_backfill})`
+                    : "Backfill Facts"}
               </button>
             </div>
-            <button
-              id="btn-backfill-facts"
-              type="button"
-              className="btn secondary"
-              disabled={backfilling || loading}
-              onClick={() => void handleBackfill(false)}
-              title="Extract & verify 2-5 atomic facts from existing papers that have not been indexed yet"
-            >
-              {backfilling
-                ? "Extracting..."
-                : feed && feed.papers_needing_backfill > 0
-                  ? `Extract Facts (${feed.papers_needing_backfill})`
-                  : "Backfill Facts"}
-            </button>
-          </div>
+          )}
         </div>
       </header>
 
@@ -388,7 +430,7 @@ export function FeedPage({
         </div>
       )}
 
-      {feed && feed.papers_needing_backfill > 0 && !backfilling && (
+      {!isGuest && feed && feed.papers_needing_backfill > 0 && !backfilling && (
         <div className="feed-notice-bar">
           <div>
             <strong>
@@ -407,145 +449,191 @@ export function FeedPage({
         </div>
       )}
 
-      {/* User Interest Profile Bar */}
-      <section className="feed-interests-panel" aria-label="Areas of Interest">
-        <div className="feed-interests-head">
-          <div>
-            <h3>Your Areas of Interest</h3>
-            <p className="muted-sm">
-              Explicit topics you follow plus interests captured passively from your papers, chats,
-              and saved cards. Click any topic to filter your timeline.
-            </p>
-          </div>
-          <form className="feed-interest-form" onSubmit={handleAddInterest}>
-            <input
-              id="input-add-interest"
-              type="text"
-              placeholder="+ Add topic (e.g. Nutrition, Sleep, AI)..."
-              value={newInterest}
-              onChange={(e) => setNewInterest(e.target.value)}
-              disabled={addingInterest}
-            />
-            <button
-              id="btn-add-interest"
-              type="submit"
-              className="btn primary"
-              disabled={addingInterest || newInterest.trim().length < 2}
-            >
-              Follow
-            </button>
-          </form>
-        </div>
-
-        <div className="feed-interest-chips">
-          <button
-            type="button"
-            className={activeTopic === null ? "interest-chip active" : "interest-chip"}
-            onClick={() => setActiveTopic(null)}
-          >
-            <span>All Topics</span>
-          </button>
-          {activeInterests.map((interest) => {
-            const isSelected = activeTopic === interest.label;
-            return (
-              <div
-                key={interest.slug}
-                className={`interest-chip${isSelected ? " active" : ""}${interest.pinned ? " pinned" : ""}`}
-              >
-                <button
-                  type="button"
-                  className="interest-chip-main"
-                  onClick={() => setActiveTopic(isSelected ? null : interest.label)}
-                  title={`Weight ${interest.weight.toFixed(1)} · ${interest.signal_count} signal(s)`}
-                >
-                  <span className="interest-chip-label">{interest.label}</span>
-                  <span className={`interest-source-tag src-${interest.source}`}>
-                    {interest.pinned ? "Pinned" : sourceBadgeLabel(interest.source)}
-                  </span>
-                </button>
-                <div className="interest-chip-actions">
-                  <button
-                    type="button"
-                    className="interest-mini-btn"
-                    title={interest.pinned ? "Unpin topic" : "Pin topic to top"}
-                    onClick={() => void handleTogglePin(interest)}
-                  >
-                    {interest.pinned ? "★" : "☆"}
-                  </button>
-                  <button
-                    type="button"
-                    className="interest-mini-btn"
-                    title="Mute topic"
-                    onClick={() => void handleToggleMute(interest)}
-                  >
-                    ⊘
-                  </button>
-                  <button
-                    type="button"
-                    className="interest-mini-btn"
-                    title="Remove topic"
-                    onClick={() => void handleRemoveInterest(interest)}
-                  >
-                    ×
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {activeInterests.length < 4 && (
-          <div className="feed-starter-topics">
-            <span className="muted-sm">Suggested:</span>
-            {STARTER_TOPICS.filter(
-              (t) => !existingSlugs.has(t.toLowerCase().replace(/[^a-z0-9]+/g, "-"))
-            ).map((topic) => (
+      {/* User Interest Profile Bar (or Public Topic Explorer for guests) */}
+      {isGuest ? (
+        <section className="feed-interests-panel" aria-label="Explore Topics">
+          <div className="feed-interests-head">
+            <div>
+              <h3>Explore Topics</h3>
+              <p className="muted-sm">
+                Filter verified findings by topic. Sign in to save cards, follow custom topics,
+                inspect source PDFs, or ask the research agent.
+              </p>
+            </div>
+            {onRequireAuth && (
               <button
-                key={topic}
                 type="button"
-                className="starter-topic-btn"
-                disabled={addingInterest}
-                onClick={() => void handleQuickAddInterest(topic)}
+                className="btn primary"
+                onClick={onRequireAuth}
               >
-                + {topic}
+                Sign in to Personalize
               </button>
-            ))}
-          </div>
-        )}
-
-        {mutedInterests.length > 0 && (
-          <div className="feed-muted-row">
-            <button
-              type="button"
-              className="btn-link"
-              onClick={() => setShowMuted((v) => !v)}
-            >
-              {showMuted ? "Hide" : "Show"} muted topics ({mutedInterests.length})
-            </button>
-            {showMuted && (
-              <div className="feed-interest-chips muted-list">
-                {mutedInterests.map((interest) => (
-                  <div key={interest.slug} className="interest-chip muted">
-                    <span className="interest-chip-label">{interest.label}</span>
-                    <button
-                      type="button"
-                      className="btn-link"
-                      onClick={() => void handleToggleMute(interest)}
-                    >
-                      Unmute
-                    </button>
-                  </div>
-                ))}
-              </div>
             )}
           </div>
-        )}
-      </section>
+
+          <div className="feed-interest-chips">
+            <button
+              type="button"
+              className={activeTopic === null ? "interest-chip active" : "interest-chip"}
+              onClick={() => setActiveTopic(null)}
+            >
+              <span>All Topics</span>
+            </button>
+            {corpusTopics.map((topic) => {
+              const isSelected = activeTopic === topic;
+              return (
+                <button
+                  key={topic}
+                  type="button"
+                  className={isSelected ? "interest-chip active" : "interest-chip"}
+                  onClick={() => setActiveTopic(isSelected ? null : topic)}
+                >
+                  <span>{topic}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ) : (
+        <section className="feed-interests-panel" aria-label="Areas of Interest">
+          <div className="feed-interests-head">
+            <div>
+              <h3>Your Areas of Interest</h3>
+              <p className="muted-sm">
+                Explicit topics you follow plus interests captured passively from your papers,
+                chats, and saved cards. Click any topic to filter your timeline.
+              </p>
+            </div>
+            <form className="feed-interest-form" onSubmit={handleAddInterest}>
+              <input
+                id="input-add-interest"
+                type="text"
+                placeholder="+ Add topic (e.g. Nutrition, Sleep, AI)..."
+                value={newInterest}
+                onChange={(e) => setNewInterest(e.target.value)}
+                disabled={addingInterest}
+              />
+              <button
+                id="btn-add-interest"
+                type="submit"
+                className="btn primary"
+                disabled={addingInterest || newInterest.trim().length < 2}
+              >
+                Follow
+              </button>
+            </form>
+          </div>
+
+          <div className="feed-interest-chips">
+            <button
+              type="button"
+              className={activeTopic === null ? "interest-chip active" : "interest-chip"}
+              onClick={() => setActiveTopic(null)}
+            >
+              <span>All Topics</span>
+            </button>
+            {activeInterests.map((interest) => {
+              const isSelected = activeTopic === interest.label;
+              return (
+                <div
+                  key={interest.slug}
+                  className={`interest-chip${isSelected ? " active" : ""}${interest.pinned ? " pinned" : ""}`}
+                >
+                  <button
+                    type="button"
+                    className="interest-chip-main"
+                    onClick={() => setActiveTopic(isSelected ? null : interest.label)}
+                    title={`Weight ${interest.weight.toFixed(1)} · ${interest.signal_count} signal(s)`}
+                  >
+                    <span className="interest-chip-label">{interest.label}</span>
+                    <span className={`interest-source-tag src-${interest.source}`}>
+                      {interest.pinned ? "Pinned" : sourceBadgeLabel(interest.source)}
+                    </span>
+                  </button>
+                  <div className="interest-chip-actions">
+                    <button
+                      type="button"
+                      className="interest-mini-btn"
+                      title={interest.pinned ? "Unpin topic" : "Pin topic to top"}
+                      onClick={() => void handleTogglePin(interest)}
+                    >
+                      {interest.pinned ? "★" : "☆"}
+                    </button>
+                    <button
+                      type="button"
+                      className="interest-mini-btn"
+                      title="Mute topic"
+                      onClick={() => void handleToggleMute(interest)}
+                    >
+                      ⊘
+                    </button>
+                    <button
+                      type="button"
+                      className="interest-mini-btn"
+                      title="Remove topic"
+                      onClick={() => void handleRemoveInterest(interest)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {activeInterests.length < 4 && (
+            <div className="feed-starter-topics">
+              <span className="muted-sm">Suggested:</span>
+              {STARTER_TOPICS.filter(
+                (t) => !existingSlugs.has(t.toLowerCase().replace(/[^a-z0-9]+/g, "-"))
+              ).map((topic) => (
+                <button
+                  key={topic}
+                  type="button"
+                  className="starter-topic-btn"
+                  disabled={addingInterest}
+                  onClick={() => void handleQuickAddInterest(topic)}
+                >
+                  + {topic}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {mutedInterests.length > 0 && (
+            <div className="feed-muted-row">
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => setShowMuted((v) => !v)}
+              >
+                {showMuted ? "Hide" : "Show"} muted topics ({mutedInterests.length})
+              </button>
+              {showMuted && (
+                <div className="feed-interest-chips muted-list">
+                  {mutedInterests.map((interest) => (
+                    <div key={interest.slug} className="interest-chip muted">
+                      <span className="interest-chip-label">{interest.label}</span>
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={() => void handleToggleMute(interest)}
+                      >
+                        Unmute
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Editorial Qualia-Style Timeline */}
       {loading && !feed ? (
         <div className="feed-empty-state">
-          <p>Loading your verified knowledge timeline...</p>
+          <p>Loading verified research briefings...</p>
         </div>
       ) : items.length === 0 ? (
         <div className="feed-empty-state">
@@ -554,14 +642,26 @@ export function FeedPage({
               ? "No saved cards yet"
               : activeTopic
                 ? `No verified facts matching "${activeTopic}" yet`
-                : "Your knowledge timeline is ready"}
+                : "Research briefings are ready"}
           </h3>
           <p>
-            {feed && feed.papers_total > 0
-              ? `You have ${feed.papers_total} paper(s) in your archive. Click "Extract & Verify Facts" to distill 2-5 verified editorial cards from each paper.`
-              : "Upload a paper or paste a research URL in the Papers tab—every ingested paper automatically generates 2-5 verified editorial fact cards here."}
+            {activeTopic
+              ? "Try switching back to All Topics to browse all verified findings."
+              : !isGuest && feed && feed.papers_total > 0
+                ? `You have ${feed.papers_total} paper(s) in your archive. Click "Extract Facts from Library" to distill 2-5 verified editorial cards from each paper.`
+                : isGuest
+                  ? "No verified research briefings have been published yet. Sign in to add papers and generate verified cards."
+                  : "Upload a paper or paste a research URL in the Papers tab—every ingested paper automatically generates 2-5 verified editorial fact cards here."}
           </p>
-          {feed && feed.papers_total > 0 && (
+          {activeTopic ? (
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => setActiveTopic(null)}
+            >
+              Show All Topics
+            </button>
+          ) : !isGuest && feed && feed.papers_total > 0 ? (
             <button
               type="button"
               className="btn primary"
@@ -570,7 +670,15 @@ export function FeedPage({
             >
               {backfilling ? "Extracting & Verifying..." : "Extract Facts from Library"}
             </button>
-          )}
+          ) : isGuest && onRequireAuth ? (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={onRequireAuth}
+            >
+              Sign in
+            </button>
+          ) : null}
         </div>
       ) : (
         <div className="feed-grid">
@@ -682,6 +790,7 @@ export function FeedPage({
                     <button
                       type="button"
                       className="btn secondary qualia-action-btn"
+                      title={isGuest ? "Sign in to open the full source paper" : "Open source paper"}
                       onClick={() => onOpenPaper(fact.paper_id)}
                     >
                       Open Paper
@@ -689,6 +798,11 @@ export function FeedPage({
                     <button
                       type="button"
                       className="btn primary qualia-action-btn"
+                      title={
+                        isGuest
+                          ? "Sign in to ask the research agent about this finding"
+                          : "Ask the research agent about this finding"
+                      }
                       onClick={() => onAskAgentAboutFact(fact)}
                     >
                       Ask Agent
@@ -710,7 +824,13 @@ export function FeedPage({
                         type="button"
                         className={`qualia-icon-btn${fact.saved ? " active" : ""}`}
                         disabled={isBusy}
-                        title={fact.saved ? "Remove from saved" : "Save card"}
+                        title={
+                          isGuest
+                            ? "Sign in to save card"
+                            : fact.saved
+                              ? "Remove from saved"
+                              : "Save card"
+                        }
                         onClick={() => void handleFeedback(fact, fact.saved ? "unsave" : "save")}
                       >
                         {fact.saved ? "★" : "☆"}
@@ -719,20 +839,28 @@ export function FeedPage({
                         type="button"
                         className={`qualia-icon-btn${fact.liked ? " active" : ""}`}
                         disabled={isBusy}
-                        title={fact.liked ? "Unlike" : "More like this"}
+                        title={
+                          isGuest
+                            ? "Sign in to personalize recommendations"
+                            : fact.liked
+                              ? "Unlike"
+                              : "More like this"
+                        }
                         onClick={() => void handleFeedback(fact, fact.liked ? "unlike" : "like")}
                       >
                         ♥
                       </button>
-                      <button
-                        type="button"
-                        className="qualia-icon-btn"
-                        disabled={isBusy}
-                        title="Dismiss card (less like this)"
-                        onClick={() => void handleFeedback(fact, "dismiss")}
-                      >
-                        ×
-                      </button>
+                      {!isGuest && (
+                        <button
+                          type="button"
+                          className="qualia-icon-btn"
+                          disabled={isBusy}
+                          title="Dismiss card (less like this)"
+                          onClick={() => void handleFeedback(fact, "dismiss")}
+                        >
+                          ×
+                        </button>
+                      )}
                     </div>
                   </div>
 

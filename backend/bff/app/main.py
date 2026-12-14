@@ -464,6 +464,16 @@ def create_app(
         verify_origin_secret(x_origin_verify, expected_origin_secret)
         return verifier.authenticate(authorization)
 
+    def _authenticate_optional(
+        authorization: str | None,
+        x_origin_verify: str | None = None,
+    ) -> AuthenticatedUser | None:
+        """Enforce CloudFront origin secret, authenticating Bearer JWT only when provided."""
+        verify_origin_secret(x_origin_verify, expected_origin_secret)
+        if not authorization or not authorization.strip():
+            return None
+        return verifier.authenticate(authorization)
+
     def _invoke_runtime(payload_dict: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
         runtime_session_id = _normalize_runtime_session_id(session_id)
         action = str(payload_dict.get("action") or "ask")
@@ -1965,21 +1975,24 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> FeedResponse:
-        """Return personalized Qualia-style paper-backed knowledge feed for the signed-in user."""
-        user = _authenticate(authorization, x_origin_verify)
-        profile = interests.get_profile(user.user_id)
+        """Return public or personalized paper-backed knowledge feed (viewable without sign-in)."""
+        user = _authenticate_optional(authorization, x_origin_verify)
         all_papers = store.list_papers()
-        if not profile.interests and all_papers:
-            seed_topics: list[str] = []
-            for p in all_papers[:12]:
-                if user.user_id in p.added_by_user_ids:
-                    seed_topics.extend(extract_topics_from_paper(p))
-            if seed_topics:
-                profile = interests.record_passive_signals(
-                    user.user_id,
-                    list(dict.fromkeys(seed_topics))[:10],
-                    source="paper",
-                )
+        if user is not None:
+            profile = interests.get_profile(user.user_id)
+            if not profile.interests and all_papers:
+                seed_topics: list[str] = []
+                for p in all_papers[:12]:
+                    if user.user_id in p.added_by_user_ids:
+                        seed_topics.extend(extract_topics_from_paper(p))
+                if seed_topics:
+                    profile = interests.record_passive_signals(
+                        user.user_id,
+                        list(dict.fromkeys(seed_topics))[:10],
+                        source="paper",
+                    )
+        else:
+            profile = UserInterestProfile()
         all_facts = facts.list_facts(limit=400)
         verified_count = sum(1 for f in all_facts if f.verification_status == "verified")
         papers_with_facts_ids = {f.paper_id for f in all_facts}
@@ -1991,7 +2004,7 @@ def create_app(
             all_facts,
             profile,
             topic_filter=topic,
-            saved_only=saved_only,
+            saved_only=saved_only if user is not None else False,
             include_unverified=effective_include_unverified,
             limit=max(1, min(limit, 100)),
         )

@@ -312,6 +312,16 @@ function resolveViewFromLocation(): AppView {
   ) {
     return "forgot_password";
   }
+  if (
+    path === "/chat" ||
+    path === "/workspace" ||
+    hash === "chat" ||
+    hash === "workspace" ||
+    queryPage === "chat" ||
+    queryPage === "workspace"
+  ) {
+    return "workspace";
+  }
   if (path === "/feed" || path === "/timeline" || hash === "feed" || hash === "timeline" || queryPage === "feed") {
     return "feed";
   }
@@ -327,7 +337,7 @@ function resolveViewFromLocation(): AppView {
   if (path === "/architecture" || hash === "architecture" || queryPage === "architecture") {
     return "architecture";
   }
-  return "workspace";
+  return "feed";
 }
 
 function formatChatTime(ms: number): string {
@@ -357,8 +367,9 @@ export function App() {
   }, []);
   const setView = useCallback((next: AppView) => {
     setViewState(next);
-    const hashSegment = next === "forgot_password" ? "forgot-password" : next;
-    const targetHash = next === "workspace" ? "" : `#/${hashSegment}`;
+    const hashSegment =
+      next === "forgot_password" ? "forgot-password" : next === "workspace" ? "chat" : next;
+    const targetHash = next === "feed" ? "" : `#/${hashSegment}`;
     if (window.location.hash !== targetHash) {
       window.history.replaceState(
         null,
@@ -1032,7 +1043,7 @@ export function App() {
   function handleAuthenticated(token: string) {
     setAccessToken(token);
     setError(null);
-    setView("workspace");
+    setView("feed");
     void refreshPapers(token);
     void refreshChats(token);
   }
@@ -1053,7 +1064,7 @@ export function App() {
     setViewingPaperId(null);
     setError(null);
     void cognitoGlobalSignOut(getAuthConfig(), tokenToRevoke);
-    setView("login");
+    setView("feed");
   }
 
   if (view === "login" || view === "register" || view === "forgot_password") {
@@ -1064,7 +1075,7 @@ export function App() {
         brandSubtitle="Plain-English Research Archive"
         onModeChange={(nextMode) => setView(nextMode)}
         onAuthenticated={handleAuthenticated}
-        onBack={() => setView("workspace")}
+        onBack={() => setView("feed")}
       />
     );
   }
@@ -1092,7 +1103,19 @@ export function App() {
               />
             </svg>
           </button>
-          <div className="brand-block">
+          <div
+            className="brand-block"
+            role="button"
+            tabIndex={0}
+            style={{ cursor: "pointer" }}
+            onClick={() => setView("feed")}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setView("feed");
+              }
+            }}
+          >
             <div className="brand-mark" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
                 <path
@@ -1118,20 +1141,20 @@ export function App() {
         <div className="topbar-actions">
           <div className="seg-group topbar-desktop-nav" role="tablist" aria-label="View">
             <button
-              id="tab-workspace"
-              type="button"
-              className={view === "workspace" ? "seg-btn active" : "seg-btn"}
-              onClick={() => setView("workspace")}
-            >
-              Chat
-            </button>
-            <button
               id="tab-feed"
               type="button"
               className={view === "feed" ? "seg-btn active" : "seg-btn"}
               onClick={() => setView("feed")}
             >
               Feed
+            </button>
+            <button
+              id="tab-workspace"
+              type="button"
+              className={view === "workspace" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("workspace")}
+            >
+              Chat
             </button>
             <button
               id="tab-papers"
@@ -1237,8 +1260,19 @@ export function App() {
         <FeedPage
           accessToken={accessToken}
           cognitoReady={cognitoReady}
-          onOpenPaper={(pid) => setViewingPaperId(pid)}
+          onRequireAuth={() => setView("login")}
+          onOpenPaper={(pid) => {
+            if (cognitoReady && !accessToken) {
+              setView("login");
+              return;
+            }
+            setViewingPaperId(pid);
+          }}
           onAskAgentAboutFact={(fact: FeedFactCard) => {
+            if (cognitoReady && !accessToken) {
+              setView("login");
+              return;
+            }
             setSelectedPaperIds([fact.paper_id]);
             setView("workspace");
             const deepDivePrompt = `Explain this finding from "${fact.paper_title}" in plain English, including the methodology, strength of evidence, and practical limitations: "${fact.claim_text}"`;
@@ -1934,8 +1968,8 @@ export function App() {
           <span className="mobile-drawer-kicker">Pages</span>
           {(
             [
-              { id: "workspace", label: "Chat" },
               { id: "feed", label: "Feed" },
+              { id: "workspace", label: "Chat" },
               { id: "papers", label: "Papers", count: papers.length },
               { id: "rag_evals", label: "RAG Evals" },
               { id: "observability", label: "Observability", errors: apiErrorCount },
@@ -2111,6 +2145,17 @@ export function App() {
       <nav className="mobile-bottom-nav" aria-label="Primary navigation">
         <button
           type="button"
+          className={view === "feed" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
+          onClick={() => setView("feed")}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <rect x="3.5" y="4" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M6.5 8H13.5M6.5 11.5H11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+          <span>Feed</span>
+        </button>
+        <button
+          type="button"
           className={view === "workspace" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
           onClick={() => setView("workspace")}
         >
@@ -2123,17 +2168,6 @@ export function App() {
             />
           </svg>
           <span>Chat</span>
-        </button>
-        <button
-          type="button"
-          className={view === "feed" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
-          onClick={() => setView("feed")}
-        >
-          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
-            <rect x="3.5" y="4" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
-            <path d="M6.5 8H13.5M6.5 11.5H11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-          </svg>
-          <span>Feed</span>
         </button>
         <button
           type="button"
