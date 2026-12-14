@@ -1,13 +1,21 @@
-"""Shared pytest fixtures providing a Strands Model test double emitting real StreamEvents."""
+"""Shared pytest fixtures, hermetic env isolation, and reusable test helpers."""
 
 from __future__ import annotations
 
+import ast
+import base64
+import importlib.util
 import json
+import re
+import sys
 import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Sequence
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import pymupdf
+import pytest
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
 from pydantic import BaseModel
@@ -18,6 +26,134 @@ from strands.types.tools import ToolChoice, ToolSpec
 
 T = TypeVar("T", bound=BaseModel)
 StepResponder = Callable[[Messages, list[ToolSpec], str], dict[str, Any]]
+
+TINY_PNG_BYTES: bytes = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+)
+
+_CACHED_BFF_CREATE_APP: Any | None = None
+_CACHED_WORKER_MODULE: Any | None = None
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests hermetic: never leak live API keys or spawn MCP subprocesses by default."""
+    for var in (
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "NEMOTRON_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ENABLE_PAPER_SEARCH_MCP", "false")
+
+
+def load_bff_create_app() -> Any:
+    """Load and cache ``backend/bff/app/main.py::create_app`` without re-executing per test file."""
+    global _CACHED_BFF_CREATE_APP
+    if _CACHED_BFF_CREATE_APP is None:
+        bff_path = Path(__file__).resolve().parents[1] / "bff" / "app" / "main.py"
+        spec = importlib.util.spec_from_file_location("bff_main_shared", bff_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["bff_main_shared"] = mod
+        spec.loader.exec_module(mod)
+        _CACHED_BFF_CREATE_APP = mod.create_app
+    return _CACHED_BFF_CREATE_APP
+
+
+def load_worker_module() -> Any:
+    """Load and cache ``backend/worker/ingestion_worker.py``."""
+    global _CACHED_WORKER_MODULE
+    if _CACHED_WORKER_MODULE is None:
+        worker_path = Path(__file__).resolve().parents[1] / "worker" / "ingestion_worker.py"
+        spec = importlib.util.spec_from_file_location("ingestion_worker_shared", worker_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["ingestion_worker_shared"] = mod
+        spec.loader.exec_module(mod)
+        _CACHED_WORKER_MODULE = mod
+    return _CACHED_WORKER_MODULE
+
+
+def build_minimal_pdf(text: str) -> bytes:
+    """Construct a valid single-page PDF containing the given ASCII text (or blank if empty)."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1") if text else b""
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        (
+            f"5 0 obj << /Length {len(stream)} >> stream\n".encode("latin-1")
+            + stream
+            + b"\nendstream endobj\n"
+        ),
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("latin-1"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.extend(
+        f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "latin-1"
+        )
+    )
+    return bytes(out)
+
+
+def build_multipage_pdf(title: str, num_pages: int = 3) -> bytes:
+    """Construct a multi-page PDF via PyMuPDF."""
+    doc = pymupdf.open()
+    for idx in range(num_pages):
+        page = doc.new_page()
+        page.insert_text(
+            (72, 72),
+            f"{title}\nPage {idx + 1} of {num_pages}\nAbstract and experimental results on page {idx + 1}.",
+        )
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def parse_sse_events(raw_text: str) -> list[dict[str, Any]]:
+    """Parse SSE ``data:`` JSON payloads from a streamed HTTP response body."""
+    events: list[dict[str, Any]] = []
+    for frame in raw_text.replace("\r\n", "\n").split("\n\n"):
+        data_lines = [
+            line[5:].lstrip() for line in frame.splitlines() if line.startswith("data:")
+        ]
+        if data_lines:
+            events.append(json.loads("\n".join(data_lines)))
+    return events
+
+
+def extract_paper_id_from_search_result(raw_text: str) -> str:
+    """Extract the first paper_id from a ``search_papers`` toolResult payload."""
+    try:
+        parsed = json.loads(raw_text)
+    except Exception:
+        parsed = ast.literal_eval(raw_text)
+    if isinstance(parsed, dict) and parsed.get("papers"):
+        return str(parsed["papers"][0]["paper_id"])
+    if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+        meta = parsed[0].get("metadata") or {}
+        if meta.get("paper_id"):
+            return str(meta["paper_id"])
+    match = re.search(r"Paper ID:\s*([A-Za-z0-9_-]+)", raw_text)
+    assert match is not None, f"Could not extract paper_id from search_papers result: {raw_text}"
+    return match.group(1)
 
 
 class SequenceStubModel(Model):
@@ -141,7 +277,9 @@ class StubModelFactory(ModelProviderFactory):
 
     def build(
         self,
-        role: Literal["orchestrator", "specialist", "download_agent"] = "orchestrator",
+        role: Literal[
+            "orchestrator", "specialist", "download_agent", "reference_crawler", "image_agent"
+        ] = "orchestrator",
         *,
         thinking_level_override: str | None = None,
         enable_web_search: bool | None = None,

@@ -1,0 +1,519 @@
+"""Tests for switchable main models, verified PaperFacts, glossary/RAG indexing, user interests, and Knowledge Feed."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from app.agents.decisions import ClaimVerificationItem, ClaimVerificationSummary
+from app.agents.fact_extractor import (
+    _build_paper_excerpt,
+    _coerce_candidate_facts,
+    _infer_publication_year,
+    extract_and_verify_paper_facts,
+)
+from app.agents.models import ModelProviderFactory
+from app.agents.orchestrator import AgentSystemFactory
+from app.config import Settings
+from app.main import create_app as create_agent_app
+from conftest import load_bff_create_app
+from fastapi.testclient import TestClient
+from paper_core.auth import AuthenticatedUser
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store
+from paper_core.embedder import LocalHashEmbedder
+from paper_core.feed import (
+    FactGlossaryTerm,
+    LocalFactStore,
+    LocalInterestStore,
+    PaperFact,
+    extract_topics_from_chat_turn,
+    extract_topics_from_paper,
+    format_short_citation,
+    rank_feed_facts,
+)
+from paper_core.models import (
+    AVAILABLE_MAIN_MODELS,
+    DEFAULT_MAIN_MODEL_ID,
+    GEMINI_NEON_MODEL_ID,
+    NEMOTRON_ULTRA_MODEL_ID,
+    PaperAnalysis,
+    PaperDocument,
+    PaperMetadata,
+    PaperPage,
+    normalize_selectable_model_id,
+)
+
+create_bff_app = load_bff_create_app()
+
+
+class _FakeDecisionVerifier:
+    def __init__(self, reject_substring: str = "HALLUCINATED") -> None:
+        self.reject_substring = reject_substring
+        self.calls: list[list[str]] = []
+
+    async def gate_ingestion(self, **_kwargs: Any) -> None:
+        return None
+
+    async def route_and_select_papers(self, **_kwargs: Any) -> None:
+        return None
+
+    async def verify_answer_claims(
+        self, *, answer: str, evidence_docs: list[dict[str, Any]]
+    ) -> ClaimVerificationSummary | None:
+        return await self.verify_claims_list(
+            claims=[ln.strip() for ln in answer.splitlines() if ln.strip()],
+            evidence_docs=evidence_docs,
+        )
+
+    async def verify_claims_list(
+        self, *, claims: list[str], evidence_docs: list[dict[str, Any]]
+    ) -> ClaimVerificationSummary | None:
+        self.calls.append(list(claims))
+        items = [
+            ClaimVerificationItem(
+                claim=c,
+                supported_probability=0.12 if self.reject_substring.lower() in c.lower() else 0.94,
+                confidence=0.93,
+                verdict="unsupported" if self.reject_substring.lower() in c.lower() else "supported",
+            )
+            for c in claims
+        ]
+        return ClaimVerificationSummary(
+            claims=items,
+            paper_ids=[str(d.get("paper_id") or "") for d in evidence_docs],
+            latency_ms=42,
+            model_id="gemini-decision-1",
+        )
+
+
+def _sample_nutrition_doc(paper_id: str = "nutr-001", user_id: str = "user-a") -> PaperDocument:
+    meta = PaperMetadata(
+        paper_id=paper_id,
+        title="Protein Preload Before Meals and Postprandial Blood Sugar",
+        source_type="link",
+        source_ref="https://example.org/khalil-2023.pdf",
+        content_type="application/pdf",
+        page_count=10,
+        char_count=4500,
+        added_by_user_ids=[user_id],
+        status="processed",
+        analysis=PaperAnalysis(
+            title="Protein Preload Before Meals and Postprandial Blood Sugar",
+            authors=["Khalil M", "Smith R", "Patel A"],
+            journal="Am J Clin Nutr",
+            publication_year=2023,
+            summary="Meta-analysis of randomized crossover trials showing whey protein preload blunts glucose spikes.",
+            key_findings=[
+                "A protein powder preload before meals reduced post-meal blood sugar peak by 25 mg/dL on average.",
+                "Consuming 15-30g whey protein before carbohydrates slowed gastric emptying and increased GLP-1 by 40%.",
+            ],
+            topics=["Nutrition", "Blood Sugar", "Protein"],
+            study_type="meta-analysis of randomized crossover trials",
+            sample_size="n = 310 across 12 crossover trials",
+        ),
+    )
+    pages = [
+        PaperPage(
+            page_number=1,
+            text=(
+                "Khalil et al., Am J Clin Nutr 2023. In a meta-analysis of 12 randomized crossover "
+                "trials (n=310), a protein powder preload before meals reduced post-meal blood "
+                "sugar peak by 25 mg/dL (p < 0.001) and increased GLP-1 secretion by 40%."
+            ),
+        )
+    ]
+    return PaperDocument(metadata=meta, pages=pages)
+
+
+def test_selectable_model_normalization_and_provider_routing() -> None:
+    cfg = Settings()
+    assert cfg.model_provider == "openrouter"
+    assert cfg.active_model_id == DEFAULT_MAIN_MODEL_ID == "meta/muse-ember-1.1:free"
+    assert [m.id for m in AVAILABLE_MAIN_MODELS] == [
+        DEFAULT_MAIN_MODEL_ID,
+        NEMOTRON_ULTRA_MODEL_ID,
+        GEMINI_NEON_MODEL_ID,
+    ]
+    assert normalize_selectable_model_id(None) is None
+    assert normalize_selectable_model_id("https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free") == NEMOTRON_ULTRA_MODEL_ID
+    assert normalize_selectable_model_id("gemini-4-neon") == GEMINI_NEON_MODEL_ID
+    with pytest.raises(ValueError, match="Unsupported model_id"):
+        normalize_selectable_model_id("openai/gpt-99-unlisted")
+
+    factory = ModelProviderFactory(cfg)
+    assert factory.resolve_effective_model() == ("openrouter", DEFAULT_MAIN_MODEL_ID)
+    assert factory.supports_inline_pdf_blocks() is False
+    assert factory.resolve_effective_model(model_id_override=GEMINI_NEON_MODEL_ID) == ("gemini", GEMINI_NEON_MODEL_ID)
+    assert factory.supports_inline_pdf_blocks(GEMINI_NEON_MODEL_ID) is True
+
+
+def test_fact_excerpt_year_causation_glossary_and_topic_extraction() -> None:
+    doc = _sample_nutrition_doc()
+    assert format_short_citation(
+        authors=doc.metadata.analysis.authors if doc.metadata.analysis else [],
+        journal="Am J Clin Nutr",
+        publication_year=2023,
+    ) == "KHALIL ET AL., AM J CLIN NUTR, 2023"
+    assert {"Nutrition", "Blood Sugar"} <= set(extract_topics_from_paper(doc.metadata))
+    assert {"Nutrition", "Sleep"} <= set(
+        extract_topics_from_chat_turn("How does protein affect blood sugar and sleep?", cited_papers=[doc.metadata])
+    )
+
+    # ArXiv year inference, excerpt skipping References/Appendix, benchmark causation guard, glossary enrichment
+    rag_doc = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="p_rag2",
+            title="Retrieval-Augmented Generation",
+            source_type="link",
+            source_ref="https://arxiv.org/abs/2005.11401",
+            content_type="application/pdf",
+            page_count=6,
+            char_count=3000,
+        ),
+        pages=[
+            PaperPage(page_number=1, text="arXiv:2005.11401v4 [cs.CL] 12 Apr 2021\nAbstract\nRAG models."),
+            PaperPage(page_number=4, text="4 Experiments\nTable 1: RAG-Sequence achieves 44.5 exact match on Natural Questions."),
+            PaperPage(page_number=5, text="References\n[1] Karpukhin et al. 2020."),
+            PaperPage(page_number=6, text="Appendix A\nTable 9: Minor hyperparameter sensitivity."),
+        ],
+    )
+    assert _infer_publication_year(rag_doc) == 2020
+    excerpt = _build_paper_excerpt(rag_doc, max_chars=20_000)
+    assert "[Page 4]" in excerpt and "[Page 5]" not in excerpt and "[Page 6]" not in excerpt
+
+    coerced = _coerce_candidate_facts(
+        rag_doc,
+        [
+            {
+                "framing": "In a benchmark evaluation on Natural Questions,",
+                "claim_text": "In a benchmark evaluation on Natural Questions, RAG-Sequence achieved 44.5 exact match.",
+                "highlight_phrase": "RAG-Sequence achieved 44.5 exact match",
+                "plain_description": "Retrieving Wikipedia passages before answering nearly doubles trivia accuracy.",
+                "glossary": [{"term": "Exact Match (EM)", "plain_meaning": "Percentage of word-for-word exact answers."}],
+                "study_design": "benchmark_simulation",
+                "proves_causation": True,
+                "citation_pages": [4],
+                "topics": ["RAG"],
+            }
+        ],
+    )
+    assert len(coerced) == 1 and coerced[0].proves_causation is False
+    assert {"Benchmark evaluation", "Exact Match (EM)"} <= {g.term for g in coerced[0].glossary}
+
+    # Automatic glossary + plain-English outcome enrichment
+    enriched = PaperFact(
+        paper_id="p_whey_rct",
+        paper_title="Whey Protein Preload Trial",
+        framing="In a randomized crossover trial of 48 adults,",
+        claim_text="In a randomized crossover trial of 48 adults, a whey protein preload reduced post-meal glucose peak by 25 mg/dL.",
+        study_design="causal_experiment",
+    ).ensure_defaults()
+    terms = {g.term: g.plain_meaning for g in enriched.glossary}
+    assert "Randomized crossover trial" in terms and "Post-meal glucose peak" in terms
+    assert "blood sugar" in enriched.plain_description.lower()
+
+
+@pytest.mark.asyncio
+async def test_fact_extraction_verification_backfill_and_hybrid_rag_indexing(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=str(tmp_path), paper_store_backend="local")
+    store = create_local_dynamodb_paper_store(tmp_path, embedder=LocalHashEmbedder(dimensions=16))
+    fact_store = LocalFactStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+    verifier = _FakeDecisionVerifier()
+
+    doc = _sample_nutrition_doc()
+    await store.asave(doc)
+
+    extracted = await extract_and_verify_paper_facts(
+        doc, settings=cfg, model_factory=ModelProviderFactory(cfg), decision_service=verifier, use_llm=False
+    )
+    assert 2 <= len(extracted) <= 5
+    assert all(f.verification_status == "verified" and f.visual_theme == "nutrition" for f in extracted)
+    assert verifier.calls
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        decision_service=verifier,
+        paper_search_mcp_client=None,
+    )
+    first = await system.backfill_facts(use_llm=False)
+    assert first.papers_processed == 1 and first.facts_verified == first.facts_created >= 2
+    second = await system.backfill_facts(use_llm=False)
+    assert second.papers_processed == 0 and second.papers_skipped_existing == 1
+
+    # Verified active facts are embedded into hybrid RAG; superseded facts are excluded
+    active_fact = PaperFact(
+        paper_id=doc.metadata.paper_id,
+        paper_title=doc.metadata.title,
+        claim_text="Whey protein premeals lowered peak postprandial glucose by 1.4 mmol/L across 16 crossover trials.",
+        glossary=[FactGlossaryTerm(term="Postprandial", plain_meaning="After a meal.")],
+        verification_status="verified",
+        fact_status="active",
+    ).ensure_defaults()
+    superseded = PaperFact(
+        paper_id=doc.metadata.paper_id,
+        paper_title=doc.metadata.title,
+        claim_text="Outdated superseded claim.",
+        verification_status="verified",
+        fact_status="superseded",
+    ).ensure_defaults()
+    assert await store.aindex_facts_for_paper(doc.metadata.paper_id, [active_fact, superseded]) == 1
+
+    hits, _ = await store.asearch_memory_with_trace(
+        "whey protein premeal postprandial glucose 1.4 mmol/L", max_search_results=5, mode="hybrid", record_trace=True
+    )
+    assert any((h.metadata or {}).get("chunk_type") == "verified_fact" for h in hits)
+    ov = await store.abuild_rag_evals_overview(include_chunks=False, search_limit=5, compact_searches=True)
+    assert ov["chunks"] == [] and ov["total_chunks"] >= 3
+
+
+def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
+    fact_store = LocalFactStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+
+    nutr = PaperFact(
+        fact_id="f-nutr",
+        paper_id="p-nutr",
+        paper_title="Protein Preload",
+        claim_text="Whey protein reduced blood sugar peak by 25 mg/dL.",
+        study_design="meta_analysis",
+        evidence_rating=5,
+        proves_causation=True,
+        topics=["Nutrition", "Blood Sugar"],
+        verification_status="verified",
+        verification_probability=0.95,
+    )
+    ai = PaperFact(
+        fact_id="f-ai",
+        paper_id="p-ai",
+        paper_title="Sparse Attention",
+        claim_text="Sparse attention reduced inference latency by 42%.",
+        study_design="benchmark_simulation",
+        evidence_rating=4,
+        topics=["Large Language Models", "AI"],
+        verification_status="verified",
+        verification_probability=0.91,
+    )
+    rejected = PaperFact(
+        fact_id="f-bad",
+        paper_id="p-nutr",
+        paper_title="Protein Preload",
+        claim_text="Hallucinated claim.",
+        topics=["Nutrition"],
+        verification_status="rejected",
+        verification_probability=0.1,
+    )
+    fact_store.save_facts_for_paper("p-nutr", [nutr, rejected])
+    fact_store.save_facts_for_paper("p-ai", [ai])
+
+    prof_a = interest_store.add_explicit_interest("user-a", "Nutrition", pinned=True)
+    prof_b = interest_store.add_explicit_interest("user-b", "Large Language Models", pinned=True)
+    all_facts = fact_store.list_facts()
+
+    ranked_a = rank_feed_facts(all_facts, prof_a)
+    ranked_b = rank_feed_facts(all_facts, prof_b)
+    assert all(c.fact_id != "f-bad" for c in ranked_a)
+    assert ranked_a[0].fact_id == "f-nutr" and ranked_b[0].fact_id == "f-ai"
+
+    prof_a = interest_store.record_fact_feedback("user-a", ai, "dismiss")
+    prof_a = interest_store.record_fact_feedback("user-a", nutr, "save")
+    after = rank_feed_facts(all_facts, prof_a)
+    assert [c.fact_id for c in after] == ["f-nutr"] and after[0].saved is True
+
+
+def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> None:
+    cfg = Settings(data_dir=str(tmp_path), paper_store_backend="local")
+    store = create_local_dynamodb_paper_store(tmp_path)
+    fact_store = LocalFactStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+    verifier = _FakeDecisionVerifier()
+    store.save(_sample_nutrition_doc())
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        decision_service=verifier,
+        paper_search_mcp_client=None,
+    )
+    agent_client = TestClient(
+        create_agent_app(
+            settings=cfg, paper_store=store, fact_store=fact_store, interest_store=interest_store, agent_system=system
+        )
+    )
+
+    cfg_resp = agent_client.get("/config").json()["model_and_agent"]
+    assert cfg_resp["active_model_id"] == DEFAULT_MAIN_MODEL_ID and len(cfg_resp["available_models"]) == 3
+    assert agent_client.post("/invocations", json={"prompt": "Hi", "model_id": "bad/model"}).status_code == 400
+
+    bf = agent_client.post("/feed/backfill", json={"limit": 10})
+    assert bf.status_code == 200 and bf.json()["facts_verified"] >= 2
+
+    add_res = agent_client.post("/interests", json={"label": "Nutrition", "pinned": True})
+    assert add_res.status_code == 200 and any(i["slug"] == "nutrition" for i in add_res.json()["interests"])
+    patch_res = agent_client.patch("/interests/nutrition", json={"pinned": False})
+    assert patch_res.status_code == 200 and any(
+        i["slug"] == "nutrition" and not i["pinned"] for i in patch_res.json()["interests"]
+    )
+    del_res = agent_client.delete("/interests/nutrition")
+    assert del_res.status_code == 200 and all(i["slug"] != "nutrition" for i in del_res.json()["interests"])
+    assert agent_client.post("/interests", json={"label": "Nutrition", "pinned": True}).status_code == 200
+
+    feed_data = agent_client.get("/feed").json()
+    assert feed_data["total_verified_facts"] >= 2 and feed_data["papers_needing_backfill"] == 0
+    first_id = feed_data["items"][0]["fact_id"]
+    assert first_id in agent_client.post(f"/feed/{first_id}/feedback", json={"action": "save"}).json()["saved_fact_ids"]
+
+    # BFF model_id normalization & forwarding + feed/backfill endpoints
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _FakeAgentCoreClient:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            body = json.loads(kwargs["payload"].decode("utf-8"))
+            captured_payloads.append(body)
+            if body.get("action") == "backfill_facts":
+                return {
+                    "response": json.dumps(
+                        {
+                            "response": "Backfilled",
+                            "backfill": {
+                                "papers_scanned": 1,
+                                "papers_processed": 1,
+                                "papers_skipped_existing": 0,
+                                "facts_created": 3,
+                                "facts_verified": 3,
+                                "facts_rejected": 0,
+                                "errors": [],
+                            },
+                        }
+                    ).encode()
+                }
+            return {
+                "response": json.dumps(
+                    {"response": "ok", "session_id": body["session_id"], "model_id": body.get("model_id") or DEFAULT_MAIN_MODEL_ID, "timestamp_ms": 1}
+                ).encode()
+            }
+
+    class _StubVerifier:
+        verifies_cryptographically = False
+
+        def authenticate(self, _header: str | None) -> AuthenticatedUser:
+            return AuthenticatedUser(user_id="user-bff-1", email="u@example.com")
+
+    bff_client = TestClient(
+        create_bff_app(
+            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
+            require_auth=False,
+            jwt_verifier=_StubVerifier(),  # type: ignore[arg-type]
+            agentcore_client=_FakeAgentCoreClient(),
+            paper_store=store,
+            fact_store=fact_store,
+            interest_store=interest_store,
+        )
+    )
+    assert bff_client.get("/api/config").json()["model_and_agent"]["active_model_id"] == DEFAULT_MAIN_MODEL_ID
+    inv = bff_client.post(
+        "/api/invocations",
+        json={"prompt": "Summarize", "model_id": "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free"},
+    )
+    assert inv.status_code == 200 and captured_payloads[-1]["model_id"] == NEMOTRON_ULTRA_MODEL_ID
+    assert len(bff_client.get("/api/feed").json()["items"]) >= 2
+    assert bff_client.post("/api/feed/backfill", json={"limit": 5}).json()["facts_verified"] == 3
+
+
+def test_bff_public_feed_access_and_protected_routes(tmp_path: Path) -> None:
+    from fastapi import HTTPException
+
+    store = create_local_dynamodb_paper_store(tmp_path)
+    fact_store = LocalFactStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+
+    doc = _sample_nutrition_doc()
+    store.save(doc)
+    fact_store.save_facts_for_paper(
+        doc.metadata.paper_id,
+        [
+            PaperFact(
+                fact_id="f-public-1",
+                paper_id=doc.metadata.paper_id,
+                paper_title=doc.metadata.title,
+                framing="In a randomized crossover trial of 48 adults,",
+                claim_text=(
+                    "In a randomized crossover trial of 48 adults, a whey protein preload "
+                    "reduced post-meal glucose peak by 25 mg/dL."
+                ),
+                study_design="causal_experiment",
+                evidence_rating=5,
+                proves_causation=True,
+                topics=["Nutrition", "Blood Sugar"],
+                verification_status="verified",
+                verification_probability=0.96,
+            )
+        ],
+    )
+    interest_store.add_explicit_interest("signed-in-user", "Nutrition", pinned=True)
+
+    class _StrictVerifier:
+        verifies_cryptographically = True
+
+        def authenticate(self, header: str | None) -> AuthenticatedUser:
+            if header == "Bearer valid-user-token":
+                return AuthenticatedUser(user_id="signed-in-user", email="u@example.com")
+            raise HTTPException(status_code=401, detail="Missing Bearer access token.")
+
+    class _DummyRuntime:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            return {"response": b"{}"}
+
+    origin_secret = "cf-shared-secret-123"
+    bff_app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
+        require_auth=True,
+        origin_verify_secret=origin_secret,
+        jwt_verifier=_StrictVerifier(),  # type: ignore[arg-type]
+        agentcore_client=_DummyRuntime(),
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+    )
+    client = TestClient(bff_app)
+
+    # 1. Origin secret is still enforced on public /api/feed
+    assert client.get("/api/feed").status_code == 403
+
+    # 2. Guest visitor with valid origin header gets 200 OK on /api/feed without Bearer token
+    guest_res = client.get("/api/feed", headers={"X-Origin-Verify": origin_secret})
+    assert guest_res.status_code == 200
+    guest_data = guest_res.json()
+    assert guest_data["total_verified_facts"] == 1
+    assert [i["fact_id"] for i in guest_data["items"]] == ["f-public-1"]
+    assert guest_data["profile"]["interests"] == []
+
+    # 3. Topic filtering works for guests
+    topic_res = client.get("/api/feed?topic=Nutrition", headers={"X-Origin-Verify": origin_secret})
+    assert topic_res.status_code == 200 and len(topic_res.json()["items"]) == 1
+
+    # 4. Signed-in user receives personalized interest profile on /api/feed
+    authed_res = client.get(
+        "/api/feed",
+        headers={"X-Origin-Verify": origin_secret, "Authorization": "Bearer valid-user-token"},
+    )
+    assert authed_res.status_code == 200
+    assert [i["label"] for i in authed_res.json()["profile"]["interests"]] == ["Nutrition"]
+
+    # 5. Protected endpoints remain 401 without Bearer token
+    for method, path, body in (
+        ("POST", "/api/feed/backfill", {"limit": 5}),
+        ("POST", "/api/feed/f-public-1/feedback", {"action": "save"}),
+        ("GET", "/api/interests", None),
+        ("GET", "/api/papers", None),
+    ):
+        resp = client.request(method, path, json=body, headers={"X-Origin-Verify": origin_secret})
+        assert resp.status_code == 401, f"{method} {path} should require auth"
+
