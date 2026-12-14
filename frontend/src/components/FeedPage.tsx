@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BackfillFactsResult,
   FeedFactCard,
@@ -89,6 +89,84 @@ function renderEvidenceDots(rating: number) {
   );
 }
 
+interface PaperFactGroup {
+  paperId: string;
+  paperTitle: string;
+  citationShort: string;
+  visualTheme: FeedFactCard["visual_theme"];
+  studyDesignLabel: string;
+  topics: string[];
+  facts: FeedFactCard[];
+}
+
+function PaperDocIcon() {
+  return (
+    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+      <path d="M5 2.75h6.5L15.75 7v10.25H5V2.75Z" strokeLinejoin="round" />
+      <path d="M11.5 2.75V7h4.25" strokeLinejoin="round" />
+      <path d="M7.5 10.5h5.5M7.5 13.5h4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function HeartIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth="1.75"
+      aria-hidden="true"
+    >
+      <path
+        d="M12 20.25s-7.5-4.65-9.2-9.05C1.5 7.85 3.65 4.5 7.2 4.5c2.05 0 3.65 1.15 4.8 2.65 1.15-1.5 2.75-2.65 4.8-2.65 3.55 0 5.7 3.35 4.4 6.7-1.7 4.4-9.2 9.05-9.2 9.05Z"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function BookmarkIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth="1.75"
+      aria-hidden="true"
+    >
+      <path
+        d="M6.25 4.25h11.5v15.75L12 16l-5.75 4V4.25Z"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function AskAgentIcon() {
+  return (
+    <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+      <path
+        d="M3.5 4.5h13v9.25H8.25L4.75 16.5v-2.75H3.5V4.5Z"
+        strokeLinejoin="round"
+      />
+      <path d="M7 8.5h6M7 11h3.75" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function DismissIcon() {
+  return (
+    <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+      <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export function FeedPage({
   accessToken,
   cognitoReady,
@@ -108,6 +186,9 @@ export function FeedPage({
   const [newInterest, setNewInterest] = useState("");
   const [addingInterest, setAddingInterest] = useState(false);
   const [showMuted, setShowMuted] = useState(false);
+  const [interestsOpen, setInterestsOpen] = useState(false);
+  const [topicSearch, setTopicSearch] = useState("");
+  const interestsDropdownRef = useRef<HTMLElement | null>(null);
 
   const [backfilling, setBackfilling] = useState(false);
   const [backfillResult, setBackfillResult] = useState<BackfillFactsResult | null>(null);
@@ -120,6 +201,32 @@ export function FeedPage({
       setSavedOnly(false);
     }
   }, [isGuest, savedOnly]);
+
+  useEffect(() => {
+    if (!interestsOpen) {
+      setTopicSearch("");
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        interestsDropdownRef.current &&
+        !interestsDropdownRef.current.contains(event.target as Node)
+      ) {
+        setInterestsOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setInterestsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [interestsOpen]);
 
   const loadFeed = useCallback(async () => {
     setLoading(true);
@@ -312,7 +419,59 @@ export function FeedPage({
     [feed]
   );
 
+  const normalizedTopicSearch = topicSearch.trim().toLowerCase();
+  const filteredActiveInterests = useMemo(() => {
+    if (!normalizedTopicSearch) return activeInterests;
+    return activeInterests.filter((interest) => {
+      const sourceText = interest.pinned ? "pinned" : sourceBadgeLabel(interest.source);
+      return (
+        interest.label.toLowerCase().includes(normalizedTopicSearch) ||
+        sourceText.toLowerCase().includes(normalizedTopicSearch)
+      );
+    });
+  }, [activeInterests, normalizedTopicSearch]);
+
+  const filteredCorpusTopics = useMemo(() => {
+    if (!normalizedTopicSearch) return corpusTopics;
+    return corpusTopics.filter((topic) => topic.toLowerCase().includes(normalizedTopicSearch));
+  }, [corpusTopics, normalizedTopicSearch]);
+
+  const handleSelectTopic = (topic: string | null) => {
+    setActiveTopic(topic);
+    setInterestsOpen(false);
+  };
+
   const items = feed?.items ?? [];
+
+  const paperGroups = useMemo<PaperFactGroup[]>(() => {
+    const byPaper = new Map<string, PaperFactGroup>();
+    const ordered: PaperFactGroup[] = [];
+    for (const fact of items) {
+      const key = fact.paper_id || fact.paper_title || fact.fact_id;
+      let group = byPaper.get(key);
+      if (!group) {
+        group = {
+          paperId: fact.paper_id,
+          paperTitle: fact.paper_title,
+          citationShort: fact.citation_short,
+          visualTheme: fact.visual_theme,
+          studyDesignLabel: fact.study_design_label,
+          topics: [],
+          facts: [],
+        };
+        byPaper.set(key, group);
+        ordered.push(group);
+      }
+      group.facts.push(fact);
+      for (const topic of fact.topics) {
+        const clean = topic.trim();
+        if (clean && !group.topics.includes(clean)) {
+          group.topics.push(clean);
+        }
+      }
+    }
+    return ordered;
+  }, [items]);
 
   return (
     <div className="feed-page">
@@ -449,21 +608,54 @@ export function FeedPage({
         </div>
       )}
 
-      {/* User Interest Profile Bar (or Public Topic Explorer for guests) */}
+      {/* User Interest Profile Dropdown (or Public Topic Explorer for guests) */}
       {isGuest ? (
-        <section className="feed-interests-panel" aria-label="Explore Topics">
-          <div className="feed-interests-head">
-            <div>
-              <h3>Explore Topics</h3>
-              <p className="muted-sm">
-                Filter verified findings by topic. Sign in to save cards, follow custom topics,
-                inspect source PDFs, or ask the research agent.
-              </p>
-            </div>
+        <section
+          ref={interestsDropdownRef}
+          className={`feed-interests-panel feed-interests-dropdown${interestsOpen ? " open" : ""}`}
+          aria-label="Explore Topics"
+        >
+          <div className="feed-interests-trigger-bar">
+            <button
+              type="button"
+              className="feed-interests-trigger"
+              aria-expanded={interestsOpen}
+              aria-controls="feed-interests-menu"
+              onClick={() => setInterestsOpen((v) => !v)}
+            >
+              <span className="feed-interests-trigger-title">Explore Topics</span>
+              <span
+                className={
+                  activeTopic
+                    ? "feed-interests-active-pill selected"
+                    : "feed-interests-active-pill"
+                }
+              >
+                {activeTopic ?? "All Topics"}
+              </span>
+              {corpusTopics.length > 0 && (
+                <span className="feed-interests-count">
+                  {corpusTopics.length} {corpusTopics.length === 1 ? "topic" : "topics"}
+                </span>
+              )}
+              <span className="feed-interests-chevron" aria-hidden="true">
+                ▾
+              </span>
+            </button>
+            {activeTopic && (
+              <button
+                type="button"
+                className="feed-interests-clear-btn"
+                onClick={() => setActiveTopic(null)}
+                title="Clear active topic filter"
+              >
+                Clear ×
+              </button>
+            )}
             {onRequireAuth && (
               <button
                 type="button"
-                className="btn primary"
+                className="btn primary feed-interests-auth-btn"
                 onClick={onRequireAuth}
               >
                 Sign in to Personalize
@@ -471,158 +663,283 @@ export function FeedPage({
             )}
           </div>
 
-          <div className="feed-interest-chips">
-            <button
-              type="button"
-              className={activeTopic === null ? "interest-chip active" : "interest-chip"}
-              onClick={() => setActiveTopic(null)}
-            >
-              <span>All Topics</span>
-            </button>
-            {corpusTopics.map((topic) => {
-              const isSelected = activeTopic === topic;
-              return (
-                <button
-                  key={topic}
-                  type="button"
-                  className={isSelected ? "interest-chip active" : "interest-chip"}
-                  onClick={() => setActiveTopic(isSelected ? null : topic)}
-                >
-                  <span>{topic}</span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      ) : (
-        <section className="feed-interests-panel" aria-label="Areas of Interest">
-          <div className="feed-interests-head">
-            <div>
-              <h3>Your Areas of Interest</h3>
-              <p className="muted-sm">
-                Explicit topics you follow plus interests captured passively from your papers,
-                chats, and saved cards. Click any topic to filter your timeline.
-              </p>
-            </div>
-            <form className="feed-interest-form" onSubmit={handleAddInterest}>
-              <input
-                id="input-add-interest"
-                type="text"
-                placeholder="+ Add topic (e.g. Nutrition, Sleep, AI)..."
-                value={newInterest}
-                onChange={(e) => setNewInterest(e.target.value)}
-                disabled={addingInterest}
-              />
-              <button
-                id="btn-add-interest"
-                type="submit"
-                className="btn primary"
-                disabled={addingInterest || newInterest.trim().length < 2}
-              >
-                Follow
-              </button>
-            </form>
-          </div>
+          {interestsOpen && (
+            <div id="feed-interests-menu" className="feed-interests-menu">
+              <div className="feed-interests-head">
+                <p className="muted-sm">
+                  Filter verified findings by topic. Sign in to save cards, follow custom topics,
+                  inspect source PDFs, or ask the research agent.
+                </p>
+              </div>
 
-          <div className="feed-interest-chips">
-            <button
-              type="button"
-              className={activeTopic === null ? "interest-chip active" : "interest-chip"}
-              onClick={() => setActiveTopic(null)}
-            >
-              <span>All Topics</span>
-            </button>
-            {activeInterests.map((interest) => {
-              const isSelected = activeTopic === interest.label;
-              return (
-                <div
-                  key={interest.slug}
-                  className={`interest-chip${isSelected ? " active" : ""}${interest.pinned ? " pinned" : ""}`}
-                >
-                  <button
-                    type="button"
-                    className="interest-chip-main"
-                    onClick={() => setActiveTopic(isSelected ? null : interest.label)}
-                    title={`Weight ${interest.weight.toFixed(1)} · ${interest.signal_count} signal(s)`}
-                  >
-                    <span className="interest-chip-label">{interest.label}</span>
-                    <span className={`interest-source-tag src-${interest.source}`}>
-                      {interest.pinned ? "Pinned" : sourceBadgeLabel(interest.source)}
-                    </span>
-                  </button>
-                  <div className="interest-chip-actions">
+              {corpusTopics.length > 8 && (
+                <div className="feed-interests-search">
+                  <input
+                    type="search"
+                    placeholder={`Filter ${corpusTopics.length} topics...`}
+                    value={topicSearch}
+                    onChange={(e) => setTopicSearch(e.target.value)}
+                    aria-label="Filter topics"
+                  />
+                  {topicSearch && (
                     <button
                       type="button"
-                      className="interest-mini-btn"
-                      title={interest.pinned ? "Unpin topic" : "Pin topic to top"}
-                      onClick={() => void handleTogglePin(interest)}
-                    >
-                      {interest.pinned ? "★" : "☆"}
-                    </button>
-                    <button
-                      type="button"
-                      className="interest-mini-btn"
-                      title="Mute topic"
-                      onClick={() => void handleToggleMute(interest)}
-                    >
-                      ⊘
-                    </button>
-                    <button
-                      type="button"
-                      className="interest-mini-btn"
-                      title="Remove topic"
-                      onClick={() => void handleRemoveInterest(interest)}
+                      className="feed-interests-search-clear"
+                      onClick={() => setTopicSearch("")}
+                      aria-label="Clear topic filter search"
                     >
                       ×
                     </button>
-                  </div>
+                  )}
                 </div>
-              );
-            })}
-          </div>
+              )}
 
-          {activeInterests.length < 4 && (
-            <div className="feed-starter-topics">
-              <span className="muted-sm">Suggested:</span>
-              {STARTER_TOPICS.filter(
-                (t) => !existingSlugs.has(t.toLowerCase().replace(/[^a-z0-9]+/g, "-"))
-              ).map((topic) => (
-                <button
-                  key={topic}
-                  type="button"
-                  className="starter-topic-btn"
-                  disabled={addingInterest}
-                  onClick={() => void handleQuickAddInterest(topic)}
-                >
-                  + {topic}
-                </button>
-              ))}
+              <div className="feed-interest-chips in-dropdown">
+                {(!normalizedTopicSearch || "all topics".includes(normalizedTopicSearch)) && (
+                  <button
+                    type="button"
+                    className={activeTopic === null ? "interest-chip active" : "interest-chip"}
+                    onClick={() => handleSelectTopic(null)}
+                  >
+                    <span>All Topics</span>
+                  </button>
+                )}
+                {filteredCorpusTopics.map((topic) => {
+                  const isSelected = activeTopic === topic;
+                  return (
+                    <button
+                      key={topic}
+                      type="button"
+                      className={isSelected ? "interest-chip active" : "interest-chip"}
+                      onClick={() => handleSelectTopic(isSelected ? null : topic)}
+                    >
+                      <span>{topic}</span>
+                    </button>
+                  );
+                })}
+                {normalizedTopicSearch && filteredCorpusTopics.length === 0 && (
+                  <span className="muted-sm">No topics matching “{topicSearch.trim()}”.</span>
+                )}
+              </div>
             </div>
           )}
-
-          {mutedInterests.length > 0 && (
-            <div className="feed-muted-row">
+        </section>
+      ) : (
+        <section
+          ref={interestsDropdownRef}
+          className={`feed-interests-panel feed-interests-dropdown${interestsOpen ? " open" : ""}`}
+          aria-label="Areas of Interest"
+        >
+          <div className="feed-interests-trigger-bar">
+            <button
+              type="button"
+              className="feed-interests-trigger"
+              aria-expanded={interestsOpen}
+              aria-controls="feed-interests-menu"
+              onClick={() => setInterestsOpen((v) => !v)}
+            >
+              <span className="feed-interests-trigger-title">Your Areas of Interest</span>
+              <span
+                className={
+                  activeTopic
+                    ? "feed-interests-active-pill selected"
+                    : "feed-interests-active-pill"
+                }
+              >
+                {activeTopic ?? "All Topics"}
+              </span>
+              <span className="feed-interests-count">
+                {activeInterests.length} {activeInterests.length === 1 ? "topic" : "topics"}
+              </span>
+              <span className="feed-interests-chevron" aria-hidden="true">
+                ▾
+              </span>
+            </button>
+            {activeTopic && (
               <button
                 type="button"
-                className="btn-link"
-                onClick={() => setShowMuted((v) => !v)}
+                className="feed-interests-clear-btn"
+                onClick={() => setActiveTopic(null)}
+                title="Clear active topic filter"
               >
-                {showMuted ? "Hide" : "Show"} muted topics ({mutedInterests.length})
+                Clear ×
               </button>
-              {showMuted && (
-                <div className="feed-interest-chips muted-list">
-                  {mutedInterests.map((interest) => (
-                    <div key={interest.slug} className="interest-chip muted">
-                      <span className="interest-chip-label">{interest.label}</span>
+            )}
+          </div>
+
+          {interestsOpen && (
+            <div id="feed-interests-menu" className="feed-interests-menu">
+              <div className="feed-interests-head">
+                <p className="muted-sm">
+                  Explicit topics you follow plus interests captured passively from your papers,
+                  chats, and saved cards. Click any topic to filter your timeline.
+                </p>
+                <form className="feed-interest-form" onSubmit={handleAddInterest}>
+                  <input
+                    id="input-add-interest"
+                    type="text"
+                    placeholder="+ Add topic (e.g. Nutrition, Sleep, AI)..."
+                    value={newInterest}
+                    onChange={(e) => setNewInterest(e.target.value)}
+                    disabled={addingInterest}
+                  />
+                  <button
+                    id="btn-add-interest"
+                    type="submit"
+                    className="btn primary"
+                    disabled={addingInterest || newInterest.trim().length < 2}
+                  >
+                    Follow
+                  </button>
+                </form>
+              </div>
+
+              {activeInterests.length > 8 && (
+                <div className="feed-interests-search">
+                  <input
+                    type="search"
+                    placeholder={`Filter ${activeInterests.length} topics...`}
+                    value={topicSearch}
+                    onChange={(e) => setTopicSearch(e.target.value)}
+                    aria-label="Filter your areas of interest"
+                  />
+                  {topicSearch && (
+                    <button
+                      type="button"
+                      className="feed-interests-search-clear"
+                      onClick={() => setTopicSearch("")}
+                      aria-label="Clear topic filter search"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="feed-interest-chips in-dropdown">
+                {(!normalizedTopicSearch || "all topics".includes(normalizedTopicSearch)) && (
+                  <button
+                    type="button"
+                    className={activeTopic === null ? "interest-chip active" : "interest-chip"}
+                    onClick={() => handleSelectTopic(null)}
+                  >
+                    <span>All Topics</span>
+                  </button>
+                )}
+                {filteredActiveInterests.map((interest) => {
+                  const isSelected = activeTopic === interest.label;
+                  return (
+                    <div
+                      key={interest.slug}
+                      className={`interest-chip${isSelected ? " active" : ""}${interest.pinned ? " pinned" : ""}`}
+                    >
                       <button
                         type="button"
-                        className="btn-link"
-                        onClick={() => void handleToggleMute(interest)}
+                        className="interest-chip-main"
+                        onClick={() => handleSelectTopic(isSelected ? null : interest.label)}
+                        title={`Weight ${interest.weight.toFixed(1)} · ${interest.signal_count} signal(s)`}
                       >
-                        Unmute
+                        <span className="interest-chip-label">{interest.label}</span>
+                        <span className={`interest-source-tag src-${interest.source}`}>
+                          {interest.pinned ? "Pinned" : sourceBadgeLabel(interest.source)}
+                        </span>
                       </button>
+                      <div className="interest-chip-actions">
+                        <button
+                          type="button"
+                          className="interest-mini-btn"
+                          title={interest.pinned ? "Unpin topic" : "Pin topic to top"}
+                          onClick={() => void handleTogglePin(interest)}
+                        >
+                          {interest.pinned ? "★" : "☆"}
+                        </button>
+                        <button
+                          type="button"
+                          className="interest-mini-btn"
+                          title="Mute topic"
+                          onClick={() => void handleToggleMute(interest)}
+                        >
+                          ⊘
+                        </button>
+                        <button
+                          type="button"
+                          className="interest-mini-btn"
+                          title="Remove topic"
+                          onClick={() => void handleRemoveInterest(interest)}
+                        >
+                          ×
+                        </button>
+                      </div>
                     </div>
+                  );
+                })}
+                {normalizedTopicSearch && filteredActiveInterests.length === 0 && (
+                  <div className="feed-interests-empty-search">
+                    <span className="muted-sm">
+                      No topics matching “{topicSearch.trim()}”.
+                    </span>
+                    {topicSearch.trim().length >= 2 && (
+                      <button
+                        type="button"
+                        className="starter-topic-btn"
+                        disabled={addingInterest}
+                        onClick={() => {
+                          const target = topicSearch.trim();
+                          setTopicSearch("");
+                          void handleQuickAddInterest(target);
+                        }}
+                      >
+                        + Follow “{topicSearch.trim()}”
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {activeInterests.length < 4 && (
+                <div className="feed-starter-topics">
+                  <span className="muted-sm">Suggested:</span>
+                  {STARTER_TOPICS.filter(
+                    (t) => !existingSlugs.has(t.toLowerCase().replace(/[^a-z0-9]+/g, "-"))
+                  ).map((topic) => (
+                    <button
+                      key={topic}
+                      type="button"
+                      className="starter-topic-btn"
+                      disabled={addingInterest}
+                      onClick={() => void handleQuickAddInterest(topic)}
+                    >
+                      + {topic}
+                    </button>
                   ))}
+                </div>
+              )}
+
+              {mutedInterests.length > 0 && (
+                <div className="feed-muted-row">
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => setShowMuted((v) => !v)}
+                  >
+                    {showMuted ? "Hide" : "Show"} muted topics ({mutedInterests.length})
+                  </button>
+                  {showMuted && (
+                    <div className="feed-interest-chips muted-list">
+                      {mutedInterests.map((interest) => (
+                        <div key={interest.slug} className="interest-chip muted">
+                          <span className="interest-chip-label">{interest.label}</span>
+                          <button
+                            type="button"
+                            className="btn-link"
+                            onClick={() => void handleToggleMute(interest)}
+                          >
+                            Unmute
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -681,239 +998,401 @@ export function FeedPage({
           ) : null}
         </div>
       ) : (
-        <div className="feed-grid">
-          {items.map((fact) => {
-            const isExpanded = Boolean(expandedFactIds[fact.fact_id]);
-            const isBusy = Boolean(busyFactIds[fact.fact_id]);
-            const primaryBrand = (fact.topics[0] || fact.visual_theme || "ARCHIVE").toUpperCase();
-            const isVerified = fact.verification_status === "verified";
-            const verifyPct = Math.round(fact.verification_probability * 100);
+        <div className="feed-stream-shell">
+          <div className="feed-stream-summary">
+            <span>
+              <strong>{items.length}</strong> {items.length === 1 ? "finding" : "findings"} grouped
+              across <strong>{paperGroups.length}</strong>{" "}
+              {paperGroups.length === 1 ? "paper" : "papers"}
+              {activeTopic ? (
+                <>
+                  {" "}
+                  for <strong>{activeTopic}</strong>
+                </>
+              ) : null}
+            </span>
+          </div>
 
-            return (
-              <article key={fact.fact_id} className="qualia-card">
-                {/* Qualia-inspired Atmospheric Visual Card Stage */}
-                <div className={`qualia-stage theme-${fact.visual_theme}`}>
-                  <div className="qualia-stage-glow" aria-hidden="true" />
-                  <div className="qualia-stage-grain" aria-hidden="true" />
-
-                  <div className="qualia-stage-top">
-                    <span className="qualia-brand">{primaryBrand}</span>
-                    <div className="qualia-badges">
-                      <span
-                        className={`qualia-badge ${isVerified ? "verified" : "unverified"}`}
-                        title={
-                          isVerified
-                            ? `Verified against source paper by ${fact.verification_model_id || "gemini-decision-1"} (${verifyPct}% support)`
-                            : "Extracted from paper; Decision 1 verification pending"
-                        }
-                      >
-                        {isVerified ? `Verified · ${verifyPct}%` : "Pending Check"}
-                      </span>
-                      <span className="qualia-badge design">{fact.study_design_label}</span>
-                    </div>
-                  </div>
-
-                  <div className="qualia-stage-body">
-                    <p className="qualia-claim">
-                      {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
-                    </p>
-                    <div className="qualia-rule" />
-                    <div className="qualia-citation-row">
-                      <span className="qualia-citation">
-                        {fact.citation_short || fact.paper_title.toUpperCase()}
-                      </span>
-                      {renderEvidenceDots(fact.evidence_rating)}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Card Metadata & Action Bar */}
-                <div className="qualia-meta-bar">
-                  {fact.plain_description && (
-                    <div className="qualia-meaning-box">
-                      <span className="qualia-meaning-label">What this means</span>
-                      <p className="qualia-plain-desc">{fact.plain_description}</p>
-                    </div>
-                  )}
-
-                  {fact.glossary && fact.glossary.length > 0 && (
-                    <div className="qualia-glossary-bar" aria-label="Explain key terms">
-                      <span className="qualia-glossary-kicker">Explain terms:</span>
-                      <div className="qualia-term-dropdowns">
-                        {fact.glossary.map((entry, gIdx) => (
-                          <details
-                            key={`${entry.term}-${gIdx}`}
-                            className="qualia-term-dropdown"
-                          >
-                            <summary className="qualia-term-summary">
-                              <span className="qualia-term-label">{entry.term}</span>
-                              <span className="qualia-term-chevron" aria-hidden="true">
-                                ▾
-                              </span>
-                            </summary>
-                            <p className="qualia-term-meaning">{entry.plain_meaning}</p>
-                          </details>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="qualia-meta-tags">
-                    {fact.matched_interests.length > 0 && (
-                      <span className="qualia-match-pill">
-                        Matches: {fact.matched_interests.join(", ")}
-                      </span>
-                    )}
-                    {fact.supporting_paper_ids && fact.supporting_paper_ids.length > 1 && (
-                      <span className="qualia-sample-pill">
-                        Synthesized from {fact.supporting_paper_ids.length} papers
-                      </span>
-                    )}
-                    {fact.fact_status && fact.fact_status !== "active" && (
-                      <span className={`qualia-status-pill ${fact.fact_status}`}>
-                        {fact.fact_status === "updated"
-                          ? `Updated v${fact.version ?? 2}`
-                          : fact.fact_status === "contested"
-                            ? "Contested by newer evidence"
-                            : "Superseded"}
-                      </span>
-                    )}
-                    {fact.proves_causation && (
-                      <span className="qualia-causal-pill">Causal Evidence</span>
-                    )}
-                    {fact.sample_size && (
-                      <span className="qualia-sample-pill">{fact.sample_size}</span>
-                    )}
-                  </div>
-
-                  <div className="qualia-actions">
-                    <button
-                      type="button"
-                      className="btn secondary qualia-action-btn"
-                      title={isGuest ? "Sign in to open the full source paper" : "Open source paper"}
-                      onClick={() => onOpenPaper(fact.paper_id)}
-                    >
-                      Open Paper
-                    </button>
-                    <button
-                      type="button"
-                      className="btn primary qualia-action-btn"
-                      title={
-                        isGuest
-                          ? "Sign in to ask the research agent about this finding"
-                          : "Ask the research agent about this finding"
-                      }
-                      onClick={() => onAskAgentAboutFact(fact)}
-                    >
-                      Ask Agent
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-link qualia-details-toggle"
-                      onClick={() =>
-                        setExpandedFactIds((prev) => ({
-                          ...prev,
-                          [fact.fact_id]: !prev[fact.fact_id],
-                        }))
-                      }
-                    >
-                      {isExpanded ? "Hide details" : "Caveats & quote"}
-                    </button>
-                    <div className="qualia-feedback-group">
+          <div className="feed-stream" role="feed" aria-label="Research findings grouped by paper">
+            {paperGroups.map((group) => {
+              const isMulti = group.facts.length > 1;
+              return (
+                <section
+                  key={group.paperId || group.paperTitle}
+                  className={`paper-feed-group${isMulti ? " is-multi" : ""}`}
+                  aria-label={`Paper: ${group.paperTitle}`}
+                >
+                  {/* Sticky Instagram-style Paper Author Header */}
+                  <header className="paper-group-header">
+                    <div className="paper-group-identity">
                       <button
                         type="button"
-                        className={`qualia-icon-btn${fact.saved ? " active" : ""}`}
-                        disabled={isBusy}
-                        title={
-                          isGuest
-                            ? "Sign in to save card"
-                            : fact.saved
-                              ? "Remove from saved"
-                              : "Save card"
-                        }
-                        onClick={() => void handleFeedback(fact, fact.saved ? "unsave" : "save")}
+                        className={`paper-group-avatar theme-${group.visualTheme}`}
+                        title={isGuest ? "Sign in to open the full source paper" : `Open "${group.paperTitle}"`}
+                        onClick={() => onOpenPaper(group.paperId)}
+                        aria-label={`Open paper: ${group.paperTitle}`}
                       >
-                        {fact.saved ? "★" : "☆"}
+                        <PaperDocIcon />
                       </button>
-                      <button
-                        type="button"
-                        className={`qualia-icon-btn${fact.liked ? " active" : ""}`}
-                        disabled={isBusy}
-                        title={
-                          isGuest
-                            ? "Sign in to personalize recommendations"
-                            : fact.liked
-                              ? "Unlike"
-                              : "More like this"
-                        }
-                        onClick={() => void handleFeedback(fact, fact.liked ? "unlike" : "like")}
-                      >
-                        ♥
-                      </button>
-                      {!isGuest && (
+                      <div className="paper-group-info">
+                        <div className="paper-group-kicker">
+                          <span className="paper-group-eyebrow">Source Paper</span>
+                          <span className="paper-group-count-pill">
+                            {group.facts.length}{" "}
+                            {group.facts.length === 1 ? "finding" : "findings"}
+                          </span>
+                          {group.citationShort && (
+                            <span className="paper-group-citation">{group.citationShort}</span>
+                          )}
+                        </div>
                         <button
                           type="button"
-                          className="qualia-icon-btn"
-                          disabled={isBusy}
-                          title="Dismiss card (less like this)"
-                          onClick={() => void handleFeedback(fact, "dismiss")}
+                          className="paper-group-title-btn"
+                          title={group.paperTitle}
+                          onClick={() => onOpenPaper(group.paperId)}
                         >
-                          ×
+                          {group.paperTitle}
                         </button>
-                      )}
+                        {group.topics.length > 0 && (
+                          <div className="paper-group-topics">
+                            {group.topics.slice(0, 4).map((topic) => (
+                              <button
+                                key={topic}
+                                type="button"
+                                className={
+                                  activeTopic === topic
+                                    ? "paper-group-topic-tag active"
+                                    : "paper-group-topic-tag"
+                                }
+                                onClick={() => setActiveTopic(activeTopic === topic ? null : topic)}
+                              >
+                                {topic}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
+
+                    <div className="paper-group-header-actions">
+                      <button
+                        type="button"
+                        className="btn secondary paper-group-open-btn"
+                        title={
+                          isGuest
+                            ? "Sign in to open the full source paper"
+                            : "Open full source paper"
+                        }
+                        onClick={() => onOpenPaper(group.paperId)}
+                      >
+                        Open Paper
+                      </button>
+                    </div>
+                  </header>
+
+                  {/* Stacked Facts Belonging to This Paper */}
+                  <div className={`paper-group-facts${isMulti ? " is-multi" : ""}`}>
+                    {isMulti && <div className="paper-thread-rail" aria-hidden="true" />}
+
+                    {group.facts.map((fact, factIdx) => {
+                      const isExpanded = Boolean(expandedFactIds[fact.fact_id]);
+                      const isBusy = Boolean(busyFactIds[fact.fact_id]);
+                      const primaryBrand = (
+                        fact.topics[0] ||
+                        fact.visual_theme ||
+                        "ARCHIVE"
+                      ).toUpperCase();
+                      const isVerified = fact.verification_status === "verified";
+                      const verifyPct = Math.round(fact.verification_probability * 100);
+
+                      return (
+                        <article key={fact.fact_id} className="ig-fact-card">
+                          {isMulti && (
+                            <span className="paper-thread-node" aria-hidden="true">
+                              {factIdx + 1}
+                            </span>
+                          )}
+
+                          {/* Fact Context Bar within the Paper */}
+                          <div className="ig-fact-subhead">
+                            <div className="ig-fact-subhead-left">
+                              <span className="ig-fact-step">
+                                {isMulti
+                                  ? `Finding ${factIdx + 1} of ${group.facts.length}`
+                                  : "Key Finding"}
+                              </span>
+                              {fact.citation_pages.length > 0 && (
+                                <span className="ig-fact-page">
+                                  p. {fact.citation_pages.join(", ")}
+                                </span>
+                              )}
+                            </div>
+                            <div className="ig-fact-subhead-right">
+                              <span
+                                className={`ig-verify-chip ${isVerified ? "verified" : "unverified"}`}
+                                title={
+                                  isVerified
+                                    ? `Verified against source paper by ${fact.verification_model_id || "gemini-decision-1"} (${verifyPct}% support)`
+                                    : "Extracted from paper; Decision 1 verification pending"
+                                }
+                              >
+                                {isVerified ? `Verified · ${verifyPct}%` : "Pending Check"}
+                              </span>
+                              <span className="ig-design-chip">{fact.study_design_label}</span>
+                            </div>
+                          </div>
+
+                          {/* Atmospheric Editorial Visual Stage */}
+                          <div className={`qualia-stage ig-stage theme-${fact.visual_theme}`}>
+                            <div className="qualia-stage-glow" aria-hidden="true" />
+                            <div className="qualia-stage-grain" aria-hidden="true" />
+
+                            <div className="qualia-stage-top">
+                              <span className="qualia-brand">{primaryBrand}</span>
+                              <div className="ig-stage-rigor">
+                                <span className="ig-stage-rigor-label">
+                                  Evidence {fact.evidence_rating}/5
+                                </span>
+                                {renderEvidenceDots(fact.evidence_rating)}
+                              </div>
+                            </div>
+
+                            <div className="qualia-stage-body">
+                              <p className="qualia-claim">
+                                {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+                              </p>
+                              <div className="qualia-rule" />
+                              <div className="qualia-citation-row">
+                                <span className="qualia-citation">
+                                  {fact.citation_short || fact.paper_title.toUpperCase()}
+                                </span>
+                                {fact.proves_causation && (
+                                  <span className="ig-stage-causal-tag">Causal Evidence</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Instagram-Style Action Row */}
+                          <div className="ig-action-bar">
+                            <div className="ig-action-left">
+                              <button
+                                type="button"
+                                className={`ig-icon-action like${fact.liked ? " active" : ""}`}
+                                disabled={isBusy}
+                                aria-label={fact.liked ? "Unlike finding" : "Like finding"}
+                                aria-pressed={fact.liked}
+                                title={
+                                  isGuest
+                                    ? "Sign in to personalize recommendations"
+                                    : fact.liked
+                                      ? "Unlike"
+                                      : "More like this"
+                                }
+                                onClick={() =>
+                                  void handleFeedback(fact, fact.liked ? "unlike" : "like")
+                                }
+                              >
+                                <HeartIcon filled={fact.liked} />
+                              </button>
+                              <button
+                                type="button"
+                                className="ig-pill-action primary"
+                                title={
+                                  isGuest
+                                    ? "Sign in to ask the research agent about this finding"
+                                    : "Ask the research agent about this finding"
+                                }
+                                onClick={() => onAskAgentAboutFact(fact)}
+                              >
+                                <AskAgentIcon />
+                                <span>Ask Agent</span>
+                              </button>
+                              <button
+                                type="button"
+                                className={`ig-pill-action${isExpanded ? " active" : ""}`}
+                                aria-expanded={isExpanded}
+                                onClick={() =>
+                                  setExpandedFactIds((prev) => ({
+                                    ...prev,
+                                    [fact.fact_id]: !prev[fact.fact_id],
+                                  }))
+                                }
+                              >
+                                {isExpanded ? "Hide caveats & quote" : "Caveats & quote"}
+                              </button>
+                            </div>
+
+                            <div className="ig-action-right">
+                              {!isGuest && (
+                                <button
+                                  type="button"
+                                  className="ig-icon-action dismiss"
+                                  disabled={isBusy}
+                                  aria-label="Dismiss finding"
+                                  title="Dismiss finding (less like this)"
+                                  onClick={() => void handleFeedback(fact, "dismiss")}
+                                >
+                                  <DismissIcon />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className={`ig-icon-action save${fact.saved ? " active" : ""}`}
+                                disabled={isBusy}
+                                aria-label={fact.saved ? "Remove from saved" : "Save finding"}
+                                aria-pressed={fact.saved}
+                                title={
+                                  isGuest
+                                    ? "Sign in to save finding"
+                                    : fact.saved
+                                      ? "Remove from saved"
+                                      : "Save finding"
+                                }
+                                onClick={() =>
+                                  void handleFeedback(fact, fact.saved ? "unsave" : "save")
+                                }
+                              >
+                                <BookmarkIcon filled={fact.saved} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Editorial Caption, Glossary & Evidence Drawer */}
+                          <div className="ig-caption-body">
+                            {fact.plain_description && (
+                              <div className="qualia-meaning-box">
+                                <span className="qualia-meaning-label">What this means</span>
+                                <p className="qualia-plain-desc">{fact.plain_description}</p>
+                              </div>
+                            )}
+
+                            {fact.glossary && fact.glossary.length > 0 && (
+                              <div className="qualia-glossary-bar" aria-label="Explain key terms">
+                                <span className="qualia-glossary-kicker">Explain terms:</span>
+                                <div className="qualia-term-dropdowns">
+                                  {fact.glossary.map((entry, gIdx) => (
+                                    <details
+                                      key={`${entry.term}-${gIdx}`}
+                                      className="qualia-term-dropdown"
+                                    >
+                                      <summary className="qualia-term-summary">
+                                        <span className="qualia-term-label">{entry.term}</span>
+                                        <span className="qualia-term-chevron" aria-hidden="true">
+                                          ▾
+                                        </span>
+                                      </summary>
+                                      <p className="qualia-term-meaning">{entry.plain_meaning}</p>
+                                    </details>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {(fact.matched_interests.length > 0 ||
+                              (fact.supporting_paper_ids &&
+                                fact.supporting_paper_ids.length > 1) ||
+                              (fact.fact_status && fact.fact_status !== "active") ||
+                              fact.proves_causation ||
+                              fact.sample_size) && (
+                              <div className="qualia-meta-tags">
+                                {fact.matched_interests.length > 0 && (
+                                  <span className="qualia-match-pill">
+                                    Matches: {fact.matched_interests.join(", ")}
+                                  </span>
+                                )}
+                                {fact.supporting_paper_ids &&
+                                  fact.supporting_paper_ids.length > 1 && (
+                                    <span className="qualia-sample-pill">
+                                      Synthesized from {fact.supporting_paper_ids.length} papers
+                                    </span>
+                                  )}
+                                {fact.fact_status && fact.fact_status !== "active" && (
+                                  <span className={`qualia-status-pill ${fact.fact_status}`}>
+                                    {fact.fact_status === "updated"
+                                      ? `Updated v${fact.version ?? 2}`
+                                      : fact.fact_status === "contested"
+                                        ? "Contested by newer evidence"
+                                        : "Superseded"}
+                                  </span>
+                                )}
+                                {fact.proves_causation && (
+                                  <span className="qualia-causal-pill">Causal Evidence</span>
+                                )}
+                                {fact.sample_size && (
+                                  <span className="qualia-sample-pill">{fact.sample_size}</span>
+                                )}
+                              </div>
+                            )}
+
+                            {isExpanded && (
+                              <div className="qualia-details-drawer">
+                                {fact.revision_note && (
+                                  <div className="qualia-detail-row">
+                                    <span className="qualia-detail-label">Evidence Update</span>
+                                    <span>{fact.revision_note}</span>
+                                  </div>
+                                )}
+                                {fact.key_caveat && (
+                                  <div className="qualia-detail-row">
+                                    <span className="qualia-detail-label">Key Caveat</span>
+                                    <span>{fact.key_caveat}</span>
+                                  </div>
+                                )}
+                                {fact.evidence_quote && (
+                                  <div className="qualia-detail-row">
+                                    <span className="qualia-detail-label">Excerpt</span>
+                                    <blockquote className="qualia-quote">
+                                      “{fact.evidence_quote}”
+                                    </blockquote>
+                                  </div>
+                                )}
+                                <div className="qualia-detail-footer">
+                                  <span>
+                                    Rigor: {fact.evidence_rating}/5 · {fact.study_design_label}
+                                    {fact.citation_pages.length > 0
+                                      ? ` · p. ${fact.citation_pages.join(", ")}`
+                                      : ""}
+                                  </span>
+                                  <div className="qualia-topic-tags">
+                                    {fact.topics.map((t) => (
+                                      <button
+                                        key={t}
+                                        type="button"
+                                        className="qualia-topic-tag"
+                                        onClick={() => setActiveTopic(t)}
+                                      >
+                                        {t}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })}
                   </div>
 
-                  {isExpanded && (
-                    <div className="qualia-details-drawer">
-                      <div className="qualia-detail-row">
-                        <span className="qualia-detail-label">Source Paper</span>
-                        <span>{fact.paper_title}</span>
-                      </div>
-                      {fact.revision_note && (
-                        <div className="qualia-detail-row">
-                          <span className="qualia-detail-label">Evidence Update</span>
-                          <span>{fact.revision_note}</span>
-                        </div>
-                      )}
-                      {fact.key_caveat && (
-                        <div className="qualia-detail-row">
-                          <span className="qualia-detail-label">Key Caveat</span>
-                          <span>{fact.key_caveat}</span>
-                        </div>
-                      )}
-                      {fact.evidence_quote && (
-                        <div className="qualia-detail-row">
-                          <span className="qualia-detail-label">Excerpt</span>
-                          <blockquote className="qualia-quote">“{fact.evidence_quote}”</blockquote>
-                        </div>
-                      )}
-                      <div className="qualia-detail-footer">
-                        <span>
-                          Rigor: {fact.evidence_rating}/5 · {fact.study_design_label}
-                          {fact.citation_pages.length > 0
-                            ? ` · p. ${fact.citation_pages.join(", ")}`
-                            : ""}
-                        </span>
-                        <div className="qualia-topic-tags">
-                          {fact.topics.map((t) => (
-                            <button
-                              key={t}
-                              type="button"
-                              className="qualia-topic-tag"
-                              onClick={() => setActiveTopic(t)}
-                            >
-                              {t}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
+                  {isMulti && (
+                    <footer className="paper-group-footer">
+                      <span className="paper-group-footer-meta">
+                        All {group.facts.length} findings from this paper
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={() => onOpenPaper(group.paperId)}
+                      >
+                        Read full source paper →
+                      </button>
+                    </footer>
                   )}
-                </div>
-              </article>
-            );
-          })}
+                </section>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>
