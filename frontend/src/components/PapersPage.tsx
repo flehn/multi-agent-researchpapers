@@ -282,8 +282,8 @@ export function PapersPage({
               <div className="papers-empty-state">
                 <p className="muted">
                   {scope === "mine"
-                    ? "You haven't added any papers yet. Upload a PDF or paste a paper URL on the left, or switch to All Available Papers to browse the shared library."
-                    : "No papers in the knowledge base yet. Upload a PDF, screenshot of links, or paste a paper URL on the left."}
+                    ? "You haven't added any papers yet. Upload a PDF or paste a paper URL in the Add a Paper panel, or switch to All Available Papers to browse the shared library."
+                    : "No papers in the knowledge base yet. Upload a PDF, screenshot of links, or paste a paper URL in the Add a Paper panel."}
                 </p>
                 {scope === "mine" && papers.length > 0 && (
                   <button

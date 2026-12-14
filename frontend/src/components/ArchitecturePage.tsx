@@ -400,9 +400,16 @@ export function ArchitecturePage() {
     setIsPlaying(true);
   }, []);
 
+  const inspectorRef = useRef<HTMLElement | null>(null);
+
   const handleSelectNode = useCallback((nodeId: NodeId) => {
     setSelectedNodeId(nodeId);
     setInspectorTab("node");
+    if (typeof window !== "undefined" && window.innerWidth <= 1220) {
+      window.setTimeout(() => {
+        inspectorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 40);
+    }
   }, []);
 
   // Keyboard shortcuts: Space to play/pause, Left/Right arrows to step
@@ -564,6 +571,9 @@ export function ArchitecturePage() {
           </div>
 
           {/* Interactive SVG Architecture Canvas */}
+          <div className="arch-svg-hint" aria-hidden="true">
+            Swipe diagram horizontally · tap any service node to inspect
+          </div>
           <div className="arch-svg-frame">
             <svg
               className="arch-svg"
@@ -991,7 +1001,11 @@ export function ArchitecturePage() {
         </div>
 
         {/* Right: Synchronized Trace & Node Inspector */}
-        <aside className="arch-inspector" aria-label="Simulation and architecture inspector">
+        <aside
+          ref={inspectorRef}
+          className="arch-inspector"
+          aria-label="Simulation and architecture inspector"
+        >
           <div className="arch-inspector-tabs">
             <button
               id="arch-inspector-tab-trace"

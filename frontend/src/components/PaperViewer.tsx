@@ -54,6 +54,9 @@ export function PaperViewer({
   const [error, setError] = useState<string | null>(null);
   const [showInfo, setShowInfo] = useState(false);
   const [findQuery, setFindQuery] = useState(initialSearchQuery);
+  const [preferTextMode, setPreferTextMode] = useState<boolean>(
+    () => typeof window !== "undefined" && window.innerWidth <= 768
+  );
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -136,9 +139,12 @@ export function PaperViewer({
     return [{ page_number: 1, text }];
   }, [doc, rawTextFallback]);
 
+  const canToggleTextPdf = isPdf && Boolean(fileUrl) && pagesToRender.length > 0;
+  const showingPdfFrame = isPdf && Boolean(fileUrl) && !(canToggleTextPdf && preferTextMode);
+
   const totalTextMatches = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
-    if (!q || isPdf) return 0;
+    if (!q || showingPdfFrame) return 0;
     let total = 0;
     for (const p of pagesToRender) {
       let idx = 0;
@@ -149,7 +155,7 @@ export function PaperViewer({
       }
     }
     return total;
-  }, [findQuery, isPdf, pagesToRender]);
+  }, [findQuery, showingPdfFrame, pagesToRender]);
 
   async function handleDownload() {
     if (!doc) return;
@@ -214,6 +220,20 @@ export function PaperViewer({
                 Ask About Paper
               </button>
             )}
+            {canToggleTextPdf && (
+              <button
+                type="button"
+                className="btn secondary"
+                onClick={() => setPreferTextMode((v) => !v)}
+                title={
+                  preferTextMode
+                    ? "Switch to embedded PDF viewer"
+                    : "Switch to searchable text reader (recommended on mobile)"
+                }
+              >
+                {preferTextMode ? "PDF View" : "Text Reader"}
+              </button>
+            )}
             <button
               type="button"
               className={showInfo ? "btn primary" : "btn secondary"}
@@ -246,7 +266,7 @@ export function PaperViewer({
           </div>
         </header>
 
-        {!isPdf && !loading && !error && pagesToRender.length > 0 && (
+        {!showingPdfFrame && !loading && !error && pagesToRender.length > 0 && (
           <div className="viewer-find-bar">
             <input
               id="input-doc-find"
@@ -275,7 +295,7 @@ export function PaperViewer({
                 <strong>Could not display paper document</strong>
                 <p>{error}</p>
               </div>
-            ) : isPdf && fileUrl ? (
+            ) : showingPdfFrame && fileUrl ? (
               <iframe
                 className="pdf-frame"
                 src={fileUrl}

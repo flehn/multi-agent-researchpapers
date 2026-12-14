@@ -410,6 +410,7 @@ export function App() {
   const [accessToken, setAccessToken] = useState<string | null>(() => getStoredAccessToken());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -419,6 +420,15 @@ export function App() {
   const ingestionAbortRef = useRef<AbortController | null>(null);
   const ingestionPreviewUrlRef = useRef<string | null>(null);
   const cognitoReady = isCognitoConfigured();
+
+  useEffect(() => {
+    if (!mobileDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileDrawerOpen]);
 
   useEffect(() => {
     return subscribeApiCallLogs(() => {
@@ -1064,30 +1074,49 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <div className="brand-block">
-          <div className="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+        <div className="topbar-left">
+          <button
+            id="btn-mobile-menu"
+            type="button"
+            className="mobile-menu-btn"
+            aria-label="Open navigation and chats menu"
+            aria-expanded={mobileDrawerOpen}
+            onClick={() => setMobileDrawerOpen(true)}
+          >
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
               <path
-                d="M4 5.5C4 4.67 4.67 4 5.5 4H10.5C11.88 4 13 5.12 13 6.5V19.5C13 18.67 12.33 18 11.5 18H5.5C4.67 18 4 17.33 4 16.5V5.5Z"
+                d="M3 5.5H17M3 10H17M3 14.5H17"
                 stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M20 5.5C20 4.67 19.33 4 18.5 4H13.5C12.12 4 11 5.12 11 6.5V19.5C11 18.67 11.67 18 12.5 18H18.5C19.33 18 20 17.33 20 16.5V5.5Z"
-                stroke="currentColor"
-                strokeWidth="1.8"
-                strokeLinejoin="round"
+                strokeWidth="1.5"
+                strokeLinecap="round"
               />
             </svg>
-          </div>
-          <div>
-            <h1>Paper Q&amp;A</h1>
-            <p className="subtitle">Plain-English Research Archive</p>
+          </button>
+          <div className="brand-block">
+            <div className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+                <path
+                  d="M4 5.5C4 4.67 4.67 4 5.5 4H10.5C11.88 4 13 5.12 13 6.5V19.5C13 18.67 12.33 18 11.5 18H5.5C4.67 18 4 17.33 4 16.5V5.5Z"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M20 5.5C20 4.67 19.33 4 18.5 4H13.5C12.12 4 11 5.12 11 6.5V19.5C11 18.67 11.67 18 12.5 18H18.5C19.33 18 20 17.33 20 16.5V5.5Z"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <div>
+              <h1>Paper Q&amp;A</h1>
+              <p className="subtitle">Plain-English Research Archive</p>
+            </div>
           </div>
         </div>
         <div className="topbar-actions">
-          <div className="seg-group" role="tablist" aria-label="View">
+          <div className="seg-group topbar-desktop-nav" role="tablist" aria-label="View">
             <button
               id="tab-workspace"
               type="button"
@@ -1141,7 +1170,7 @@ export function App() {
           </div>
 
           {accessToken ? (
-            <button type="button" className="btn secondary" onClick={handleSignOut}>
+            <button type="button" className="btn secondary hide-mobile-xs" onClick={handleSignOut}>
               Sign out
             </button>
           ) : (
@@ -1149,7 +1178,7 @@ export function App() {
               <button
                 id="btn-open-register"
                 type="button"
-                className="btn secondary"
+                className="btn secondary hide-mobile-xs"
                 onClick={() => setView("register")}
               >
                 Register
@@ -1172,7 +1201,8 @@ export function App() {
               className="btn secondary"
               onClick={handleNewChat}
             >
-              New Chat
+              <span className="label-desktop">New Chat</span>
+              <span className="label-mobile">+ New</span>
             </button>
           )}
         </div>
@@ -1836,19 +1866,316 @@ export function App() {
           </section>
 
           {sideWindowOpen && (
-            <SessionStateDrawer
-              sessionId={sessionId}
-              selectedPaperCount={selectedPaperIds.length}
-              totalPaperCount={papers.length}
-              messageCount={messages.length}
-              notebooks={sessionNotebooks}
-              sessionState={sessionState}
-              stash={sessionStash}
-              onClose={() => setSideWindowOpen(false)}
-            />
+            <>
+              <div
+                className="sidewindow-backdrop"
+                aria-hidden="true"
+                onClick={() => setSideWindowOpen(false)}
+              />
+              <SessionStateDrawer
+                sessionId={sessionId}
+                selectedPaperCount={selectedPaperIds.length}
+                totalPaperCount={papers.length}
+                messageCount={messages.length}
+                notebooks={sessionNotebooks}
+                sessionState={sessionState}
+                stash={sessionStash}
+                onClose={() => setSideWindowOpen(false)}
+              />
+            </>
           )}
         </main>
       )}
+
+      {/* Mobile Slide-Out Navigation & Chat History Drawer */}
+      {mobileDrawerOpen && (
+        <div
+          className="mobile-drawer-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileDrawerOpen(false)}
+        />
+      )}
+      <aside
+        className={mobileDrawerOpen ? "mobile-nav-drawer is-open" : "mobile-nav-drawer"}
+        aria-label="Mobile navigation and chats"
+        aria-hidden={!mobileDrawerOpen}
+      >
+        <div className="mobile-drawer-head">
+          <div className="brand-block">
+            <div className="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+                <path
+                  d="M4 5.5C4 4.67 4.67 4 5.5 4H10.5C11.88 4 13 5.12 13 6.5V19.5C13 18.67 12.33 18 11.5 18H5.5C4.67 18 4 17.33 4 16.5V5.5Z"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M20 5.5C20 4.67 19.33 4 18.5 4H13.5C12.12 4 11 5.12 11 6.5V19.5C11 18.67 11.67 18 12.5 18H18.5C19.33 18 20 17.33 20 16.5V5.5Z"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+            <span className="mobile-drawer-title">Paper Q&amp;A</span>
+          </div>
+          <button
+            type="button"
+            className="mobile-drawer-close"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileDrawerOpen(false)}
+          >
+            ×
+          </button>
+        </div>
+
+        <nav className="mobile-drawer-nav" aria-label="All sections">
+          <span className="mobile-drawer-kicker">Pages</span>
+          {(
+            [
+              { id: "workspace", label: "Chat" },
+              { id: "feed", label: "Feed" },
+              { id: "papers", label: "Papers", count: papers.length },
+              { id: "rag_evals", label: "RAG Evals" },
+              { id: "observability", label: "Observability", errors: apiErrorCount },
+              { id: "architecture", label: "Architecture" },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={view === item.id ? "mobile-drawer-link active" : "mobile-drawer-link"}
+              onClick={() => {
+                setView(item.id);
+                setMobileDrawerOpen(false);
+              }}
+            >
+              <span>{item.label}</span>
+              {"count" in item && item.count > 0 && (
+                <span className="tab-count-badge">{item.count}</span>
+              )}
+              {"errors" in item && item.errors > 0 && (
+                <span className="err-badge">{item.errors}</span>
+              )}
+            </button>
+          ))}
+        </nav>
+
+        <div className="mobile-drawer-chats">
+          <div className="sidebar-head">
+            <h2>Chats</h2>
+            <button
+              type="button"
+              className="btn secondary btn-sm"
+              onClick={() => {
+                handleNewChat();
+                setMobileDrawerOpen(false);
+              }}
+            >
+              + New
+            </button>
+          </div>
+          <div className="paper-search-box">
+            <svg
+              className="paper-search-icon"
+              viewBox="0 0 18 18"
+              width="14"
+              height="14"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+              <path
+                d="M12.2 12.2L15.5 15.5"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+              />
+            </svg>
+            <input
+              type="text"
+              placeholder="Search chats..."
+              value={chatSearch}
+              onChange={(e) => setChatSearch(e.target.value)}
+              aria-label="Search chats"
+            />
+            {chatSearch && (
+              <button
+                type="button"
+                className="search-clear-btn"
+                onClick={() => setChatSearch("")}
+                aria-label="Clear chat filter"
+              >
+                ×
+              </button>
+            )}
+          </div>
+          <div className="chat-list mobile-drawer-chat-list">
+            {chatsLoading && chats.length === 0 ? (
+              <div className="sidebar-empty">
+                <p className="muted">Loading your chats...</p>
+              </div>
+            ) : filteredChats.length === 0 ? (
+              <div className="sidebar-empty">
+                <p className="muted">
+                  {chats.length === 0
+                    ? "No previous chats yet."
+                    : `No chats match "${chatSearch.trim()}".`}
+                </p>
+              </div>
+            ) : (
+              filteredChats.map((chat) => {
+                const isActive = chat.session_id === sessionId;
+                const isLoadingThis = loadingChatId === chat.session_id;
+                return (
+                  <div
+                    key={chat.session_id}
+                    className={isActive ? "chat-item active" : "chat-item"}
+                  >
+                    <button
+                      type="button"
+                      className="chat-item-btn"
+                      disabled={isLoadingThis}
+                      onClick={() => {
+                        setMobileDrawerOpen(false);
+                        void handleSelectChat(chat.session_id);
+                      }}
+                    >
+                      <span className="chat-item-title">
+                        {isLoadingThis ? "Loading..." : chat.title}
+                      </span>
+                      <span className="chat-item-meta">
+                        <span>{formatChatTime(chat.updated_at_ms)}</span>
+                        <span>
+                          {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
+                          {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn chat-delete-btn"
+                      onClick={() => void handleDeleteChat(chat.session_id)}
+                      aria-label={`Delete chat ${chat.title}`}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <div className="mobile-drawer-footer">
+          {accessToken ? (
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => {
+                setMobileDrawerOpen(false);
+                handleSignOut();
+              }}
+            >
+              Sign out
+            </button>
+          ) : (
+            <div className="mobile-drawer-auth">
+              <button
+                type="button"
+                className={authAvailable ? "btn primary" : "btn secondary"}
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  setView("login");
+                }}
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                className="btn secondary"
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  setView("register");
+                }}
+              >
+                Register
+              </button>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Compact Mobile Bottom Navigation Bar */}
+      <nav className="mobile-bottom-nav" aria-label="Primary navigation">
+        <button
+          type="button"
+          className={view === "workspace" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
+          onClick={() => setView("workspace")}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <path
+              d="M4 5.5C4 4.67 4.67 4 5.5 4H14.5C15.33 4 16 4.67 16 5.5V12.5C16 13.33 15.33 14 14.5 14H8.2L4.5 16.8V14H5.5C4.67 14 4 13.33 4 12.5V5.5Z"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span>Chat</span>
+        </button>
+        <button
+          type="button"
+          className={view === "feed" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
+          onClick={() => setView("feed")}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <rect x="3.5" y="4" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M6.5 8H13.5M6.5 11.5H11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+          <span>Feed</span>
+        </button>
+        <button
+          type="button"
+          className={view === "papers" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
+          onClick={() => setView("papers")}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <path
+              d="M3.5 5C3.5 4.45 3.95 4 4.5 4H8.5C9.33 4 10 4.67 10 5.5V16C10 15.45 9.55 15 9 15H4.5C3.95 15 3.5 14.55 3.5 14V5Z"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M16.5 5C16.5 4.45 16.05 4 15.5 4H11.5C10.67 4 10 4.67 10 5.5V16C10 15.45 10.45 15 11 15H15.5C16.05 15 16.5 14.55 16.5 14V5Z"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span>
+            Papers{papers.length > 0 ? ` (${papers.length})` : ""}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={
+            view === "rag_evals" || view === "observability" || view === "architecture"
+              ? "mobile-bottom-btn active"
+              : "mobile-bottom-btn"
+          }
+          onClick={() => setMobileDrawerOpen(true)}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <circle cx="5" cy="10" r="1.4" fill="currentColor" />
+            <circle cx="10" cy="10" r="1.4" fill="currentColor" />
+            <circle cx="15" cy="10" r="1.4" fill="currentColor" />
+          </svg>
+          <span>More</span>
+          {apiErrorCount > 0 && <span className="mobile-bottom-dot" aria-hidden="true" />}
+        </button>
+      </nav>
 
       {viewingPaperId && (
         <PaperViewer
