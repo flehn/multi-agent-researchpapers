@@ -1162,26 +1162,31 @@ class DynamoDBPaperStore(PaperStore):
     @staticmethod
     def _decode_lexical_snapshot(raw: bytes, expected_version: bytes) -> list[LexicalDocument] | None:
         try:
-            data = json.loads(gzip.decompress(raw).decode("utf-8"))
+            data = json.loads(gzip.decompress(raw))
         except Exception:
             return None
         if not isinstance(data, dict):
             return None
         if str(data.get("version") or "") != expected_version.decode("utf-8", errors="ignore"):
             return None
-        raw_docs = data.get("docs")
+        raw_docs = data.pop("docs", None)
+        data.clear()
         if not isinstance(raw_docs, list):
             return None
         docs: list[LexicalDocument] = []
-        for item in raw_docs:
+        for idx in range(len(raw_docs)):
+            item = raw_docs[idx]
+            raw_docs[idx] = None
             if isinstance(item, dict) and item.get("key") and item.get("content"):
+                meta = item.get("metadata")
                 docs.append(
                     LexicalDocument(
                         key=str(item["key"]),
                         content=str(item["content"]),
-                        metadata=dict(item.get("metadata") or {}),
+                        metadata=meta if isinstance(meta, dict) else {},
                     )
                 )
+        raw_docs.clear()
         return docs
 
     async def _persist_lexical_snapshot(self, version: bytes, docs: list[LexicalDocument]) -> None:

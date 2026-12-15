@@ -276,6 +276,9 @@ class AgentCoreStack(Stack):
             runtime_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
             runtime_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if ingestion_queue is not None:
+            ingestion_queue.grant_send_messages(self.execution_role)
+            runtime_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
         if config.reranker_provider == "bedrock":
             self.execution_role.add_to_policy(
                 iam.PolicyStatement(

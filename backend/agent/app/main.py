@@ -91,6 +91,7 @@ class InvocationRequest(BaseModel):
         "ingest_s3",
         "acquire_paper",
         "backfill_facts",
+        "cross_paper_synthesis",
         "crawl_references",
         "generate_image",
         "list_agents",
@@ -140,6 +141,7 @@ class InvocationResponse(BaseModel):
     ingested_papers: list[PaperMetadata] = Field(default_factory=list)
     ingestion: IngestionResult | None = None
     backfill: BackfillFactsResult | None = None
+    cross_paper_synthesis: dict[str, Any] | None = None
     crawl_result: dict[str, Any] | None = None
     generated_image: ImageGenerationResponse | None = None
     agents_overview: AgentsOverviewResponse | None = None
@@ -489,6 +491,7 @@ def create_app(
                 paper_ids=payload.paper_ids,
                 limit=max(1, min(limit, 200)),
                 force=force,
+                user_id=user_id,
                 http_client=http_client,
             )
             return InvocationResponse(
@@ -499,6 +502,42 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 backfill=summary,
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "cross_paper_synthesis":
+            if not payload.paper_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="paper_id is required for cross_paper_synthesis.",
+                )
+            parent_trace_id = str(payload.metadata.get("parent_trace_id") or "")
+            trigger = str(payload.metadata.get("trigger") or "background_worker")
+            synthesis = await system.run_cross_paper_synthesis_for_paper(
+                payload.paper_id,
+                user_id=user_id,
+                parent_trace_id=parent_trace_id,
+                trigger=trigger,
+                http_client=http_client,
+            )
+            synth_payload = {
+                "paper_id": payload.paper_id,
+                "retrieved_candidate_count": synthesis.retrieved_candidate_count,
+                "other_papers_considered": synthesis.other_papers_considered,
+                "combined_facts_created": len(synthesis.combined_facts),
+                "combined_facts": synthesis.combined_fact_summaries,
+                "superseded_fact_ids": synthesis.superseded_fact_ids,
+                "updated_paper_ids": synthesis.updated_paper_ids,
+            }
+            return InvocationResponse(
+                response=(
+                    f"Cross-paper check complete for {payload.paper_id}: "
+                    f"{len(synthesis.combined_facts)} combined fact(s), "
+                    f"{len(synthesis.superseded_fact_ids)} superseded."
+                ),
+                session_id=session_id,
+                model_id=cfg.active_model_id,
+                cross_paper_synthesis=synth_payload,
                 timestamp_ms=int(time.time() * 1000),
             )
 

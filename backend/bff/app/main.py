@@ -87,8 +87,8 @@ from paper_core.reranker import (
 from paper_core.search_engine import build_search_engine
 from paper_core.store import (
     PaperStore,
-    build_document_view_payload,
-    resolve_paper_file_bytes,
+    abuild_document_view_payload,
+    aresolve_paper_file_bytes,
 )
 from paper_core.timeline import TraceTimelineResponse, build_trace_timeline
 from paper_core.traces import (
@@ -451,6 +451,30 @@ def create_app(
         1, min(50, int(os.getenv("ASYNC_INGESTION_MAX_CONCURRENCY", "10")))
     )
     background_tasks_registry: set[asyncio.Task[Any]] = set()
+    feed_papers_cache: dict[str, Any] = {"ts": 0.0, "papers": None}
+    feed_papers_lock = asyncio.Lock()
+
+    async def _get_cached_papers(ttl_seconds: float = 15.0) -> list[PaperMetadata]:
+        now = time.monotonic()
+        cached = feed_papers_cache["papers"]
+        if cached is not None and (now - float(feed_papers_cache["ts"])) < ttl_seconds:
+            return list(cached)
+        async with feed_papers_lock:
+            now = time.monotonic()
+            cached = feed_papers_cache["papers"]
+            if cached is not None and (now - float(feed_papers_cache["ts"])) < ttl_seconds:
+                return list(cached)
+            if isinstance(store, DynamoDBPaperStore):
+                loaded = await store.alist_papers()
+            else:
+                loaded = await asyncio.to_thread(store.list_papers)
+            feed_papers_cache["papers"] = list(loaded)
+            feed_papers_cache["ts"] = time.monotonic()
+            return loaded
+
+    def _invalidate_papers_cache() -> None:
+        feed_papers_cache["papers"] = None
+        feed_papers_cache["ts"] = 0.0
 
     app = FastAPI(
         title="Paper Q&A Edge BFF",
@@ -1929,23 +1953,24 @@ def create_app(
 
     @app.get("/api/papers/{paper_id}/document")
     @app.get("/papers/{paper_id}/document")
-    def get_paper_document(
+    async def get_paper_document(
         paper_id: str,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Return paper metadata, parsed pages/text, and short-lived presigned inline view URL."""
         user = _authenticate(authorization, x_origin_verify)
-        payload = build_document_view_payload(store, paper_id)
+        payload = await abuild_document_view_payload(store, paper_id)
         if payload is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
-        raw_paper = payload.get("paper")
-        if isinstance(raw_paper, dict):
-            payload["paper"] = sanitize_paper_for_user(
-                PaperMetadata.model_validate(raw_paper), user.user_id
-            ).model_dump()
-        elif isinstance(raw_paper, PaperMetadata):
-            payload["paper"] = sanitize_paper_for_user(raw_paper, user.user_id).model_dump()
+        for meta_key in ("metadata", "paper"):
+            raw_paper = payload.get(meta_key)
+            if isinstance(raw_paper, dict):
+                payload[meta_key] = sanitize_paper_for_user(
+                    PaperMetadata.model_validate(raw_paper), user.user_id
+                ).model_dump()
+            elif isinstance(raw_paper, PaperMetadata):
+                payload[meta_key] = sanitize_paper_for_user(raw_paper, user.user_id).model_dump()
         return payload
 
     @app.get("/api/chats", response_model=list[ChatSummary])
@@ -1988,14 +2013,14 @@ def create_app(
 
     @app.get("/api/papers/{paper_id}/file")
     @app.get("/papers/{paper_id}/file")
-    def get_paper_file(
+    async def get_paper_file(
         paper_id: str,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> Response:
         """Serve the actual stored PDF or text document inline."""
         _authenticate(authorization, x_origin_verify)
-        resolved = resolve_paper_file_bytes(store, paper_id)
+        resolved = await aresolve_paper_file_bytes(store, paper_id)
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         data, media_type, filename = resolved
@@ -2044,13 +2069,14 @@ def create_app(
         _authenticate(authorization, x_origin_verify)
         if not store.delete(paper_id):
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        _invalidate_papers_cache()
         with contextlib.suppress(Exception):
             facts.delete_facts_for_paper(paper_id)
         return {"deleted": True, "paper_id": paper_id}
 
     @app.get("/api/feed", response_model=FeedResponse)
     @app.get("/feed", response_model=FeedResponse)
-    def get_feed(
+    async def get_feed(
         topic: str | None = None,
         q: str | None = None,
         saved_only: bool = False,
@@ -2061,24 +2087,27 @@ def create_app(
     ) -> FeedResponse:
         """Return public or personalized paper-backed knowledge feed (viewable without sign-in)."""
         user = _authenticate_optional(authorization, x_origin_verify)
-        all_papers = store.list_papers()
+        fetch_limit = 1000 if (q and q.strip()) else 400
+        all_papers, all_facts = await asyncio.gather(
+            _get_cached_papers(),
+            asyncio.to_thread(facts.list_facts, limit=fetch_limit),
+        )
         if user is not None:
-            profile = interests.get_profile(user.user_id)
+            profile = await asyncio.to_thread(interests.get_profile, user.user_id)
             if not profile.interests and all_papers:
                 seed_topics: list[str] = []
                 for p in all_papers[:12]:
                     if user.user_id in p.added_by_user_ids:
                         seed_topics.extend(extract_topics_from_paper(p))
                 if seed_topics:
-                    profile = interests.record_passive_signals(
+                    profile = await asyncio.to_thread(
+                        interests.record_passive_signals,
                         user.user_id,
                         list(dict.fromkeys(seed_topics))[:10],
                         source="paper",
                     )
         else:
             profile = UserInterestProfile()
-        fetch_limit = 1000 if (q and q.strip()) else 400
-        all_facts = facts.list_facts(limit=fetch_limit)
         verified_count = sum(1 for f in all_facts if f.verification_status == "verified")
         papers_with_facts_ids = {f.paper_id for f in all_facts}
         papers_with_facts = sum(1 for p in all_papers if p.paper_id in papers_with_facts_ids)
@@ -2295,7 +2324,7 @@ def create_app(
 
     @app.get("/api/rag-evals/overview")
     @app.get("/rag-evals/overview")
-    def get_rag_evals_overview(
+    async def get_rag_evals_overview(
         paper_id: str | None = None,
         search_limit: int = 40,
         include_chunks: bool = True,
@@ -2309,7 +2338,7 @@ def create_app(
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
-        return ddb_store.build_rag_evals_overview(
+        return await ddb_store.abuild_rag_evals_overview(
             paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
             search_limit=max(1, min(search_limit, 100)),
             include_chunks=include_chunks,
@@ -2320,7 +2349,7 @@ def create_app(
 
     @app.get("/api/rag-evals/searches", response_model=list[RagSearchTrace])
     @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])
-    def list_rag_eval_searches(
+    async def list_rag_eval_searches(
         limit: int = 50,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -2328,11 +2357,11 @@ def create_app(
         """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
-        return ddb_store.list_rag_searches(limit=max(1, min(limit, 100)))
+        return await ddb_store.alist_rag_searches(limit=max(1, min(limit, 100)))
 
     @app.post("/api/rag-evals/search", response_model=RagSearchTrace)
     @app.post("/rag-evals/search", response_model=RagSearchTrace)
-    def run_rag_eval_search(
+    async def run_rag_eval_search(
         payload: RagEvalSearchRequest,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -2343,7 +2372,7 @@ def create_app(
         cleaned = payload.query.strip()
         if not cleaned:
             raise HTTPException(status_code=400, detail="query must not be empty.")
-        _, trace = ddb_store.search_memory_with_trace(
+        _, trace = await ddb_store.asearch_memory_with_trace(
             cleaned,
             max_search_results=payload.top_k,
             allowed_paper_ids=payload.paper_ids or None,
@@ -2356,7 +2385,7 @@ def create_app(
 
     @app.post("/api/rag-evals/bm25/tokenize")
     @app.post("/rag-evals/bm25/tokenize")
-    def tokenize_bm25_query(
+    async def tokenize_bm25_query(
         payload: Bm25TokenizeRequest,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -2364,7 +2393,7 @@ def create_app(
         """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
-        return ddb_store.analyze_bm25_query(payload.text)
+        return await ddb_store.aanalyze_bm25_query(payload.text)
 
     @app.get("/api/config")
     @app.get("/config")

@@ -803,3 +803,25 @@ def build_crawl_references_payload_for_sqs(
             "enqueued_at_ms": int(time.time() * 1000),
         }
     )
+
+
+def build_cross_paper_synthesis_payload_for_sqs(
+    *,
+    paper_id: str,
+    paper_title: str = "",
+    user_id: str = "anonymous",
+    parent_trace_id: str = "",
+    trigger: str = "post_ingest",
+) -> str:
+    """Serialize a background cross-paper fact synthesis job as an SQS message body."""
+    return json.dumps(
+        {
+            "task_type": "cross_paper_synthesis",
+            "paper_id": paper_id,
+            "paper_title": paper_title[:300],
+            "user_id": user_id or "anonymous",
+            "parent_trace_id": parent_trace_id,
+            "trigger": trigger,
+            "enqueued_at_ms": int(time.time() * 1000),
+        }
+    )

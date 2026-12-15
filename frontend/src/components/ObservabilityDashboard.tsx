@@ -33,6 +33,7 @@ const ACTION_DEFAULT_AGENT: Record<string, string> = {
   ingest_upload: "paper_agent",
   ingest_link: "paper_agent",
   backfill_facts: "fact_extractor",
+  cross_paper_synthesis: "fact_synthesizer",
   crawl_references: "reference_crawler_agent",
   generate_image: "image_generation_agent",
 };
@@ -74,6 +75,8 @@ function getTraceAgents(trace: ExecutionTraceRecord): { primary: string; all: st
       primary = "image_generation_agent";
     } else if (trace.action === "backfill_facts" && seen.includes("fact_extractor")) {
       primary = "fact_extractor";
+    } else if (trace.action === "cross_paper_synthesis" && seen.includes("fact_synthesizer")) {
+      primary = "fact_synthesizer";
     } else if (
       trace.action === "ingest_link" &&
       seen.includes("paper_download_agent") &&
@@ -913,6 +916,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 <option value="ingest_link">ingest_link</option>
                 <option value="ingest_upload">ingest_upload</option>
                 <option value="backfill_facts">backfill_facts</option>
+                <option value="cross_paper_synthesis">cross_paper_synthesis</option>
                 <option value="crawl_references">crawl_references</option>
                 <option value="generate_image">generate_image</option>
               </select>

@@ -18,6 +18,7 @@ Pipeline:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -937,7 +938,7 @@ async def _retrieve_similar_other_paper_content(
     if not callable(search_fn):
         return [], [], set()
 
-    all_existing_facts = fact_store.list_facts(limit=300)
+    all_existing_facts = await asyncio.to_thread(fact_store.list_facts, limit=300)
     active_by_id: dict[str, PaperFact] = {}
     active_by_paper: dict[str, list[PaperFact]] = {}
     for ef in all_existing_facts:
@@ -1324,7 +1325,7 @@ async def synthesize_cross_paper_facts(
 
     affected_paper_ids: set[str] = {new_pid}
     for combined_fact, supersedes_ids in accepted:
-        saved_combined = fact_store.upsert_fact(combined_fact)
+        saved_combined = await asyncio.to_thread(fact_store.upsert_fact, combined_fact)
         result.combined_facts.append(saved_combined)
         superseded_for_fact: list[str] = []
         for old_fid in supersedes_ids:
@@ -1337,7 +1338,7 @@ async def synthesize_cross_paper_facts(
                     "superseded_by_fact_id": saved_combined.fact_id,
                 }
             )
-            fact_store.upsert_fact(updated_old)
+            await asyncio.to_thread(fact_store.upsert_fact, updated_old)
             result.superseded_fact_ids.append(old_fid)
             superseded_for_fact.append(old_fid)
             affected_paper_ids.add(updated_old.paper_id)

@@ -17,6 +17,10 @@ Each SQS message represents either:
   reserve collision-free ``next_index`` / ``active_count`` slots on ``META``, persist
   new ``ITEM#`` rows, and fan out staggered ``acquire_paper`` SQS messages with
   partial-batch retry.
+- ``task_type == "cross_paper_synthesis"``: invoke AgentCore Runtime
+  ``action="cross_paper_synthesis"`` in a dedicated isolated ``runtimeSessionId`` so
+  background Cross-Paper Fact Synthesis runs asynchronously without blocking or sharing
+  compute with any active user session.
 """
 
 from __future__ import annotations
@@ -763,6 +767,56 @@ def _process_crawl_references_record(
         _send_sqs_messages(sqs_client, queue_url, msg_bodies, stagger_seconds=12)
 
 
+def _process_cross_paper_synthesis_record(
+    body: dict[str, Any],
+    *,
+    agentcore_client: Any,
+    agent_runtime_arn: str,
+) -> None:
+    """Invoke AgentCore Runtime ``action="cross_paper_synthesis"`` in an isolated background session."""
+    paper_id = str(body.get("paper_id") or "").strip()
+    if not paper_id:
+        logger.warning("Skipping cross_paper_synthesis record without paper_id")
+        return
+
+    user_id = str(body.get("user_id") or "background")
+    parent_trace_id = str(body.get("parent_trace_id") or "").strip()
+    trigger = str(body.get("trigger") or "post_ingest").strip()
+
+    payload = {
+        "action": "cross_paper_synthesis",
+        "paper_id": paper_id,
+        "user_id": user_id,
+        "metadata": {
+            "parent_trace_id": parent_trace_id,
+            "trigger": trigger,
+        },
+    }
+    session_id = _safe_session_id("xpaper", paper_id, uuid.uuid4().hex[:8])
+
+    try:
+        response = agentcore_client.invoke_agent_runtime(
+            agentRuntimeArn=agent_runtime_arn,
+            runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="application/json",
+            payload=json.dumps(payload).encode("utf-8"),
+        )
+        raw_body = response["response"].read().decode("utf-8")
+        resp_json = json.loads(raw_body) if raw_body else {}
+        synth = resp_json.get("cross_paper_synthesis") or {}
+        logger.info(
+            "Background cross_paper_synthesis finished paper_id=%s combined=%s superseded=%s",
+            paper_id,
+            synth.get("combined_facts_created", 0),
+            len(synth.get("superseded_fact_ids") or []),
+        )
+    except Exception as exc:
+        logger.exception("Background cross_paper_synthesis failed for paper_id=%s", paper_id)
+        if _is_transient_exception(exc):
+            raise
+
+
 def process_record(
     record: dict[str, Any],
     *,
@@ -773,9 +827,17 @@ def process_record(
     queue_url: str = "",
     catalog_table: Any | None = None,
 ) -> None:
-    """Process one SQS record (either ``acquire_paper`` or ``crawl_references``)."""
+    """Process one SQS record (``acquire_paper``, ``crawl_references``, or ``cross_paper_synthesis``)."""
     body = json.loads(record.get("body") or "{}")
     task_type = str(body.get("task_type") or "acquire_paper").strip()
+
+    if task_type == "cross_paper_synthesis":
+        _process_cross_paper_synthesis_record(
+            body,
+            agentcore_client=agentcore_client,
+            agent_runtime_arn=agent_runtime_arn,
+        )
+        return
 
     if task_type == "crawl_references":
         _process_crawl_references_record(

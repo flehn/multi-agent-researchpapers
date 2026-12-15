@@ -16,7 +16,7 @@ from paper_core.agents_catalog import canonicalize_agent_name, extract_agents_fr
 
 
 class ExecutionTraceRecord(BaseModel):
-    """Complete trace of a single agent action (ask, ingest_link, ingest_upload, backfill_facts, crawl_references, generate_image)."""
+    """Complete trace of a single agent action (ask, ingest_link, ingest_upload, backfill_facts, cross_paper_synthesis, crawl_references, generate_image)."""
 
     trace_id: str
     action: Literal[
@@ -24,6 +24,7 @@ class ExecutionTraceRecord(BaseModel):
         "ingest_link",
         "ingest_upload",
         "backfill_facts",
+        "cross_paper_synthesis",
         "crawl_references",
         "generate_image",
     ]

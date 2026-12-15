@@ -115,6 +115,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     "RETRIEVAL_MODE": "hybrid",
                     "SANDBOX_BACKEND": "agentcore",
                     "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": "aws.codeinterpreter.v1",
+                    "INGESTION_QUEUE_URL": Match.any_value(),
                 }
             ),
         },
@@ -124,7 +125,10 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
         {
             "PolicyDocument": {
                 "Statement": Match.array_with(
-                    [Match.object_like({"Sid": "AgentStorageVectorSearch", "Action": "dynamodb:SearchVectors"})]
+                    [
+                        Match.object_like({"Sid": "AgentStorageVectorSearch", "Action": "dynamodb:SearchVectors"}),
+                        Match.object_like({"Action": Match.array_with(["sqs:SendMessage"])}),
+                    ]
                 )
             }
         },

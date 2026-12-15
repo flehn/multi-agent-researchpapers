@@ -382,6 +382,7 @@ export interface ExecutionTraceRecord {
     | "ingest_link"
     | "ingest_upload"
     | "backfill_facts"
+    | "cross_paper_synthesis"
     | "crawl_references"
     | "generate_image";
   status: "ok" | "rejected" | "paywalled" | "error";
@@ -533,7 +534,19 @@ function extractErrorMessage(text: string, status: number): string {
     const parsed = JSON.parse(text) as { detail?: string };
     return parsed.detail ?? (text || `HTTP ${status}`);
   } catch {
-    return text || `HTTP ${status}`;
+    const trimmed = text.trim();
+    if (/^<!doctype\s+html|^<html[\s>]/i.test(trimmed)) {
+      const titleMatch = trimmed.match(/<title[^>]*>([^<]+)<\/title>/i);
+      const heading = titleMatch?.[1]?.trim();
+      if (status === 504) {
+        return "Request timed out while contacting the server (504 Gateway Time-out). Please retry in a few seconds.";
+      }
+      if (status === 502 || status === 503) {
+        return `The server is temporarily unavailable (${heading || `HTTP ${status}`}). Please retry in a few seconds.`;
+      }
+      return heading ? `${heading} (HTTP ${status})` : `HTTP ${status}`;
+    }
+    return trimmed || `HTTP ${status}`;
   }
 }
 

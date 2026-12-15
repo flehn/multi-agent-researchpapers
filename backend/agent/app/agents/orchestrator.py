@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import re
 import threading
 import time
@@ -19,6 +20,7 @@ from paper_core.agents_catalog import (
     AgentsOverviewResponse,
     extract_agents_from_trace_fields,
 )
+from paper_core.batch_jobs import build_cross_paper_synthesis_payload_for_sqs
 from paper_core.chats import ChatMessageRecord, ChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore
 from paper_core.feed import (
@@ -78,6 +80,7 @@ from app.agents.download_agent import (
     run_paper_download_agent,
 )
 from app.agents.fact_extractor import (
+    CrossPaperSynthesisResult,
     extract_and_verify_paper_facts,
     synthesize_cross_paper_facts,
 )
@@ -118,6 +121,8 @@ from app.loop.working_memory import (
 )
 from app.sandbox import close_sandbox, create_sandbox
 from app.stash import StashWorkspace, prepare_stash_workspace
+
+logger = logging.getLogger(__name__)
 
 MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
 MAX_RETURNED_VISUALS = 6
@@ -446,6 +451,7 @@ class AgentSystemFactory:
         skills: list[Any] | None = None,
         sandbox_factory: Callable[[str], Sandbox | None] | None = None,
         paper_search_mcp_client: MCPClient | None = _UNSET,
+        sqs_client: Any | None = None,
     ) -> None:
         if not isinstance(paper_store, DynamoDBPaperStore):
             raise TypeError(
@@ -475,6 +481,9 @@ class AgentSystemFactory:
         self._skills: list[Any] = self._preload_skill_sources(raw_skills)
         self._sandbox_factory = sandbox_factory
         self._corpus_topics_cache: tuple[float, list[str]] | None = None
+        self._sqs_client: Any | None = sqs_client
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._in_flight_cross_paper_ids: set[str] = set()
         self._paper_search_mcp_client: MCPClient | None = (
             create_paper_search_mcp_client(settings)
             if paper_search_mcp_client is _UNSET
@@ -488,6 +497,274 @@ class AgentSystemFactory:
             with contextlib.suppress(Exception):
                 self._paper_search_mcp_client.add_consumer("paper_qa_factory_keepalive")
 
+    def _get_sqs_client(self) -> Any | None:
+        """Return an injected or lazy boto3 SQS client when INGESTION_QUEUE_URL is configured."""
+        if self._sqs_client is not None:
+            return self._sqs_client
+        if not self.settings.ingestion_queue_url.strip():
+            return None
+        try:
+            import boto3
+
+            self._sqs_client = boto3.client("sqs", region_name=self.settings.aws_region)
+            return self._sqs_client
+        except Exception as exc:
+            logger.warning("Failed to initialize SQS client for background dispatch: %s", exc)
+            return None
+
+    async def drain_background_tasks(self, *, timeout: float = 30.0) -> None:
+        """Await any locally scheduled background tasks (used by tests and graceful shutdown)."""
+        while self._background_tasks:
+            pending = list(self._background_tasks)
+            done, still_pending = await asyncio.wait(pending, timeout=timeout)
+            for task in done:
+                with contextlib.suppress(BaseException):
+                    task.result()
+            if still_pending:
+                break
+
+    async def run_cross_paper_synthesis_for_paper(
+        self,
+        paper_id: str,
+        *,
+        user_id: str = "background",
+        parent_trace_id: str = "",
+        trigger: str = "post_ingest",
+        http_client: httpx.AsyncClient | None = None,
+        use_llm: bool = True,
+        record_trace: bool = True,
+    ) -> CrossPaperSynthesisResult:
+        """Run Cross-Paper Fact Synthesis in complete isolation from any user request.
+
+        Persists its own standalone ``ExecutionTraceRecord(action="cross_paper_synthesis")``
+        so observability reflects every background cross-paper check without adding latency
+        or trace noise to the user's request.
+        """
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        result = CrossPaperSynthesisResult()
+
+        if self.fact_store is None or not use_llm:
+            return result
+
+        doc = await self.paper_store.aget(paper_id)
+        if doc is None:
+            return result
+
+        paper_facts = await asyncio.to_thread(self.fact_store.list_facts_for_paper, paper_id)
+        eligible_facts = [
+            f
+            for f in paper_facts
+            if f.verification_status != "rejected" and f.fact_status != "superseded"
+        ]
+        if not eligible_facts:
+            return result
+
+        raw_bytes: bytes | None = None
+        if doc.metadata.has_raw_pdf or doc.metadata.has_raw_image:
+            with contextlib.suppress(Exception):
+                raw_bytes = await self.paper_store.aget_raw_bytes(paper_id)
+
+        safe_http_client = (
+            http_client
+            if (http_client is not None and not getattr(http_client, "is_closed", False))
+            else None
+        )
+
+        try:
+            t_synth = time.perf_counter()
+            result = await synthesize_cross_paper_facts(
+                new_doc=doc,
+                new_facts=eligible_facts,
+                paper_store=self.paper_store,
+                fact_store=self.fact_store,
+                settings=self.settings,
+                model_factory=self.model_factory,
+                decision_service=self.decision_service,
+                raw_pdf_bytes=raw_bytes,
+                http_client=safe_http_client,
+                use_llm=use_llm,
+            )
+            synth_ms = round((time.perf_counter() - t_synth) * 1000, 1)
+
+            if result.combined_facts or result.superseded_fact_ids:
+                index_fn = getattr(self.paper_store, "aindex_facts_for_paper", None)
+                if callable(index_fn):
+                    for affected_pid in result.updated_paper_ids:
+                        with contextlib.suppress(Exception):
+                            affected_facts = await asyncio.to_thread(
+                                self.fact_store.list_facts_for_paper, affected_pid
+                            )
+                            await index_fn(affected_pid, affected_facts)
+
+            wm.record_trace(
+                "fact_synthesizer",
+                "tool",
+                "CrossPaperFactSynthesis",
+                paper_id=paper_id,
+                title=doc.metadata.title[:120],
+                retrieved_candidate_count=result.retrieved_candidate_count,
+                other_papers_considered=result.other_papers_considered,
+                combined_facts_created=len(result.combined_facts),
+                combined_facts=result.combined_fact_summaries,
+                superseded_fact_ids=result.superseded_fact_ids,
+                latency_ms=synth_ms,
+            )
+
+            if record_trace:
+                output_summary = (
+                    f"Cross-paper check for '{doc.metadata.title[:90]}': "
+                    f"checked {len(result.other_papers_considered)} other paper(s), "
+                    f"created {len(result.combined_facts)} combined fact(s), "
+                    f"superseded {len(result.superseded_fact_ids)} fact(s)."
+                )
+                trace_record = self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="cross_paper_synthesis",
+                    status="ok",
+                    started_at_ms=started_ms,
+                    user_id=user_id or "background",
+                    primary_agent="fact_synthesizer",
+                    input_summary=f"cross_paper_synthesis:{paper_id} ({doc.metadata.title[:80]})",
+                    output_summary=output_summary,
+                    metrics={
+                        "paper_id": paper_id,
+                        "parent_trace_id": parent_trace_id,
+                        "trigger": trigger,
+                        "retrieved_candidate_count": result.retrieved_candidate_count,
+                        "other_papers_considered_count": len(result.other_papers_considered),
+                        "combined_facts_created": len(result.combined_facts),
+                        "superseded_facts_count": len(result.superseded_fact_ids),
+                        "latency_ms": synth_ms,
+                    },
+                )
+                await asyncio.to_thread(self._save_trace, trace_record)
+            return result
+        except Exception as exc:
+            logger.warning("Background cross-paper synthesis failed for %s: %s", paper_id, exc)
+            if record_trace:
+                trace_record = self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="cross_paper_synthesis",
+                    status="error",
+                    started_at_ms=started_ms,
+                    user_id=user_id or "background",
+                    primary_agent="fact_synthesizer",
+                    input_summary=f"cross_paper_synthesis:{paper_id}",
+                    output_summary=f"Background cross-paper synthesis failed for {paper_id}.",
+                    error=f"{type(exc).__name__}: {exc}",
+                    metrics={
+                        "paper_id": paper_id,
+                        "parent_trace_id": parent_trace_id,
+                        "trigger": trigger,
+                    },
+                )
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self._save_trace, trace_record)
+            return result
+
+    async def _schedule_cross_paper_synthesis(
+        self,
+        paper_id: str,
+        *,
+        paper_title: str = "",
+        user_id: str = "anonymous",
+        parent_trace_id: str = "",
+        trigger: str = "post_ingest",
+        http_client: httpx.AsyncClient | None = None,
+        use_llm: bool = True,
+        wm: SharedWorkingMemory | None = None,
+    ) -> Literal["sqs", "local_background", "skipped"]:
+        """Dispatch Cross-Paper Check asynchronously so the current user is never affected.
+
+        Tier 1 (AWS production): enqueue ``task_type="cross_paper_synthesis"`` onto
+        ``INGESTION_QUEUE_URL`` so the SQS Lambda worker executes it in an isolated
+        AgentCore Runtime session (zero CPU/memory/latency contention with the user).
+        Tier 2 (local/non-SQS fallback): spawn a detached ``asyncio.Task`` with its own
+        isolated trace and thread-offloaded store I/O.
+        """
+        if self.fact_store is None or not use_llm:
+            return "skipped"
+
+        queue_url = self.settings.ingestion_queue_url.strip()
+        if queue_url:
+            sqs = self._get_sqs_client()
+            if sqs is not None:
+                body = build_cross_paper_synthesis_payload_for_sqs(
+                    paper_id=paper_id,
+                    paper_title=paper_title,
+                    user_id=user_id,
+                    parent_trace_id=parent_trace_id,
+                    trigger=trigger,
+                )
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(sqs.send_message, QueueUrl=queue_url, MessageBody=body),
+                        timeout=3.0,
+                    )
+                    if wm is not None:
+                        wm.record_trace(
+                            "fact_synthesizer",
+                            "tool",
+                            "CrossPaperSynthesisScheduled",
+                            paper_id=paper_id,
+                            title=paper_title[:120],
+                            mode="sqs",
+                            parent_trace_id=parent_trace_id,
+                            trigger=trigger,
+                            latency_ms=0.0,
+                        )
+                    return "sqs"
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to enqueue cross_paper_synthesis for %s to SQS (%s); "
+                        "falling back to local background task.",
+                        paper_id,
+                        exc,
+                    )
+
+        if paper_id in self._in_flight_cross_paper_ids:
+            return "skipped"
+
+        self._in_flight_cross_paper_ids.add(paper_id)
+
+        async def _bg_worker() -> None:
+            try:
+                await self.run_cross_paper_synthesis_for_paper(
+                    paper_id,
+                    user_id=user_id,
+                    parent_trace_id=parent_trace_id,
+                    trigger=trigger,
+                    http_client=http_client,
+                    use_llm=use_llm,
+                    record_trace=True,
+                )
+            except Exception as exc:
+                logger.warning("Detached cross-paper synthesis task failed for %s: %s", paper_id, exc)
+            finally:
+                self._in_flight_cross_paper_ids.discard(paper_id)
+
+        task = asyncio.create_task(_bg_worker(), name=f"cross-paper-check-{paper_id}")
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+        if wm is not None:
+            wm.record_trace(
+                "fact_synthesizer",
+                "tool",
+                "CrossPaperSynthesisScheduled",
+                paper_id=paper_id,
+                title=paper_title[:120],
+                mode="local_background",
+                parent_trace_id=parent_trace_id,
+                trigger=trigger,
+                latency_ms=0.0,
+            )
+        return "local_background"
+
     async def extract_and_store_facts_for_paper(
         self,
         paper_id: str,
@@ -496,13 +773,17 @@ class AgentSystemFactory:
         http_client: httpx.AsyncClient | None = None,
         use_llm: bool = True,
         enable_cross_paper_synthesis: bool = True,
+        background_cross_paper_synthesis: bool | None = None,
+        user_id: str = "anonymous",
+        parent_trace_id: str = "",
+        trigger: str = "post_ingest",
         wm: SharedWorkingMemory | None = None,
     ) -> list[PaperFact]:
-        """Extract 2-5 verified PaperFact cards for a stored paper and run cross-paper synthesis."""
+        """Extract 2-5 verified PaperFact cards for a stored paper and dispatch cross-paper synthesis."""
         if self.fact_store is None:
             return []
         if not force:
-            existing = self.fact_store.list_facts_for_paper(paper_id)
+            existing = await asyncio.to_thread(self.fact_store.list_facts_for_paper, paper_id)
             if existing:
                 return existing
         doc = await self.paper_store.aget(paper_id)
@@ -539,7 +820,7 @@ class AgentSystemFactory:
                 )
             return []
 
-        saved = self.fact_store.save_facts_for_paper(paper_id, facts)
+        saved = await asyncio.to_thread(self.fact_store.save_facts_for_paper, paper_id, facts)
         index_fn = getattr(self.paper_store, "aindex_facts_for_paper", None)
         if callable(index_fn):
             with contextlib.suppress(Exception):
@@ -567,7 +848,29 @@ class AgentSystemFactory:
                 latency_ms=extract_ms,
             )
 
-        if enable_cross_paper_synthesis and use_llm:
+        has_eligible_facts = any(
+            f.verification_status != "rejected" and f.fact_status != "superseded" for f in saved
+        )
+        if enable_cross_paper_synthesis and use_llm and has_eligible_facts:
+            run_in_background = (
+                self.settings.background_cross_paper_synthesis
+                if background_cross_paper_synthesis is None
+                else background_cross_paper_synthesis
+            )
+            if run_in_background:
+                with contextlib.suppress(Exception):
+                    await self._schedule_cross_paper_synthesis(
+                        paper_id,
+                        paper_title=doc.metadata.title,
+                        user_id=user_id,
+                        parent_trace_id=parent_trace_id,
+                        trigger=trigger,
+                        http_client=http_client,
+                        use_llm=use_llm,
+                        wm=wm,
+                    )
+                return saved
+
             with contextlib.suppress(Exception):
                 t_synth = time.perf_counter()
                 synthesis = await synthesize_cross_paper_facts(
@@ -601,15 +904,14 @@ class AgentSystemFactory:
                     if callable(index_fn):
                         for affected_pid in synthesis.updated_paper_ids:
                             with contextlib.suppress(Exception):
-                                await index_fn(
-                                    affected_pid,
-                                    self.fact_store.list_facts_for_paper(affected_pid),
+                                affected_facts = await asyncio.to_thread(
+                                    self.fact_store.list_facts_for_paper, affected_pid
                                 )
-                    return [
-                        f
-                        for f in self.fact_store.list_facts_for_paper(paper_id)
-                        if f.fact_status != "superseded"
-                    ]
+                                await index_fn(affected_pid, affected_facts)
+                    refreshed = await asyncio.to_thread(
+                        self.fact_store.list_facts_for_paper, paper_id
+                    )
+                    return [f for f in refreshed if f.fact_status != "superseded"]
 
         return saved
 
@@ -620,14 +922,17 @@ class AgentSystemFactory:
         user_id: str,
         http_client: httpx.AsyncClient | None = None,
         wm: SharedWorkingMemory | None = None,
+        parent_trace_id: str = "",
+        trigger: str = "post_ingest",
     ) -> None:
-        """Fail-open post-ingestion hook: extract verified facts, synthesize cross-paper facts, and update interests."""
+        """Fail-open post-ingestion hook: update interests, extract paper facts, and queue cross-paper check in background."""
         for paper in papers:
             if self.interest_store is not None and (user_id or "").strip():
                 with contextlib.suppress(Exception):
                     topics = extract_topics_from_paper(paper)
                     if topics:
-                        self.interest_store.record_passive_signals(
+                        await asyncio.to_thread(
+                            self.interest_store.record_passive_signals,
                             user_id,
                             topics,
                             source="paper",
@@ -638,6 +943,9 @@ class AgentSystemFactory:
                         paper.paper_id,
                         force=False,
                         http_client=http_client,
+                        user_id=user_id,
+                        parent_trace_id=parent_trace_id,
+                        trigger=trigger,
                         wm=wm,
                     )
 
@@ -699,6 +1007,8 @@ class AgentSystemFactory:
         http_client: httpx.AsyncClient | None = None,
         use_llm: bool = True,
         max_concurrency: int = 3,
+        background_cross_paper_synthesis: bool | None = None,
+        user_id: str = "anonymous",
     ) -> BackfillFactsResult:
         """Generate & verify PaperFact cards for existing library papers missing facts (bounded concurrency)."""
         started_ms = int(time.time() * 1000)
@@ -731,6 +1041,10 @@ class AgentSystemFactory:
                         force=force,
                         http_client=http_client,
                         use_llm=use_llm,
+                        background_cross_paper_synthesis=background_cross_paper_synthesis,
+                        user_id=user_id,
+                        parent_trace_id=trace_id,
+                        trigger="backfill_facts",
                         wm=wm,
                     )
                     return meta.paper_id, extracted, None
@@ -764,6 +1078,7 @@ class AgentSystemFactory:
                     action="backfill_facts",
                     status="error" if (result.errors and result.papers_processed == 0) else "ok",
                     started_at_ms=started_ms,
+                    user_id=user_id,
                     input_summary=(
                         f"backfill_facts (papers={len(pending)}, force={force})"
                     ),
@@ -911,6 +1226,7 @@ class AgentSystemFactory:
             "ingest_link",
             "ingest_upload",
             "backfill_facts",
+            "cross_paper_synthesis",
             "crawl_references",
             "generate_image",
         ],
@@ -1256,6 +1572,8 @@ class AgentSystemFactory:
                 user_id=user_id,
                 http_client=http_client,
                 wm=wm,
+                parent_trace_id=trace_id,
+                trigger="acquire_paper",
             )
             self._save_trace(
                 self._build_trace_record(
@@ -1612,6 +1930,9 @@ class AgentSystemFactory:
                         [doc.metadata],
                         user_id=user_id,
                         http_client=http_client,
+                        wm=wm,
+                        parent_trace_id=trace_id,
+                        trigger="ingest_link",
                     )
                     self._save_trace(
                         self._build_trace_record(
@@ -1938,6 +2259,9 @@ class AgentSystemFactory:
                     saved_papers,
                     user_id=user_id,
                     http_client=http_client,
+                    wm=wm,
+                    parent_trace_id=trace_id,
+                    trigger="ingest_upload",
                 )
                 self._save_trace(
                     self._build_trace_record(
@@ -2642,6 +2966,8 @@ class AgentSystemFactory:
                     user_id=user_id,
                     http_client=http_client,
                     wm=wm,
+                    parent_trace_id=trace_id,
+                    trigger="ingest_upload",
                 )
                 self._save_trace(
                     self._build_trace_record(
@@ -3101,6 +3427,8 @@ class AgentSystemFactory:
                     user_id=user_id,
                     http_client=http_client,
                     wm=wm,
+                    parent_trace_id=trace_id,
+                    trigger="ingest_link",
                 )
                 self._save_trace(
                     self._build_trace_record(
@@ -3826,6 +4154,8 @@ class AgentSystemFactory:
                     ingested_papers,
                     user_id=user_id,
                     http_client=http_client,
+                    parent_trace_id=trace_id,
+                    trigger="ask",
                 )
             return InvocationOutput(
                 answer=answer,
@@ -4420,6 +4750,8 @@ class AgentSystemFactory:
                     ],
                     user_id=user_id,
                     http_client=http_client,
+                    parent_trace_id=trace_id,
+                    trigger="ask",
                 )
             yield {
                 "type": "done",

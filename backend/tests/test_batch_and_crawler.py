@@ -760,3 +760,85 @@ def test_worker_scalable_atomic_dedup_budget_release_and_catalog_precheck() -> N
     assert table.rows[(f"BATCHJOB#{job_id}", "META")]["active_count"] == 6
     assert table.rows[(f"BATCHJOB#{job_id}", "META")]["total_dispatched"] == 7
 
+
+def test_worker_handles_background_cross_paper_synthesis_in_isolated_session() -> None:
+    """SQS worker dispatches cross_paper_synthesis to a dedicated AgentCore session and retries transient errors."""
+    import io
+
+    from botocore.exceptions import ClientError
+
+    worker = load_worker_module()
+    invocations: list[dict[str, Any]] = []
+
+    class _FakeAgentCore:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            payload = json.loads(kwargs["payload"].decode("utf-8"))
+            invocations.append(
+                {
+                    "session_id": kwargs["runtimeSessionId"],
+                    "payload": payload,
+                }
+            )
+            if payload.get("paper_id") == "paper-throttle":
+                raise ClientError(
+                    {"Error": {"Code": "ThrottlingException", "Message": "Slow down"}},
+                    "InvokeAgentRuntime",
+                )
+            if payload.get("paper_id") == "paper-bad":
+                raise ValueError("non-transient failure")
+            body = json.dumps(
+                {
+                    "response": "Cross-paper check complete",
+                    "cross_paper_synthesis": {
+                        "paper_id": payload["paper_id"],
+                        "combined_facts_created": 2,
+                        "superseded_fact_ids": ["f-old-1"],
+                    },
+                }
+            ).encode("utf-8")
+            return {"response": io.BytesIO(body)}
+
+    ac = _FakeAgentCore()
+    arn = "arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa"
+
+    # 1. Normal background cross_paper_synthesis invocation uses an isolated >=33-char xpaper session
+    worker.process_record(
+        {
+            "body": json.dumps(
+                {
+                    "task_type": "cross_paper_synthesis",
+                    "paper_id": "paper-42",
+                    "user_id": "u-9",
+                    "parent_trace_id": "trace-abc",
+                    "trigger": "ingest_upload",
+                }
+            )
+        },
+        table=None,
+        agentcore_client=ac,
+        agent_runtime_arn=arn,
+    )
+    assert len(invocations) == 1
+    assert invocations[0]["session_id"].startswith("xpaper-paper-42-")
+    assert len(invocations[0]["session_id"]) >= 33
+    assert invocations[0]["payload"]["action"] == "cross_paper_synthesis"
+    assert invocations[0]["payload"]["paper_id"] == "paper-42"
+    assert invocations[0]["payload"]["metadata"]["parent_trace_id"] == "trace-abc"
+
+    # 2. Transient AgentCore throttling re-raises so SQS retries via partial batch failures
+    with pytest.raises(ClientError):
+        worker.process_record(
+            {"body": json.dumps({"task_type": "cross_paper_synthesis", "paper_id": "paper-throttle"})},
+            table=None,
+            agentcore_client=ac,
+            agent_runtime_arn=arn,
+        )
+
+    # 3. Non-transient failure is logged and swallowed so poison records do not retry forever
+    worker.process_record(
+        {"body": json.dumps({"task_type": "cross_paper_synthesis", "paper_id": "paper-bad"})},
+        table=None,
+        agentcore_client=ac,
+        agent_runtime_arn=arn,
+    )
+
