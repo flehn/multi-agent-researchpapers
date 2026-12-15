@@ -15,7 +15,7 @@ Every task ends with all of these steps. A task is **not done** until step 6 pas
 3. **Verify locally** with the checks for the areas you touched (see §2).
 4. **Commit** with a Conventional Commit message (see §3).
 5. **Push to `main`.** `git push origin HEAD:main`. If it is rejected, `git pull --rebase origin main`, re-run the checks, and push again. Never force-push `main`.
-6. **Observe the deployment until it finishes** (see §4). Confirm CI passed, the deploy job succeeded (or was correctly skipped), and production is healthy. Report the run URL and the outcome to the user.
+6. **Observe the deployment until it finishes** (see §4). Confirm CI passed and the deploy job succeeded (or was correctly skipped). Then **log in as the test user and exercise your change in production while watching the CloudWatch logs**, and check the **AWS cost impact** if your change can affect spend. Report the run URL and the outcome to the user.
 
 Never end a session with uncommitted work, unpushed commits, or a deployment you started and didn't watch.
 
@@ -87,9 +87,94 @@ What to check:
    - *Queued.* Only one deploy runs at a time (the concurrency group never cancels an in-progress deploy on `main`), and GitHub keeps only the newest pending run. If a newer push superseded your run, follow the newer run; it contains your commit.
 3. **Production is healthy after the deploy.**
    - The CloudFront URL loads and `GET <cloudfront-url>/api/config` returns 200.
-   - For agent/BFF/worker changes: open **Lab → Observability** and confirm new traces show `status=ok`, or check the CloudWatch logs for the BFF, AgentCore runtime and ingestion worker for new errors.
-   - Exercise the path you changed once (ask a question, upload a paper, open the feed…).
-4. **Report** the run URL, CI/deploy result and what you verified to the user.
+   - **Log in as the test user and exercise the change end to end** (§4.1) while **tailing the CloudWatch logs** (§4.2). This is required for every change that reaches users, not optional.
+   - Confirm new traces in **Lab → Observability** show `status=ok`.
+   - If the change could affect AWS spend, do the cost check (§4.3).
+4. **Report** the run URL, CI/deploy result, what you tested as the logged-in user, what the logs showed, and any cost impact to the user.
+
+### 4.1 Testing as a logged-in user
+
+A dedicated test account is provided through environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `APP_URL` | Production CloudFront URL |
+| `APP_TEST_USER_EMAIL` | Test user's email (Cognito username) |
+| `APP_TEST_USER_PASSWORD` | Test user's password |
+
+- **Log in through the real UI with Playwright (Chromium is preinstalled).** Cognito only allows SRP and the OAuth code flow, so a plain `curl` login doesn't work. Open `$APP_URL`, sign in with the test credentials, and drive the feature you changed: ask a question, upload a paper, open the feed, cancel a crawl, and so on.
+- **Calling `/api/*` directly:** after the browser login, take the Bearer token from the page's storage and call the API with `curl -H "Authorization: Bearer …"`.
+- Take a screenshot of the changed screen and check it at desktop and mobile widths.
+- **Use only the test account.** Never use or create other real users' accounts. Delete test data you created (uploaded papers, chats) when it would pollute the shared library or feed.
+- **Never print, log, commit or paste the credentials or tokens**, not even in screenshots, traces or your report.
+
+### 4.2 CloudWatch logs
+
+Agents have read access to CloudWatch Logs. Watch them **while** you test as the logged-in user, and after every deploy of the agent, BFF or worker.
+
+| Component | Log group |
+|---|---|
+| BFF (ECS) | `/aws/ecs/paper-qa-prod-bff` |
+| AgentCore runtime | under `/aws/bedrock-agentcore/runtimes/` (find it with `aws logs describe-log-groups --log-group-name-prefix /aws/bedrock-agentcore/runtimes/`) |
+| Batch ingestion worker (Lambda) | `/aws/lambda/paper-qa-prod-batch-ingestion-worker` |
+
+```bash
+# Live tail while you test
+aws logs tail /aws/ecs/paper-qa-prod-bff --since 10m --follow --format short
+
+# Errors in the last 30 minutes
+aws logs filter-log-events --log-group-name /aws/lambda/paper-qa-prod-batch-ingestion-worker \
+  --start-time $(( ($(date +%s) - 1800) * 1000 )) \
+  --filter-pattern '?ERROR ?Exception ?Traceback ?"Task timed out"'
+```
+
+- **Compare against the logs from before your deploy.** A new error type, more retries, timeouts, or growth in the SQS dead-letter queue after your change is a regression. Fix it or revert (see below).
+- Use the request/trace id from the Observability page to follow one request across the BFF → AgentCore → worker.
+- Don't add noisy logs. Log at INFO for lifecycle events and WARNING/ERROR for problems, and never log payload bodies, tokens or document text. CloudWatch ingestion is billed per GB.
+
+### 4.3 AWS cost check
+
+**AWS spend must stay low. Treat a cost increase like a bug.**
+
+**Monthly budget target: $___ (owner: fill in).** Anything that would push the projected monthly bill past it needs the user's approval *before* you push.
+
+```bash
+# Daily cost per service over the last 7 days (Cost Explorer data lags ~24 h)
+aws ce get-cost-and-usage --region us-east-1 \
+  --time-period Start=$(date -u -d '-7 days' +%F),End=$(date -u +%F) \
+  --granularity DAILY --metrics UnblendedCost \
+  --group-by Type=DIMENSION,Key=SERVICE \
+  --query 'ResultsByTime[].{day:TimePeriod.Start,groups:Groups[?Metrics.UnblendedCost.Amount>`0.05`].[Keys[0],Metrics.UnblendedCost.Amount]}'
+
+# Month-to-date total
+aws ce get-cost-and-usage --region us-east-1 \
+  --time-period Start=$(date -u +%Y-%m-01),End=$(date -u +%F) \
+  --granularity MONTHLY --metrics UnblendedCost
+```
+
+**When to check:**
+- **Before** pushing any change to `infra/`, instance sizes, task counts, autoscaling, retention, NAT, OpenSearch, or anything that adds an always-on resource. State the expected monthly cost delta in the commit body.
+- **After** such a deploy, check again the next day; Cost Explorer lags.
+- **At the start of a session**, glance at the last 7 days. Report any service whose daily cost jumped more than about 20 % or that is new.
+
+**The biggest cost drivers in this stack.** Change these only deliberately:
+
+| Resource | Why it costs |
+|---|---|
+| OpenSearch domain | Always-on instances and storage, usually the largest line item |
+| NAT gateways | Hourly charge plus per-GB data processing |
+| ECS Fargate BFF | Min 2 tasks in prod, always on |
+| ALB, WAF, CloudFront | Hourly charges and per-request fees |
+| AgentCore runtime, Bedrock Rerank | Per invocation, scales with traffic and with retries |
+| CloudWatch Logs | Per GB ingested and stored. Set retention and avoid chatty logs |
+| SQS, Lambda | Cheap, unless retry storms multiply the AgentCore and LLM calls behind them |
+
+**Cost rules:**
+- Prefer the smallest instance or task size that meets the latency gates. Never raise minimum capacity, instance counts or storage without the user's approval.
+- Every new log group gets a retention period. Never leave it at "never expire".
+- Retries must be bounded: SQS `max_receive_count`, boto `max_attempts`, agent tool quotas. A retry loop is also a cost leak.
+- Test deploys and experiments in `dev`, never by scaling prod. Tear down anything temporary you created.
+- External LLM spend (OpenRouter, Gemini) isn't in the AWS bill. Keep it bounded through token budgets and tool quotas, and don't raise those limits casually.
 
 **If CI or the deploy fails, you own it until `main` is green again.**
 - If the fix is obvious and small, fix forward immediately (same loop, §1).
@@ -149,7 +234,7 @@ What to check:
 - **AgentCore Runtime has a hard limit of 50 environment variables** (enforced by `infra/tests/test_stacks.py`). Prefer sensible defaults over new env vars.
 - **Secrets** go only through AWS Secrets Manager (`*_SECRET_ARN`) or GitHub secrets. Never put them in code, `cdk.json`, env defaults, logs or traces.
 - **Never rename CDK construct IDs or stack names of stateful resources** (DynamoDB tables, OpenSearch domain, S3 buckets, Cognito user pool, SQS queues). CloudFormation would replace them and **destroy production data**. If a replacement is truly needed, stop and ask the user.
-- **Mind cost.** This project is deliberately right-sized (NAT gateways, Fargate size, standard GitHub runners). Don't scale up resources or add always-on services without saying so.
+- **Mind cost.** This project is deliberately right-sized (NAT gateways, Fargate size, standard GitHub runners). Don't scale up resources or add always-on services without the user's approval. See §4.3 for the cost check.
 - **Changing `infra/` or `.github/workflows/ci-cd.yml` deploys every CDK stack.** Treat these as high-risk pushes and watch the deploy closely.
 
 ---
