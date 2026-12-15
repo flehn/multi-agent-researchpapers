@@ -174,8 +174,59 @@ def _extract_compact_metrics(result: Any) -> dict[str, Any]:
     return _sanitize_json_safe(compact)
 
 
-def _classify_uncommitted_outcome(agent_message: str) -> Literal["rejected", "paywalled", "failed"]:
-    lower = agent_message.lower()
+_INFRASTRUCTURE_ERROR_MARKERS: tuple[str, ...] = (
+    "storageerror",
+    "embedding request",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 524",
+    "http 529",
+    "spending cap",
+    "billing account",
+    "infrastructure error",
+    "storage backend",
+    "dynamodb",
+    "timed out",
+    "timeout",
+)
+
+
+def _had_save_paper_error(
+    wm: SharedWorkingMemory | None,
+    metrics: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if ``save_paper`` was invoked during this run and returned an error."""
+    if isinstance(metrics, dict):
+        tool_usage = metrics.get("tool_usage")
+        if isinstance(tool_usage, dict):
+            save_entry = tool_usage.get("save_paper")
+            if isinstance(save_entry, dict):
+                stats = save_entry.get("execution_stats")
+                if isinstance(stats, dict) and int(stats.get("error_count") or 0) > 0:
+                    return True
+    if wm is not None:
+        for ev in wm.get_trace():
+            ev_dict = ev.to_dict() if hasattr(ev, "to_dict") else {}
+            if ev_dict.get("event_name") == "AfterToolCallEvent":
+                details = ev_dict.get("details") or {}
+                if details.get("tool_name") == "save_paper" and details.get("status") == "error":
+                    return True
+    return False
+
+
+def _classify_uncommitted_outcome(
+    agent_message: str,
+    *,
+    save_tool_failed: bool = False,
+) -> Literal["rejected", "paywalled", "failed"]:
+    if save_tool_failed:
+        return "failed"
+    lower = (agent_message or "").lower()
+    if any(marker in lower for marker in _INFRASTRUCTURE_ERROR_MARKERS):
+        return "failed"
     if "paywall" in lower or "subscribe" in lower or "access" in lower:
         return "paywalled"
     if "not a research paper" in lower or "not a paper" in lower or "reject" in lower:
@@ -1281,7 +1332,10 @@ class AgentSystemFactory:
                         warnings=list(wm.get("indexing_warnings") or []),
                     )
 
-            outcome_status = _classify_uncommitted_outcome(message)
+            outcome_status = _classify_uncommitted_outcome(
+                message,
+                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
+            )
             trace_status: Literal["rejected", "paywalled", "error"] = (
                 "paywalled"
                 if outcome_status == "paywalled"
@@ -1605,7 +1659,10 @@ class AgentSystemFactory:
                     warnings=list(wm.get("indexing_warnings") or []),
                 )
 
-            outcome_status = _classify_uncommitted_outcome(message)
+            outcome_status = _classify_uncommitted_outcome(
+                message,
+                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
+            )
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -2319,7 +2376,10 @@ class AgentSystemFactory:
                 }
                 return
 
-            outcome_status = _classify_uncommitted_outcome(message)
+            outcome_status = _classify_uncommitted_outcome(
+                message,
+                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
+            )
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -2775,7 +2835,10 @@ class AgentSystemFactory:
                 }
                 return
 
-            outcome_status = _classify_uncommitted_outcome(message)
+            outcome_status = _classify_uncommitted_outcome(
+                message,
+                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
+            )
             trace_status: Literal["rejected", "paywalled", "error"] = (
                 "paywalled"
                 if outcome_status == "paywalled"

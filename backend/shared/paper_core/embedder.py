@@ -1,8 +1,8 @@
 """Embedding adapters with connection pooling, batching, and query LRU caching.
 
-Supports Google Gemini Embedding 2 (default via OpenRouter) and NVIDIA
-Nemotron-3.5-Embed-1B (OpenRouter, NIM, in-VPC vLLM, SageMaker), Amazon Bedrock
-Titan, and deterministic LocalHashEmbedder for offline tests.
+Supports NVIDIA Nemotron-3.5-Embed-1B (default via OpenRouter, NIM, in-VPC vLLM,
+SageMaker), Google Gemini Embedding 2 (via OpenRouter), Amazon Bedrock Titan, and
+deterministic LocalHashEmbedder for offline tests.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -25,8 +26,10 @@ from strands_dynamodb_storage import BedrockEmbedder, Embedder, EmbeddingPurpose
 
 from paper_core.secrets import PLACEHOLDER_KEY, resolve_api_key
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_NEMOTRON_URL = "https://openrouter.ai/api/v1/embeddings"
-DEFAULT_NEMOTRON_MODEL = "google/gemini-embedding-2"
+DEFAULT_NEMOTRON_MODEL = "nvidia/nemotron-3.5-embed-1b"
 DEFAULT_NEMOTRON_DIMENSIONS = 2048
 MIN_NEMOTRON_DIMENSIONS = 128
 MAX_NEMOTRON_DIMENSIONS = 3072
@@ -221,6 +224,55 @@ class NemotronEmbedder:
 
         return await self.embed_multimodal(text=text, purpose=purpose)
 
+    @staticmethod
+    def _should_fallback_batch_to_single(exc: StorageError) -> bool:
+        """Return True when an OpenRouter batch error may succeed via single-item provider routing."""
+        msg = str(exc).lower()
+        # Auth, bad payload, and account-level credit exhaustion will fail identically per-item.
+        if any(code in msg for code in ("(http 400)", "(http 401)", "(http 402)", "(http 403)")):
+            return False
+        # Provider-specific rate limits/spending caps (429), missing batch support (404),
+        # upstream 5xx errors, or transport/timeout errors can succeed on alternate single-item providers.
+        return any(
+            marker in msg
+            for marker in (
+                "(http 404)",
+                "(http 429)",
+                "(http 500)",
+                "(http 502)",
+                "(http 503)",
+                "(http 504)",
+                "(http 524)",
+                "(http 529)",
+                "timeout",
+                "transport",
+            )
+        )
+
+    async def _embed_batch_single_fallback(
+        self,
+        batch: list[str],
+        *,
+        purpose: EmbeddingPurpose,
+        max_concurrency: int = 8,
+    ) -> list[list[float]]:
+        """Embed a batch as bounded-concurrency single-item requests, probing the first item."""
+        if not batch:
+            return []
+        # Probe the first item before fanning out so total provider outages fail in 1 call.
+        first_vec = await self.embed(batch[0], purpose=purpose)
+        if len(batch) == 1:
+            return [first_vec]
+
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        async def _embed_one(text: str) -> list[float]:
+            async with sem:
+                return await self.embed(text, purpose=purpose)
+
+        rest = await asyncio.gather(*(_embed_one(t) for t in batch[1:]))
+        return [first_vec, *rest]
+
     async def embed_batch(
         self,
         texts: list[str],
@@ -241,6 +293,7 @@ class NemotronEmbedder:
         fmt = self.resolved_format
         size = max(1, int(batch_size))
         results: list[list[float]] = []
+        use_single_fallback = False
 
         for start in range(0, len(cleaned), size):
             batch = cleaned[start : start + size]
@@ -253,16 +306,35 @@ class NemotronEmbedder:
                     "truncate": "END",
                 }
                 data = await self._invoke_sagemaker(payload)
+                vectors = self._extract_vectors(data, expected_count=len(batch))
             elif fmt == "openrouter":
-                payload = {
-                    "model": self.model_id,
-                    "input": batch,
-                    "input_type": self._openrouter_input_type(purpose),
-                    "encoding_format": "float",
-                    "dimensions": self.dimensions,
-                    "provider": {"allow_fallbacks": True},
-                }
-                data = await self._post_json(payload)
+                if use_single_fallback and len(batch) > 1:
+                    vectors = await self._embed_batch_single_fallback(batch, purpose=purpose)
+                else:
+                    payload = {
+                        "model": self.model_id,
+                        "input": batch,
+                        "input_type": self._openrouter_input_type(purpose),
+                        "encoding_format": "float",
+                        "dimensions": self.dimensions,
+                        "provider": {"allow_fallbacks": True},
+                    }
+                    try:
+                        data = await self._post_json(payload)
+                        vectors = self._extract_vectors(data, expected_count=len(batch))
+                    except StorageError as exc:
+                        if len(batch) > 1 and self._should_fallback_batch_to_single(exc):
+                            logger.warning(
+                                "OpenRouter batch embedding failed for '%s' (%d items); "
+                                "falling back to single-item embeddings: %s",
+                                self.model_id,
+                                len(batch),
+                                exc,
+                            )
+                            use_single_fallback = True
+                            vectors = await self._embed_batch_single_fallback(batch, purpose=purpose)
+                        else:
+                            raise
             elif fmt == "vllm":
                 payload = {
                     "model": self.model_id,
@@ -272,6 +344,7 @@ class NemotronEmbedder:
                     "truncate": "END",
                 }
                 data = await self._post_json(payload)
+                vectors = self._extract_vectors(data, expected_count=len(batch))
             else:
                 payload = {
                     "model": self.model_id,
@@ -282,8 +355,8 @@ class NemotronEmbedder:
                     "dimensions": self.dimensions,
                 }
                 data = await self._post_json(payload)
+                vectors = self._extract_vectors(data, expected_count=len(batch))
 
-            vectors = self._extract_vectors(data, expected_count=len(batch))
             results.extend(vectors)
         return results
 
@@ -488,7 +561,7 @@ class NemotronEmbedder:
         ):
             raise StorageError(
                 "OPENROUTER_API_KEY / NEMOTRON_API_KEY (or NEMOTRON_API_KEY_SECRET_ARN) is required "
-                f"for hosted Nemotron embedding endpoint '{self.endpoint_url}'."
+                f"for hosted embedding endpoint '{self.endpoint_url}' (model '{self.model_id}')."
             )
 
         client = self._get_http_client()
@@ -502,16 +575,24 @@ class NemotronEmbedder:
                 resp = await client.post(self.endpoint_url, json=payload, headers=headers)
                 if resp.status_code >= 400:
                     detail = resp.text[:400]
+                    detail_lower = detail.lower()
                     err = StorageError(
-                        f"Nemotron embedding request failed (HTTP {resp.status_code}): {detail}"
+                        f"Embedding request for '{self.model_id}' failed (HTTP {resp.status_code}): {detail}"
                     )
+                    # Upstream provider billing/spending-cap 429s won't clear within backoff;
+                    # fail fast so OpenRouter batch -> single-item fallback can switch providers immediately.
+                    is_billing_cap_429 = resp.status_code == 429 and (
+                        "spending cap" in detail_lower or "billing account" in detail_lower
+                    )
+                    if is_billing_cap_429:
+                        raise err
                     if resp.status_code in retryable_statuses and attempt < max_attempts - 1:
                         # If image content-safety screening is down upstream, retry at most once
                         # briefly so multimodal -> text fallback kicks in without stalling the user.
                         is_image_safety_503 = (
                             has_image
                             and resp.status_code == 503
-                            and "content safety screening" in detail.lower()
+                            and "content safety screening" in detail_lower
                         )
                         if is_image_safety_503 and attempt >= 1:
                             raise err
@@ -532,13 +613,16 @@ class NemotronEmbedder:
                     raise err
                 parsed = resp.json()
                 if not isinstance(parsed, dict):
-                    raise StorageError("Nemotron embedding endpoint returned non-object JSON.")
+                    raise StorageError(
+                        f"Embedding endpoint for '{self.model_id}' returned non-object JSON."
+                    )
                 return parsed
             except StorageError:
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 err = StorageError(
-                    f"Nemotron embedding request to '{self.endpoint_url}' failed ({type(exc).__name__}): {exc}"
+                    f"Embedding request for '{self.model_id}' to '{self.endpoint_url}' failed "
+                    f"({type(exc).__name__}): {exc}"
                 )
                 if attempt < max_attempts - 1:
                     last_error = err
@@ -549,7 +633,8 @@ class NemotronEmbedder:
                 raise err from exc
             except Exception as exc:
                 raise StorageError(
-                    f"Nemotron embedding request to '{self.endpoint_url}' failed ({type(exc).__name__}): {exc}"
+                    f"Embedding request for '{self.model_id}' to '{self.endpoint_url}' failed "
+                    f"({type(exc).__name__}): {exc}"
                 ) from exc
 
         assert last_error is not None
@@ -624,7 +709,7 @@ class NemotronEmbedder:
             ]
 
         raise StorageError(
-            f"Nemotron embedding model '{self.model_id}' returned an unexpected response shape: "
+            f"Embedding model '{self.model_id}' returned an unexpected response shape: "
             f"{list(payload.keys())}"
         )
 

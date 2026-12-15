@@ -321,3 +321,36 @@ def test_agent_streaming_upload_emits_progress_and_multimodal_fallback_warning(t
         assert inv_res.status_code == 200
         inv_events = parse_sse_events("".join(inv_res.iter_text()))
     assert inv_events[-1]["type"] == "done" and inv_events[-1]["status"] == "ingested"
+
+
+def test_uncommitted_outcome_classification_separates_infra_errors_from_rejections() -> None:
+    from app.agents.download_agent import _classify_download_status
+    from app.agents.orchestrator import _classify_uncommitted_outcome, _had_save_paper_error
+
+    # Exact wording from trace fe6c7aa32c2d: agent said "storage backend rejected the save"
+    # after a StorageError HTTP 429 -> must be "failed", never "rejected".
+    storage_msg = (
+        "Verified as a complete research paper and attempted ingestion via `save_paper`, "
+        "but the storage backend rejected the save: StorageError - Embedding request failed (HTTP 429): "
+        "billing account exceeded its monthly spending cap."
+    )
+    assert _classify_uncommitted_outcome(storage_msg) == "failed"
+    assert _classify_uncommitted_outcome("The save was rejected.", save_tool_failed=True) == "failed"
+    assert _classify_download_status(storage_msg, []) == "failed"
+    assert _classify_download_status("The paper was rejected.", [], save_tool_failed=True) == "failed"
+
+    # Real content rejections and paywalls remain accurately classified.
+    assert _classify_uncommitted_outcome("Rejected: this is a shopping page, not a research paper.") == "rejected"
+    assert _classify_uncommitted_outcome("Article is behind a publisher paywall.") == "paywalled"
+    assert _classify_download_status("This is not a research paper.", []) == "rejected"
+    assert _classify_download_status("Requires institutional access / paywall.", []) == "paywalled"
+
+    # _had_save_paper_error detects both metrics_summary error_count and WorkingMemory trace events.
+    wm_clean = SharedWorkingMemory()
+    assert _had_save_paper_error(wm_clean, {"tool_usage": {"save_paper": {"execution_stats": {"error_count": 0}}}}) is False
+    assert _had_save_paper_error(wm_clean, {"tool_usage": {"save_paper": {"execution_stats": {"error_count": 1}}}}) is True
+
+    wm_err = SharedWorkingMemory()
+    wm_err.record_trace("paper_agent", "hook", "AfterToolCallEvent", tool_name="save_paper", status="error")
+    assert _had_save_paper_error(wm_err, {}) is True
+

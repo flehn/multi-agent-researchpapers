@@ -109,7 +109,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     "EMBEDDING_DIMENSIONS": "2048",
                     "VECTOR_INDEX_NAME": "vector_index",
                     "NEMOTRON_EMBED_URL": "https://openrouter.ai/api/v1/embeddings",
-                    "NEMOTRON_EMBED_MODEL": "google/gemini-embedding-2",
+                    "NEMOTRON_EMBED_MODEL": "nvidia/nemotron-3.5-embed-1b",
                     "RERANKER_PROVIDER": "openrouter",
                     "RERANKER_MODEL_ID": "nvidia/nemotron-3.5-rerank-8b:free",
                     "RETRIEVAL_MODE": "hybrid",

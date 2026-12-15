@@ -90,10 +90,37 @@ class DownloadAgentResult:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
-def _classify_download_status(message: str, saved_ids: list[str]) -> str:
+_DOWNLOAD_INFRA_ERROR_MARKERS: tuple[str, ...] = (
+    "storageerror",
+    "embedding request",
+    "http 429",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "http 524",
+    "http 529",
+    "spending cap",
+    "billing account",
+    "infrastructure error",
+    "storage backend",
+    "dynamodb",
+)
+
+
+def _classify_download_status(
+    message: str,
+    saved_ids: list[str],
+    *,
+    save_tool_failed: bool = False,
+) -> str:
     if saved_ids:
         return "saved"
+    if save_tool_failed:
+        return "failed"
     lower = (message or "").lower()
+    if any(marker in lower for marker in _DOWNLOAD_INFRA_ERROR_MARKERS):
+        return "failed"
     if "paywall" in lower or "subscribe" in lower or "institutional access" in lower:
         return "paywalled"
     if "not a research paper" in lower or "not a paper" in lower or "reject" in lower:
@@ -341,6 +368,20 @@ async def run_paper_download_agent(
             resolved_url = local_wm.get("resolved_url") or url or None
             method = str(local_wm.get("ingest_method") or ("pdf" if saved_ids else "none"))
 
+            save_tool_failed = any(
+                (ev.to_dict() if hasattr(ev, "to_dict") else {}).get("event_name") == "AfterToolCallEvent"
+                and ((ev.to_dict() if hasattr(ev, "to_dict") else {}).get("details") or {}).get("tool_name")
+                == "save_paper"
+                and ((ev.to_dict() if hasattr(ev, "to_dict") else {}).get("details") or {}).get("status")
+                == "error"
+                for ev in local_wm.get_trace()
+            )
+            classified_status = _classify_download_status(
+                message,
+                saved_ids,
+                save_tool_failed=save_tool_failed,
+            )
+
             if parent_wm is not None:
                 parent_saved = list(parent_wm.get("saved_paper_ids") or [])
                 for sid in saved_ids:
@@ -362,13 +403,13 @@ async def run_paper_download_agent(
                     title=title[:120],
                     url=url[:160],
                     model_used=model_used,
-                    status=_classify_download_status(message, saved_ids),
+                    status=classified_status,
                     saved_count=len(saved_ids),
                     stop_reason=stop_reason,
                 )
 
             return DownloadAgentResult(
-                status=_classify_download_status(message, saved_ids),
+                status=classified_status,
                 message=message,
                 saved_paper_ids=saved_ids,
                 resolved_url=str(resolved_url) if resolved_url else None,

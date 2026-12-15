@@ -167,7 +167,7 @@ async def test_openrouter_embedder_contract_retries_cache_batch_and_safety_fast_
             retry_backoff_seconds=0.0,
             http_client=client,
         )
-        assert embedder.model_id == "google/gemini-embedding-2"
+        assert embedder.model_id == "nvidia/nemotron-3.5-embed-1b"
         assert embedder.dimensions == 2048
         assert embedder.resolved_format == "openrouter"
 
@@ -198,8 +198,8 @@ async def test_openrouter_embedder_contract_retries_cache_batch_and_safety_fast_
         assert len(batch) == 2
         assert all(len(v) == 2048 for v in batch)
 
-        assert captured[1]["body"]["model"] == "google/gemini-embedding-2"
-        assert captured[1]["body"]["input_type"] == "search_query"
+        assert captured[1]["body"]["model"] == "nvidia/nemotron-3.5-embed-1b"
+        assert captured[1]["body"]["input_type"] == "query"
         assert captured[1]["body"]["provider"] == {"allow_fallbacks": True}
         mm_blocks = captured[2]["body"]["input"][0]["content"]
         assert mm_blocks[1]["image_url"]["url"].startswith("data:image/webp;base64,")
@@ -220,6 +220,60 @@ async def test_openrouter_embedder_contract_retries_cache_batch_and_safety_fast_
         with pytest.raises(StorageError, match="content safety screening is temporarily unavailable"):
             await emb.embed_multimodal(text="poster", image_bytes=TINY_PNG_BYTES, purpose="document")
         assert safety_calls == 2
+
+    # OpenRouter batch 429 spending-cap fails fast (no redundant batch retries) and falls back
+    # to single-item requests for both the failed batch and subsequent batches.
+    batch_attempts = 0
+    single_attempts = 0
+
+    def batch_429_single_ok(request: httpx.Request) -> httpx.Response:
+        nonlocal batch_attempts, single_attempts
+        body = json.loads(request.content.decode("utf-8"))
+        inp = body["input"]
+        if isinstance(inp, list) and len(inp) > 1:
+            batch_attempts += 1
+            return httpx.Response(
+                429,
+                text='{"error":{"message":"HTTP 429: Your billing account has exceeded its monthly spending cap.","code":429}}',
+            )
+        single_attempts += 1
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0] + [0.0] * 127}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(batch_429_single_ok)) as client:
+        emb = NemotronEmbedder(
+            model_id="google/gemini-embedding-2",
+            dimensions=128,
+            api_key="sk-or-v1-test",
+            max_retries=2,
+            retry_backoff_seconds=0.0,
+            http_client=client,
+        )
+        vecs = await emb.embed_batch(["p1", "p2", "p3", "p4"], purpose="document", batch_size=2)
+        assert len(vecs) == 4
+        assert batch_attempts == 1  # failed fast on billing-cap 429, never re-attempted batch 2
+        assert single_attempts == 4
+
+    # Auth / credit errors (401/402) must NOT fan out into per-item fallback calls,
+    # and error message must report the configured model_id.
+    auth_calls = 0
+
+    def auth_402(_request: httpx.Request) -> httpx.Response:
+        nonlocal auth_calls
+        auth_calls += 1
+        return httpx.Response(402, text='{"error":{"message":"Insufficient credits","code":402}}')
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(auth_402)) as client:
+        emb = NemotronEmbedder(
+            model_id="google/gemini-embedding-2",
+            dimensions=128,
+            api_key="sk-or-v1-test",
+            max_retries=2,
+            retry_backoff_seconds=0.0,
+            http_client=client,
+        )
+        with pytest.raises(StorageError, match="google/gemini-embedding-2"):
+            await emb.embed_batch(["p1", "p2"], purpose="document", batch_size=2)
+        assert auth_calls == 1
 
 
 @pytest.mark.asyncio
