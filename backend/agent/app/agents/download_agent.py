@@ -26,10 +26,12 @@ from typing import Any
 import httpx
 from paper_core.dynamodb_store import DynamoDBPaperStore
 from strands import Agent, ToolContext, tool
+from strands.tools.mcp import MCPClient
 from strands.types.agent import Limits
 from strands.vended_tools import read as stash_read_tool
 from strands.vended_tools.web_fetch import make_web_fetch
 
+from app.agents.mcp import create_scihub_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names, tool_name_of
 from app.agents.tools import build_ingestion_tools
@@ -46,22 +48,33 @@ from app.stash import StashWorkspace, prepare_stash_workspace
 logger = logging.getLogger("app.download_agent")
 
 PAPER_DOWNLOAD_AGENT_NAME = "paper_download_agent"
+_UNSET: Any = object()
 
 PAPER_DOWNLOAD_SYSTEM_PROMPT = (
     "You are the Paper Download Specialist Agent. Your sole job is to locate, download, "
     "verify, and save genuine research/technical papers into the knowledge base.\n\n"
     "Workflow:\n"
-    "1. **Find the actual full paper PDF**:\n"
+    "1. **Find the actual full paper PDF (open-access first)**:\n"
     "   - If given a webpage URL, call `inspect_webpage(url)` (or `web_fetch`) to see if it is "
     "already a PDF, links to an open-access PDF, is paywalled, or is not a research paper.\n"
     "   - If given a title, authors, DOI, or an abstract/conference page without a direct PDF, "
     "call `lookup_open_access_pdf(query=..., doi=...)` to find an open-access PDF (arXiv, OpenAlex, etc.).\n"
-    "   - **Never bypass paywalls.** If the full paper is paywalled or unavailable, stop and explain "
-    "clearly what you checked without saving an abstract/landing page.\n"
+    "   - **Paywall / inaccessible fallback (Sci-Hub MCP)**: ONLY when the standard tools above "
+    "(`inspect_webpage`, `web_fetch`, `lookup_open_access_pdf`, or `download_and_preview_paper`) "
+    "reported that the paper is behind a paywall or not accessible, use the `scihub_*` MCP tools "
+    "(e.g. `scihub_search_scihub_by_doi`, `scihub_search_scihub_by_title`, "
+    "`scihub_search_scihub_by_keyword`, `scihub_get_paper_metadata`, `scihub_download_scihub_pdf`) "
+    "to locate and retrieve the full PDF. If you download the PDF to disk with "
+    "`scihub_download_scihub_pdf(pdf_url=..., output_path=...)`, save it inside your Stash paper "
+    "workspace directory and then call `download_and_preview_paper(local_pdf_path=..., title=..., doi=...)` "
+    "so it is staged for Page-1 verification and `save_paper`.\n"
+    "   - If the full paper is still paywalled or unavailable after checking fallback tools (or if "
+    "Sci-Hub MCP tools are not attached), stop and explain clearly what you checked without saving "
+    "an abstract/landing page.\n"
     "2. **Download to Stash and verify Page 1**:\n"
-    "   - Call `download_and_preview_paper(url=..., title=...)`. The full PDF and full extracted "
-    "text are stored in your Stash workspace outside context, and you receive **Page 1** plus "
-    "`paper_key` and `stash_full_text_path`.\n"
+    "   - Call `download_and_preview_paper(url=..., title=...)` (or `download_and_preview_paper(local_pdf_path=..., title=...)`). "
+    "The full PDF and full extracted text are stored in your Stash workspace outside context, and you "
+    "receive **Page 1** plus `paper_key` and `stash_full_text_path`.\n"
     "   - Check Page 1 (`page_1_text`, `has_raw_pdf`, `estimated_pages`). If Page 1 clearly "
     "confirms this is a complete research paper matching the target, proceed directly to Step 3.\n"
     "   - **Only if Page 1 looks suspicious, incomplete, corrupted, or not like a real paper PDF**, "
@@ -173,6 +186,7 @@ def build_paper_download_agent(
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     added_by_user_id: str | None = None,
     model_id_override: str | None = None,
+    scihub_mcp_client: MCPClient | None = _UNSET,
 ) -> tuple[Agent, str]:
     """Build a lightweight, isolated ``paper_download_agent`` backed by OpenRouter + Stash."""
     # OpenRouter chat-completions models (meta/muse-ember-1.1:free, thinkingmachines/inkling-2-mini)
@@ -194,6 +208,14 @@ def build_paper_download_agent(
     existing_names = {tool_name_of(t) for t in tools}
     if "read" not in existing_names:
         tools.append(stash_read_tool)
+
+    resolved_scihub_mcp = (
+        create_scihub_mcp_client(settings)
+        if scihub_mcp_client is _UNSET
+        else scihub_mcp_client
+    )
+    if resolved_scihub_mcp is not None:
+        tools.append(resolved_scihub_mcp)
 
     system_prompt = (
         f"{PAPER_DOWNLOAD_SYSTEM_PROMPT}\n\n"
@@ -296,6 +318,7 @@ async def run_paper_download_agent(
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     stash_workspace: StashWorkspace | None = None,
     parent_wm: SharedWorkingMemory | None = None,
+    scihub_mcp_client: MCPClient | None = _UNSET,
 ) -> DownloadAgentResult:
     """Run ``paper_download_agent`` with automatic fallback from primary to secondary OpenRouter model."""
     existing = await paper_store.afind_existing_paper(
@@ -368,18 +391,21 @@ async def run_paper_download_agent(
         agent: Agent | None = None
         merged_wm = False
         try:
-            agent, model_used = build_paper_download_agent(
-                settings=settings,
-                model_factory=model_factory,
-                paper_store=paper_store,
-                working_memory=local_wm,
-                stash_workspace=workspace,
-                original_url=url,
-                http_client=http_client,
-                on_progress=on_progress,
-                added_by_user_id=user_id,
-                model_id_override=model_override,
-            )
+            build_call_kwargs: dict[str, Any] = {
+                "settings": settings,
+                "model_factory": model_factory,
+                "paper_store": paper_store,
+                "working_memory": local_wm,
+                "stash_workspace": workspace,
+                "original_url": url,
+                "http_client": http_client,
+                "on_progress": on_progress,
+                "added_by_user_id": user_id,
+                "model_id_override": model_override,
+            }
+            if scihub_mcp_client is not _UNSET:
+                build_call_kwargs["scihub_mcp_client"] = scihub_mcp_client
+            agent, model_used = build_paper_download_agent(**build_call_kwargs)
             result = await asyncio.wait_for(
                 agent.invoke_async(
                     prompt,
@@ -536,6 +562,7 @@ def build_acquire_paper_tool(
     http_client: httpx.AsyncClient | None = None,
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     added_by_user_id: str | None = None,
+    scihub_mcp_client: MCPClient | None = _UNSET,
 ) -> Any:
     """Build the ``acquire_paper`` Agents-as-Tools wrapper around ``paper_download_agent``."""
 
@@ -576,6 +603,7 @@ def build_acquire_paper_tool(
             on_progress=on_progress,
             stash_workspace=stash_workspace,
             parent_wm=parent_wm,
+            scihub_mcp_client=scihub_mcp_client,
         )
         return json.dumps(
             {

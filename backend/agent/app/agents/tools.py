@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -17,7 +18,13 @@ from paper_core.models import (
     StructuredAnswer,
     VisualEvidence,
 )
-from paper_core.parser import fetch_and_parse_url, inspect_url_metadata, search_open_access_pdf
+from paper_core.parser import (
+    MAX_DOWNLOAD_BYTES,
+    fetch_and_parse_url,
+    inspect_url_metadata,
+    parse_paper_bytes,
+    search_open_access_pdf,
+)
 from strands import ToolContext, tool
 
 from app.agents.tool_names import SEARCH_PAPERS_TOOL
@@ -722,14 +729,17 @@ def build_ingestion_tools(
     @tool(context=True)
     async def download_and_preview_paper(
         tool_context: ToolContext,
-        url: str,
+        url: str = "",
         title: str = "",
         doi: str = "",
+        local_pdf_path: str = "",
     ) -> dict[str, Any]:
-        """Download a paper into Stash + keyed staging and return ONLY a Page-1 preview.
+        """Download a paper URL (or stage a local PDF already downloaded into Stash) and return ONLY a Page-1 preview.
 
         Checks whether the paper already exists in the Knowledge Base (by DOI, arXiv ID,
         URL, or exact title) BEFORE downloading so existing papers are never re-added.
+        Pass ``local_pdf_path`` (inside your Stash workspace directory) when another tool
+        such as ``scihub_download_scihub_pdf`` already wrote the PDF file to disk.
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
         owner_id = (
@@ -737,8 +747,10 @@ def build_ingestion_tools(
             or str(tool_context.invocation_state.get("user_id") or "").strip()
             or None
         )
+        cleaned_url = (url or "").strip()
+        cleaned_local_path = (local_pdf_path or "").strip()
         try:
-            existing = await store.afind_existing_paper(doi=doi, url=url, title=title)
+            existing = await store.afind_existing_paper(doi=doi, url=cleaned_url, title=title)
             if existing is not None:
                 updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
                 saved_ids = list(wm.get("saved_paper_ids") or [])
@@ -750,7 +762,7 @@ def build_ingestion_tools(
                     "paper_agent",
                     "tool",
                     "download_and_preview_paper",
-                    url=url,
+                    url=cleaned_url or cleaned_local_path,
                     doi=doi or updated_meta.doi,
                     already_exists=True,
                     paper_id=updated_meta.paper_id,
@@ -777,12 +789,46 @@ def build_ingestion_tools(
                     ],
                 }
 
-            doc, raw_bytes, filename = await fetch_and_parse_url(
-                url,
-                source_ref=original_url or url,
-                title_override=title.strip() or None,
-                http_client=http_client,
-            )
+            if cleaned_local_path:
+                candidate_path = Path(cleaned_local_path).resolve()
+                if stash_workspace is None:
+                    raise ValueError("local_pdf_path requires an active Stash workspace.")
+                allowed_root = stash_workspace.mount_point.resolve()
+                if not candidate_path.is_relative_to(allowed_root):
+                    raise ValueError(
+                        f"local_pdf_path must be inside your Stash workspace ({stash_workspace.papers_dir})."
+                    )
+                if not candidate_path.is_file():
+                    raise ValueError(f"Local PDF file not found: {cleaned_local_path}")
+                raw_bytes = candidate_path.read_bytes()
+                if not raw_bytes:
+                    raise ValueError(f"Local PDF file is empty: {cleaned_local_path}")
+                if len(raw_bytes) > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        f"Paper exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)."
+                    )
+                filename = candidate_path.name or "paper.pdf"
+                resolved_source_url = cleaned_url or original_url or f"scihub://{filename}"
+                doc = parse_paper_bytes(
+                    raw_bytes,
+                    filename=filename,
+                    source_type="link",
+                    source_ref=resolved_source_url,
+                    content_type="application/pdf",
+                    title_override=title.strip() or None,
+                )
+                resolved_url = resolved_source_url
+            else:
+                if not cleaned_url:
+                    raise ValueError("Provide either `url` or `local_pdf_path`.")
+                doc, raw_bytes, filename = await fetch_and_parse_url(
+                    cleaned_url,
+                    source_ref=original_url or cleaned_url,
+                    title_override=title.strip() or None,
+                    http_client=http_client,
+                )
+                resolved_url = cleaned_url
+
             if doi.strip() and not doc.metadata.doi:
                 doc.metadata.doi = doi.strip()
             paper_key = str(doc.metadata.paper_id)
@@ -796,7 +842,7 @@ def build_ingestion_tools(
                         doc=doc,
                         raw_bytes=raw_bytes,
                         filename=filename,
-                        resolved_url=url,
+                        resolved_url=resolved_url,
                     )
                 except Exception as stash_exc:
                     wm.record_trace(
@@ -811,7 +857,7 @@ def build_ingestion_tools(
                 "doc": doc,
                 "raw_bytes": raw_bytes,
                 "filename": filename,
-                "resolved_url": url,
+                "resolved_url": resolved_url,
                 "method": method,
                 "stash_paths": stash_paths,
             }
@@ -822,7 +868,7 @@ def build_ingestion_tools(
                 "tool",
                 "download_and_preview_paper",
                 paper_key=paper_key,
-                url=url,
+                url=resolved_url,
                 method=method,
                 bytes=len(raw_bytes),
                 estimated_pages=doc.metadata.page_count,
@@ -843,7 +889,7 @@ def build_ingestion_tools(
                 "estimated_pages": doc.metadata.page_count,
                 "bytes": len(raw_bytes),
                 "has_raw_pdf": doc.metadata.has_raw_pdf,
-                "resolved_url": url,
+                "resolved_url": resolved_url,
                 "preview_scope": "first_page_only",
                 "page_1_text": page_1_text,
             }

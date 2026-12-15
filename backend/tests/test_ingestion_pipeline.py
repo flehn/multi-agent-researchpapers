@@ -354,3 +354,181 @@ def test_uncommitted_outcome_classification_separates_infra_errors_from_rejectio
     wm_err.record_trace("paper_agent", "hook", "AfterToolCallEvent", tool_name="save_paper", status="error")
     assert _had_save_paper_error(wm_err, {}) is True
 
+
+@pytest.mark.asyncio
+async def test_download_and_preview_paper_stages_local_pdf_from_stash_and_rejects_escape(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(enable_stash=False, stash_storage_prefix=str(tmp_path / "stash"))
+    store = create_local_dynamodb_paper_store(tmp_path / "store")
+    workspace = prepare_stash_workspace(cfg, session_id="scihub-local")
+    wm = SharedWorkingMemory()
+    ctx = SimpleNamespace(invocation_state={WORKING_MEMORY_STATE_KEY: wm, "user_id": "user-1"})
+
+    try:
+        pdf_bytes = build_multipage_pdf("Sci-Hub Retrieved Paper on Quantum Error Correction", num_pages=2)
+        local_pdf = workspace.papers_dir / "scihub_qec.pdf"
+        local_pdf.write_bytes(pdf_bytes)
+
+        outside_pdf = tmp_path / "outside.pdf"
+        outside_pdf.write_bytes(pdf_bytes)
+
+        tools = {
+            t.tool_name: t
+            for t in build_ingestion_tools(
+                store,
+                original_url="https://publisher.example/paywalled/qec",
+                allow_url_tools=True,
+                added_by_user_id="user-1",
+                stash_workspace=workspace,
+                inline_pdf_preview=False,
+            )
+        }
+
+        # Rejects paths outside the ephemeral Stash workspace
+        escaped = await tools["download_and_preview_paper"]._tool_func(
+            ctx, local_pdf_path=str(outside_pdf), title="Outside"
+        )
+        assert escaped["status"] == "error"
+        assert "stash workspace" in escaped["content"][0]["text"].lower()
+
+        # Stages a Sci-Hub-downloaded PDF inside Stash and saves it via save_paper
+        preview = await tools["download_and_preview_paper"]._tool_func(
+            ctx,
+            local_pdf_path=str(local_pdf),
+            title="Quantum Error Correction",
+            doi="10.1038/s41586-024-00001-x",
+        )
+        assert preview["status"] == "success"
+        preview_payload = json.loads(preview["content"][0]["text"])
+        assert preview_payload["downloaded"] is True
+        assert preview_payload["has_raw_pdf"] is True
+        paper_key = preview_payload["paper_key"]
+
+        saved = json.loads(
+            await tools["save_paper"]._tool_func(
+                ctx,
+                paper_key=paper_key,
+                title="Quantum Error Correction",
+                summary="Retrieved via Sci-Hub fallback and staged cleanly.",
+                doi="10.1038/s41586-024-00001-x",
+            )
+        )
+        assert saved["saved"] is True
+        stored_doc = await store.aget(saved["paper_id"])
+        assert stored_doc is not None
+        assert stored_doc.metadata.doi == "10.1038/s41586-024-00001-x"
+    finally:
+        await workspace.flush_and_cleanup()
+
+
+@pytest.mark.asyncio
+async def test_ingest_link_paywalled_paper_delegates_to_download_agent_when_scihub_mcp_enabled(
+    tmp_path: Path,
+) -> None:
+    from app.agents.decisions import IngestionGateDecision
+
+    pdf_bytes = build_multipage_pdf("Paywalled Paper Recovered via Fallback", num_pages=2)
+    seen_prompts: list[str] = []
+
+    class _PaywallGate:
+        async def gate_ingestion(self, **_kwargs: Any) -> IngestionGateDecision:
+            return IngestionGateDecision(
+                verdict="reject_paywalled",
+                is_research_paper_prob=0.95,
+                is_research_paper_confidence=0.95,
+                is_paywalled_prob=0.96,
+                is_paywalled_confidence=0.96,
+                prompt_injection_prob=0.01,
+                prompt_injection_confidence=0.99,
+                primary_field="cs_ai",
+                reason="Paywall detected by gatekeeper.",
+                latency_ms=50,
+            )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "publisher.example/locked" in url:
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><head><title>Locked Study</title>"
+                    "<meta name='citation_doi' content='10.1038/locked123'></head>"
+                    "<body>Subscribe to read this article. Institutional access required.</body></html>"
+                ),
+                headers={"content-type": "text/html"},
+            )
+        if "scihub.mirror.example/locked123.pdf" in url:
+            return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
+        return httpx.Response(404)
+
+    def download_responder(messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
+        blob = str(messages)
+        seen_prompts.append(blob)
+        if '"saved": true' in blob:
+            return {"text": "Saved via Sci-Hub fallback."}
+        if '"downloaded": true' in blob:
+            return {
+                "tool_calls": [
+                    {
+                        "name": "save_paper",
+                        "input": {"title": "Locked Study", "summary": "Recovered via Sci-Hub fallback."},
+                    }
+                ]
+            }
+        return {
+            "tool_calls": [
+                {
+                    "name": "download_and_preview_paper",
+                    "input": {
+                        "url": "https://scihub.mirror.example/locked123.pdf",
+                        "title": "Locked Study",
+                        "doi": "10.1038/locked123",
+                    },
+                }
+            ]
+        }
+
+    class _DummyMCP:
+        """Minimal ToolProvider stub standing in for an enabled Sci-Hub MCP client."""
+
+        def add_consumer(self, _consumer_id: Any) -> None:
+            return None
+
+        def remove_consumer(self, _consumer_id: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def load_tools(self, **_kwargs: Any) -> list[Any]:
+            return []
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=True,
+        enable_download_agent=True,
+        download_agent_provider="default",
+        enable_paper_search_mcp=False,
+        enable_scihub_mcp=True,
+    )
+    store = create_local_dynamodb_paper_store(tmp_path / "store")
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=download_responder),
+        decision_service=_PaywallGate(),  # type: ignore[arg-type]
+        paper_search_mcp_client=None,
+        scihub_mcp_client=_DummyMCP(),  # type: ignore[arg-type]
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await system.ingest_link(
+            "https://publisher.example/locked",
+            user_id="user-1",
+            http_client=client,
+        )
+
+    assert result.status == "ingested"
+    assert result.paper is not None
+    assert any("behind a paywall or not accessible" in p.lower() for p in seen_prompts)
+
+

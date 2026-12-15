@@ -20,6 +20,8 @@ dependencies = [
     "pyjwt[crypto]>=2.9.0",
     "paper-search-mcp>=0.1.4",
     "mcp>=1.23.0,<2",
+    "requests>=2.31.0",
+    "scihub>=0.0.1",
 ]
 
 [project.optional-dependencies]
