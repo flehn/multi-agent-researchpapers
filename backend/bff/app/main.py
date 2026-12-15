@@ -3057,7 +3057,7 @@ def create_app(
     @app.post("/rag-evals/opensearch/backfill")
     async def trigger_opensearch_backfill(
         skip_references: bool = True,
-        batch_size: int = 100,
+        batch_size: int = 50,
         dry_run: bool = False,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -3096,11 +3096,10 @@ def create_app(
                     opensearch_url=engine.url,
                     index_name=engine.index_name,
                     dimensions=dimensions,
-                    batch_size=max(10, min(batch_size, 500)),
+                    batch_size=max(10, min(batch_size, 200)),
                     dry_run=dry_run,
                     skip_references=skip_references,
                     s3_bucket=s3_bucket,
-                    engine=engine,
                 )
                 opensearch_backfill_state["stats"] = stats.to_dict()
                 opensearch_backfill_state["status"] = (
