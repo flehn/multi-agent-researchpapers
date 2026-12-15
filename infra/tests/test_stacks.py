@@ -221,11 +221,11 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                             "Environment": Match.array_with(
                                 [
                                     Match.object_like({"Name": "COGNITO_USER_POOL_ID"}),
+                                    {"Name": "RERANKER_BUDGET_MS", "Value": "2000"},
                                     {"Name": "AUTO_CRAWL_REFERENCES", "Value": "true"},
                                     {"Name": "CRAWL_MAX_DEPTH", "Value": "3"},
                                     {"Name": "CRAWL_MAX_PAPERS", "Value": "150"},
                                     {"Name": "CRAWL_MAX_REFS_PER_PAPER", "Value": "25"},
-                                    {"Name": "RERANKER_BUDGET_MS", "Value": "2000"},
                                     Match.object_like({"Name": "INGESTION_QUEUE_URL"}),
                                 ]
                             )
