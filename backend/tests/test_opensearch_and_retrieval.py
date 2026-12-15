@@ -170,7 +170,7 @@ async def test_opensearch_ensure_index_batched_bulk_errors_delete_and_stats() ->
         assert vec_prop["type"] == "knn_vector"
         assert vec_prop["dimension"] == 8
         assert vec_prop["method"]["engine"] == "faiss"
-        assert vec_prop["method"]["space_type"] == "cosinesimil"
+        assert vec_prop["method"]["space_type"] == "innerproduct"
         assert schema["mappings"]["properties"]["content"]["analyzer"] == "english"
         assert schema["mappings"]["properties"]["is_reference"]["type"] == "boolean"
         assert schema["mappings"]["properties"]["page_number"]["type"] == "integer"

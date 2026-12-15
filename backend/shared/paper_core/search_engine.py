@@ -612,6 +612,7 @@ class OpenSearchHybridSearchEngine:
             "settings": {
                 "index": {
                     "knn": True,
+                    "number_of_replicas": 0,
                 }
             },
             "mappings": {
@@ -621,7 +622,9 @@ class OpenSearchHybridSearchEngine:
                         "dimension": self.dimensions,
                         "method": {
                             "name": "hnsw",
-                            "space_type": "cosinesimil",
+                            # FAISS supports l2 & innerproduct in OpenSearch 2.17 (cosinesimil requires 2.19+).
+                            # All embeddings are L2-normalized to unit length, so innerproduct == cosine similarity.
+                            "space_type": "innerproduct",
                             "engine": "faiss",
                             "parameters": {
                                 "ef_construction": 128,
@@ -676,6 +679,12 @@ class OpenSearchHybridSearchEngine:
                 ):
                     pass
                 else:
+                    logger.error(
+                        "OpenSearch index creation failed for '%s' (HTTP %d): %s",
+                        self.index_name,
+                        create_resp.status_code,
+                        create_resp.text[:500],
+                    )
                     create_resp.raise_for_status()
         elif head_resp.status_code >= 400:
             head_resp.raise_for_status()
