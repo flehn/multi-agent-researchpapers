@@ -759,4 +759,85 @@ async def test_plain_english_4_subsections_and_cross_paper_synthesis(
     assert any(ev.get("event_name") == "FactExtraction" for ev in traces[0].events)
 
 
+def test_fact_only_search_ranking_and_endpoints(tmp_path: Path) -> None:
+    """Feed search matches verified fact content only (not paper-only title/citation metadata)."""
+    fact_store = LocalFactStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+
+    f1 = PaperFact(
+        fact_id="f-search-1",
+        paper_id="paper-alpha",
+        paper_title="Beyer UniqueTitleOnly Monograph",
+        citation_short="BEYERONLY ET AL., ARCHIVE, 2020",
+        claim_text="Image classifiers improved far less when evaluated on fresh human labels.",
+        highlight_phrase="far less when evaluated on fresh human labels",
+        plain_description="Headline accuracy gains partly reflect quirks of the original test labels.",
+        key_caveat="Only 19 models were tested on a single validation split.",
+        methodology_summary="Human raters relabeled the validation set independently.",
+        evidence_quote="Top models show smaller gains under Reassessed Labels.",
+        glossary=[
+            FactGlossaryTerm(
+                term="ReaL labels",
+                plain_meaning="Reassessed multi-label human annotations for ImageNet.",
+            )
+        ],
+        topics=["Label Quality", "Benchmarks"],
+        verification_status="verified",
+        verification_probability=0.95,
+    )
+    f2 = PaperFact(
+        fact_id="f-search-2",
+        paper_id="paper-beta",
+        paper_title="Whey Protein Timing Study",
+        citation_short="KHALIL ET AL., AJCN, 2023",
+        claim_text="A small whey protein preload before a meal lowered post-meal blood sugar spikes.",
+        highlight_phrase="lowered post-meal blood sugar spikes",
+        plain_description="Eating protein first slows digestion and softens glucose peaks.",
+        key_caveat="Most trials were short-term single-meal crossovers.",
+        topics=["Nutrition", "Blood Sugar"],
+        verification_status="verified",
+        verification_probability=0.92,
+    )
+    fact_store.save_facts_for_paper("paper-alpha", [f1])
+    fact_store.save_facts_for_paper("paper-beta", [f2])
+
+    profile = interest_store.get_profile("guest")
+    all_facts = fact_store.list_facts()
+
+    # Matches claim text
+    hits_claim = rank_feed_facts(all_facts, profile, query="human labels")
+    assert [c.fact_id for c in hits_claim] == ["f-search-1"]
+
+    # Matches glossary term / plain meaning
+    hits_glossary = rank_feed_facts(all_facts, profile, query="ReaL labels")
+    assert [c.fact_id for c in hits_glossary] == ["f-search-1"]
+
+    # Matches caveat / plain description
+    hits_caveat = rank_feed_facts(all_facts, profile, query="single-meal crossovers")
+    assert [c.fact_id for c in hits_caveat] == ["f-search-2"]
+
+    # Does NOT match paper-only title or author citation absent from the fact itself
+    assert rank_feed_facts(all_facts, profile, query="UniqueTitleOnly") == []
+    assert rank_feed_facts(all_facts, profile, query="BEYERONLY") == []
+
+    # Verify BFF GET /api/feed?q=... works for guests (facts only)
+    store = create_local_dynamodb_paper_store(tmp_path / "store", embedder=LocalHashEmbedder())
+    bff_app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/test",
+        require_auth=False,
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+    )
+    client = TestClient(bff_app)
+    res_match = client.get("/api/feed", params={"q": "blood sugar spikes"})
+    assert res_match.status_code == 200
+    assert [item["fact_id"] for item in res_match.json()["items"]] == ["f-search-2"]
+
+    res_paper_only = client.get("/api/feed", params={"q": "UniqueTitleOnly"})
+    assert res_paper_only.status_code == 200
+    assert res_paper_only.json()["items"] == []
+
+
+
 

@@ -913,11 +913,73 @@ def _tokenize_for_match(text: str) -> set[str]:
     }
 
 
+def _score_fact_search_match(fact: PaperFact, query: str) -> float:
+    """Score a PaperFact against a search query using fact content fields only.
+
+    Intentionally excludes paper-level metadata (paper_title, citation_short,
+    supporting_citations, paper_id) so feed search matches verified facts only.
+    """
+    q_clean = " ".join((query or "").lower().split())
+    if not q_clean:
+        return 0.0
+    terms = re.findall(r"[a-z0-9]+", q_clean)
+    if not terms:
+        terms = q_clean.split()
+    if not terms:
+        return 0.0
+
+    claim_blob = " ".join(
+        part for part in (fact.claim_text, fact.highlight_phrase, fact.framing) if part
+    ).lower()
+    context_blob = " ".join(
+        part
+        for part in (
+            fact.plain_description,
+            fact.key_caveat,
+            fact.methodology_summary,
+            fact.evidence_quote,
+            fact.revision_note,
+            fact.sample_size,
+            fact.study_design_label,
+        )
+        if part
+    ).lower()
+    meta_parts: list[str] = list(fact.topics or [])
+    for entry in fact.glossary or []:
+        if entry.term:
+            meta_parts.append(entry.term)
+        if entry.plain_meaning:
+            meta_parts.append(entry.plain_meaning)
+    meta_blob = " ".join(meta_parts).lower()
+
+    combined_blob = f"{claim_blob}\n{context_blob}\n{meta_blob}"
+    if not all(term in combined_blob for term in terms):
+        return 0.0
+
+    score = 0.5
+    if q_clean in claim_blob:
+        score += 6.0
+    elif q_clean in context_blob:
+        score += 3.5
+    elif q_clean in meta_blob:
+        score += 2.5
+
+    denom = max(1, len(terms))
+    claim_hits = sum(1 for t in terms if t in claim_blob)
+    context_hits = sum(1 for t in terms if t in context_blob)
+    meta_hits = sum(1 for t in terms if t in meta_blob)
+    score += 2.5 * (claim_hits / denom)
+    score += 1.2 * (context_hits / denom)
+    score += 0.8 * (meta_hits / denom)
+    return round(score, 4)
+
+
 def rank_feed_facts(
     facts: list[PaperFact],
     profile: UserInterestProfile,
     *,
     topic_filter: str | None = None,
+    query: str | None = None,
     saved_only: bool = False,
     include_unverified: bool = False,
     limit: int = 40,
@@ -931,6 +993,7 @@ def rank_feed_facts(
     muted_slugs = {i.slug for i in profile.interests if i.muted}
     active_interests = [i for i in profile.interests if not i.muted]
     filter_slug = normalize_topic_slug(topic_filter or "")
+    cleaned_query = " ".join((query or "").split())
 
     scored: list[tuple[float, FeedFactCard]] = []
     for raw_fact in facts:
@@ -946,6 +1009,12 @@ def rank_feed_facts(
         if saved_only and fact.fact_id not in saved_set:
             continue
 
+        query_score = 0.0
+        if cleaned_query:
+            query_score = _score_fact_search_match(fact, cleaned_query)
+            if query_score <= 0.0:
+                continue
+
         fact_slugs = {normalize_topic_slug(t) for t in fact.topics if normalize_topic_slug(t)}
         fact_slugs.add(normalize_topic_slug(fact.visual_theme))
         fact_tokens = _tokenize_for_match(
@@ -957,8 +1026,14 @@ def rank_feed_facts(
             if filter_slug not in fact_slugs and not (filter_tokens and filter_tokens <= fact_tokens):
                 continue
 
-        # Suppress facts whose primary topics are explicitly muted (unless explicitly filtered/saved)
-        if muted_slugs and not saved_only and not filter_slug and (fact_slugs & muted_slugs):
+        # Suppress facts whose primary topics are explicitly muted (unless explicitly filtered/searched/saved)
+        if (
+            muted_slugs
+            and not saved_only
+            and not filter_slug
+            and not cleaned_query
+            and (fact_slugs & muted_slugs)
+        ):
             continue
 
         interest_score = 0.0
@@ -986,7 +1061,13 @@ def rank_feed_facts(
         freshness_score = math.pow(0.5, age_days / 21.0) * 0.85
         saved_boost = 0.25 if fact.fact_id in saved_set else 0.0
 
-        total_score = round(interest_score + rigor_score + freshness_score + saved_boost, 4)
+        if cleaned_query:
+            total_score = round(
+                query_score + (interest_score * 0.25) + rigor_score + freshness_score + saved_boost,
+                4,
+            )
+        else:
+            total_score = round(interest_score + rigor_score + freshness_score + saved_boost, 4)
         visual_url = (
             f"/api/papers/{fact.paper_id}/visuals/{fact.visual_asset_id}"
             if fact.visual_asset_id
@@ -1003,6 +1084,9 @@ def rank_feed_facts(
         scored.append((total_score, card))
 
     scored.sort(key=lambda pair: (pair[0], pair[1].created_at_ms), reverse=True)
+
+    if cleaned_query:
+        return [card for _, card in scored[:limit]]
 
     # Diversity pass: avoid placing multiple facts from the same paper back-to-back
     result: list[FeedFactCard] = []
@@ -1200,19 +1284,30 @@ class DynamoDBFactStore(FactStore):
         return normalized
 
     def list_facts(self, limit: int = 200) -> list[PaperFact]:
-        resp = self._table.query(
-            KeyConditionExpression=Key("PK").eq("FACT#GLOBAL"),
-            ScanIndexForward=False,
-            Limit=limit,
-        )
         facts: list[PaperFact] = []
-        for item in resp.get("Items") or []:
-            payload = item.get("payload")
-            if isinstance(payload, str) and payload:
-                try:
-                    facts.append(PaperFact.model_validate_json(payload).ensure_defaults())
-                except Exception:
-                    continue
+        last_key = None
+        while len(facts) < limit:
+            remaining = limit - len(facts)
+            query_kwargs: dict[str, object] = {
+                "KeyConditionExpression": Key("PK").eq("FACT#GLOBAL"),
+                "ScanIndexForward": False,
+                "Limit": remaining,
+            }
+            if last_key is not None:
+                query_kwargs["ExclusiveStartKey"] = last_key
+            resp = self._table.query(**query_kwargs)
+            for item in resp.get("Items") or []:
+                payload = item.get("payload")
+                if isinstance(payload, str) and payload:
+                    try:
+                        facts.append(PaperFact.model_validate_json(payload).ensure_defaults())
+                    except Exception:
+                        continue
+                if len(facts) >= limit:
+                    break
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
         return facts
 
     def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:

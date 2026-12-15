@@ -2052,6 +2052,7 @@ def create_app(
     @app.get("/feed", response_model=FeedResponse)
     def get_feed(
         topic: str | None = None,
+        q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
         limit: int = 40,
@@ -2076,7 +2077,8 @@ def create_app(
                     )
         else:
             profile = UserInterestProfile()
-        all_facts = facts.list_facts(limit=400)
+        fetch_limit = 1000 if (q and q.strip()) else 400
+        all_facts = facts.list_facts(limit=fetch_limit)
         verified_count = sum(1 for f in all_facts if f.verification_status == "verified")
         papers_with_facts_ids = {f.paper_id for f in all_facts}
         papers_with_facts = sum(1 for p in all_papers if p.paper_id in papers_with_facts_ids)
@@ -2087,6 +2089,7 @@ def create_app(
             all_facts,
             profile,
             topic_filter=topic,
+            query=q,
             saved_only=saved_only if user is not None else False,
             include_unverified=effective_include_unverified,
             limit=max(1, min(limit, 100)),

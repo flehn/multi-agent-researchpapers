@@ -171,6 +171,35 @@ function DismissIcon() {
   );
 }
 
+function matchesFactLocally(fact: FeedFactCard, query: string): boolean {
+  const cleaned = query.trim().toLowerCase();
+  if (!cleaned) return true;
+  const terms = cleaned.match(/[a-z0-9]+/g) ?? cleaned.split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return true;
+  const glossaryParts: string[] = [];
+  for (const entry of fact.glossary ?? []) {
+    if (entry.term) glossaryParts.push(entry.term);
+    if (entry.plain_meaning) glossaryParts.push(entry.plain_meaning);
+  }
+  const haystack = [
+    fact.claim_text,
+    fact.highlight_phrase,
+    fact.framing,
+    fact.plain_description ?? "",
+    fact.key_caveat,
+    fact.methodology_summary ?? "",
+    fact.evidence_quote,
+    fact.revision_note ?? "",
+    fact.sample_size,
+    fact.study_design_label,
+    ...fact.topics,
+    ...glossaryParts,
+  ]
+    .join("\n")
+    .toLowerCase();
+  return terms.every((t) => haystack.includes(t));
+}
+
 export function FeedPage({
   accessToken,
   cognitoReady,
@@ -186,6 +215,8 @@ export function FeedPage({
 
   const [activeTopic, setActiveTopic] = useState<string | null>(null);
   const [savedOnly, setSavedOnly] = useState(false);
+  const [factQuery, setFactQuery] = useState("");
+  const [debouncedFactQuery, setDebouncedFactQuery] = useState("");
   const [corpusTopics, setCorpusTopics] = useState<string[]>([]);
   const [newInterest, setNewInterest] = useState("");
   const [addingInterest, setAddingInterest] = useState(false);
@@ -193,6 +224,7 @@ export function FeedPage({
   const [interestsOpen, setInterestsOpen] = useState(false);
   const [topicSearch, setTopicSearch] = useState("");
   const interestsDropdownRef = useRef<HTMLElement | null>(null);
+  const loadSeqRef = useRef(0);
 
   const [backfilling, setBackfilling] = useState(false);
   const [backfillResult, setBackfillResult] = useState<BackfillFactsResult | null>(null);
@@ -205,6 +237,18 @@ export function FeedPage({
       setSavedOnly(false);
     }
   }, [isGuest, savedOnly]);
+
+  useEffect(() => {
+    const trimmed = factQuery.trim();
+    if (!trimmed) {
+      setDebouncedFactQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedFactQuery(trimmed);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [factQuery]);
 
   useEffect(() => {
     if (!interestsOpen) {
@@ -233,16 +277,19 @@ export function FeedPage({
   }, [interestsOpen]);
 
   const loadFeed = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const data = await getFeed(accessToken, {
         topic: activeTopic,
+        query: debouncedFactQuery || null,
         savedOnly: isGuest ? false : savedOnly,
         limit: 48,
       });
+      if (seq !== loadSeqRef.current) return;
       setFeed(data);
-      if (!activeTopic && !savedOnly && data.items.length > 0) {
+      if (!activeTopic && !savedOnly && !debouncedFactQuery && data.items.length > 0) {
         const counts = new Map<string, number>();
         for (const item of data.items) {
           for (const t of item.topics) {
@@ -260,11 +307,14 @@ export function FeedPage({
         }
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load Knowledge Timeline.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [accessToken, isGuest, activeTopic, savedOnly]);
+  }, [accessToken, isGuest, activeTopic, debouncedFactQuery, savedOnly]);
 
   useEffect(() => {
     void loadFeed();
@@ -445,7 +495,15 @@ export function FeedPage({
     setInterestsOpen(false);
   };
 
-  const items = feed?.items ?? [];
+  const trimmedFactQuery = factQuery.trim();
+  const isSearchingFacts =
+    trimmedFactQuery !== "" && (loading || trimmedFactQuery !== debouncedFactQuery);
+
+  const items = useMemo(() => {
+    const raw = feed?.items ?? [];
+    if (!trimmedFactQuery) return raw;
+    return raw.filter((fact) => matchesFactLocally(fact, trimmedFactQuery));
+  }, [feed, trimmedFactQuery]);
 
   const paperGroups = useMemo<PaperFactGroup[]>(() => {
     const byKey = new Map<string, PaperFactGroup>();
@@ -497,141 +555,216 @@ export function FeedPage({
   }, [items]);
 
   return (
-    <div className="feed-page">
-      <header className="feed-header">
-        <div className="feed-header-copy">
-          <p className="feed-eyebrow">PAPER-BACKED KNOWLEDGE TIMELINE</p>
-          <h2>Research Briefings</h2>
-          <p className="feed-subtitle">
-            {isGuest ? (
-              <>
-                Atomic, evidence-rated findings distilled from peer-reviewed papers and verified
-                against primary sources by <code>gemini-decision-1</code>.
-              </>
-            ) : (
-              <>
-                Atomic, evidence-rated findings distilled from your research archive, verified
-                against primary sources by <code>gemini-decision-1</code>, and ranked for your
-                evolving interests.
-              </>
-            )}
-          </p>
-        </div>
+    <main className="feed-page" aria-label="Research Briefings">
+      <div className="feed-page-inner">
+        <header className="feed-editorial-hero">
+          <img
+            src="/images/feed-briefings.jpg"
+            alt="Minimalist travertine research gallery and reading salon"
+            className="feed-editorial-hero-img"
+          />
+          <div className="feed-editorial-hero-scrim" aria-hidden="true" />
 
-        <div className="feed-header-actions">
-          <div className="feed-stats-strip">
-            <div className="feed-stat">
-              <span className="feed-stat-num">{items.length}</span>
-              <span className="feed-stat-label">Cards</span>
+          <div className="feed-glass-plate">
+            <span className="feed-glass-kicker">Paper-Backed Knowledge Timeline</span>
+            <h2>Research Briefings</h2>
+            <p>
+              {isGuest ? (
+                <>
+                  Atomic, evidence-rated findings distilled from peer-reviewed papers and verified
+                  against primary sources by <code>gemini-decision-1</code>.
+                </>
+              ) : (
+                <>
+                  Atomic, evidence-rated findings distilled from your research archive, verified
+                  against primary sources by <code>gemini-decision-1</code>, and ranked for your
+                  evolving interests.
+                </>
+              )}
+            </p>
+          </div>
+
+          <div className="feed-hero-metrics" aria-label="Briefings overview">
+            <div className="feed-hero-metric">
+              <span className="feed-hero-metric-val">{items.length}</span>
+              <span className="feed-hero-metric-lbl">
+                {trimmedFactQuery ? "Matches" : "Cards"}
+              </span>
             </div>
-            <div className="feed-stat">
-              <span className="feed-stat-num">{feed?.total_verified_facts ?? 0}</span>
-              <span className="feed-stat-label">Verified</span>
+            <div className="feed-hero-metric">
+              <span className="feed-hero-metric-val">{feed?.total_verified_facts ?? 0}</span>
+              <span className="feed-hero-metric-lbl">Verified</span>
             </div>
-            <div className="feed-stat">
-              <span className="feed-stat-num">
+            <div className="feed-hero-metric">
+              <span className="feed-hero-metric-val">
                 {feed ? `${feed.papers_with_facts}/${feed.papers_total}` : "0/0"}
               </span>
-              <span className="feed-stat-label">Papers Indexed</span>
+              <span className="feed-hero-metric-lbl">Papers Indexed</span>
             </div>
           </div>
+        </header>
 
-          {!isGuest && (
-            <div className="feed-filter-controls">
-              <div className="seg-group" role="tablist" aria-label="Feed filter">
-                <button
-                  type="button"
-                  className={!savedOnly ? "seg-btn active" : "seg-btn"}
-                  onClick={() => setSavedOnly(false)}
+        <div className="feed-body-layout">
+          <aside className="feed-search-aside" aria-label="Search facts">
+            <div className="feed-search-card">
+              <div className="feed-search-card-head">
+                <h3>Search Facts</h3>
+                <span className="feed-search-scope-badge">Facts only</span>
+              </div>
+              <div className="paper-search-box feed-fact-search-box">
+                <svg
+                  className="paper-search-icon"
+                  viewBox="0 0 18 18"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  aria-hidden="true"
                 >
-                  For You
-                </button>
+                  <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+                  <path
+                    d="M12.2 12.2L15.5 15.5"
+                    stroke="currentColor"
+                    strokeWidth="1.25"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <input
+                  id="input-feed-fact-search"
+                  type="text"
+                  placeholder="Search claims, caveats, terms..."
+                  value={factQuery}
+                  onChange={(e) => setFactQuery(e.target.value)}
+                  aria-label="Search facts only"
+                />
+                {factQuery && (
+                  <button
+                    type="button"
+                    className="search-clear-btn"
+                    onClick={() => setFactQuery("")}
+                    aria-label="Clear fact search"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+              <div className="feed-search-meta">
+                <span className="feed-search-hint">
+                  {trimmedFactQuery
+                    ? isSearchingFacts
+                      ? "Searching verified facts..."
+                      : `${items.length} ${items.length === 1 ? "fact" : "facts"} matched`
+                    : "Searches verified claims, explanations, caveats & glossary terms only."}
+                </span>
+                {trimmedFactQuery && (
+                  <button
+                    type="button"
+                    className="text-toggle-btn feed-search-reset-btn"
+                    onClick={() => setFactQuery("")}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+          </aside>
+
+          <div className="feed-main-col">
+            {!isGuest && (
+              <div className="feed-toolbar">
+                <div className="seg-group" role="tablist" aria-label="Feed filter">
+                  <button
+                    type="button"
+                    className={!savedOnly ? "seg-btn active" : "seg-btn"}
+                    onClick={() => setSavedOnly(false)}
+                  >
+                    For You
+                  </button>
+                  <button
+                    type="button"
+                    className={savedOnly ? "seg-btn active" : "seg-btn"}
+                    onClick={() => setSavedOnly(true)}
+                  >
+                    Saved
+                    {(feed?.profile.saved_fact_ids.length ?? 0) > 0 && (
+                      <span className="tab-count-badge">
+                        {feed?.profile.saved_fact_ids.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
                 <button
+                  id="btn-backfill-facts"
                   type="button"
-                  className={savedOnly ? "seg-btn active" : "seg-btn"}
-                  onClick={() => setSavedOnly(true)}
+                  className="btn secondary"
+                  disabled={backfilling || loading}
+                  onClick={() => void handleBackfill(false)}
+                  title="Extract & verify 2-5 atomic facts from existing papers that have not been indexed yet"
                 >
-                  Saved
-                  {(feed?.profile.saved_fact_ids.length ?? 0) > 0 && (
-                    <span className="tab-count-badge">{feed?.profile.saved_fact_ids.length}</span>
-                  )}
+                  {backfilling
+                    ? "Extracting..."
+                    : feed && feed.papers_needing_backfill > 0
+                      ? `Extract Facts (${feed.papers_needing_backfill})`
+                      : "Backfill Facts"}
                 </button>
               </div>
-              <button
-                id="btn-backfill-facts"
-                type="button"
-                className="btn secondary"
-                disabled={backfilling || loading}
-                onClick={() => void handleBackfill(false)}
-                title="Extract & verify 2-5 atomic facts from existing papers that have not been indexed yet"
-              >
-                {backfilling
-                  ? "Extracting..."
-                  : feed && feed.papers_needing_backfill > 0
-                    ? `Extract Facts (${feed.papers_needing_backfill})`
-                    : "Backfill Facts"}
-              </button>
-            </div>
-          )}
-        </div>
-      </header>
+            )}
 
-      {error && (
-        <div className="banner-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            className="banner-error-close"
-            onClick={() => setError(null)}
-            aria-label="Dismiss error"
-          >
-            ×
-          </button>
-        </div>
-      )}
+            {error && (
+              <div className="banner-error" role="alert">
+                <span>{error}</span>
+                <button
+                  type="button"
+                  className="banner-error-close"
+                  onClick={() => setError(null)}
+                  aria-label="Dismiss error"
+                >
+                  ×
+                </button>
+              </div>
+            )}
 
-      {backfillResult && (
-        <div className="feed-backfill-banner">
-          <span>
-            Processed <strong>{backfillResult.papers_processed}</strong> paper(s) · created{" "}
-            <strong>{backfillResult.facts_created}</strong> fact card(s) (
-            <strong>{backfillResult.facts_verified}</strong> verified by{" "}
-            <code>gemini-decision-1</code>
-            {backfillResult.facts_rejected > 0
-              ? `, ${backfillResult.facts_rejected} filtered out`
-              : ""}
-            ).
-          </span>
-          <button
-            type="button"
-            className="btn-link"
-            onClick={() => setBackfillResult(null)}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+            {backfillResult && (
+              <div className="feed-backfill-banner">
+                <span>
+                  Processed <strong>{backfillResult.papers_processed}</strong> paper(s) · created{" "}
+                  <strong>{backfillResult.facts_created}</strong> fact card(s) (
+                  <strong>{backfillResult.facts_verified}</strong> verified by{" "}
+                  <code>gemini-decision-1</code>
+                  {backfillResult.facts_rejected > 0
+                    ? `, ${backfillResult.facts_rejected} filtered out`
+                    : ""}
+                  ).
+                </span>
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={() => setBackfillResult(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
-      {!isGuest && feed && feed.papers_needing_backfill > 0 && !backfilling && (
-        <div className="feed-notice-bar">
-          <div>
-            <strong>
-              {feed.papers_needing_backfill} existing paper
-              {feed.papers_needing_backfill === 1 ? "" : "s"}
-            </strong>{" "}
-            in your library can be distilled into verified Qualia-style knowledge cards.
-          </div>
-          <button
-            type="button"
-            className="btn primary"
-            onClick={() => void handleBackfill(false)}
-          >
-            Extract &amp; Verify Now
-          </button>
-        </div>
-      )}
+            {!isGuest && feed && feed.papers_needing_backfill > 0 && !backfilling && (
+              <div className="feed-notice-bar">
+                <div>
+                  <strong>
+                    {feed.papers_needing_backfill} existing paper
+                    {feed.papers_needing_backfill === 1 ? "" : "s"}
+                  </strong>{" "}
+                  in your library can be distilled into verified Qualia-style knowledge cards.
+                </div>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void handleBackfill(false)}
+                >
+                  Extract &amp; Verify Now
+                </button>
+              </div>
+            )}
 
-      {/* User Interest Profile Dropdown (or Public Topic Explorer for guests) */}
+            {/* User Interest Profile Dropdown (or Public Topic Explorer for guests) */}
       {isGuest ? (
         <section
           ref={interestsDropdownRef}
@@ -978,22 +1111,49 @@ export function FeedPage({
       ) : items.length === 0 ? (
         <div className="feed-empty-state">
           <h3>
-            {savedOnly
-              ? "No saved cards yet"
-              : activeTopic
-                ? `No verified facts matching "${activeTopic}" yet`
-                : "Research briefings are ready"}
+            {isSearchingFacts
+              ? "Searching verified facts..."
+              : trimmedFactQuery
+                ? `No verified facts matching "${trimmedFactQuery}"`
+                : savedOnly
+                  ? "No saved cards yet"
+                  : activeTopic
+                    ? `No verified facts matching "${activeTopic}" yet`
+                    : "Research briefings are ready"}
           </h3>
           <p>
-            {activeTopic
-              ? "Try switching back to All Topics to browse all verified findings."
-              : !isGuest && feed && feed.papers_total > 0
-                ? `You have ${feed.papers_total} paper(s) in your archive. Click "Extract Facts from Library" to distill 2-5 verified editorial cards from each paper.`
-                : isGuest
-                  ? "No verified research briefings have been published yet. Sign in to add papers and generate verified cards."
-                  : "Upload a paper or paste a research URL in the Papers tab—every ingested paper automatically generates 2-5 verified editorial fact cards here."}
+            {isSearchingFacts
+              ? "Checking claims, explanations, caveats, and glossary terms across indexed facts."
+              : trimmedFactQuery
+                ? "Fact search looks inside verified claims, explanations, caveats, and glossary terms only. Try another term or clear the search."
+                : activeTopic
+                  ? "Try switching back to All Topics to browse all verified findings."
+                  : !isGuest && feed && feed.papers_total > 0
+                    ? `You have ${feed.papers_total} paper(s) in your archive. Click "Extract Facts from Library" to distill 2-5 verified editorial cards from each paper.`
+                    : isGuest
+                      ? "No verified research briefings have been published yet. Sign in to add papers and generate verified cards."
+                      : "Upload a paper or paste a research URL in the Papers tab—every ingested paper automatically generates 2-5 verified editorial fact cards here."}
           </p>
-          {activeTopic ? (
+          {trimmedFactQuery && !isSearchingFacts ? (
+            <div className="feed-empty-actions">
+              <button
+                type="button"
+                className="btn secondary"
+                onClick={() => setFactQuery("")}
+              >
+                Clear Fact Search
+              </button>
+              {activeTopic && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => setActiveTopic(null)}
+                >
+                  Show All Topics
+                </button>
+              )}
+            </div>
+          ) : activeTopic ? (
             <button
               type="button"
               className="btn secondary"
@@ -1031,6 +1191,12 @@ export function FeedPage({
                 <>
                   {" "}
                   for <strong>{activeTopic}</strong>
+                </>
+              ) : null}
+              {trimmedFactQuery ? (
+                <>
+                  {" "}
+                  matching <strong>“{trimmedFactQuery}”</strong>
                 </>
               ) : null}
             </span>
@@ -1473,6 +1639,9 @@ export function FeedPage({
           </div>
         </div>
       )}
-    </div>
+          </div>
+        </div>
+      </div>
+    </main>
   );
 }

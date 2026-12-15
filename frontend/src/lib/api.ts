@@ -2344,6 +2344,7 @@ export async function getFeed(
   token: string | null,
   opts?: {
     topic?: string | null;
+    query?: string | null;
     savedOnly?: boolean;
     includeUnverified?: boolean;
     limit?: number;
@@ -2351,6 +2352,7 @@ export async function getFeed(
 ): Promise<FeedResponse> {
   const params = new URLSearchParams();
   if (opts?.topic) params.set("topic", opts.topic);
+  if (opts?.query && opts.query.trim()) params.set("q", opts.query.trim());
   if (opts?.savedOnly) params.set("saved_only", "true");
   if (typeof opts?.includeUnverified === "boolean") {
     params.set("include_unverified", opts.includeUnverified ? "true" : "false");
