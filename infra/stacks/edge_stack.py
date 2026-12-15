@@ -413,8 +413,50 @@ class EdgeStack(Stack):
                         ),
                     ),
                     wafv2.CfnWebACL.RuleProperty(
-                        name="RateLimitPerIp",
+                        name="AWSManagedRulesAmazonIpReputationList",
                         priority=3,
+                        override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
+                        statement=wafv2.CfnWebACL.StatementProperty(
+                            managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
+                                vendor_name="AWS",
+                                name="AWSManagedRulesAmazonIpReputationList",
+                            )
+                        ),
+                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                            cloud_watch_metrics_enabled=True,
+                            metric_name="AmazonIpReputationList",
+                            sampled_requests_enabled=True,
+                        ),
+                    ),
+                    wafv2.CfnWebACL.RuleProperty(
+                        name="BlockScannerPaths",
+                        priority=4,
+                        action=wafv2.CfnWebACL.RuleActionProperty(block={}),
+                        statement=wafv2.CfnWebACL.StatementProperty(
+                            regex_match_statement=wafv2.CfnWebACL.RegexMatchStatementProperty(
+                                regex_string=r"(/\.(env|git|hg|svn)|/wp-(admin|login|includes|content)|/phpmyadmin|/boaform|/actuator|\.php($|\?))",
+                                field_to_match=wafv2.CfnWebACL.FieldToMatchProperty(uri_path={}),
+                                text_transformations=[
+                                    wafv2.CfnWebACL.TextTransformationProperty(
+                                        priority=0,
+                                        type="URL_DECODE",
+                                    ),
+                                    wafv2.CfnWebACL.TextTransformationProperty(
+                                        priority=1,
+                                        type="LOWERCASE",
+                                    ),
+                                ],
+                            )
+                        ),
+                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                            cloud_watch_metrics_enabled=True,
+                            metric_name="BlockScannerPaths",
+                            sampled_requests_enabled=True,
+                        ),
+                    ),
+                    wafv2.CfnWebACL.RuleProperty(
+                        name="RateLimitPerIp",
+                        priority=5,
                         action=wafv2.CfnWebACL.RuleActionProperty(block={}),
                         statement=wafv2.CfnWebACL.StatementProperty(
                             rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(

@@ -126,6 +126,7 @@ class Settings(BaseSettings):
     max_total_tokens: int = Field(default=128000, ge=256)
     max_tool_calls_per_invocation: int = Field(default=200, ge=1, le=500)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
+    model_context_window_limit: int = Field(default=128000, ge=4096, le=2000000)
     context_compression_threshold: float = Field(default=0.15, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
 
@@ -329,8 +330,10 @@ class Settings(BaseSettings):
                 "conversation_manager": (
                     f"SummarizingConversationManager("
                     f"proactive_threshold={self.context_compression_threshold}, "
-                    f"preserve_recent={self.summary_preserve_recent_messages})"
+                    f"preserve_recent={self.summary_preserve_recent_messages}, "
+                    f"context_window_limit={self.model_context_window_limit})"
                 ),
+                "model_context_window_limit": self.model_context_window_limit,
                 "orchestrator_max_turns": self.orchestrator_max_turns,
                 "max_total_tokens": self.max_total_tokens,
                 "max_tool_calls_per_invocation": self.max_tool_calls_per_invocation,

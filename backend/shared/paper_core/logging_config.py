@@ -18,14 +18,16 @@ _NOISY_THIRD_PARTY_LOGGERS = (
     "boto3",
     "urllib3",
     "httpx",
+    "httpx2",
     "httpcore",
+    "openai",
 )
 
 _AFC_DISABLED_SUBSTRING = "not compatible with automatic function calling (AFC)"
 
 
 class PingAccessLogFilter(logging.Filter):
-    """Drop successful ``GET /ping`` health-check access log lines."""
+    """Drop successful ``GET /ping`` and ``HEAD /ping`` health-check access log lines."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -34,8 +36,14 @@ class PingAccessLogFilter(logging.Filter):
             return True
         if "/ping" not in message:
             return True
-        # Only suppress healthy 200 GET /ping responses; keep errors/non-200s.
-        return not ("GET /ping" in message and " 200" in message)
+        is_ping_request = (
+            "GET /ping " in message
+            or "GET /ping?" in message
+            or "HEAD /ping " in message
+            or "HEAD /ping?" in message
+        )
+        # Only suppress healthy 200 /ping responses; keep errors/non-200s.
+        return not (is_ping_request and " 200" in message)
 
 
 class GeminiAfcWarningFilter(logging.Filter):
@@ -49,9 +57,9 @@ class GeminiAfcWarningFilter(logging.Filter):
         return _AFC_DISABLED_SUBSTRING not in message
 
 
-def _attach_filter_once(logger: logging.Logger, filter_cls: type[logging.Filter]) -> None:
-    if not any(isinstance(existing, filter_cls) for existing in logger.filters):
-        logger.addFilter(filter_cls())
+def _attach_filter_once(target: logging.Logger | logging.Handler, filter_cls: type[logging.Filter]) -> None:
+    if not any(isinstance(existing, filter_cls) for existing in target.filters):
+        target.addFilter(filter_cls())
 
 
 def configure_service_logging(service_name: str, level: str | None = None) -> logging.Logger:
@@ -77,7 +85,10 @@ def configure_service_logging(service_name: str, level: str | None = None) -> lo
     for noisy in _NOISY_THIRD_PARTY_LOGGERS:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
-    _attach_filter_once(logging.getLogger("uvicorn.access"), PingAccessLogFilter)
+    uvicorn_access = logging.getLogger("uvicorn.access")
+    _attach_filter_once(uvicorn_access, PingAccessLogFilter)
+    for handler in uvicorn_access.handlers:
+        _attach_filter_once(handler, PingAccessLogFilter)
     _attach_filter_once(logging.getLogger("google_genai.models"), GeminiAfcWarningFilter)
 
     return logging.getLogger(f"app.{service_name}")

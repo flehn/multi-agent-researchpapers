@@ -538,22 +538,29 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     if self._rerank_budget_ms > 0.0
                     else await coro
                 )
-                reranked_entries: list[MemoryEntry] = []
-                for idx, score in ranked:
-                    if 0 <= idx < len(candidates):
-                        entry = candidates[idx]
-                        meta = dict(entry.metadata or {})
-                        meta["_rerank_score"] = score
-                        reranked_entries.append(
-                            MemoryEntry(
-                                content=entry.content,
-                                store_name=entry.store_name,
-                                metadata=meta,
+                fallback_reason = str(
+                    getattr(self._reranker, "last_fallback_reason", "") or ""
+                ).strip()
+                if fallback_reason:
+                    telemetry.rerank_skipped = True
+                    telemetry.rerank_skip_reason = fallback_reason
+                else:
+                    reranked_entries: list[MemoryEntry] = []
+                    for idx, score in ranked:
+                        if 0 <= idx < len(candidates):
+                            entry = candidates[idx]
+                            meta = dict(entry.metadata or {})
+                            meta["_rerank_score"] = score
+                            reranked_entries.append(
+                                MemoryEntry(
+                                    content=entry.content,
+                                    store_name=entry.store_name,
+                                    metadata=meta,
+                                )
                             )
-                        )
-                if reranked_entries:
-                    final_entries = reranked_entries[:requested]
-                    reranker_used = True
+                    if reranked_entries:
+                        final_entries = reranked_entries[:requested]
+                        reranker_used = True
             except TimeoutError:
                 telemetry.rerank_skipped = True
                 telemetry.rerank_skip_reason = "budget_timeout"

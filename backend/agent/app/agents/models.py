@@ -98,6 +98,10 @@ class ModelProviderFactory:
         )
         return provider != "openrouter"
 
+    def _resolve_context_window_limit(self) -> int:
+        """Return explicit context window limit so Strands proactive compression does not warn or fall back to 200k."""
+        return int(self.settings.model_context_window_limit)
+
     def _build_openrouter_model(
         self,
         *,
@@ -131,6 +135,7 @@ class ModelProviderFactory:
                 },
             },
             model_id=model_id,
+            context_window_limit=self._resolve_context_window_limit(),
             params=params,
         )
 
@@ -218,6 +223,7 @@ class ModelProviderFactory:
             kwargs: dict[str, Any] = {
                 "client_args": {"api_key": api_key},
                 "model_id": effective_model_id,
+                "context_window_limit": self._resolve_context_window_limit(),
                 "params": params,
             }
             if use_search:
@@ -232,6 +238,7 @@ class ModelProviderFactory:
             model_id=effective_model_id,
             region_name=self.settings.aws_region,
             temperature=temperature,
+            context_window_limit=self._resolve_context_window_limit(),
         )
 
 
