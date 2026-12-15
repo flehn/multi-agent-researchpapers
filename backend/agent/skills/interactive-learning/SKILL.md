@@ -22,15 +22,13 @@ Use this skill when the user wants to learn a topic, understand concepts, explor
   - **Study design & causation**: set `proves_causation=True` only for true causal designs; `False` for correlational/observational studies.
   - **Sample adequacy**: report sample size and judge `large` / `moderate` / `small` / `not_applicable`.
   - **Main approach, findings, limitations, and 1–5 evidence rating** with a clear `rating_rationale`.
-- Always call `present_answer(...)` with the structured fields (`short_answer`, `confidence_level`, `confidence_summary`, `simple_explanation`, `everyday_analogy`, `key_takeaways`, `glossary`, `paper_evaluations`, `visuals`, `follow_up_questions`), then keep the final text reply concise.
+- Always call `present_answer(...)` with the structured fields (`short_answer`, `confidence_level`, `confidence_summary`, `simple_explanation`, `everyday_analogy`, `key_takeaways`, `glossary`, `paper_evaluations`, `visuals`, `follow_up_questions`). Keep field length proportional to the user's request (for a quick or "in 2 sentences" question, keep `simple_explanation` to 2–3 brief cards and `glossary` to only truly unfamiliar terms).
 
 ## 4. Follow-Up Deep Dives & Interactive Quizzing
-- At the end of an explanation, proactively propose **2–3 concrete follow-up deep dives** (e.g., mechanisms, edge cases, competing papers, or practical applications) AND ask if the user would like you to **ask them a few questions** to test and deepen their understanding.
+- Include **2–3 concrete follow-up deep dives** in `present_answer(follow_up_questions=[...])` (e.g., mechanisms, edge cases, competing papers, or an offer to quiz them).
 - When the user wants to be quizzed (or is answering your questions):
   - Ask one or a few clear, bite-sized questions at a time, give encouraging and specific feedback on each answer, and gently clear up any misconceptions.
 
-## 5. Track Questions, Answers & User Interests in `notebook`
-- Maintain a session-persisted learning log in `notebook` (e.g. notebook name `"learning_tracker"`):
-  - **User Interests & Goals**: note topics, domains, and angles the user shows curiosity about so future explanations, examples, and deep-dive proposals match their interests.
-  - **Quiz Questions & Progress**: write down every question you ask the user, record how they answered it (mastered / partial / misconception), and use that record to choose the right next question or review weak spots.
-  - **Assumptions & Open Gaps**: note any assumptions you made about the user's background or open questions to revisit.
+## 5. Track Study Sessions & Quiz Progress in `notebook` (Only When Active)
+- **Do NOT spend an extra tool turn creating or updating a `notebook` on a standalone one-off question.**
+- Only use `notebook` (e.g. `"learning_tracker"`) when the user is actively in a **multi-turn quiz/study session**, explicitly asks you to track/update their interests or learning notes, or has follow-up quiz progress to record. When you do update `notebook` in the same turn as answering, call `notebook` in parallel with `present_answer` rather than spending a separate blocking round-trip.

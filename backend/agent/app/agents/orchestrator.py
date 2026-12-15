@@ -98,7 +98,12 @@ from app.agents.tools import (
     build_paper_search_tools,
 )
 from app.config import Settings
-from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook, extract_loaded_skills
+from app.loop.hooks import (
+    AgentLoopTracerPlugin,
+    PresentAnswerEndTurnHook,
+    ToolQuotaHook,
+    extract_loaded_skills,
+)
 from app.loop.middleware import register_loop_middlewares
 from app.loop.working_memory import (
     WORKING_MEMORY_STATE_KEY,
@@ -111,6 +116,113 @@ from app.stash import StashWorkspace, prepare_stash_workspace
 MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
 MAX_RETURNED_VISUALS = 6
 _UNSET: Any = object()
+
+_TRIVIAL_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|yo|sup|good\s+(?:morning|afternoon|evening)|"
+    r"thanks|thank\s+you|thx|ok|okay|cool|great|bye|goodbye|new\s+chat|ping|test)[!.,?\s]*$",
+    re.IGNORECASE,
+)
+
+_EXTERNAL_PAPER_SEARCH_RE = re.compile(
+    r"(?:https?://|arxiv|pubmed|semantic\s+scholar|openalex|crossref|biorxiv|medrxiv|"
+    r"europepmc|\bpmc\b|dblp|unpaywall|openreview|doi\.org|\b10\.\d{4,9}/|paywall|"
+    r"\b(?:find|search|discover|look\s+up|lookup|fetch|download|ingest|add|import|crawl|"
+    r"external|online|internet|web|google)\b.{0,45}\b(?:paper|papers|study|studies|"
+    r"article|articles|pdf|preprint|literature|reference|references|citation|citations)\b|"
+    r"\b(?:add|save|ingest|download|import)\s+(?:this|that|these|those|all|number|#|the)\b)",
+    re.IGNORECASE,
+)
+
+_EXTERNAL_MCP_SKILLS = frozenset({"paper-ingestion", "literature-review"})
+
+
+def _is_trivial_non_rag_prompt(prompt: str) -> bool:
+    """Return True for short greetings/meta prompts that never need speculative RAG."""
+    cleaned = (prompt or "").strip()
+    return not cleaned or (len(cleaned) <= 32 and bool(_TRIVIAL_GREETING_RE.match(cleaned)))
+
+
+def _should_attach_paper_search_mcp(
+    prompt: str,
+    *,
+    routing: QueryRoutingDecision | None = None,
+    images: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Only attach the 18-tool paper-search MCP server when external discovery/ingestion is needed.
+
+    Avoids both the 7-22s cold-start stdio subprocess spawn and ~9k extra tool-schema tokens on
+    standard paper-library Q&A and chat turns.
+    """
+    if images:
+        return True
+    if routing is not None:
+        if routing.needs_external_search:
+            return True
+        if any(s in _EXTERNAL_MCP_SKILLS for s in (routing.selected_skills or [])):
+            return True
+    return bool(_EXTERNAL_PAPER_SEARCH_RE.search(prompt or ""))
+
+
+class _ShortAnswerStreamExtractor:
+    """Incrementally extracts plain text from the ``short_answer`` field of streaming ``present_answer`` JSON."""
+
+    _KEY_RE = re.compile(r'"short_answer"\s*:\s*"')
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._state: Literal["seeking", "reading", "done"] = "seeking"
+        self._escape = False
+        self._unicode_buf: str | None = None
+
+    def feed(self, chunk: str) -> str:
+        if not chunk or self._state == "done":
+            return ""
+        if self._state == "seeking":
+            self._buf += chunk
+            match = self._KEY_RE.search(self._buf)
+            if not match:
+                if len(self._buf) > 4096:
+                    self._buf = self._buf[-1024:]
+                return ""
+            rest = self._buf[match.end() :]
+            self._buf = ""
+            self._state = "reading"
+            return self._consume_string(rest)
+        return self._consume_string(chunk)
+
+    def _consume_string(self, text: str) -> str:
+        out: list[str] = []
+        for ch in text:
+            if self._state == "done":
+                break
+            if self._unicode_buf is not None:
+                self._unicode_buf += ch
+                if len(self._unicode_buf) == 4:
+                    with contextlib.suppress(ValueError):
+                        out.append(chr(int(self._unicode_buf, 16)))
+                    self._unicode_buf = None
+                continue
+            if self._escape:
+                self._escape = False
+                if ch == "n":
+                    out.append("\n")
+                elif ch == "t":
+                    out.append("\t")
+                elif ch == "r":
+                    out.append("\r")
+                elif ch == "u":
+                    self._unicode_buf = ""
+                else:
+                    out.append(ch)
+                continue
+            if ch == "\\":
+                self._escape = True
+                continue
+            if ch == '"':
+                self._state = "done"
+                break
+            out.append(ch)
+        return "".join(out)
 
 
 @dataclass(slots=True)
@@ -340,6 +452,7 @@ class AgentSystemFactory:
         )
         self._skills: list[Any] = self._preload_skill_sources(raw_skills)
         self._sandbox_factory = sandbox_factory
+        self._corpus_topics_cache: tuple[float, list[str]] | None = None
         self._paper_search_mcp_client: MCPClient | None = (
             create_paper_search_mcp_client(settings)
             if paper_search_mcp_client is _UNSET
@@ -524,21 +637,32 @@ class AgentSystemFactory:
                     if ev.paper_id and ev.paper_id not in target_ids:
                         target_ids.append(ev.paper_id)
             cited_papers: list[PaperMetadata] = []
-            for pid in target_ids[:4]:
-                doc = await self.paper_store.aget(pid)
-                if doc is not None:
-                    cited_papers.append(doc.metadata)
+            if target_ids:
+                loaded_docs = await asyncio.gather(
+                    *(self.paper_store.aget(pid) for pid in target_ids[:4]),
+                    return_exceptions=True,
+                )
+                for doc in loaded_docs:
+                    if doc is not None and not isinstance(doc, BaseException):
+                        cited_papers.append(doc.metadata)
             corpus_topics: list[str] = []
             if self.fact_store is not None:
-                for f in self.fact_store.list_facts(limit=100):
-                    corpus_topics.extend(f.topics)
+                now = time.monotonic()
+                cached = self._corpus_topics_cache
+                if cached is not None and (now - cached[0]) < 300.0:
+                    corpus_topics = cached[1]
+                else:
+                    facts = await asyncio.to_thread(self.fact_store.list_facts, limit=100)
+                    corpus_topics = [topic for f in facts for topic in f.topics]
+                    self._corpus_topics_cache = (now, corpus_topics)
             inferred = extract_topics_from_chat_turn(
                 prompt,
                 cited_papers=cited_papers,
                 known_topics=corpus_topics,
             )
             if inferred:
-                self.interest_store.record_passive_signals(
+                await asyncio.to_thread(
+                    self.interest_store.record_passive_signals,
                     user_id,
                     inferred,
                     source="chat",
@@ -689,6 +813,7 @@ class AgentSystemFactory:
         http_client: httpx.AsyncClient | None,
         active_sandbox: Sandbox | None,
         inline_pdf_bytes: bool = True,
+        include_paper_search_mcp: bool = True,
     ) -> list[Any]:
         """Assemble Q&A tools including Strands notebook and strictly sandboxed python_repl."""
         tools: list[Any] = [
@@ -734,7 +859,7 @@ class AgentSystemFactory:
                     http_client=http_client,
                 )
             )
-        if self._paper_search_mcp_client is not None:
+        if include_paper_search_mcp and self._paper_search_mcp_client is not None:
             tools.append(self._paper_search_mcp_client)
         # Strict isolation guard: only attach python_repl when backed by a real isolated Sandbox
         if (
@@ -956,6 +1081,8 @@ class AgentSystemFactory:
                 default_working_memory=working_memory,
             )
         )
+        if any(tool_name_of(t) == "present_answer" for t in effective_tools):
+            plugins.append(PresentAnswerEndTurnHook())
 
         effective_tool_quota = (
             max_tool_calls
@@ -3415,8 +3542,18 @@ class AgentSystemFactory:
             model_id_override=model_id,
         )
         inline_pdf_bytes = self.model_factory.supports_inline_pdf_blocks(model_id)
+        prefetch_task: asyncio.Task[Any] | None = None
         try:
-            # Focused Decision 1 pre-flight: prompt injection, RAG yes/no, and skill selection
+            if not _is_trivial_non_rag_prompt(prompt):
+                prefetch_task = self.paper_store.start_prefetch_search(
+                    prompt,
+                    allowed_paper_ids=paper_ids,
+                    max_search_results=self.settings.memory_top_k,
+                    session_id=session_id,
+                    trace_id=trace_id,
+                )
+
+            # Focused Decision 1 pre-flight: prompt injection, RAG yes/no, external search, and skills
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
@@ -3424,6 +3561,8 @@ class AgentSystemFactory:
                 explicit_paper_ids=paper_ids,
             )
             if routing is not None and routing.is_prompt_injection:
+                if prefetch_task is not None and not prefetch_task.done():
+                    prefetch_task.cancel()
                 reason = (
                     "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
                     f"(p={routing.prompt_injection_prob:.2f}, "
@@ -3461,6 +3600,10 @@ class AgentSystemFactory:
             )
 
             enable_rag = routing.needs_rag if routing is not None else True
+            if not enable_rag and prefetch_task is not None:
+                if not prefetch_task.done():
+                    prefetch_task.cancel()
+                prefetch_task = None
             on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
             memory_manager = self.paper_store.build_memory_manager(
                 allowed_paper_ids=paper_ids,
@@ -3470,14 +3613,22 @@ class AgentSystemFactory:
                 visual_hit_sink=on_visual_hit,
                 session_id=session_id,
                 trace_id=trace_id,
+                prefetched_query=prompt if prefetch_task is not None else None,
+                prefetched_task=prefetch_task,
             )
 
             active_sandbox = self._resolve_sandbox(session_id)
+            include_mcp = _should_attach_paper_search_mcp(
+                prompt,
+                routing=routing,
+                images=images,
+            )
             tools = self._build_qa_tools(
                 paper_ids=paper_ids,
                 http_client=http_client,
                 active_sandbox=active_sandbox,
                 inline_pdf_bytes=inline_pdf_bytes,
+                include_paper_search_mcp=include_mcp,
             )
             preactivated: list[str] | None = None
             if routing is not None:
@@ -3485,16 +3636,24 @@ class AgentSystemFactory:
                     preactivated = list(routing.selected_skills)
                 elif routing.load_learning_skill:
                     preactivated = ["interactive-learning"]
-            agent = self._build_paper_agent(
-                tools=tools,
-                working_memory=wm,
-                memory_manager=memory_manager,
-                session_id=session_id,
-                user_id=user_id,
-                enable_web_search=self.settings.enable_web_search,
-                sandbox=active_sandbox,
-                preactivated_skills=preactivated,
-                model_id_override=model_id,
+
+            def _build_agent() -> Agent:
+                return self._build_paper_agent(
+                    tools=tools,
+                    working_memory=wm,
+                    memory_manager=memory_manager,
+                    session_id=session_id,
+                    user_id=user_id,
+                    enable_web_search=self.settings.enable_web_search,
+                    sandbox=active_sandbox,
+                    preactivated_skills=preactivated,
+                    model_id_override=model_id,
+                )
+
+            agent = (
+                await asyncio.to_thread(_build_agent)
+                if include_mcp and self._paper_search_mcp_client is not None
+                else _build_agent()
             )
 
             invocation_state: dict[str, Any] = {
@@ -3567,27 +3726,29 @@ class AgentSystemFactory:
 
             saved_ids = list(wm.get("saved_paper_ids") or [])
             ingested_papers: list[PaperMetadata] = []
-            for sid in saved_ids:
-                loaded = await self.paper_store.aget(str(sid))
-                if loaded is not None:
-                    ingested_papers.append(sanitize_paper_for_user(loaded.metadata, user_id))
+            if saved_ids:
+                loaded_saved = await asyncio.gather(
+                    *(self.paper_store.aget(str(sid)) for sid in saved_ids),
+                    return_exceptions=True,
+                )
+                for loaded in loaded_saved:
+                    if loaded is not None and not isinstance(loaded, BaseException):
+                        ingested_papers.append(sanitize_paper_for_user(loaded.metadata, user_id))
 
             input_summary = (
                 f"{prompt} (+{len(images)} image(s))" if images else prompt
             )
-            self._save_trace(
-                self._build_trace_record(
-                    wm,
-                    trace_id=trace_id,
-                    action="ask",
-                    status="ok",
-                    started_at_ms=started_ms,
-                    session_id=session_id,
-                    user_id=user_id,
-                    input_summary=input_summary,
-                    output_summary=answer,
-                    metrics=metrics_summary,
-                )
+            trace_record = self._build_trace_record(
+                wm,
+                trace_id=trace_id,
+                action="ask",
+                status="ok",
+                started_at_ms=started_ms,
+                session_id=session_id,
+                user_id=user_id,
+                input_summary=input_summary,
+                output_summary=answer,
+                metrics=metrics_summary,
             )
             notebooks_snapshot = _sanitize_json_safe(wm.get_notebooks())
             session_state_snapshot = _sanitize_json_safe(wm.get_session_state())
@@ -3596,26 +3757,30 @@ class AgentSystemFactory:
                 for k, v in wm.snapshot().items()
                 if not k.startswith("_")
             }
-            self._save_chat_turn(
-                user_id=user_id,
-                session_id=session_id,
-                user_text=input_summary,
-                assistant_text=answer,
-                started_at_ms=started_ms,
-                structured_answer=structured_answer,
-                visuals=visuals,
-                model_id=effective_model_id,
-                decisions=decisions_payload,
-                trace_count=len(wm.get_trace()),
-                notebooks=notebooks_snapshot,
-                session_state=session_state_snapshot,
-                stash=stash_snapshot,
-            )
-            await self._record_chat_interests(
-                user_id=user_id,
-                prompt=prompt,
-                structured_answer=structured_answer,
-                read_paper_ids=list(wm.get("read_paper_ids") or []),
+            await asyncio.gather(
+                asyncio.to_thread(self._save_trace, trace_record),
+                asyncio.to_thread(
+                    self._save_chat_turn,
+                    user_id=user_id,
+                    session_id=session_id,
+                    user_text=input_summary,
+                    assistant_text=answer,
+                    started_at_ms=started_ms,
+                    structured_answer=structured_answer,
+                    visuals=visuals,
+                    model_id=effective_model_id,
+                    decisions=decisions_payload,
+                    trace_count=len(wm.get_trace()),
+                    notebooks=notebooks_snapshot,
+                    session_state=session_state_snapshot,
+                    stash=stash_snapshot,
+                ),
+                self._record_chat_interests(
+                    user_id=user_id,
+                    prompt=prompt,
+                    structured_answer=structured_answer,
+                    read_paper_ids=list(wm.get("read_paper_ids") or []),
+                ),
             )
             if ingested_papers:
                 await self._post_ingest_paper_hooks(
@@ -3655,6 +3820,8 @@ class AgentSystemFactory:
             )
             raise
         finally:
+            if prefetch_task is not None and not prefetch_task.done():
+                prefetch_task.cancel()
             await close_sandbox(active_sandbox)
 
     def _friendly_tool_label(self, tool_name: str) -> str:
@@ -3780,8 +3947,21 @@ class AgentSystemFactory:
         cycle_num = 0
         seen_reasoning_via_top_level = False
         active_sandbox: Sandbox | None = None
+        prefetch_task: asyncio.Task[Any] | None = None
+        short_answer_extractor: _ShortAnswerStreamExtractor | None = None
+        emitted_any_text = False
+        streamed_present_answer_text = False
 
         try:
+            if not _is_trivial_non_rag_prompt(prompt):
+                prefetch_task = self.paper_store.start_prefetch_search(
+                    prompt,
+                    allowed_paper_ids=paper_ids,
+                    max_search_results=self.settings.memory_top_k,
+                    session_id=session_id,
+                    trace_id=trace_id,
+                )
+
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
@@ -3789,6 +3969,8 @@ class AgentSystemFactory:
                 explicit_paper_ids=paper_ids,
             )
             if routing is not None and routing.is_prompt_injection:
+                if prefetch_task is not None and not prefetch_task.done():
+                    prefetch_task.cancel()
                 reason = (
                     "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
                     f"(p={routing.prompt_injection_prob:.2f}, "
@@ -3840,6 +4022,10 @@ class AgentSystemFactory:
                 }
 
             enable_rag = routing.needs_rag if routing is not None else True
+            if not enable_rag and prefetch_task is not None:
+                if not prefetch_task.done():
+                    prefetch_task.cancel()
+                prefetch_task = None
             on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
             memory_manager = self.paper_store.build_memory_manager(
                 allowed_paper_ids=paper_ids,
@@ -3849,14 +4035,22 @@ class AgentSystemFactory:
                 visual_hit_sink=on_visual_hit,
                 session_id=session_id,
                 trace_id=trace_id,
+                prefetched_query=prompt if prefetch_task is not None else None,
+                prefetched_task=prefetch_task,
             )
 
             active_sandbox = self._resolve_sandbox(session_id)
+            include_mcp = _should_attach_paper_search_mcp(
+                prompt,
+                routing=routing,
+                images=images,
+            )
             tools = self._build_qa_tools(
                 paper_ids=paper_ids,
                 http_client=http_client,
                 active_sandbox=active_sandbox,
                 inline_pdf_bytes=inline_pdf_bytes,
+                include_paper_search_mcp=include_mcp,
             )
             preactivated: list[str] | None = None
             if routing is not None:
@@ -3864,16 +4058,24 @@ class AgentSystemFactory:
                     preactivated = list(routing.selected_skills)
                 elif routing.load_learning_skill:
                     preactivated = ["interactive-learning"]
-            agent = self._build_paper_agent(
-                tools=tools,
-                working_memory=wm,
-                memory_manager=memory_manager,
-                session_id=session_id,
-                user_id=user_id,
-                enable_web_search=self.settings.enable_web_search,
-                sandbox=active_sandbox,
-                preactivated_skills=preactivated,
-                model_id_override=model_id,
+
+            def _build_agent() -> Agent:
+                return self._build_paper_agent(
+                    tools=tools,
+                    working_memory=wm,
+                    memory_manager=memory_manager,
+                    session_id=session_id,
+                    user_id=user_id,
+                    enable_web_search=self.settings.enable_web_search,
+                    sandbox=active_sandbox,
+                    preactivated_skills=preactivated,
+                    model_id_override=model_id,
+                )
+
+            agent = (
+                await asyncio.to_thread(_build_agent)
+                if include_mcp and self._paper_search_mcp_client is not None
+                else _build_agent()
             )
 
             invocation_state: dict[str, Any] = {
@@ -3947,6 +4149,8 @@ class AgentSystemFactory:
                             tu_id = str(tool_use.get("toolUseId") or uuid.uuid4().hex[:8])
                             tu_name = str(tool_use.get("name") or "tool")
                             tool_names_by_id[tu_id] = tu_name
+                            if tu_name == "present_answer":
+                                short_answer_extractor = _ShortAnswerStreamExtractor()
                             if tu_id not in started_tool_ids:
                                 started_tool_ids.add(tu_id)
                                 yield {
@@ -3957,26 +4161,48 @@ class AgentSystemFactory:
                                     "timestamp_ms": int(time.time() * 1000),
                                 }
 
-                    if not seen_reasoning_via_top_level:
-                        cb_delta = raw_ev.get("contentBlockDelta")
-                        if isinstance(cb_delta, dict):
-                            rc = cb_delta.get("delta", {}).get("reasoningContent")
-                            if isinstance(rc, dict):
-                                r_text = rc.get("text") or (
-                                    rc.get("reasoningText", {}).get("text")
-                                    if isinstance(rc.get("reasoningText"), dict)
-                                    else ""
-                                )
-                                if isinstance(r_text, str) and r_text:
-                                    yield {
-                                        "type": "thinking_delta",
-                                        "delta": r_text,
-                                        "timestamp_ms": int(time.time() * 1000),
-                                    }
+                    cb_delta = raw_ev.get("contentBlockDelta")
+                    if isinstance(cb_delta, dict):
+                        delta_obj = cb_delta.get("delta") or {}
+                        if isinstance(delta_obj, dict):
+                            if not seen_reasoning_via_top_level:
+                                rc = delta_obj.get("reasoningContent")
+                                if isinstance(rc, dict):
+                                    r_text = rc.get("text") or (
+                                        rc.get("reasoningText", {}).get("text")
+                                        if isinstance(rc.get("reasoningText"), dict)
+                                        else ""
+                                    )
+                                    if isinstance(r_text, str) and r_text:
+                                        yield {
+                                            "type": "thinking_delta",
+                                            "delta": r_text,
+                                            "timestamp_ms": int(time.time() * 1000),
+                                        }
+                            if short_answer_extractor is not None:
+                                tu_delta = delta_obj.get("toolUse")
+                                if isinstance(tu_delta, dict):
+                                    raw_input_chunk = tu_delta.get("input")
+                                    if isinstance(raw_input_chunk, str) and raw_input_chunk:
+                                        extracted = short_answer_extractor.feed(raw_input_chunk)
+                                        if extracted:
+                                            if emitted_any_text and not streamed_present_answer_text:
+                                                extracted = f"\n\n{extracted}"
+                                            streamed_present_answer_text = True
+                                            emitted_any_text = True
+                                            yield {
+                                                "type": "text_delta",
+                                                "delta": extracted,
+                                                "timestamp_ms": int(time.time() * 1000),
+                                            }
+
+                    if "contentBlockStop" in raw_ev:
+                        short_answer_extractor = None
 
                 # Live answer text token streaming
                 text_chunk = ev.get("data")
                 if isinstance(text_chunk, str) and text_chunk:
+                    emitted_any_text = True
                     yield {
                         "type": "text_delta",
                         "delta": text_chunk,
@@ -4088,30 +4314,32 @@ class AgentSystemFactory:
 
             saved_ids = list(wm.get("saved_paper_ids") or [])
             ingested_papers: list[dict[str, Any]] = []
-            for sid in saved_ids:
-                loaded = await self.paper_store.aget(str(sid))
-                if loaded is not None:
-                    ingested_papers.append(
-                        sanitize_paper_for_user(loaded.metadata, user_id).model_dump()
-                    )
+            if saved_ids:
+                loaded_saved = await asyncio.gather(
+                    *(self.paper_store.aget(str(sid)) for sid in saved_ids),
+                    return_exceptions=True,
+                )
+                for loaded in loaded_saved:
+                    if loaded is not None and not isinstance(loaded, BaseException):
+                        ingested_papers.append(
+                            sanitize_paper_for_user(loaded.metadata, user_id).model_dump()
+                        )
             input_summary = f"{prompt} (+{len(images)} image(s))" if images else prompt
 
             output_summary = (answer or "").strip()
             if not output_summary and structured_answer is not None:
                 output_summary = (structured_answer.short_answer or "").strip()
-            self._save_trace(
-                self._build_trace_record(
-                    wm,
-                    trace_id=trace_id,
-                    action="ask",
-                    status="ok",
-                    started_at_ms=started_ms,
-                    session_id=session_id,
-                    user_id=user_id,
-                    input_summary=input_summary,
-                    output_summary=output_summary,
-                    metrics=metrics_summary,
-                )
+            trace_record = self._build_trace_record(
+                wm,
+                trace_id=trace_id,
+                action="ask",
+                status="ok",
+                started_at_ms=started_ms,
+                session_id=session_id,
+                user_id=user_id,
+                input_summary=input_summary,
+                output_summary=output_summary,
+                metrics=metrics_summary,
             )
             notebooks_snapshot = _sanitize_json_safe(wm.get_notebooks())
             session_state_snapshot = _sanitize_json_safe(wm.get_session_state())
@@ -4120,26 +4348,30 @@ class AgentSystemFactory:
                 for k, v in wm.snapshot().items()
                 if not k.startswith("_")
             }
-            self._save_chat_turn(
-                user_id=user_id,
-                session_id=session_id,
-                user_text=input_summary,
-                assistant_text=answer,
-                started_at_ms=started_ms,
-                structured_answer=structured_answer,
-                visuals=visuals,
-                model_id=effective_model_id,
-                decisions=decisions_payload,
-                trace_count=len(wm.get_trace()),
-                notebooks=notebooks_snapshot,
-                session_state=session_state_snapshot,
-                stash=stash_snapshot,
-            )
-            await self._record_chat_interests(
-                user_id=user_id,
-                prompt=prompt,
-                structured_answer=structured_answer,
-                read_paper_ids=list(wm.get("read_paper_ids") or []),
+            await asyncio.gather(
+                asyncio.to_thread(self._save_trace, trace_record),
+                asyncio.to_thread(
+                    self._save_chat_turn,
+                    user_id=user_id,
+                    session_id=session_id,
+                    user_text=input_summary,
+                    assistant_text=answer,
+                    started_at_ms=started_ms,
+                    structured_answer=structured_answer,
+                    visuals=visuals,
+                    model_id=effective_model_id,
+                    decisions=decisions_payload,
+                    trace_count=len(wm.get_trace()),
+                    notebooks=notebooks_snapshot,
+                    session_state=session_state_snapshot,
+                    stash=stash_snapshot,
+                ),
+                self._record_chat_interests(
+                    user_id=user_id,
+                    prompt=prompt,
+                    structured_answer=structured_answer,
+                    read_paper_ids=list(wm.get("read_paper_ids") or []),
+                ),
             )
             if ingested_papers:
                 await self._post_ingest_paper_hooks(
@@ -4195,5 +4427,7 @@ class AgentSystemFactory:
                 "timestamp_ms": int(time.time() * 1000),
             }
         finally:
+            if prefetch_task is not None and not prefetch_task.done():
+                prefetch_task.cancel()
             await close_sandbox(active_sandbox)
 

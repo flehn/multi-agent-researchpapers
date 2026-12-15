@@ -555,3 +555,49 @@ class ToolQuotaHook(HookProvider):
                 f"Tool call budget exceeded for '{self.agent_name}': "
                 f"limit is {self.max_tool_calls} tool calls per invocation."
             )
+
+
+class PresentAnswerEndTurnHook(Plugin):
+    """Halt the agent loop immediately after ``present_answer`` succeeds.
+
+    ``present_answer`` already populates the full structured UI card (including ``short_answer``).
+    Ending the turn via ``AfterToolsEvent.end_turn`` eliminates an extra LLM round-trip (and any
+    compaction triggered by it) that previously existed only to generate a 1-sentence closing line.
+    """
+
+    name = "paper-qa:present-answer-end-turn"
+    _STATE_KEY = "_present_answer_end_turn_text"
+
+    @hook
+    def on_before_tools(self, event: BeforeToolsEvent) -> None:
+        if isinstance(event.invocation_state, dict):
+            event.invocation_state.pop(self._STATE_KEY, None)
+
+    @hook
+    def on_after_tool_call(self, event: AfterToolCallEvent) -> None:
+        if event.tool_use.get("name") != "present_answer":
+            return
+        if event.exception is not None or event.cancel_message:
+            return
+        result = event.result
+        if not isinstance(result, dict) or result.get("status") != "success":
+            return
+        if not isinstance(event.invocation_state, dict):
+            return
+        wm = get_or_create_working_memory(event.invocation_state)
+        raw_sa = wm.get("structured_answer")
+        if isinstance(raw_sa, dict):
+            short = str(raw_sa.get("short_answer") or "").strip()
+            if short:
+                event.invocation_state[self._STATE_KEY] = short
+
+    @hook
+    def on_after_tools(self, event: AfterToolsEvent) -> None:
+        if event.end_turn:
+            return
+        if not isinstance(event.invocation_state, dict):
+            return
+        closing_text = event.invocation_state.pop(self._STATE_KEY, None)
+        if isinstance(closing_text, str) and closing_text:
+            event.end_turn = closing_text
+

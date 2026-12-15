@@ -109,8 +109,8 @@ class Settings(BaseSettings):
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
     reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
     reranker_candidates: int = Field(default=20, ge=2, le=100)
-    reranker_budget_ms: float = Field(default=0.0, ge=0.0)
-    reranker_skip_margin: float = Field(default=0.0, ge=0.0, le=1.0)
+    reranker_budget_ms: float = Field(default=800.0, ge=0.0)
+    reranker_skip_margin: float = Field(default=0.12, ge=0.0, le=1.0)
 
     # Hybrid retrieval: inverted-index BM25 + vector search, merged by RRF and budgeted reranker
     retrieval_mode: Literal["hybrid", "vector"] = "hybrid"
@@ -127,7 +127,7 @@ class Settings(BaseSettings):
     max_tool_calls_per_invocation: int = Field(default=200, ge=1, le=500)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
     model_context_window_limit: int = Field(default=128000, ge=4096, le=2000000)
-    context_compression_threshold: float = Field(default=0.15, gt=0.0, le=1.0)
+    context_compression_threshold: float = Field(default=0.65, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
 
     # Multi-paper ingestion loop budgets (reading lists, conference schedules, multi-paper posters)

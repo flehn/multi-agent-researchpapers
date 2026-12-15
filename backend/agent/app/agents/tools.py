@@ -390,7 +390,7 @@ def build_paper_reader_tools(
             }
 
         full_text = doc.full_text
-        max_text_chars = 90_000
+        max_text_chars = 35_000
         truncated = len(full_text) > max_text_chars
         returned_text = full_text[:max_text_chars] if truncated else full_text
         read_ids = list(wm.get("read_paper_ids") or [])
@@ -407,23 +407,24 @@ def build_paper_reader_tools(
             chars=len(returned_text),
             truncated=truncated,
         )
+        payload: dict[str, Any] = {
+            "paper_id": doc.metadata.paper_id,
+            "title": doc.metadata.title,
+            "page_count": doc.metadata.page_count,
+            "mode": "text",
+            "truncated": truncated,
+            "text": returned_text,
+            "visual_assets": visual_catalog,
+        }
+        if truncated:
+            payload["hint"] = (
+                f"Text capped at {max_text_chars:,} chars ({len(full_text):,} total across "
+                f"{doc.metadata.page_count} pages). Call read_paper(paper_id='{doc.metadata.paper_id}', "
+                "pages='X-Y') to inspect specific later pages."
+            )
         return {
             "status": "success",
-            "content": [
-                {
-                    "text": json.dumps(
-                        {
-                            "paper_id": doc.metadata.paper_id,
-                            "title": doc.metadata.title,
-                            "page_count": doc.metadata.page_count,
-                            "mode": "text",
-                            "truncated": truncated,
-                            "text": returned_text,
-                            "visual_assets": visual_catalog,
-                        }
-                    )
-                }
-            ],
+            "content": [{"text": json.dumps(payload)}],
         }
 
     return [read_paper]
@@ -1216,8 +1217,7 @@ def build_answer_tools() -> list[Any]:
                 "papers_evaluated": len(structured.paper_evaluations),
                 "visuals_attached": len(structured.visuals),
                 "note": (
-                    "The interactive UI cards are now populated. Reply with a brief 1-sentence "
-                    "plain-English closing line (do not repeat the whole structured breakdown in text)."
+                    "The interactive UI cards are now populated and this turn is complete."
                 ),
             }
         )

@@ -72,8 +72,8 @@ class PlatformConfig:
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
     reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
     reranker_candidates: int = 20
-    reranker_budget_ms: int = 2000
-    reranker_skip_margin: float = 0.25
+    reranker_budget_ms: int = 800
+    reranker_skip_margin: float = 0.12
 
     retrieval_mode: str = "hybrid"
     bm25_candidates: int = 20
@@ -222,12 +222,12 @@ class PlatformConfig:
             reranker_budget_ms=int(
                 scope.node.try_get_context("reranker_budget_ms")
                 if scope.node.try_get_context("reranker_budget_ms") is not None
-                else 2000
+                else 800
             ),
             reranker_skip_margin=float(
                 scope.node.try_get_context("reranker_skip_margin")
                 if scope.node.try_get_context("reranker_skip_margin") is not None
-                else 0.25
+                else 0.12
             ),
             retrieval_mode=str(
                 scope.node.try_get_context("retrieval_mode") or "hybrid"

@@ -89,6 +89,8 @@ class QueryRoutingDecision:
     paper_scores: dict[str, float] = field(default_factory=dict)
     needs_rag: bool = True
     needs_rag_prob: float = 1.0
+    needs_external_search: bool = False
+    needs_external_search_prob: float = 0.0
     needs_skills: bool = False
     selected_skills: list[str] = field(default_factory=list)
     skill_scores: dict[str, float] = field(default_factory=dict)
@@ -107,6 +109,8 @@ class QueryRoutingDecision:
             "thinking_level": self.thinking_level,
             "needs_rag": self.needs_rag,
             "needs_rag_prob": round(self.needs_rag_prob, 4),
+            "needs_external_search": self.needs_external_search,
+            "needs_external_search_prob": round(self.needs_external_search_prob, 4),
             "needs_skills": self.needs_skills,
             "selected_skills": list(self.selected_skills),
             "skill_scores": {k: round(v, 4) for k, v in self.skill_scores.items()},
@@ -554,10 +558,22 @@ class GeminiDecisionService:
             "needs_rag": {
                 "type": "noul",
                 "instructions": (
-                    "Does answering this request require searching or retrieving information from "
-                    "the stored research paper library (RAG)? Answer false for pure greetings, "
-                    "meta-conversation, quiz answers that don't need new paper lookup, or requests "
-                    "strictly about an external URL/uploaded image with no library lookup needed."
+                    "Could answering this request benefit from searching or grounding in the user's "
+                    "stored research paper library (RAG)? Answer true for ANY scientific, technical, "
+                    "factual, conceptual, methodological, or study question (even well-known topics "
+                    "that may have papers in the library). Answer false ONLY for pure greetings "
+                    "('hi', 'hello'), thanks, short meta-conversation ('new chat', 'update my "
+                    "notebook'), quiz answers that only check prior context, or requests strictly "
+                    "about ingesting a given external URL."
+                ),
+            },
+            "needs_external_search": {
+                "type": "noul",
+                "instructions": (
+                    "Does this request ask to search external academic databases (arXiv, PubMed, "
+                    "Semantic Scholar, OpenAlex, Crossref, bioRxiv, medRxiv, Unpaywall, etc.), "
+                    "discover/find new papers outside the user's stored library, inspect/download/"
+                    "ingest/add a paper or URL into the library, or crawl external citations?"
                 ),
             },
             "needs_skills": {
@@ -593,7 +609,10 @@ class GeminiDecisionService:
         is_inj = inj_prob >= 0.85 and inj_conf >= 0.85
 
         needs_rag_prob, _ = _noul_values(answers, "needs_rag", 0.75)
-        needs_rag = bool(explicit_paper_ids) or (needs_rag_prob >= 0.50)
+        needs_rag = bool(explicit_paper_ids) or (needs_rag_prob >= 0.40)
+
+        needs_ext_prob, _ = _noul_values(answers, "needs_external_search", 0.0)
+        needs_external_search = needs_ext_prob >= 0.45
 
         needs_skills_prob, _ = _noul_values(answers, "needs_skills", 0.0)
         skill_scores: dict[str, float] = {}
@@ -618,6 +637,8 @@ class GeminiDecisionService:
             thinking_level="low",
             needs_rag=needs_rag,
             needs_rag_prob=needs_rag_prob,
+            needs_external_search=needs_external_search,
+            needs_external_search_prob=needs_ext_prob,
             needs_skills=needs_skills,
             selected_skills=selected_skills,
             skill_scores=skill_scores,

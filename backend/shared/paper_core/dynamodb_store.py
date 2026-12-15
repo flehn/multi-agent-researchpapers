@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import gzip
 import hashlib
 import json
 import logging
@@ -67,6 +68,7 @@ logger = logging.getLogger(__name__)
 PAPERS_CATALOG_NAMESPACE = "papers/catalog"
 LEXICAL_PREFIX = "lexical/"
 LEXICAL_VERSION_KEY = "lexical_version"
+LEXICAL_SNAPSHOT_KEY = "lexical_snapshot.json.gz"
 HASH_INDEX_PREFIX = "sha256/"
 RETRIEVAL_MODES = ("hybrid", "vector")
 # Per-search modes the agent can pick when refining a query.
@@ -209,6 +211,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         session_id: str = "",
         trace_id: str = "",
         on_search_trace: SearchTraceHook | None = None,
+        prefetched_query: str | None = None,
+        prefetched_task: asyncio.Task[tuple[list[MemoryEntry], RetrievalTelemetry, RagSearchTrace]] | None = None,
     ) -> None:
         self.name = inner.name
         self.description = inner.description
@@ -237,6 +241,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self._session_id = session_id
         self._trace_id = trace_id
         self._on_search_trace = on_search_trace
+        self._prefetched_query = (prefetched_query or "").strip() or None
+        self._prefetched_task = prefetched_task
         self.last_telemetry: RetrievalTelemetry | None = None
 
         has_lexical = (
@@ -462,6 +468,39 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         # Strip internal scope instructions injected by the orchestrator so they don't pollute embeddings.
         if "[User paper scope filter:" in query:
             query = query.split("[User paper scope filter:", 1)[0].strip() or query
+
+        if self._prefetched_task is not None:
+            task = self._prefetched_task
+            expected_query = self._prefetched_query
+            self._prefetched_task = None
+            self._prefetched_query = None
+            if expected_query is None or query.strip() == expected_query:
+                try:
+                    final_entries, telemetry, trace = await task
+                    self.last_telemetry = telemetry
+                    if self._telemetry_sink is not None:
+                        self._telemetry_sink(telemetry)
+                    if self._visual_hit_sink is not None:
+                        for entry in final_entries:
+                            meta = entry.metadata or {}
+                            if (
+                                (meta.get("chunk_type") == "visual_figure" and meta.get("asset_id"))
+                                or (meta.get("chunk_type") == "multimodal_profile" and meta.get("paper_id"))
+                            ):
+                                self._visual_hit_sink(dict(meta))
+                    if record_trace and self._on_search_trace is not None and query.strip():
+                        try:
+                            await self._on_search_trace(trace)
+                        except Exception:
+                            logger.warning("Failed to persist RAG search trace; continuing.", exc_info=True)
+                    return final_entries, trace
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.debug("Prefetched RAG search failed; falling back to live search.", exc_info=True)
+            elif not task.done():
+                task.cancel()
+
         requested = int((options or {}).get("max_search_results") or self.max_search_results or 5)
         mode = self.mode
         telemetry = RetrievalTelemetry(
@@ -918,6 +957,8 @@ class DynamoDBPaperStore(PaperStore):
         session_id: str = "",
         trace_id: str = "",
         record_traces: bool = True,
+        prefetched_query: str | None = None,
+        prefetched_task: asyncio.Task[tuple[list[MemoryEntry], RetrievalTelemetry, RagSearchTrace]] | None = None,
     ) -> ScopedDynamoDBMemoryStore:
         def _sink(tel: RetrievalTelemetry) -> None:
             self._record_telemetry(tel)
@@ -947,7 +988,46 @@ class DynamoDBPaperStore(PaperStore):
             session_id=session_id,
             trace_id=trace_id,
             on_search_trace=self._persist_search_trace if record_traces else None,
+            prefetched_query=prefetched_query,
+            prefetched_task=prefetched_task,
         )
+
+    def start_prefetch_search(
+        self,
+        query: str,
+        *,
+        allowed_paper_ids: list[str] | None = None,
+        max_search_results: int | None = None,
+        tenant_id: str | None = None,
+        session_id: str = "",
+        trace_id: str = "",
+    ) -> asyncio.Task[tuple[list[MemoryEntry], RetrievalTelemetry, RagSearchTrace]]:
+        """Start speculative hybrid retrieval in the background to overlap with QueryRouter."""
+        top_k = max_search_results or self._default_search_results
+        scoped = self._scoped_store(
+            allowed_paper_ids=allowed_paper_ids,
+            max_search_results=top_k,
+            tenant_id=tenant_id,
+            trace_source="memory_injection",
+            session_id=session_id,
+            trace_id=trace_id,
+            record_traces=False,
+        )
+
+        async def _run() -> tuple[list[MemoryEntry], RetrievalTelemetry, RagSearchTrace]:
+            entries, trace = await scoped.search_with_trace(
+                query,
+                {"max_search_results": top_k},
+                record_trace=False,
+            )
+            tel = scoped.last_telemetry or RetrievalTelemetry(
+                backend=self.search_engine.backend_name if self.search_engine else "dynamodb",
+                mode=scoped.mode,
+                result_count=len(entries),
+            )
+            return entries, tel, trace
+
+        return asyncio.create_task(_run())
 
     def build_memory_manager(
         self,
@@ -960,6 +1040,8 @@ class DynamoDBPaperStore(PaperStore):
         visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
         session_id: str = "",
         trace_id: str = "",
+        prefetched_query: str | None = None,
+        prefetched_task: asyncio.Task[tuple[list[MemoryEntry], RetrievalTelemetry, RagSearchTrace]] | None = None,
     ) -> MemoryManager:
         """Build the Strands ``MemoryManager`` that pre-selects papers via automatic injection."""
         top_k = max_search_results or self._default_search_results
@@ -972,6 +1054,8 @@ class DynamoDBPaperStore(PaperStore):
             trace_source="memory_injection",
             session_id=session_id,
             trace_id=trace_id,
+            prefetched_query=prefetched_query if enable_injection else None,
+            prefetched_task=prefetched_task if enable_injection else None,
         )
         return MemoryManager(
             stores=[store],
@@ -1064,29 +1148,80 @@ class DynamoDBPaperStore(PaperStore):
             for key, text, meta in self._build_index_passages(document)
         ]
 
+    @staticmethod
+    def _encode_lexical_snapshot(version: bytes, docs: list[LexicalDocument]) -> bytes:
+        payload = {
+            "version": version.decode("utf-8", errors="ignore"),
+            "docs": [
+                {"key": d.key, "content": d.content, "metadata": d.metadata}
+                for d in docs
+            ],
+        }
+        return gzip.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), compresslevel=1)
+
+    @staticmethod
+    def _decode_lexical_snapshot(raw: bytes, expected_version: bytes) -> list[LexicalDocument] | None:
+        try:
+            data = json.loads(gzip.decompress(raw).decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        if str(data.get("version") or "") != expected_version.decode("utf-8", errors="ignore"):
+            return None
+        raw_docs = data.get("docs")
+        if not isinstance(raw_docs, list):
+            return None
+        docs: list[LexicalDocument] = []
+        for item in raw_docs:
+            if isinstance(item, dict) and item.get("key") and item.get("content"):
+                docs.append(
+                    LexicalDocument(
+                        key=str(item["key"]),
+                        content=str(item["content"]),
+                        metadata=dict(item.get("metadata") or {}),
+                    )
+                )
+        return docs
+
+    async def _persist_lexical_snapshot(self, version: bytes, docs: list[LexicalDocument]) -> None:
+        if not version:
+            return
+        with contextlib.suppress(Exception):
+            encoded = await asyncio.to_thread(self._encode_lexical_snapshot, version, docs)
+            await self.catalog_storage.write(LEXICAL_SNAPSHOT_KEY, encoded)
+
     async def _write_lexical_documents(self, paper_id: str, docs: list[LexicalDocument]) -> None:
         payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in docs]
         await self.catalog_storage.write(self._lexical_key(paper_id), json.dumps(payload).encode("utf-8"))
         new_version = uuid.uuid4().hex.encode("utf-8")
         await self.catalog_storage.write(LEXICAL_VERSION_KEY, new_version)
         # Incrementally update in-process inverted index instead of forcing a full reload.
+        snapshot_docs: list[LexicalDocument] | None = None
         with self._bm25_lock:
             if self._bm25_cache is not None:
                 _, idx = self._bm25_cache
                 idx.remove_paper(paper_id)
                 idx.add_documents(docs)
                 self._bm25_cache = (new_version, idx)
+                snapshot_docs = list(idx.documents)
+        if snapshot_docs is not None:
+            await self._persist_lexical_snapshot(new_version, snapshot_docs)
 
     async def _bump_lexical_version(self, *, removed_paper_id: str | None = None) -> None:
         new_version = uuid.uuid4().hex.encode("utf-8")
         await self.catalog_storage.write(LEXICAL_VERSION_KEY, new_version)
+        snapshot_docs: list[LexicalDocument] | None = None
         with self._bm25_lock:
             if removed_paper_id and self._bm25_cache is not None:
                 _, idx = self._bm25_cache
                 idx.remove_paper(removed_paper_id)
                 self._bm25_cache = (new_version, idx)
+                snapshot_docs = list(idx.documents)
             else:
                 self._bm25_cache = None
+        if snapshot_docs is not None:
+            await self._persist_lexical_snapshot(new_version, snapshot_docs)
 
     async def _load_bm25_index(self) -> BM25Index:
         version = await self.catalog_storage.read(LEXICAL_VERSION_KEY) or b""
@@ -1094,6 +1229,17 @@ class DynamoDBPaperStore(PaperStore):
             cached = self._bm25_cache
         if cached is not None and cached[0] == version:
             return cached[1]
+
+        # Fast path: single consolidated gzip snapshot read instead of N per-paper reads + meta scan.
+        if version:
+            snap_raw = await self.catalog_storage.read(LEXICAL_SNAPSHOT_KEY)
+            if snap_raw:
+                snap_docs = await asyncio.to_thread(self._decode_lexical_snapshot, snap_raw, version)
+                if snap_docs is not None:
+                    index = await asyncio.to_thread(BM25Index, snap_docs)
+                    with self._bm25_lock:
+                        self._bm25_cache = (version, index)
+                    return index
 
         lexical_keys = await self.catalog_storage.list(LEXICAL_PREFIX)
         indexed_ids = {k[len(LEXICAL_PREFIX) : -len(".json")] for k in lexical_keys if k.endswith(".json")}
@@ -1132,13 +1278,15 @@ class DynamoDBPaperStore(PaperStore):
             )
             documents.extend(new_docs)
             backfilled = True
-        if backfilled:
+        if backfilled or (documents and not version):
             version = uuid.uuid4().hex.encode("utf-8")
             await self.catalog_storage.write(LEXICAL_VERSION_KEY, version)
 
         index = await asyncio.to_thread(BM25Index, documents)
         with self._bm25_lock:
             self._bm25_cache = (version, index)
+        if version:
+            await self._persist_lexical_snapshot(version, documents)
         return index
 
     async def _lexical_search(
