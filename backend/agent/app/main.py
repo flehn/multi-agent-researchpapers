@@ -376,6 +376,7 @@ def create_app(
             allow_credentials=True,
             allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["X-Next-Cursor", "X-Total-Count"],
         )
 
     @app.get("/ping", response_model=PingResponse)
@@ -1106,16 +1107,20 @@ def create_app(
         """List verified papers stored in strands-dynamodb-storage (supports cursor pagination)."""
         user_id = "anonymous"
         if limit is not None or cursor is not None:
-            items, next_cursor = await store.alist_papers_page(
+            items, next_cursor, total_count = await store.alist_papers_page_with_total(
                 limit=limit or 50,
                 cursor=cursor,
+                added_by_user_id=user_id if scope == "mine" else None,
             )
             if next_cursor:
                 response.headers["X-Next-Cursor"] = next_cursor
+            if scope == "all":
+                response.headers["X-Total-Count"] = str(total_count)
         else:
             items = await store.alist_papers()
-        if scope == "mine":
-            items = [p for p in items if user_id in p.added_by_user_ids]
+            if scope == "mine":
+                items = [p for p in items if user_id in p.added_by_user_ids]
+            response.headers["X-Total-Count"] = str(len(items))
         return [sanitize_paper_for_user(p, user_id) for p in items]
 
     @app.get("/papers/search")

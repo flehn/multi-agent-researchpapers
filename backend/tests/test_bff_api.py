@@ -396,10 +396,36 @@ def test_bff_cursor_pagination_and_async_sqs_ingestion(
 
     p1 = client.get("/api/papers?limit=2")
     assert p1.status_code == 200 and len(p1.json()) == 2
+    assert p1.headers.get("X-Total-Count") == "4"
     cursor = p1.headers.get("X-Next-Cursor")
     assert cursor
     p2 = client.get(f"/api/papers?limit=2&cursor={cursor}")
     assert p2.status_code == 200 and len(p2.json()) == 2
+    assert p2.headers.get("X-Total-Count") == "4"
+    assert p2.headers.get("X-Next-Cursor") is None
+    assert {p["paper_id"] for p in p1.json() + p2.json()} == {f"paper-{i}" for i in range(4)}
+
+    # Scope=mine must filter inside pagination and emit X-Next-Cursor across pages
+    for i in range(5):
+        doc = parse_paper_bytes(f"Scoped paper {i} content.".encode(), filename=f"scoped-{i}.txt")
+        doc.metadata.paper_id = f"z-scoped-{i}"
+        doc.metadata.added_by_user_ids = ["anonymous"] if i in (0, 2, 4) else ["other-user"]
+        store.save(doc)
+
+    mine_ids: list[str] = []
+    mine_cursor: str | None = None
+    pages_fetched = 0
+    while True:
+        url = "/api/papers?limit=2&scope=mine" + (f"&cursor={mine_cursor}" if mine_cursor else "")
+        resp = client.get(url)
+        assert resp.status_code == 200
+        mine_ids.extend(p["paper_id"] for p in resp.json())
+        pages_fetched += 1
+        mine_cursor = resp.headers.get("X-Next-Cursor")
+        if not mine_cursor:
+            break
+    assert pages_fetched >= 2
+    assert set(mine_ids) == {"z-scoped-0", "z-scoped-2", "z-scoped-4"}
 
     q_resp = client.post(
         "/api/papers/ingest-async",

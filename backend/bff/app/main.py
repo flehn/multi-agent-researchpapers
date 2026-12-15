@@ -2313,13 +2313,20 @@ def create_app(
     ) -> list[PaperMetadata]:
         user = _authenticate(authorization, x_origin_verify)
         if isinstance(store, DynamoDBPaperStore):
-            items, next_cursor = await store.alist_papers_page(limit=limit, cursor=cursor)
-            if next_cursor and scope == "all":
+            items, next_cursor, total_count = await store.alist_papers_page_with_total(
+                limit=limit,
+                cursor=cursor,
+                added_by_user_id=user.user_id if scope == "mine" else None,
+            )
+            if next_cursor:
                 response.headers["X-Next-Cursor"] = next_cursor
+            if scope == "all":
+                response.headers["X-Total-Count"] = str(total_count)
         else:
             items = store.list_papers()
-        if scope == "mine":
-            items = [p for p in items if user.user_id in p.added_by_user_ids]
+            if scope == "mine":
+                items = [p for p in items if user.user_id in p.added_by_user_ids]
+            response.headers["X-Total-Count"] = str(len(items))
         return [sanitize_paper_for_user(p, user.user_id) for p in items]
 
     @app.get("/api/papers/search")

@@ -2447,20 +2447,22 @@ class DynamoDBPaperStore(PaperStore):
     async def aget_raw_bytes(self, paper_id: str) -> bytes | None:
         return await self.catalog_storage.read(self._raw_key(paper_id))
 
-    async def alist_papers_page(
+    async def alist_papers_page_with_total(
         self,
         *,
         limit: int = 50,
         cursor: str | None = None,
         tenant_id: str | None = None,
-    ) -> tuple[list[PaperMetadata], str | None]:
-        """Paginated paper catalog listing (avoids unbounded reads at 100k+ scale)."""
+        added_by_user_id: str | None = None,
+    ) -> tuple[list[PaperMetadata], str | None, int]:
+        """Paginated paper catalog listing returning (items, next_cursor, total_catalog_keys)."""
         page_size = max(1, min(int(limit), 200))
         keys = await self.catalog_storage.list("meta/")
         if not keys:
-            return [], None
+            return [], None, 0
 
         keys = sorted(keys)
+        total_keys = len(keys)
         start_idx = 0
         if cursor:
             with contextlib.suppress(ValueError):
@@ -2469,7 +2471,7 @@ class DynamoDBPaperStore(PaperStore):
         items: list[PaperMetadata] = []
         idx = start_idx
         batch_size = min(page_size * 2, 100)
-        while idx < len(keys) and len(items) < page_size:
+        while idx < total_keys and len(items) < page_size:
             batch_keys = keys[idx : idx + batch_size]
             payloads = await _gather_bounded(
                 (self.catalog_storage.read(k) for k in batch_keys),
@@ -2482,12 +2484,31 @@ class DynamoDBPaperStore(PaperStore):
                 meta = PaperMetadata.model_validate_json(raw.decode("utf-8"))
                 if tenant_id and meta.tenant_id and meta.tenant_id != tenant_id:
                     continue
+                if added_by_user_id and added_by_user_id not in meta.added_by_user_ids:
+                    continue
                 items.append(meta)
                 if len(items) >= page_size:
                     break
 
         items.sort(key=lambda m: m.created_at_ms, reverse=True)
-        next_cursor = str(idx) if idx < len(keys) else None
+        next_cursor = str(idx) if idx < total_keys else None
+        return items, next_cursor, total_keys
+
+    async def alist_papers_page(
+        self,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+        tenant_id: str | None = None,
+        added_by_user_id: str | None = None,
+    ) -> tuple[list[PaperMetadata], str | None]:
+        """Paginated paper catalog listing (avoids unbounded reads at 100k+ scale)."""
+        items, next_cursor, _ = await self.alist_papers_page_with_total(
+            limit=limit,
+            cursor=cursor,
+            tenant_id=tenant_id,
+            added_by_user_id=added_by_user_id,
+        )
         return items, next_cursor
 
     async def alist_papers(

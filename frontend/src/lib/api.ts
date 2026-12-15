@@ -557,11 +557,11 @@ function extractErrorMessage(text: string, status: number): string {
   }
 }
 
-async function tracedFetch<T>(
+async function tracedFetchWithHeaders<T>(
   path: string,
   init: RequestInit,
   requestPreview?: string
-): Promise<T> {
+): Promise<{ data: T; headers: Headers }> {
   const method = (init.method ?? "GET").toUpperCase();
   const started = performance.now();
   const id = crypto.randomUUID();
@@ -623,7 +623,7 @@ async function tracedFetch<T>(
       responsePreview: rawText.slice(0, 1500),
     });
 
-    return parsed as T;
+    return { data: parsed as T, headers: res.headers };
   } catch (err) {
     if (err instanceof TypeError) {
       const durationMs = Math.round(performance.now() - started);
@@ -643,12 +643,53 @@ async function tracedFetch<T>(
   }
 }
 
+async function tracedFetch<T>(
+  path: string,
+  init: RequestInit,
+  requestPreview?: string
+): Promise<T> {
+  const { data } = await tracedFetchWithHeaders<T>(path, init, requestPreview);
+  return data;
+}
+
+const LIST_PAPERS_PAGE_LIMIT = 200;
+const LIST_PAPERS_MAX_PAGES = 50;
+
 export async function listPapers(
   token: string | null,
   scope: PaperScope = "all"
 ): Promise<PaperMetadata[]> {
-  const query = scope === "mine" ? "?scope=mine" : "";
-  return tracedFetch<PaperMetadata[]>(`/papers${query}`, { headers: authHeaders(token) });
+  const byId = new Map<string, PaperMetadata>();
+  const seenCursors = new Set<string>();
+  let cursor: string | null = null;
+
+  for (let page = 0; page < LIST_PAPERS_MAX_PAGES; page += 1) {
+    const params = new URLSearchParams();
+    params.set("limit", String(LIST_PAPERS_PAGE_LIMIT));
+    if (scope === "mine") {
+      params.set("scope", "mine");
+    }
+    if (cursor) {
+      params.set("cursor", cursor);
+    }
+    const { data, headers } = await tracedFetchWithHeaders<PaperMetadata[]>(
+      `/papers?${params.toString()}`,
+      { headers: authHeaders(token) }
+    );
+    for (const item of data ?? []) {
+      byId.set(item.paper_id, item);
+    }
+    const nextCursor = headers.get("X-Next-Cursor")?.trim() || null;
+    if (!nextCursor || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return Array.from(byId.values()).sort(
+    (a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0)
+  );
 }
 
 function inferUploadContentType(file: File): string {
