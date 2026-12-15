@@ -355,6 +355,7 @@ def build_reference_crawler_agent(
     added_by_user_id: str | None = None,
     allow_acquire: bool = False,
     model_id_override: str | None = None,
+    scihub_mcp_client: Any = None,
 ) -> tuple[Agent, str]:
     """Build the ``reference_crawler_agent`` backed by OpenRouter + Strands Stash + Todos."""
     ref_cap = max_refs_per_paper or settings.reference_crawler_max_refs_per_paper
@@ -365,17 +366,18 @@ def build_reference_crawler_agent(
         http_client=http_client,
     )
     if allow_acquire and settings.enable_download_agent:
-        tools.append(
-            build_acquire_paper_tool(
-                settings=settings,
-                model_factory=model_factory,
-                paper_store=paper_store,
-                stash_workspace=stash_workspace,
-                http_client=http_client,
-                on_progress=on_progress,
-                added_by_user_id=added_by_user_id,
-            )
-        )
+        acquire_kwargs: dict[str, Any] = {
+            "settings": settings,
+            "model_factory": model_factory,
+            "paper_store": paper_store,
+            "stash_workspace": stash_workspace,
+            "http_client": http_client,
+            "on_progress": on_progress,
+            "added_by_user_id": added_by_user_id,
+        }
+        if scihub_mcp_client is not None:
+            acquire_kwargs["scihub_mcp_client"] = scihub_mcp_client
+        tools.append(build_acquire_paper_tool(**acquire_kwargs))
     if settings.enable_web_fetch:
         tools.append(make_web_fetch())
 

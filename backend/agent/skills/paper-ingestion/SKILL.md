@@ -21,9 +21,10 @@ Follow this workflow whenever a file, image, or URL is submitted for ingestion i
   - As results return, update `todo_write` to mark saved/resolved papers `completed`.
 - **Fallback (if `acquire_paper` is not available)**:
   1. Look up open-access full PDFs **in parallel** using the `paper_search_*` MCP tools (e.g., `paper_search_search_papers`, `paper_search_search_arxiv`, `paper_search_search_pubmed`, `paper_search_search_semantic`, `paper_search_search_openalex`, `paper_search_get_crossref_paper_by_doi`, `paper_search_search_unpaywall`), `lookup_open_access_pdf(query=..., doi=...)`, and/or `inspect_webpage(url)`.
-  2. Call `download_and_preview_paper(url=..., title=...)` **in parallel** — full PDFs are offloaded to **Stash** under `paper_key` and only Page 1 is returned.
-  3. Verify from Page 1 by default; only call `read` on `stash_full_text_path` if Page 1 looks suspicious, incomplete, or non-paper.
-  4. Never bypass paywalls. If a full paper is paywalled or cannot be found, do **not** save the poster or abstract alone—note it clearly and move on to the remaining papers.
+  2. **Paywall / inaccessible fallback (Sci-Hub MCP)**: ONLY when the other tools above reported that the paper is behind a paywall or not accessible, use the `scihub_*` MCP tools (`scihub_search_scihub_by_doi`, `scihub_search_scihub_by_title`, `scihub_search_scihub_by_keyword`, `scihub_get_paper_metadata`, `scihub_download_scihub_pdf`) to locate and retrieve the full PDF. If downloaded to disk via `scihub_download_scihub_pdf`, save inside your Stash workspace directory and call `download_and_preview_paper(local_pdf_path=..., title=..., doi=...)` so it is staged for Page-1 verification and `save_paper`.
+  3. Call `download_and_preview_paper(url=..., title=...)` (or `download_and_preview_paper(local_pdf_path=..., title=...)`) **in parallel** — full PDFs are offloaded to **Stash** under `paper_key` and only Page 1 is returned.
+  4. Verify from Page 1 by default; only call `read` on `stash_full_text_path` if Page 1 looks suspicious, incomplete, or non-paper.
+  5. If a full paper is still paywalled or cannot be found after checking fallback tools, do **not** save the poster or abstract alone—note it clearly and move on to the remaining papers.
 - Only save an image directly if it is a standalone original scientific figure, chart, table, or equation sheet with no underlying full paper to download.
 
 ## Step 3 — Keep the checklist updated as papers are saved

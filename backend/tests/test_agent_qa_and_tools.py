@@ -504,3 +504,82 @@ async def test_paper_search_mcp_attaches_prefixed_filtered_tools_without_scihub(
         mcp = factory._paper_search_mcp_client
         if mcp is not None and callable(getattr(mcp, "remove_consumer", None)):
             mcp.remove_consumer("paper_qa_factory_keepalive")
+
+
+@pytest.mark.asyncio
+async def test_scihub_mcp_attaches_to_download_agent_with_paywall_fallback_descriptions(
+    tmp_path: Path,
+) -> None:
+    """Integration check for flehn/sci-hub-mcp-server stdio tools, fallback descriptions, and registry."""
+    from app.agents.download_agent import run_paper_download_agent
+    from app.agents.mcp import create_scihub_mcp_client
+
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    seen_specs: dict[str, str] = {}
+
+    def responder(_messages: Any, specs: list[Any], _sys: str) -> dict[str, Any]:
+        for spec in specs:
+            name = str(spec.get("name") or "")
+            if name:
+                seen_specs[name] = str(spec.get("description") or "")
+        return {"text": "Paper is behind a paywall and not available on Sci-Hub."}
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+        enable_paper_search_mcp=False,
+        enable_scihub_mcp=True,
+        download_agent_provider="default",
+    )
+    scihub_mcp = create_scihub_mcp_client(cfg)
+    assert scihub_mcp is not None
+    try:
+        outcome = await run_paper_download_agent(
+            settings=cfg,
+            model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+            paper_store=store,
+            url="https://publisher.example/paywalled/nature09492",
+            title="Paywalled Paper",
+            doi="10.1038/nature09492",
+            scihub_mcp_client=scihub_mcp,
+        )
+        assert outcome.status == "paywalled"
+
+        expected_scihub_tools = {
+            "scihub_search_scihub_by_doi",
+            "scihub_search_scihub_by_title",
+            "scihub_search_scihub_by_keyword",
+            "scihub_download_scihub_pdf",
+            "scihub_get_paper_metadata",
+        }
+        assert expected_scihub_tools <= set(seen_specs.keys())
+        for tool_name in expected_scihub_tools:
+            desc_lower = seen_specs[tool_name].lower()
+            assert "paywall" in desc_lower, f"Missing paywall guidance on {tool_name}: {seen_specs[tool_name]}"
+            assert "not accessible" in desc_lower, f"Missing inaccessible guidance on {tool_name}: {seen_specs[tool_name]}"
+
+        # Verify Agents Overview registry reports Sci-Hub MCP tools on paper_download_agent & paper_agent.
+        factory = AgentSystemFactory(
+            cfg,
+            paper_store=store,
+            model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+            paper_search_mcp_client=None,
+            scihub_mcp_client=scihub_mcp,
+        )
+        try:
+            overview = factory.get_agents_overview()
+            agents_by_id = {a.agent_id: a for a in overview.agents}
+            dl_tools = {t.name: t for t in agents_by_id["paper_download_agent"].tools}
+            assert expected_scihub_tools <= set(dl_tools.keys())
+            assert dl_tools["scihub_search_scihub_by_doi"].enabled is True
+            assert dl_tools["scihub_search_scihub_by_doi"].source == "flehn/sci-hub-mcp-server"
+            assert "paywall" in dl_tools["scihub_search_scihub_by_doi"].description.lower()
+            assert "not accessible" in dl_tools["scihub_search_scihub_by_doi"].description.lower()
+        finally:
+            if callable(getattr(scihub_mcp, "remove_consumer", None)):
+                scihub_mcp.remove_consumer("paper_qa_factory_keepalive")
+    finally:
+        if callable(getattr(scihub_mcp, "stop", None)):
+            scihub_mcp.stop(None, None, None)
+

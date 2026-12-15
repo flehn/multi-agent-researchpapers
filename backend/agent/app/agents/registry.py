@@ -30,6 +30,7 @@ from app.agents.image_agent import (
     IMAGE_GENERATION_AGENT_NAME,
     IMAGE_GENERATION_SYSTEM_PROMPT,
 )
+from app.agents.mcp import SCIHUB_FALLBACK_GUIDANCE, SCIHUB_TOOL_DESCRIPTIONS
 from app.agents.reference_crawler_agent import (
     REFERENCE_CRAWLER_AGENT_NAME,
     REFERENCE_CRAWLER_SYSTEM_PROMPT,
@@ -109,6 +110,7 @@ def build_agents_overview(
     paper_agent_system_prompt: str,
     skills: list[Any] | None = None,
     mcp_enabled: bool | None = None,
+    scihub_mcp_enabled: bool | None = None,
 ) -> AgentsOverviewResponse:
     """Build the live catalog of all agents, tools, prompts, skills, plugins, and limits."""
     skill_specs = _serialize_loaded_skills(list(skills or []))
@@ -129,6 +131,34 @@ def build_agents_overview(
         )
     )
     mcp_prefix = settings.paper_search_mcp_prefix.strip() or "paper_search"
+
+    is_scihub_mcp_active = (
+        scihub_mcp_enabled
+        if scihub_mcp_enabled is not None
+        else bool(
+            settings.enable_scihub_mcp
+            and (
+                settings.scihub_mcp_transport == "stdio"
+                or bool(settings.scihub_mcp_url.strip())
+            )
+        )
+    )
+    scihub_prefix = settings.scihub_mcp_prefix.strip() or "scihub"
+    scihub_tool_specs = [
+        AgentToolSpec(
+            name=f"{scihub_prefix}_{scihub_tool}",
+            category="mcp",
+            enabled=is_scihub_mcp_active,
+            disabled_reason="" if is_scihub_mcp_active else "ENABLE_SCIHUB_MCP=false",
+            description=SCIHUB_TOOL_DESCRIPTIONS.get(
+                scihub_tool,
+                f"Fallback Sci-Hub MCP tool `{scihub_tool}` via flehn/sci-hub-mcp-server "
+                f"({settings.scihub_mcp_transport}). {SCIHUB_FALLBACK_GUIDANCE}",
+            ),
+            source="flehn/sci-hub-mcp-server",
+        )
+        for scihub_tool in settings.scihub_mcp_allowed_tools_list
+    ]
 
     # 1. Primary Orchestrator: paper_agent
     paper_agent_tools: list[AgentToolSpec] = [
@@ -311,6 +341,7 @@ def build_agents_overview(
                 source="openags/paper-search-mcp",
             )
         )
+    paper_agent_tools.extend(scihub_tool_specs)
 
     paper_agent_plugins = [
         "AgentLoopTracerPlugin",
@@ -405,6 +436,7 @@ def build_agents_overview(
             description="Read deeper pages from the staged `full_text.md` only if Page 1 looks suspicious.",
             source="strands.vended_tools.read",
         ),
+        *scihub_tool_specs,
     ]
     download_agent = AgentDefinitionSpec(
         agent_id=PAPER_DOWNLOAD_AGENT_NAME,

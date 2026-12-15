@@ -57,6 +57,19 @@ class Settings(BaseSettings):
     )
     paper_search_mcp_startup_timeout: int = Field(default=30, ge=5, le=120)
 
+    # Fallback Sci-Hub MCP server (https://github.com/flehn/sci-hub-mcp-server)
+    enable_scihub_mcp: bool = True
+    scihub_mcp_transport: Literal["stdio", "http"] = "stdio"
+    scihub_mcp_url: str = ""
+    scihub_mcp_command: str = ""
+    scihub_mcp_args: str = "-m app.mcp_servers.scihub.sci_hub_server"
+    scihub_mcp_prefix: str = "scihub"
+    scihub_mcp_allowed_tools: str = (
+        "search_scihub_by_doi,search_scihub_by_title,search_scihub_by_keyword,"
+        "download_scihub_pdf,get_paper_metadata"
+    )
+    scihub_mcp_startup_timeout: int = Field(default=30, ge=5, le=120)
+
     # Pluggable Strands Sandbox (python_repl is ONLY attached when an isolated sandbox is active)
     sandbox_backend: Literal["none", "agentcore", "docker", "ssh"] = "none"
     sandbox_agentcore_code_interpreter_id: str = "aws.codeinterpreter.v1"
@@ -228,6 +241,10 @@ class Settings(BaseSettings):
         return [t.strip() for t in self.paper_search_mcp_allowed_tools.split(",") if t.strip()]
 
     @property
+    def scihub_mcp_allowed_tools_list(self) -> list[str]:
+        return [t.strip() for t in self.scihub_mcp_allowed_tools.split(",") if t.strip()]
+
+    @property
     def agent_skills_dirs_list(self) -> list[str]:
         dirs = [p.strip() for p in self.agent_skills_dirs.split(",") if p.strip()]
         if self.enable_default_skills and DEFAULT_BUNDLED_SKILLS_DIR.is_dir():
@@ -271,6 +288,17 @@ class Settings(BaseSettings):
                     and (
                         self.paper_search_mcp_transport == "stdio"
                         or bool(self.paper_search_mcp_url.strip())
+                    )
+                    else "disabled"
+                ),
+                "scihub_mcp": (
+                    f"flehn/sci-hub-mcp-server ({self.scihub_mcp_transport}, "
+                    f"prefix={self.scihub_mcp_prefix}, "
+                    f"{len(self.scihub_mcp_allowed_tools_list)} allowed tools)"
+                    if self.enable_scihub_mcp
+                    and (
+                        self.scihub_mcp_transport == "stdio"
+                        or bool(self.scihub_mcp_url.strip())
                     )
                     else "disabled"
                 ),

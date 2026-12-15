@@ -90,7 +90,7 @@ from app.agents.image_agent import (
     build_generate_image_tool,
     run_image_generation_agent,
 )
-from app.agents.mcp import create_paper_search_mcp_client
+from app.agents.mcp import create_paper_search_mcp_client, create_scihub_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.reference_crawler_agent import (
     REFERENCE_CRAWLER_AGENT_NAME,
@@ -250,8 +250,9 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "- Use the `skills` tool to activate specialized skills whenever a request matches "
     "one, and follow any pre-activated skill instructions below.\n"
     "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
-    "MCP tools for external academic search (arXiv, PubMed, Semantic Scholar, etc.) and "
-    "distinguish stored vs. external papers. Use `present_answer` for structured UI cards.\n"
+    "MCP tools for external search (arXiv, PubMed, Semantic Scholar, etc.) and distinguish stored "
+    "vs. external papers; use `scihub_*` only if other tools report a paywall/inaccessible paper. "
+    "Use `present_answer` for structured UI cards.\n"
     "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`."
 )
 
@@ -456,6 +457,7 @@ class AgentSystemFactory:
         skills: list[Any] | None = None,
         sandbox_factory: Callable[[str], Sandbox | None] | None = None,
         paper_search_mcp_client: MCPClient | None = _UNSET,
+        scihub_mcp_client: MCPClient | None = _UNSET,
         sqs_client: Any | None = None,
     ) -> None:
         if not isinstance(paper_store, DynamoDBPaperStore):
@@ -501,6 +503,17 @@ class AgentSystemFactory:
             # tearing down and respawning python -m paper_search_mcp.server on every turn (4-8s).
             with contextlib.suppress(Exception):
                 self._paper_search_mcp_client.add_consumer("paper_qa_factory_keepalive")
+
+        self._scihub_mcp_client: MCPClient | None = (
+            create_scihub_mcp_client(settings)
+            if scihub_mcp_client is _UNSET
+            else scihub_mcp_client
+        )
+        if self._scihub_mcp_client is not None and callable(
+            getattr(self._scihub_mcp_client, "add_consumer", None)
+        ):
+            with contextlib.suppress(Exception):
+                self._scihub_mcp_client.add_consumer("paper_qa_factory_keepalive")
 
     @property
     def _async_fact_extraction_enabled(self) -> bool:
@@ -1355,6 +1368,8 @@ class AgentSystemFactory:
             )
         if include_paper_search_mcp and self._paper_search_mcp_client is not None:
             tools.append(self._paper_search_mcp_client)
+        if include_paper_search_mcp and self._scihub_mcp_client is not None:
+            tools.append(self._scihub_mcp_client)
         # Strict isolation guard: only attach python_repl when backed by a real isolated Sandbox
         if (
             self.settings.enable_python_repl
@@ -1371,6 +1386,7 @@ class AgentSystemFactory:
             paper_agent_system_prompt=PAPER_AGENT_SYSTEM_PROMPT,
             skills=self._skills,
             mcp_enabled=self._paper_search_mcp_client is not None,
+            scihub_mcp_enabled=self._scihub_mcp_client is not None,
         )
 
     def _build_trace_record(
@@ -1527,7 +1543,7 @@ class AgentSystemFactory:
         return matched
 
     def _with_ingestion_notebook(self, tools: list[Any]) -> list[Any]:
-        """Attach session notebook and external paper-search MCP tools to ingestion workflows."""
+        """Attach session notebook, paper-search MCP, and fallback Sci-Hub MCP tools to ingestion workflows."""
         extra: list[Any] = []
         if self.settings.enable_notebook:
             extra.append(
@@ -1535,6 +1551,8 @@ class AgentSystemFactory:
             )
         if self._paper_search_mcp_client is not None:
             extra.append(self._paper_search_mcp_client)
+        if self._scihub_mcp_client is not None:
+            extra.append(self._scihub_mcp_client)
         return [*tools, *extra] if extra else tools
 
     def _build_paper_agent(
@@ -1741,6 +1759,7 @@ class AgentSystemFactory:
             user_id=user_id,
             http_client=http_client,
             parent_wm=wm,
+            scihub_mcp_client=self._scihub_mcp_client,
         )
         saved_papers: list[PaperMetadata] = []
         for sid in dl_result.saved_paper_ids:
@@ -1980,6 +1999,7 @@ class AgentSystemFactory:
             gate_decision: IngestionGateDecision | None = None
             pre_info: dict[str, Any] | None = None
             oa_hint_url: str | None = None
+            paywall_fallback_note = ""
             try:
                 pre_info = await inspect_url_metadata(cleaned_url, http_client=http_client)
             except Exception:
@@ -2032,7 +2052,9 @@ class AgentSystemFactory:
                         doi=str(pre_info.get("doi") or "").strip() or None,
                         http_client=http_client,
                     )
-                    if not oa_hits:
+                    if oa_hits:
+                        oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+                    elif self._scihub_mcp_client is None:
                         msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/arXiv."
                         self._save_trace(
                             self._build_trace_record(
@@ -2054,7 +2076,12 @@ class AgentSystemFactory:
                             method="none",
                             message=msg,
                         )
-                    oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+                    else:
+                        paywall_fallback_note = (
+                            "Initial webpage inspection and OpenAlex/arXiv open-access lookup "
+                            "reported that this paper is behind a paywall or not accessible; "
+                            "try the Sci-Hub MCP fallback tools."
+                        )
 
             stash_workspace = await asyncio.to_thread(
                 prepare_stash_workspace,
@@ -2068,12 +2095,15 @@ class AgentSystemFactory:
                         model_factory=self.model_factory,
                         paper_store=self.paper_store,
                         url=cleaned_url,
-                        title=title or "",
+                        title=title or str((pre_info or {}).get("title") or ""),
+                        doi=str((pre_info or {}).get("doi") or ""),
                         oa_hint_url=oa_hint_url,
+                        notes=paywall_fallback_note,
                         user_id=user_id,
                         http_client=http_client,
                         stash_workspace=stash_workspace,
                         parent_wm=wm,
+                        scihub_mcp_client=self._scihub_mcp_client,
                     )
                 finally:
                     await stash_workspace.flush_and_cleanup()
@@ -2110,6 +2140,8 @@ class AgentSystemFactory:
                     prompt += f"\nOptional title hint: {title}"
                 if oa_hint_url:
                     prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
+                if paywall_fallback_note:
+                    prompt += f"\nFallback note: {paywall_fallback_note}"
 
                 limits: Limits = {
                     "turns": self.settings.ingestion_max_turns,
@@ -2332,6 +2364,7 @@ class AgentSystemFactory:
                         stash_workspace=stash_workspace,
                         http_client=http_client,
                         added_by_user_id=user_id,
+                        scihub_mcp_client=self._scihub_mcp_client,
                     ),
                 ]
             agent = self._build_paper_agent(
@@ -2988,6 +3021,7 @@ class AgentSystemFactory:
                         http_client=http_client,
                         on_progress=_on_progress,
                         added_by_user_id=user_id,
+                        scihub_mcp_client=self._scihub_mcp_client,
                     ),
                 ]
             agent = self._build_paper_agent(
@@ -3336,6 +3370,7 @@ class AgentSystemFactory:
             gate_decision: IngestionGateDecision | None = None
             pre_info: dict[str, Any] | None = None
             oa_hint_url: str | None = None
+            paywall_fallback_note = ""
             try:
                 pre_info = await inspect_url_metadata(cleaned_url, http_client=http_client)
             except Exception:
@@ -3417,7 +3452,9 @@ class AgentSystemFactory:
                         doi=str(pre_info.get("doi") or "").strip() or None,
                         http_client=http_client,
                     )
-                    if not oa_hits:
+                    if oa_hits:
+                        oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+                    elif self._scihub_mcp_client is None:
                         msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/arXiv."
                         self._save_trace(
                             self._build_trace_record(
@@ -3445,7 +3482,12 @@ class AgentSystemFactory:
                             "timestamp_ms": int(time.time() * 1000),
                         }
                         return
-                    oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+                    else:
+                        paywall_fallback_note = (
+                            "Initial webpage inspection and OpenAlex/arXiv open-access lookup "
+                            "reported that this paper is behind a paywall or not accessible; "
+                            "try the Sci-Hub MCP fallback tools."
+                        )
 
             stash_workspace = await asyncio.to_thread(
                 prepare_stash_workspace,
@@ -3456,8 +3498,10 @@ class AgentSystemFactory:
             if self.settings.enable_download_agent:
                 prompt = build_download_prompt(
                     url=cleaned_url,
-                    title=title or "",
+                    title=title or str((pre_info or {}).get("title") or ""),
+                    doi=str((pre_info or {}).get("doi") or ""),
                     oa_hint_url=oa_hint_url,
+                    notes=paywall_fallback_note,
                 )
                 yield {
                     "type": "stage",
@@ -3499,6 +3543,7 @@ class AgentSystemFactory:
                             on_progress=_on_progress,
                             added_by_user_id=user_id,
                             model_id_override=model_override,
+                            scihub_mcp_client=self._scihub_mcp_client,
                         )
                         try:
                             async for ev in self._stream_ingestion_agent(
@@ -3560,6 +3605,8 @@ class AgentSystemFactory:
                     prompt += f"\nOptional title hint: {title}"
                 if oa_hint_url:
                     prompt += f"\nOpen-access PDF candidate discovered: {oa_hint_url}"
+                if paywall_fallback_note:
+                    prompt += f"\nFallback note: {paywall_fallback_note}"
 
                 yield {
                     "type": "stage",
@@ -4356,7 +4403,11 @@ class AgentSystemFactory:
 
             agent = (
                 await asyncio.to_thread(_build_agent)
-                if include_mcp and self._paper_search_mcp_client is not None
+                if include_mcp
+                and (
+                    self._paper_search_mcp_client is not None
+                    or self._scihub_mcp_client is not None
+                )
                 else _build_agent()
             )
 
@@ -4571,6 +4622,9 @@ class AgentSystemFactory:
             "python_repl": "Running Python in isolated sandbox",
             "skills": "Loading agent skill",
         }
+        scihub_prefix = f"{self.settings.scihub_mcp_prefix.strip() or 'scihub'}_"
+        if tool_name.startswith(scihub_prefix):
+            return "Falling back to Sci-Hub MCP for paywalled / inaccessible paper"
         return labels.get(tool_name, f"Running {tool_name}")
 
     def _friendly_tool_input(self, tool_name: str, tool_input: Any) -> str:
@@ -4803,7 +4857,11 @@ class AgentSystemFactory:
 
             agent = (
                 await asyncio.to_thread(_build_agent)
-                if include_mcp and self._paper_search_mcp_client is not None
+                if include_mcp
+                and (
+                    self._paper_search_mcp_client is not None
+                    or self._scihub_mcp_client is not None
+                )
                 else _build_agent()
             )
 
