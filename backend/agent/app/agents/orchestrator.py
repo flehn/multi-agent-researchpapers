@@ -250,9 +250,8 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "- Use the `skills` tool to activate specialized skills whenever a request matches "
     "one, and follow any pre-activated skill instructions below.\n"
     "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
-    "MCP tools for external academic search (arXiv, PubMed, Semantic Scholar, etc.) and "
-    "distinguish stored vs. external papers. Only use `scihub_*` MCP tools as a fallback when "
-    "other search/download tools reported that a paper is behind a paywall or not accessible. "
+    "MCP tools for external search (arXiv, PubMed, Semantic Scholar, etc.) and distinguish stored "
+    "vs. external papers; use `scihub_*` only if other tools report a paywall/inaccessible paper. "
     "Use `present_answer` for structured UI cards.\n"
     "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`."
 )
