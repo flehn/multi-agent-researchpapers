@@ -3065,7 +3065,7 @@ def create_app(
         """Idempotently backfill existing DynamoDB library/papers vectors into in-VPC OpenSearch."""
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
-        engine = getattr(ddb_store, "_search_engine", None)
+        engine = getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
         if engine is None or getattr(engine, "backend_name", "") != "opensearch":
             raise HTTPException(
                 status_code=400,
@@ -3123,7 +3123,7 @@ def create_app(
         """Return OpenSearch backfill task status and live OpenSearch index document count."""
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
-        engine = getattr(ddb_store, "_search_engine", None)
+        engine = getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
         doc_count: int | None = None
         if engine is not None and getattr(engine, "backend_name", "") == "opensearch":
             try:
