@@ -184,6 +184,7 @@ export interface FeedFactCard {
   claim_text: string;
   highlight_phrase: string;
   plain_description?: string;
+  methodology_summary?: string;
   glossary?: FactGlossaryTerm[];
   citation_short: string;
   supporting_paper_ids?: string[];
@@ -376,7 +377,13 @@ export interface TraceThinkingStep {
 
 export interface ExecutionTraceRecord {
   trace_id: string;
-  action: "ask" | "ingest_link" | "ingest_upload";
+  action:
+    | "ask"
+    | "ingest_link"
+    | "ingest_upload"
+    | "backfill_facts"
+    | "crawl_references"
+    | "generate_image";
   status: "ok" | "rejected" | "paywalled" | "error";
   started_at_ms: number;
   duration_ms: number;
@@ -1979,6 +1986,7 @@ export interface RagSearchTrace {
     | "search_papers_tool"
     | "ui_search"
     | "rag_eval_playground"
+    | "fact_synthesis"
     | "direct";
   query: string;
   mode: string;

@@ -2667,6 +2667,73 @@ button.interest-chip {
   color: var(--obsidian);
 }
 
+.fact-subsections {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.55rem;
+}
+
+.fact-subsection {
+  padding: 0.65rem 0.85rem;
+  border-left: 2px solid rgba(20, 20, 19, 0.28);
+  background: #faf9f6;
+}
+
+.fact-subsection.implications {
+  border-left-color: var(--obsidian);
+}
+
+.fact-subsection.caveat {
+  border-left-color: #9a5b13;
+  background: #fdfaf5;
+}
+
+.fact-subsection.methodology {
+  border-left-color: #2f5d62;
+  background: #f6faf9;
+}
+
+.fact-subsection-label {
+  display: block;
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 0.22rem;
+}
+
+.fact-subsection-text {
+  margin: 0;
+  font-size: 0.87rem;
+  line-height: 1.55;
+  color: var(--obsidian);
+}
+
+.paper-group-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.35rem;
+}
+
+.paper-source-chip {
+  border: 1px solid rgba(20, 20, 19, 0.2);
+  background: #ffffff;
+  padding: 0.16rem 0.5rem;
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--obsidian);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.paper-source-chip:hover {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #ffffff;
+}
+
 .feed-page .qualia-glossary-bar {
   margin: 0;
 }

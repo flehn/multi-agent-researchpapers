@@ -623,6 +623,17 @@ _OUTCOME_PRACTICAL_MEANINGS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
+_STUDY_DESIGN_METHOD_FALLBACKS: dict[str, str] = {
+    "meta_analysis": "Researchers pooled and re-analyzed data from multiple independent studies to look for an overall pattern.",
+    "causal_experiment": "Researchers ran a controlled experiment (such as assigning participants to treatment vs. control groups) to test cause and effect.",
+    "quasi_experimental": "Researchers compared naturally occurring or matched groups without full random assignment.",
+    "correlational": "Researchers observed existing groups or survey/real-world data without assigning an intervention, which shows associations rather than proving cause and effect.",
+    "benchmark_simulation": "Researchers evaluated systems or models on standardized tests or simulations under controlled conditions.",
+    "qualitative_case_study": "Researchers examined specific cases or participants in depth rather than running a large statistical trial.",
+    "theoretical_review": "Authors synthesized existing research and theory without collecting new experimental data.",
+}
+
+
 def _infer_plain_description(existing: str, *, claim_text: str, framing: str) -> str:
     """Return existing plain_description or synthesize a practical outcome explanation for known biomarkers."""
     cleaned = " ".join((existing or "").split()).strip()
@@ -635,6 +646,22 @@ def _infer_plain_description(existing: str, *, claim_text: str, framing: str) ->
     return ""
 
 
+def _infer_methodology_summary(
+    existing: str,
+    *,
+    study_design: str,
+    sample_size: str = "",
+) -> str:
+    """Return existing methodology_summary or a plain-English fallback based on study design."""
+    cleaned = " ".join((existing or "").split()).strip()
+    if cleaned:
+        return cleaned
+    base = _STUDY_DESIGN_METHOD_FALLBACKS.get(study_design, "")
+    if base and sample_size.strip():
+        return f"{base} Sample: {sample_size.strip()}."
+    return base
+
+
 def _enrich_fact_glossary(
     existing: list[FactGlossaryTerm],
     *,
@@ -642,7 +669,7 @@ def _enrich_fact_glossary(
     framing: str,
     study_design: str,
 ) -> list[FactGlossaryTerm]:
-    """Ensure every PaperFact explains its study methodology and key recognizable concepts."""
+    """Ensure specialized terms mentioned in a PaperFact are explained in plain English."""
     out: list[FactGlossaryTerm] = []
     seen: set[str] = set()
     for item in existing:
@@ -664,7 +691,7 @@ def _enrich_fact_glossary(
                 return True
         return False
 
-    # 1. Always guarantee a study-methodology explainer first
+    # 1. Include study-methodology term if explicitly referenced or when glossary is empty
     matched_method = False
     for triggers, label, meaning in _STUDY_METHOD_GLOSSARY:
         if any(t in haystack for t in triggers):
@@ -673,7 +700,7 @@ def _enrich_fact_glossary(
                 out.insert(0, FactGlossaryTerm(term=label, plain_meaning=meaning))
                 seen.add(re.sub(r"[^a-z0-9]+", " ", label.lower()).strip())
             break
-    if not matched_method and study_design in _STUDY_DESIGN_FALLBACK_GLOSSARY:
+    if not matched_method and not out and study_design in _STUDY_DESIGN_FALLBACK_GLOSSARY:
         label, meaning = _STUDY_DESIGN_FALLBACK_GLOSSARY[study_design]
         if not _already_covered(label, (label.lower(),)):
             out.insert(0, FactGlossaryTerm(term=label, plain_meaning=meaning))
@@ -691,7 +718,7 @@ def _enrich_fact_glossary(
 
 
 class PaperFact(BaseModel):
-    """Atomic, paper-backed knowledge card designed for the Qualia-style editorial timeline."""
+    """Plain-English, paper-backed research fact with structured context subsections."""
 
     fact_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:14])
     paper_id: str
@@ -700,6 +727,7 @@ class PaperFact(BaseModel):
     claim_text: str
     highlight_phrase: str = ""
     plain_description: str = ""
+    methodology_summary: str = ""
     glossary: list[FactGlossaryTerm] = Field(default_factory=list)
     citation_short: str = ""
     supporting_paper_ids: list[str] = Field(default_factory=list)
@@ -759,9 +787,10 @@ class PaperFact(BaseModel):
         supporting_ids = list(
             dict.fromkeys([p for p in ([self.paper_id] + list(self.supporting_paper_ids)) if p])
         )
-        supporting_cites = list(
-            dict.fromkeys([c for c in ([self.citation_short] + list(self.supporting_citations)) if c])
+        raw_cites = list(self.supporting_citations) if self.supporting_citations else (
+            [self.citation_short] if self.citation_short else []
         )
+        supporting_cites = list(dict.fromkeys([c for c in raw_cites if c]))
         enriched_glossary = _enrich_fact_glossary(
             self.glossary,
             claim_text=self.claim_text,
@@ -773,6 +802,11 @@ class PaperFact(BaseModel):
             claim_text=self.claim_text,
             framing=self.framing,
         )
+        method_summary = _infer_methodology_summary(
+            self.methodology_summary,
+            study_design=self.study_design,
+            sample_size=self.sample_size,
+        )
         return self.model_copy(
             update={
                 "study_design_label": design_label,
@@ -781,6 +815,7 @@ class PaperFact(BaseModel):
                 "supporting_paper_ids": supporting_ids,
                 "supporting_citations": supporting_cites,
                 "plain_description": plain_desc,
+                "methodology_summary": method_summary,
                 "glossary": enriched_glossary,
             }
         )
@@ -1000,6 +1035,11 @@ class FactStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def upsert_fact(self, fact: PaperFact) -> PaperFact:
+        """Insert or update a single fact in place without overwriting other facts for its paper."""
+        raise NotImplementedError
+
+    @abstractmethod
     def list_facts(self, limit: int = 200) -> list[PaperFact]:
         raise NotImplementedError
 
@@ -1037,6 +1077,30 @@ class LocalFactStore(FactStore):
             payload = {"paper_id": paper_id, "facts": [f.model_dump() for f in normalized]}
             import json
 
+            path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return normalized
+
+    def upsert_fact(self, fact: PaperFact) -> PaperFact:
+        import json
+
+        normalized = fact.ensure_defaults()
+        with self._lock:
+            existing = self.list_facts_for_paper(normalized.paper_id)
+            updated_list: list[PaperFact] = []
+            replaced = False
+            for item in existing:
+                if item.fact_id == normalized.fact_id:
+                    updated_list.append(normalized)
+                    replaced = True
+                else:
+                    updated_list.append(item)
+            if not replaced:
+                updated_list.append(normalized)
+            path = self._paper_path(normalized.paper_id)
+            payload = {
+                "paper_id": normalized.paper_id,
+                "facts": [f.model_dump() for f in updated_list],
+            }
             path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return normalized
 
@@ -1109,6 +1173,30 @@ class DynamoDBFactStore(FactStore):
                         "payload": fact.model_dump_json(),
                     }
                 )
+        return normalized
+
+    def upsert_fact(self, fact: PaperFact) -> PaperFact:
+        normalized = fact.ensure_defaults()
+        sk = f"FACT#{normalized.created_at_ms:013d}#{normalized.fact_id}"
+        resp = self._table.query(
+            IndexName="GSI1",
+            KeyConditionExpression=Key("GSI1PK").eq(f"PAPER_FACT#{normalized.paper_id}")
+            & Key("GSI1SK").eq(f"FACT#{normalized.fact_id}"),
+        )
+        existing_items = resp.get("Items") or []
+        if existing_items and existing_items[0].get("SK"):
+            sk = str(existing_items[0]["SK"])
+        self._table.put_item(
+            Item={
+                "PK": "FACT#GLOBAL",
+                "SK": sk,
+                "GSI1PK": f"PAPER_FACT#{normalized.paper_id}",
+                "GSI1SK": f"FACT#{normalized.fact_id}",
+                "fact_id": normalized.fact_id,
+                "paper_id": normalized.paper_id,
+                "payload": normalized.model_dump_json(),
+            }
+        )
         return normalized
 
     def list_facts(self, limit: int = 200) -> list[PaperFact]:

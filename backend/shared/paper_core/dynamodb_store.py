@@ -1285,6 +1285,7 @@ class DynamoDBPaperStore(PaperStore):
             status = str(getattr(fact, "fact_status", "active") or "active")
             claim = str(getattr(fact, "claim_text", "") or "").strip()
             desc = str(getattr(fact, "plain_description", "") or "").strip()
+            method_summary = str(getattr(fact, "methodology_summary", "") or "").strip()
             caveat = str(getattr(fact, "key_caveat", "") or "").strip()
             topics = [str(t) for t in (getattr(fact, "topics", None) or []) if t]
             supp_ids = [str(p) for p in (getattr(fact, "supporting_paper_ids", None) or [paper_id]) if p]
@@ -1295,9 +1296,11 @@ class DynamoDBPaperStore(PaperStore):
                 f"Claim: {claim}",
             ]
             if desc:
-                lines.append(f"Context: {desc}")
+                lines.append(f"Implications: {desc}")
+            if method_summary:
+                lines.append(f"How the research was done: {method_summary}")
             if caveat:
-                lines.append(f"Caveat: {caveat}")
+                lines.append(f"Caveats: {caveat}")
             if topics:
                 lines.append(f"Topics: {', '.join(topics)}")
             text = "\n".join(lines)

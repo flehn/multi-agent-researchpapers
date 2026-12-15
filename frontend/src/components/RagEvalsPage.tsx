@@ -51,6 +51,7 @@ function formatSourceLabel(source: RagSearchTrace["source"]): string {
     search_papers_tool: "Agent Tool",
     ui_search: "Library Search",
     rag_eval_playground: "Eval Playground",
+    fact_synthesis: "Fact Synthesis",
     direct: "Direct",
   };
   return labels[source] ?? source;

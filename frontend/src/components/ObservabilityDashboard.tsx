@@ -678,6 +678,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
               <option value="ask">ask</option>
               <option value="ingest_link">ingest_link</option>
               <option value="ingest_upload">ingest_upload</option>
+              <option value="backfill_facts">backfill_facts</option>
+              <option value="crawl_references">crawl_references</option>
+              <option value="generate_image">generate_image</option>
             </select>
           )}
 
@@ -733,6 +736,19 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 const skillCount = trace.loaded_skills?.length ?? 0;
                 const notebookCount = Object.keys(trace.notebooks ?? {}).length;
                 const stashCount = Object.keys(trace.stash ?? {}).length;
+                const synthEvents = (trace.events ?? []).filter(
+                  (e) => e.event_name === "CrossPaperFactSynthesis"
+                );
+                const combinedFactsCount = synthEvents.reduce(
+                  (sum, e) => sum + Number((e.details as Record<string, unknown>)?.combined_facts_created ?? 0),
+                  0
+                );
+                const crawlDiscoveredCount = (trace.events ?? [])
+                  .filter((e) => e.event_name === "ReferenceCrawlDiscovered")
+                  .reduce(
+                    (sum, e) => sum + Number((e.details as Record<string, unknown>)?.discovered_count ?? 0),
+                    0
+                  );
                 return (
                   <button
                     key={trace.trace_id}
@@ -749,6 +765,16 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                       <span className="action-tag">{trace.action}</span>
                       <span className="trace-row-badges">
                         {dCount > 0 && <span className="layer-pill decision">D1: {dCount}</span>}
+                        {combinedFactsCount > 0 && (
+                          <span className="layer-pill skill">
+                            Combined: {combinedFactsCount}
+                          </span>
+                        )}
+                        {crawlDiscoveredCount > 0 && (
+                          <span className="layer-pill tool">
+                            Refs: {crawlDiscoveredCount}
+                          </span>
+                        )}
                         {thinkingCount > 0 && (
                           <span className="layer-pill thinking">Think: {thinkingCount}</span>
                         )}

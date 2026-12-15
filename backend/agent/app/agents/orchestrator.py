@@ -73,7 +73,10 @@ from app.agents.download_agent import (
     build_paper_download_agent,
     run_paper_download_agent,
 )
-from app.agents.fact_extractor import extract_and_verify_paper_facts
+from app.agents.fact_extractor import (
+    extract_and_verify_paper_facts,
+    synthesize_cross_paper_facts,
+)
 from app.agents.image_agent import (
     build_generate_image_tool,
     run_image_generation_agent,
@@ -357,8 +360,10 @@ class AgentSystemFactory:
         force: bool = False,
         http_client: httpx.AsyncClient | None = None,
         use_llm: bool = True,
+        enable_cross_paper_synthesis: bool = True,
+        wm: SharedWorkingMemory | None = None,
     ) -> list[PaperFact]:
-        """Extract 2-5 verified PaperFact cards for a stored paper and persist them globally."""
+        """Extract 2-5 verified PaperFact cards for a stored paper and run cross-paper synthesis."""
         if self.fact_store is None:
             return []
         if not force:
@@ -372,6 +377,8 @@ class AgentSystemFactory:
         if doc.metadata.has_raw_pdf or doc.metadata.has_raw_image:
             with contextlib.suppress(Exception):
                 raw_bytes = await self.paper_store.aget_raw_bytes(paper_id)
+
+        t_extract = time.perf_counter()
         facts = await extract_and_verify_paper_facts(
             doc,
             settings=self.settings,
@@ -381,14 +388,95 @@ class AgentSystemFactory:
             http_client=http_client,
             use_llm=use_llm,
         )
-        if facts:
-            saved = self.fact_store.save_facts_for_paper(paper_id, facts)
-            index_fn = getattr(self.paper_store, "aindex_facts_for_paper", None)
-            if callable(index_fn):
-                with contextlib.suppress(Exception):
-                    await index_fn(paper_id, saved)
-            return saved
-        return []
+        extract_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+        if not facts:
+            if wm is not None:
+                wm.record_trace(
+                    "fact_extractor",
+                    "tool",
+                    "FactExtraction",
+                    paper_id=paper_id,
+                    title=doc.metadata.title[:120],
+                    facts_created=0,
+                    facts_verified=0,
+                    facts_rejected=0,
+                    latency_ms=extract_ms,
+                )
+            return []
+
+        saved = self.fact_store.save_facts_for_paper(paper_id, facts)
+        index_fn = getattr(self.paper_store, "aindex_facts_for_paper", None)
+        if callable(index_fn):
+            with contextlib.suppress(Exception):
+                await index_fn(paper_id, saved)
+
+        if wm is not None:
+            wm.record_trace(
+                "fact_extractor",
+                "tool",
+                "FactExtraction",
+                paper_id=paper_id,
+                title=doc.metadata.title[:120],
+                facts_created=len(saved),
+                facts_verified=sum(1 for f in saved if f.verification_status == "verified"),
+                facts_rejected=sum(1 for f in saved if f.verification_status == "rejected"),
+                facts_preview=[
+                    {
+                        "fact_id": f.fact_id,
+                        "claim_text": f.claim_text[:200],
+                        "verification_status": f.verification_status,
+                        "verification_probability": f.verification_probability,
+                    }
+                    for f in saved[:5]
+                ],
+                latency_ms=extract_ms,
+            )
+
+        if enable_cross_paper_synthesis and use_llm:
+            with contextlib.suppress(Exception):
+                t_synth = time.perf_counter()
+                synthesis = await synthesize_cross_paper_facts(
+                    new_doc=doc,
+                    new_facts=saved,
+                    paper_store=self.paper_store,
+                    fact_store=self.fact_store,
+                    settings=self.settings,
+                    model_factory=self.model_factory,
+                    decision_service=self.decision_service,
+                    raw_pdf_bytes=raw_bytes,
+                    http_client=http_client,
+                    use_llm=use_llm,
+                )
+                synth_ms = round((time.perf_counter() - t_synth) * 1000, 1)
+                if wm is not None:
+                    wm.record_trace(
+                        "fact_synthesizer",
+                        "tool",
+                        "CrossPaperFactSynthesis",
+                        paper_id=paper_id,
+                        title=doc.metadata.title[:120],
+                        retrieved_candidate_count=synthesis.retrieved_candidate_count,
+                        other_papers_considered=synthesis.other_papers_considered,
+                        combined_facts_created=len(synthesis.combined_facts),
+                        combined_facts=synthesis.combined_fact_summaries,
+                        superseded_fact_ids=synthesis.superseded_fact_ids,
+                        latency_ms=synth_ms,
+                    )
+                if synthesis.combined_facts or synthesis.superseded_fact_ids:
+                    if callable(index_fn):
+                        for affected_pid in synthesis.updated_paper_ids:
+                            with contextlib.suppress(Exception):
+                                await index_fn(
+                                    affected_pid,
+                                    self.fact_store.list_facts_for_paper(affected_pid),
+                                )
+                    return [
+                        f
+                        for f in self.fact_store.list_facts_for_paper(paper_id)
+                        if f.fact_status != "superseded"
+                    ]
+
+        return saved
 
     async def _post_ingest_paper_hooks(
         self,
@@ -398,7 +486,7 @@ class AgentSystemFactory:
         http_client: httpx.AsyncClient | None = None,
         wm: SharedWorkingMemory | None = None,
     ) -> None:
-        """Fail-open post-ingestion hook: extract verified facts + reinforce passive user interests."""
+        """Fail-open post-ingestion hook: extract verified facts, synthesize cross-paper facts, and update interests."""
         for paper in papers:
             if self.interest_store is not None and (user_id or "").strip():
                 with contextlib.suppress(Exception):
@@ -411,25 +499,12 @@ class AgentSystemFactory:
                         )
             if self.fact_store is not None:
                 with contextlib.suppress(Exception):
-                    t0 = time.perf_counter()
-                    extracted = await self.extract_and_store_facts_for_paper(
+                    await self.extract_and_store_facts_for_paper(
                         paper.paper_id,
                         force=False,
                         http_client=http_client,
+                        wm=wm,
                     )
-                    if wm is not None:
-                        wm.record_trace(
-                            "fact_extractor",
-                            "tool",
-                            "FactExtraction",
-                            paper_id=paper.paper_id,
-                            title=paper.title[:100],
-                            facts_created=len(extracted),
-                            facts_verified=sum(
-                                1 for f in extracted if f.verification_status == "verified"
-                            ),
-                            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
-                        )
 
     async def _record_chat_interests(
         self,
@@ -480,6 +555,9 @@ class AgentSystemFactory:
         max_concurrency: int = 3,
     ) -> BackfillFactsResult:
         """Generate & verify PaperFact cards for existing library papers missing facts (bounded concurrency)."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
         result = BackfillFactsResult()
         if self.fact_store is None:
             return result
@@ -507,12 +585,14 @@ class AgentSystemFactory:
                         force=force,
                         http_client=http_client,
                         use_llm=use_llm,
+                        wm=wm,
                     )
                     return meta.paper_id, extracted, None
                 except Exception as exc:
                     return meta.paper_id, None, f"{meta.paper_id}: {type(exc).__name__}: {exc}"
 
         outcomes = await asyncio.gather(*(_run_one(m) for m in pending))
+        combined_count = 0
         for _pid, extracted, err in outcomes:
             if err is not None:
                 result.errors.append(err)
@@ -525,6 +605,37 @@ class AgentSystemFactory:
             )
             result.facts_rejected += sum(
                 1 for f in facts_list if f.verification_status == "rejected"
+            )
+            combined_count += sum(
+                1 for f in facts_list if len(getattr(f, "supporting_paper_ids", []) or []) > 1
+            )
+
+        if pending:
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="backfill_facts",
+                    status="error" if (result.errors and result.papers_processed == 0) else "ok",
+                    started_at_ms=started_ms,
+                    input_summary=(
+                        f"backfill_facts (papers={len(pending)}, force={force})"
+                    ),
+                    output_summary=(
+                        f"Processed {result.papers_processed} paper(s): {result.facts_created} facts "
+                        f"({result.facts_verified} verified, {combined_count} combined across papers)."
+                    ),
+                    error="; ".join(result.errors[:3]) if result.errors else None,
+                    metrics={
+                        "papers_scanned": result.papers_scanned,
+                        "papers_processed": result.papers_processed,
+                        "papers_skipped_existing": result.papers_skipped_existing,
+                        "facts_created": result.facts_created,
+                        "facts_verified": result.facts_verified,
+                        "facts_rejected": result.facts_rejected,
+                        "combined_facts_created": combined_count,
+                    },
+                )
             )
         return result
 
@@ -979,6 +1090,7 @@ class AgentSystemFactory:
                 saved_papers,
                 user_id=user_id,
                 http_client=http_client,
+                wm=wm,
             )
             self._save_trace(
                 self._build_trace_record(
@@ -989,7 +1101,10 @@ class AgentSystemFactory:
                     started_at_ms=started_ms,
                     input_summary=title or url or doi,
                     output_summary=f"Saved paper '{primary.title}' ({primary.paper_id})",
-                    metrics={"download_agent_model": dl_result.model_used},
+                    metrics={
+                        "download_agent_model": dl_result.model_used,
+                        "saved_paper_ids": [p.paper_id for p in saved_papers],
+                    },
                 )
             )
             return IngestionResult(
@@ -1041,6 +1156,7 @@ class AgentSystemFactory:
     ) -> ReferenceCrawlerResult:
         """Invoke the dedicated ``reference_crawler_agent`` (OpenRouter + Stash + Todos)."""
         started_ms = int(time.time() * 1000)
+        t0 = time.perf_counter()
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         outcome = await run_reference_crawler_agent(
@@ -1053,11 +1169,31 @@ class AgentSystemFactory:
             user_id=user_id,
             http_client=http_client,
         )
+        discovered_preview = [
+            {
+                "title": str(getattr(ref, "title", "") or (ref.get("title") if isinstance(ref, dict) else ""))[:180],
+                "url": str(getattr(ref, "url", "") or (ref.get("url") if isinstance(ref, dict) else ""))[:220],
+                "doi": str(getattr(ref, "doi", "") or (ref.get("doi") if isinstance(ref, dict) else ""))[:80],
+                "arxiv_id": str(getattr(ref, "arxiv_id", "") or (ref.get("arxiv_id") if isinstance(ref, dict) else ""))[:40],
+            }
+            for ref in (outcome.discovered_references or [])[:25]
+        ]
+        wm.record_trace(
+            "reference_crawler",
+            "tool",
+            "ReferenceCrawlDiscovered",
+            seed_paper_id=paper_id,
+            seed_paper_title=(outcome.paper_title or paper_id)[:140],
+            depth=depth,
+            discovered_count=len(outcome.discovered_references or []),
+            discovered_papers=discovered_preview,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 1),
+        )
         self._save_trace(
             self._build_trace_record(
                 wm,
                 trace_id=trace_id,
-                action="ingest_link",
+                action="crawl_references",
                 status="ok" if outcome.status in {"completed", "no_references"} else "error",
                 started_at_ms=started_ms,
                 input_summary=f"crawl_references:{paper_id} (depth={depth})",

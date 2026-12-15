@@ -9,10 +9,13 @@ from typing import Any
 import pytest
 from app.agents.decisions import ClaimVerificationItem, ClaimVerificationSummary
 from app.agents.fact_extractor import (
+    DEFAULT_PAPER_EXCERPT_MAX_CHARS,
+    FACT_EXTRACTION_SYSTEM_PROMPT,
     _build_paper_excerpt,
     _coerce_candidate_facts,
     _infer_publication_year,
     extract_and_verify_paper_facts,
+    synthesize_cross_paper_facts,
 )
 from app.agents.models import ModelProviderFactory
 from app.agents.orchestrator import AgentSystemFactory
@@ -516,4 +519,244 @@ def test_bff_public_feed_access_and_protected_routes(tmp_path: Path) -> None:
     ):
         resp = client.request(method, path, json=body, headers={"X-Origin-Verify": origin_secret})
         assert resp.status_code == 401, f"{method} {path} should require auth"
+
+
+@pytest.mark.asyncio
+async def test_plain_english_4_subsections_and_cross_paper_synthesis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Verify Qualia editorial phrasing is removed and default excerpt budget reads full paper bodies
+    assert "qualia" not in FACT_EXTRACTION_SYSTEM_PROMPT.lower()
+    assert DEFAULT_PAPER_EXCERPT_MAX_CHARS >= 80_000
+
+    # Long paper excerpt includes Methods + Results + Limitations even under tight budget
+    long_doc = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="p_long",
+            title="Long Study",
+            source_type="link",
+            source_ref="https://example.org/long.pdf",
+            content_type="application/pdf",
+            page_count=6,
+            char_count=9000,
+        ),
+        pages=[
+            PaperPage(page_number=1, text="Abstract: Whey protein timing study. " + "A" * 600),
+            PaperPage(page_number=2, text="Methods: Participants were split into a randomized control group and placebo group using a questionnaire. " + "M" * 600),
+            PaperPage(page_number=3, text="Background filler. " + "B" * 1800),
+            PaperPage(page_number=4, text="Results Table 1: Blood sugar peak reduced by 22 mg/dL (p < 0.01). Limitations: small sample. " + "R" * 600),
+            PaperPage(page_number=5, text="References\n[1] Doe 2020."),
+        ],
+    )
+    tight_excerpt = _build_paper_excerpt(long_doc, max_chars=2400)
+    assert "[Page 2]" in tight_excerpt and "[Page 4]" in tight_excerpt and "[Page 5]" not in tight_excerpt
+
+    # Coercing candidate fact preserves all 4 subsections including methodology_summary
+    coerced = _coerce_candidate_facts(
+        long_doc,
+        [
+            {
+                "framing": "In a 6-week controlled trial",
+                "claim_text": "Taking whey protein before meals lowered post-meal blood sugar spikes by 22 mg/dL.",
+                "highlight_phrase": "lowered post-meal blood sugar spikes by 22 mg/dL",
+                "key_caveat": "Only 48 adults were followed for 6 weeks.",
+                "plain_description": "Flatter blood sugar spikes can mean steadier energy and lower insulin demand.",
+                "methodology_summary": "Researchers randomly split 48 adults into a protein group and a placebo control group.",
+                "glossary": [{"term": "Placebo control group", "plain_meaning": "A comparison group given an inactive drink."}],
+                "study_design": "causal_experiment",
+                "proves_causation": True,
+                "citation_pages": [4],
+                "topics": ["Nutrition", "Blood Sugar"],
+            }
+        ],
+    )
+    assert len(coerced) == 1
+    assert coerced[0].key_caveat.startswith("Only 48 adults")
+    assert "steadier energy" in coerced[0].plain_description
+    assert "placebo control group" in coerced[0].methodology_summary
+    assert any(g.term == "Placebo control group" for g in coerced[0].glossary)
+
+    # End-to-end cross-paper retrieval & synthesis across 2 papers
+    cfg = Settings(data_dir=str(tmp_path), paper_store_backend="local")
+    store = create_local_dynamodb_paper_store(tmp_path, embedder=LocalHashEmbedder(dimensions=16))
+    fact_store = LocalFactStore(tmp_path)
+    verifier = _FakeDecisionVerifier()
+
+    doc1 = _sample_nutrition_doc(paper_id="nutr-001")
+    await store.asave(doc1)
+    f1 = PaperFact(
+        fact_id="f-nutr-1",
+        paper_id="nutr-001",
+        paper_title=doc1.metadata.title,
+        claim_text="Taking whey protein before a meal lowered post-meal blood sugar spikes by 25 mg/dL.",
+        plain_description="Smaller blood sugar spikes put less strain on insulin.",
+        methodology_summary="Pooled data from 12 randomized crossover clinical trials.",
+        key_caveat="Most trials only tested single meals in small groups.",
+        citation_short="KHALIL ET AL., AM J CLIN NUTR, 2023",
+        study_design="meta_analysis",
+        evidence_rating=5,
+        proves_causation=True,
+        topics=["Nutrition", "Blood Sugar"],
+        verification_status="verified",
+        verification_probability=0.95,
+    ).ensure_defaults()
+    fact_store.save_facts_for_paper("nutr-001", [f1])
+    await store.aindex_facts_for_paper("nutr-001", [f1])
+
+    doc2 = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="nutr-002",
+            title="Whey Protein Preload in Adults with Type 2 Diabetes",
+            source_type="link",
+            source_ref="https://example.org/smith-2024.pdf",
+            content_type="application/pdf",
+            page_count=4,
+            char_count=2000,
+            status="processed",
+            analysis=PaperAnalysis(
+                title="Whey Protein Preload in Adults with Type 2 Diabetes",
+                authors=["Smith J", "Lee K"],
+                journal="Diabetes Care",
+                publication_year=2024,
+                summary="Randomized controlled trial of 15g whey protein preload over 4 weeks in adults with type 2 diabetes.",
+                key_findings=[
+                    "A 15g whey protein drink before meals cut daily time spent in high blood sugar by 9% over 4 weeks."
+                ],
+                topics=["Nutrition", "Blood Sugar"],
+                study_type="randomized controlled trial",
+                sample_size="n = 64 adults with type 2 diabetes",
+            ),
+        ),
+        pages=[
+            PaperPage(
+                page_number=1,
+                text=(
+                    "Smith et al., Diabetes Care 2024. In a 4-week randomized placebo-controlled trial "
+                    "of 64 adults with type 2 diabetes, a 15g whey protein preload before meals cut daily "
+                    "time spent in high blood sugar by 9% and lowered post-meal blood sugar spikes."
+                ),
+            )
+        ],
+    )
+    await store.asave(doc2)
+    f2 = PaperFact(
+        fact_id="f-nutr-2",
+        paper_id="nutr-002",
+        paper_title=doc2.metadata.title,
+        claim_text="In adults with type 2 diabetes, a 15g whey protein drink before meals cut high blood sugar time by 9% over 4 weeks.",
+        plain_description="The benefit carries over from single lab meals into real daily life over several weeks.",
+        methodology_summary="64 adults were randomly assigned to a 15g whey drink or a placebo drink before meals for 4 weeks.",
+        key_caveat="Only ran for 4 weeks in 64 participants.",
+        citation_short="SMITH ET AL., DIABETES CARE, 2024",
+        study_design="causal_experiment",
+        evidence_rating=4,
+        proves_causation=True,
+        topics=["Nutrition", "Blood Sugar"],
+        verification_status="verified",
+        verification_probability=0.93,
+    ).ensure_defaults()
+    fact_store.save_facts_for_paper("nutr-002", [f2])
+    await store.aindex_facts_for_paper("nutr-002", [f2])
+
+    # Mock the structured LLM call for cross-paper synthesis
+    async def _fake_synthesis_llm(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "combined_facts": [
+                {
+                    "relationship": "corroborated",
+                    "framing": "Across 2 studies",
+                    "claim_text": (
+                        "Drinking 15-30g of whey protein before meals lowers post-meal blood sugar spikes "
+                        "by ~25 mg/dL in lab trials and cuts daily high blood sugar time by 9% over 4 weeks "
+                        "in people with type 2 diabetes."
+                    ),
+                    "highlight_phrase": "lowers post-meal blood sugar spikes by ~25 mg/dL",
+                    "key_caveat": "Most trials were short (single meals up to 4 weeks), so long-term effects over years remain unproven.",
+                    "plain_description": "Having a small protein preload before carbohydrate-heavy meals consistently smooths blood sugar spikes both in lab tests and everyday life.",
+                    "methodology_summary": "Combines a 12-trial pooled analysis of randomized crossover trials with a 4-week randomized placebo-controlled trial in 64 adults.",
+                    "glossary": [
+                        {"term": "Crossover trial", "plain_meaning": "Each person tries both the treatment and the control on separate days."}
+                    ],
+                    "supporting_paper_ids": ["nutr-002", "nutr-001"],
+                    "contradicting_paper_ids": [],
+                    "supersedes_fact_ids": ["f-nutr-1"],
+                    "revision_note": "Smith et al. (2024) extends earlier single-meal lab trials into a 4-week real-world trial.",
+                    "study_design": "meta_analysis",
+                    "evidence_rating": 5,
+                    "proves_causation": True,
+                    "sample_size": "374 adults across 13 clinical trials",
+                    "topics": ["Nutrition", "Blood Sugar"],
+                }
+            ]
+        }
+
+    monkeypatch.setattr("app.agents.fact_extractor._call_structured_json_llm", _fake_synthesis_llm)
+
+    verified_evidence_paper_ids: list[list[str]] = []
+    orig_verify = verifier.verify_claims_list
+
+    async def _recording_verify(*, claims: list[str], evidence_docs: list[dict[str, Any]]) -> Any:
+        verified_evidence_paper_ids.append([str(d.get("paper_id") or "") for d in evidence_docs])
+        return await orig_verify(claims=claims, evidence_docs=evidence_docs)
+
+    verifier.verify_claims_list = _recording_verify  # type: ignore[method-assign]
+
+    synth = await synthesize_cross_paper_facts(
+        new_doc=doc2,
+        new_facts=[f2],
+        paper_store=store,
+        fact_store=fact_store,
+        settings=cfg,
+        model_factory=ModelProviderFactory(cfg),
+        decision_service=verifier,
+        use_llm=True,
+    )
+
+    assert len(synth.combined_facts) == 1
+    combined = synth.combined_facts[0]
+    assert combined.supporting_paper_ids == ["nutr-002", "nutr-001"]
+    assert len(combined.supporting_citations) == 2
+    assert combined.fact_status == "updated"
+    assert combined.version == 2
+    assert combined.supersedes_fact_id == "f-nutr-1"
+    assert combined.verification_status == "verified"
+    assert "placebo-controlled" in combined.methodology_summary
+    # Observability summaries capture other papers retrieved and auto-linked
+    assert any(p["paper_id"] == "nutr-001" for p in synth.other_papers_considered)
+    assert len(synth.combined_fact_summaries) == 1
+    assert any(
+        p["paper_id"] == "nutr-001" for p in synth.combined_fact_summaries[0]["added_other_papers"]
+    )
+    # Multi-paper verifier received BOTH contributing papers
+    assert verified_evidence_paper_ids and set(verified_evidence_paper_ids[-1]) == {"nutr-001", "nutr-002"}
+
+    # Earlier superseded fact is updated in place and hidden from ranked feed
+    old_after = fact_store.get_fact("f-nutr-1")
+    assert old_after is not None and old_after.fact_status == "superseded"
+    assert old_after.superseded_by_fact_id == combined.fact_id
+
+    ranked = rank_feed_facts(fact_store.list_facts(), LocalInterestStore(tmp_path).get_profile("u"))
+    ranked_ids = [c.fact_id for c in ranked]
+    assert combined.fact_id in ranked_ids
+    assert "f-nutr-1" not in ranked_ids
+
+    # Backfill persists an ExecutionTraceRecord with FactExtraction + CrossPaperFactSynthesis events
+    from paper_core.traces import LocalTraceStore
+
+    trace_store = LocalTraceStore(tmp_path)
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        fact_store=fact_store,
+        interest_store=LocalInterestStore(tmp_path),
+        decision_service=verifier,
+        paper_search_mcp_client=None,
+    )
+    await system.backfill_facts(paper_ids=["nutr-002"], force=True, use_llm=False)
+    traces = trace_store.list_traces(limit=5)
+    assert traces and traces[0].action == "backfill_facts"
+    assert any(ev.get("event_name") == "FactExtraction" for ev in traces[0].events)
+
+
 

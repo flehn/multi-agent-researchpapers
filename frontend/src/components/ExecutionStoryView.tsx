@@ -97,6 +97,69 @@ function extractMetricsUsage(metrics: Record<string, unknown> | undefined) {
   return { inputTokens, outputTokens, cacheRead, totalCycles, retrieval, toolUsage };
 }
 
+interface LinkedPaperRef {
+  paper_id: string;
+  title: string;
+  citation: string;
+}
+
+interface CombinedFactTraceSummary {
+  fact_id: string;
+  fact_status: string;
+  version: number;
+  claim_text: string;
+  revision_note?: string;
+  verification_status: string;
+  verification_probability: number;
+  supporting_papers: LinkedPaperRef[];
+  added_other_papers: LinkedPaperRef[];
+  contradicting_paper_ids: string[];
+  superseded_fact_ids: string[];
+}
+
+interface FactExtractionTraceItem {
+  id: string;
+  paperId: string;
+  title: string;
+  factsCreated: number;
+  factsVerified: number;
+  factsRejected: number;
+  latencyMs: number;
+  factsPreview: Array<{
+    fact_id: string;
+    claim_text: string;
+    verification_status: string;
+    verification_probability: number;
+  }>;
+}
+
+interface CrossPaperSynthesisTraceItem {
+  id: string;
+  paperId: string;
+  title: string;
+  retrievedCandidateCount: number;
+  otherPapersConsidered: LinkedPaperRef[];
+  combinedFactsCreated: number;
+  combinedFacts: CombinedFactTraceSummary[];
+  supersededFactIds: string[];
+  latencyMs: number;
+}
+
+interface ReferenceCrawlTraceItem {
+  id: string;
+  seedPaperId: string;
+  seedPaperTitle: string;
+  depth: number;
+  discoveredCount: number;
+  discoveredPapers: Array<{
+    title: string;
+    url: string;
+    doi: string;
+    arxiv_id: string;
+  }>;
+  latencyMs: number;
+}
+
 export function ExecutionStoryView({ trace }: Props) {
   const analysis = useMemo(() => {
     const events: LoopEvent[] = trace.events ?? [];
@@ -107,6 +170,9 @@ export function ExecutionStoryView({ trace }: Props) {
     const totalMs = Math.max(1, trace.duration_ms || 1);
     const spans: WaterfallSpan[] = [];
     const cyclesMap = new Map<number, CycleGroup>();
+    const factExtractions: FactExtractionTraceItem[] = [];
+    const crossPaperSyntheses: CrossPaperSynthesisTraceItem[] = [];
+    const referenceCrawls: ReferenceCrawlTraceItem[] = [];
 
     const getCycle = (num: number): CycleGroup => {
       let grp = cyclesMap.get(num);
@@ -147,6 +213,105 @@ export function ExecutionStoryView({ trace }: Props) {
       const ev = events[idx];
       const ts = Math.max(0, Number(ev.timestamp_ms) || 0);
       const d = ev.details ?? {};
+
+      if (ev.event_name === "FactExtraction") {
+        const latMs = typeof d.latency_ms === "number" ? d.latency_ms : 250;
+        const factsCreated = Number(d.facts_created ?? 0);
+        const factsVerified = Number(d.facts_verified ?? 0);
+        const factsRejected = Number(d.facts_rejected ?? 0);
+        const title = String(d.title || d.paper_id || "Paper");
+        const factsPreview = Array.isArray(d.facts_preview)
+          ? (d.facts_preview as FactExtractionTraceItem["factsPreview"])
+          : [];
+        factExtractions.push({
+          id: `fact-ext-${idx}`,
+          paperId: String(d.paper_id || ""),
+          title,
+          factsCreated,
+          factsVerified,
+          factsRejected,
+          latencyMs: latMs,
+          factsPreview,
+        });
+        totalToolMs += latMs;
+        spans.push({
+          id: `fact-ext-span-${idx}`,
+          label: "Fact Extraction",
+          sublabel: `${factsCreated} facts (${factsVerified} verified) · ${title.slice(0, 36)}`,
+          kind: "tool",
+          startMs: Math.max(0, ts - latMs),
+          endMs: ts,
+          durationMs: latMs,
+        });
+        continue;
+      }
+
+      if (ev.event_name === "CrossPaperFactSynthesis") {
+        const latMs = typeof d.latency_ms === "number" ? d.latency_ms : 250;
+        const otherPapersConsidered = Array.isArray(d.other_papers_considered)
+          ? (d.other_papers_considered as LinkedPaperRef[])
+          : [];
+        const combinedFacts = Array.isArray(d.combined_facts)
+          ? (d.combined_facts as CombinedFactTraceSummary[])
+          : [];
+        const supersededFactIds = Array.isArray(d.superseded_fact_ids)
+          ? (d.superseded_fact_ids as string[])
+          : [];
+        const combinedFactsCreated = Number(d.combined_facts_created ?? combinedFacts.length);
+        crossPaperSyntheses.push({
+          id: `fact-synth-${idx}`,
+          paperId: String(d.paper_id || ""),
+          title: String(d.title || d.paper_id || "Paper"),
+          retrievedCandidateCount: Number(d.retrieved_candidate_count ?? 0),
+          otherPapersConsidered,
+          combinedFactsCreated,
+          combinedFacts,
+          supersededFactIds,
+          latencyMs: latMs,
+        });
+        totalToolMs += latMs;
+        spans.push({
+          id: `fact-synth-span-${idx}`,
+          label: "Cross-Paper Synthesis",
+          sublabel:
+            combinedFactsCreated > 0
+              ? `${combinedFactsCreated} combined · ${otherPapersConsidered.length} other paper(s) checked`
+              : `${otherPapersConsidered.length} other paper(s) checked · no merge`,
+          kind: "decision",
+          startMs: Math.max(0, ts - latMs),
+          endMs: ts,
+          durationMs: latMs,
+        });
+        continue;
+      }
+
+      if (ev.event_name === "ReferenceCrawlDiscovered") {
+        const latMs = typeof d.latency_ms === "number" ? d.latency_ms : 250;
+        const discoveredPapers = Array.isArray(d.discovered_papers)
+          ? (d.discovered_papers as ReferenceCrawlTraceItem["discoveredPapers"])
+          : [];
+        const discoveredCount = Number(d.discovered_count ?? discoveredPapers.length);
+        referenceCrawls.push({
+          id: `ref-crawl-${idx}`,
+          seedPaperId: String(d.seed_paper_id || ""),
+          seedPaperTitle: String(d.seed_paper_title || d.seed_paper_id || "Paper"),
+          depth: Number(d.depth ?? 0),
+          discoveredCount,
+          discoveredPapers,
+          latencyMs: latMs,
+        });
+        totalToolMs += latMs;
+        spans.push({
+          id: `ref-crawl-span-${idx}`,
+          label: "Reference Crawl",
+          sublabel: `${discoveredCount} paper(s) discovered (depth ${Number(d.depth ?? 0)})`,
+          kind: "tool",
+          startMs: Math.max(0, ts - latMs),
+          endMs: ts,
+          durationMs: latMs,
+        });
+        continue;
+      }
 
       if (
         ev.agent_name === "decision_model" ||
@@ -338,6 +503,9 @@ export function ExecutionStoryView({ trace }: Props) {
       retrieval,
       spans,
       cycles,
+      factExtractions,
+      crossPaperSyntheses,
+      referenceCrawls,
     };
   }, [trace]);
 
@@ -438,6 +606,185 @@ export function ExecutionStoryView({ trace }: Props) {
         </div>
       )}
 
+      {/* Cross-Paper Fact Synthesis & Automatic Paper Linking */}
+      {analysis.crossPaperSyntheses.length > 0 && (
+        <div className="exec-cycles-wrap">
+          <div className="exec-section-head">
+            <strong>Cross-Paper Fact Synthesis</strong>
+            <span className="muted-sm">
+              Other papers automatically retrieved, checked, and combined
+            </span>
+          </div>
+          <div className="exec-cycles-list">
+            {analysis.crossPaperSyntheses.map((item) => (
+              <div key={item.id} className="exec-cycle-card">
+                <div className="exec-cycle-head">
+                  <span className="exec-cycle-badge">Cross-Paper Check</span>
+                  <strong>{item.title}</strong>
+                  <span className="muted-sm">
+                    {fmtDur(item.latencyMs)} · {item.retrievedCandidateCount} retrieved hits
+                  </span>
+                  <span
+                    className={`verify-pill ${item.combinedFactsCreated > 0 ? "ok" : ""}`}
+                  >
+                    {item.combinedFactsCreated > 0
+                      ? `${item.combinedFactsCreated} combined fact${item.combinedFactsCreated === 1 ? "" : "s"}`
+                      : "No merge needed"}
+                  </span>
+                </div>
+
+                {item.otherPapersConsidered.length > 0 && (
+                  <div className="exec-tool-result">
+                    <span className="exec-tool-result-label">
+                      Other papers retrieved ({item.otherPapersConsidered.length}):
+                    </span>{" "}
+                    <div className="exec-tool-args" style={{ marginTop: "0.35rem" }}>
+                      {item.otherPapersConsidered.map((p) => (
+                        <div key={p.paper_id} className="exec-tool-arg-row">
+                          <span className="exec-tool-arg-key">{p.citation || p.paper_id}</span>
+                          <code className="exec-tool-arg-val">
+                            {p.title} ({p.paper_id})
+                          </code>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {item.combinedFacts.length > 0 && (
+                  <div className="exec-tools-list" style={{ marginTop: "0.5rem" }}>
+                    {item.combinedFacts.map((cf) => (
+                      <div key={cf.fact_id} className="exec-tool-card">
+                        <div className="exec-tool-head">
+                          <code className="exec-tool-name">
+                            Combined Fact v{cf.version} ({cf.fact_status})
+                          </code>
+                          <span
+                            className={`verify-pill ${
+                              cf.verification_status === "verified" ? "ok" : "bad"
+                            }`}
+                          >
+                            {cf.verification_status} ·{" "}
+                            {Math.round((cf.verification_probability || 0) * 100)}%
+                          </span>
+                        </div>
+                        <div className="exec-tool-result">
+                          <span>{cf.claim_text}</span>
+                        </div>
+                        {cf.added_other_papers.length > 0 && (
+                          <div className="exec-tool-args">
+                            {cf.added_other_papers.map((other) => (
+                              <div key={other.paper_id} className="exec-tool-arg-row">
+                                <span className="exec-tool-arg-key">Auto-linked paper</span>
+                                <code className="exec-tool-arg-val">
+                                  {other.title} · {other.citation} ({other.paper_id})
+                                </code>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {cf.revision_note && (
+                          <div className="exec-tool-result">
+                            <span className="exec-tool-result-label">Why combined:</span>{" "}
+                            <span>{cf.revision_note}</span>
+                          </div>
+                        )}
+                        {cf.superseded_fact_ids.length > 0 && (
+                          <div className="exec-tool-result">
+                            <span className="exec-tool-result-label">Superseded facts:</span>{" "}
+                            <code>{cf.superseded_fact_ids.join(", ")}</code>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Single-Paper Fact Extraction */}
+      {analysis.factExtractions.length > 0 && (
+        <div className="exec-cycles-wrap">
+          <div className="exec-section-head">
+            <strong>Fact Extraction</strong>
+            <span className="muted-sm">
+              Plain-English facts extracted and verified per paper
+            </span>
+          </div>
+          <div className="exec-cycles-list">
+            {analysis.factExtractions.map((fe) => (
+              <div key={fe.id} className="exec-cycle-card">
+                <div className="exec-cycle-head">
+                  <span className="exec-cycle-badge">Fact Extractor</span>
+                  <strong>{fe.title}</strong>
+                  <span className="muted-sm">{fmtDur(fe.latencyMs)}</span>
+                  <span className="verify-pill ok">
+                    {fe.factsVerified}/{fe.factsCreated} verified
+                  </span>
+                  {fe.factsRejected > 0 && (
+                    <span className="verify-pill bad">{fe.factsRejected} rejected</span>
+                  )}
+                </div>
+                {fe.factsPreview.length > 0 && (
+                  <div className="exec-tool-args">
+                    {fe.factsPreview.map((fp) => (
+                      <div key={fp.fact_id} className="exec-tool-arg-row">
+                        <span className="exec-tool-arg-key">
+                          {fp.verification_status} ({Math.round((fp.verification_probability || 0) * 100)}%)
+                        </span>
+                        <span className="exec-tool-arg-val">{fp.claim_text}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Auto-Discovered Reference Crawl Papers */}
+      {analysis.referenceCrawls.length > 0 && (
+        <div className="exec-cycles-wrap">
+          <div className="exec-section-head">
+            <strong>Auto-Discovered Papers (Reference Crawl)</strong>
+            <span className="muted-sm">
+              Cited papers automatically discovered and queued for ingestion
+            </span>
+          </div>
+          <div className="exec-cycles-list">
+            {analysis.referenceCrawls.map((rc) => (
+              <div key={rc.id} className="exec-cycle-card">
+                <div className="exec-cycle-head">
+                  <span className="exec-cycle-badge">Depth {rc.depth}</span>
+                  <strong>{rc.seedPaperTitle}</strong>
+                  <span className="verify-pill ok">{rc.discoveredCount} discovered</span>
+                  <span className="muted-sm">{fmtDur(rc.latencyMs)}</span>
+                </div>
+                {rc.discoveredPapers.length > 0 && (
+                  <div className="exec-tool-args">
+                    {rc.discoveredPapers.map((p, pIdx) => (
+                      <div key={`${p.title}-${pIdx}`} className="exec-tool-arg-row">
+                        <span className="exec-tool-arg-key">
+                          {p.arxiv_id || p.doi || `#${pIdx + 1}`}
+                        </span>
+                        <code className="exec-tool-arg-val">
+                          {p.title || p.url}
+                          {p.url && p.title ? ` — ${p.url}` : ""}
+                        </code>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Cycle-by-Cycle Execution Story */}
       <div className="exec-cycles-wrap">
         <div className="exec-section-head">
@@ -447,10 +794,17 @@ export function ExecutionStoryView({ trace }: Props) {
           </span>
         </div>
 
-        {analysis.cycles.length === 0 ? (
+        {analysis.cycles.length === 0 &&
+        analysis.factExtractions.length === 0 &&
+        analysis.crossPaperSyntheses.length === 0 &&
+        analysis.referenceCrawls.length === 0 ? (
           <p className="muted-sm">
             No model cycles or tool calls were recorded for this trace (for example, a direct
             gatekeeper rejection or lightweight worker run).
+          </p>
+        ) : analysis.cycles.length === 0 ? (
+          <p className="muted-sm">
+            Completed directly via background pipeline stages shown above (no multi-turn chat loop).
           </p>
         ) : (
           <div className="exec-cycles-list">

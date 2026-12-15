@@ -90,9 +90,13 @@ function renderEvidenceDots(rating: number) {
 }
 
 interface PaperFactGroup {
+  groupKey: string;
+  isSynthesis: boolean;
   paperId: string;
   paperTitle: string;
   citationShort: string;
+  supportingPaperIds: string[];
+  supportingCitations: string[];
   visualTheme: FeedFactCard["visual_theme"];
   studyDesignLabel: string;
   topics: string[];
@@ -444,22 +448,41 @@ export function FeedPage({
   const items = feed?.items ?? [];
 
   const paperGroups = useMemo<PaperFactGroup[]>(() => {
-    const byPaper = new Map<string, PaperFactGroup>();
+    const byKey = new Map<string, PaperFactGroup>();
     const ordered: PaperFactGroup[] = [];
     for (const fact of items) {
-      const key = fact.paper_id || fact.paper_title || fact.fact_id;
-      let group = byPaper.get(key);
+      const supportingIds =
+        fact.supporting_paper_ids && fact.supporting_paper_ids.length > 0
+          ? fact.supporting_paper_ids
+          : [fact.paper_id];
+      const supportingCites =
+        fact.supporting_citations && fact.supporting_citations.length > 0
+          ? fact.supporting_citations
+          : fact.citation_short
+            ? [fact.citation_short]
+            : [];
+      const isSynthesis = supportingIds.length > 1;
+      const key = isSynthesis
+        ? `synthesis:${[...supportingIds].sort().join("+")}`
+        : fact.paper_id || fact.paper_title || fact.fact_id;
+      let group = byKey.get(key);
       if (!group) {
         group = {
+          groupKey: key,
+          isSynthesis,
           paperId: fact.paper_id,
-          paperTitle: fact.paper_title,
+          paperTitle: isSynthesis
+            ? `Combined Evidence Across ${supportingIds.length} Papers`
+            : fact.paper_title,
           citationShort: fact.citation_short,
+          supportingPaperIds: supportingIds,
+          supportingCitations: supportingCites,
           visualTheme: fact.visual_theme,
           studyDesignLabel: fact.study_design_label,
           topics: [],
           facts: [],
         };
-        byPaper.set(key, group);
+        byKey.set(key, group);
         ordered.push(group);
       }
       group.facts.push(fact);
@@ -1018,17 +1041,21 @@ export function FeedPage({
               const isMulti = group.facts.length > 1;
               return (
                 <section
-                  key={group.paperId || group.paperTitle}
-                  className={`paper-feed-group${isMulti ? " is-multi" : ""}`}
-                  aria-label={`Paper: ${group.paperTitle}`}
+                  key={group.groupKey}
+                  className={`paper-feed-group${isMulti ? " is-multi" : ""}${group.isSynthesis ? " is-synthesis" : ""}`}
+                  aria-label={group.isSynthesis ? group.paperTitle : `Paper: ${group.paperTitle}`}
                 >
-                  {/* Sticky Instagram-style Paper Author Header */}
+                  {/* Sticky Paper / Combined Evidence Header */}
                   <header className="paper-group-header">
                     <div className="paper-group-identity">
                       <button
                         type="button"
                         className={`paper-group-avatar theme-${group.visualTheme}`}
-                        title={isGuest ? "Sign in to open the full source paper" : `Open "${group.paperTitle}"`}
+                        title={
+                          isGuest
+                            ? "Sign in to open the full source paper"
+                            : `Open "${group.paperTitle}"`
+                        }
                         onClick={() => onOpenPaper(group.paperId)}
                         aria-label={`Open paper: ${group.paperTitle}`}
                       >
@@ -1036,12 +1063,16 @@ export function FeedPage({
                       </button>
                       <div className="paper-group-info">
                         <div className="paper-group-kicker">
-                          <span className="paper-group-eyebrow">Source Paper</span>
+                          <span className="paper-group-eyebrow">
+                            {group.isSynthesis
+                              ? `Combined Evidence · ${group.supportingPaperIds.length} Papers`
+                              : "Source Paper"}
+                          </span>
                           <span className="paper-group-count-pill">
                             {group.facts.length}{" "}
                             {group.facts.length === 1 ? "finding" : "findings"}
                           </span>
-                          {group.citationShort && (
+                          {!group.isSynthesis && group.citationShort && (
                             <span className="paper-group-citation">{group.citationShort}</span>
                           )}
                         </div>
@@ -1053,6 +1084,25 @@ export function FeedPage({
                         >
                           {group.paperTitle}
                         </button>
+                        {group.isSynthesis && group.supportingPaperIds.length > 1 && (
+                          <div className="paper-group-sources" aria-label="Contributing papers">
+                            {group.supportingPaperIds.map((pid, idx) => (
+                              <button
+                                key={pid}
+                                type="button"
+                                className="paper-source-chip"
+                                title={
+                                  isGuest
+                                    ? "Sign in to open this source paper"
+                                    : `Open source paper: ${group.supportingCitations[idx] || pid}`
+                                }
+                                onClick={() => onOpenPaper(pid)}
+                              >
+                                {group.supportingCitations[idx] || `Paper ${idx + 1}`}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         {group.topics.length > 0 && (
                           <div className="paper-group-topics">
                             {group.topics.slice(0, 4).map((topic) => (
@@ -1074,23 +1124,25 @@ export function FeedPage({
                       </div>
                     </div>
 
-                    <div className="paper-group-header-actions">
-                      <button
-                        type="button"
-                        className="btn secondary paper-group-open-btn"
-                        title={
-                          isGuest
-                            ? "Sign in to open the full source paper"
-                            : "Open full source paper"
-                        }
-                        onClick={() => onOpenPaper(group.paperId)}
-                      >
-                        Open Paper
-                      </button>
-                    </div>
+                    {!group.isSynthesis && (
+                      <div className="paper-group-header-actions">
+                        <button
+                          type="button"
+                          className="btn secondary paper-group-open-btn"
+                          title={
+                            isGuest
+                              ? "Sign in to open the full source paper"
+                              : "Open full source paper"
+                          }
+                          onClick={() => onOpenPaper(group.paperId)}
+                        >
+                          Open Paper
+                        </button>
+                      </div>
+                    )}
                   </header>
 
-                  {/* Stacked Facts Belonging to This Paper */}
+                  {/* Stacked Facts Belonging to This Paper or Multi-Paper Synthesis */}
                   <div className={`paper-group-facts${isMulti ? " is-multi" : ""}`}>
                     {isMulti && <div className="paper-thread-rail" aria-hidden="true" />}
 
@@ -1104,6 +1156,7 @@ export function FeedPage({
                       ).toUpperCase();
                       const isVerified = fact.verification_status === "verified";
                       const verifyPct = Math.round(fact.verification_probability * 100);
+                      const isCombined = (fact.supporting_paper_ids?.length ?? 0) > 1;
 
                       return (
                         <article key={fact.fact_id} className="ig-fact-card">
@@ -1113,13 +1166,15 @@ export function FeedPage({
                             </span>
                           )}
 
-                          {/* Fact Context Bar within the Paper */}
+                          {/* Fact Context Bar */}
                           <div className="ig-fact-subhead">
                             <div className="ig-fact-subhead-left">
                               <span className="ig-fact-step">
-                                {isMulti
-                                  ? `Finding ${factIdx + 1} of ${group.facts.length}`
-                                  : "Key Finding"}
+                                {isCombined
+                                  ? `Combined Finding (${fact.supporting_paper_ids?.length} papers)`
+                                  : isMulti
+                                    ? `Finding ${factIdx + 1} of ${group.facts.length}`
+                                    : "Key Finding"}
                               </span>
                               {fact.citation_pages.length > 0 && (
                                 <span className="ig-fact-page">
@@ -1132,7 +1187,7 @@ export function FeedPage({
                                 className={`ig-verify-chip ${isVerified ? "verified" : "unverified"}`}
                                 title={
                                   isVerified
-                                    ? `Verified against source paper by ${fact.verification_model_id || "gemini-decision-1"} (${verifyPct}% support)`
+                                    ? `Verified against source paper${isCombined ? "s" : ""} by ${fact.verification_model_id || "gemini-decision-1"} (${verifyPct}% support)`
                                     : "Extracted from paper; Decision 1 verification pending"
                                 }
                               >
@@ -1142,7 +1197,7 @@ export function FeedPage({
                             </div>
                           </div>
 
-                          {/* Atmospheric Editorial Visual Stage */}
+                          {/* Main Plain-English Finding Stage */}
                           <div className={`qualia-stage ig-stage theme-${fact.visual_theme}`}>
                             <div className="qualia-stage-glow" aria-hidden="true" />
                             <div className="qualia-stage-grain" aria-hidden="true" />
@@ -1173,7 +1228,7 @@ export function FeedPage({
                             </div>
                           </div>
 
-                          {/* Instagram-Style Action Row */}
+                          {/* Action Row */}
                           <div className="ig-action-bar">
                             <div className="ig-action-left">
                               <button
@@ -1219,7 +1274,7 @@ export function FeedPage({
                                   }))
                                 }
                               >
-                                {isExpanded ? "Hide caveats & quote" : "Caveats & quote"}
+                                {isExpanded ? "Hide source quote" : "Source quote & details"}
                               </button>
                             </div>
 
@@ -1258,18 +1313,47 @@ export function FeedPage({
                             </div>
                           </div>
 
-                          {/* Editorial Caption, Glossary & Evidence Drawer */}
+                          {/* 4 Structured Plain-English Subsections + Details Drawer */}
                           <div className="ig-caption-body">
-                            {fact.plain_description && (
-                              <div className="qualia-meaning-box">
-                                <span className="qualia-meaning-label">What this means</span>
-                                <p className="qualia-plain-desc">{fact.plain_description}</p>
-                              </div>
-                            )}
+                            <div className="fact-subsections">
+                              {fact.key_caveat && (
+                                <div className="fact-subsection caveat">
+                                  <span className="fact-subsection-label">
+                                    1. Caveats &amp; limitations
+                                  </span>
+                                  <p className="fact-subsection-text">{fact.key_caveat}</p>
+                                </div>
+                              )}
+
+                              {fact.plain_description && (
+                                <div className="fact-subsection implications">
+                                  <span className="fact-subsection-label">
+                                    2. What this means in general
+                                  </span>
+                                  <p className="fact-subsection-text">{fact.plain_description}</p>
+                                </div>
+                              )}
+
+                              {fact.methodology_summary && (
+                                <div className="fact-subsection methodology">
+                                  <span className="fact-subsection-label">
+                                    3. How the research was done
+                                  </span>
+                                  <p className="fact-subsection-text">
+                                    {fact.methodology_summary}
+                                  </p>
+                                </div>
+                              )}
+                            </div>
 
                             {fact.glossary && fact.glossary.length > 0 && (
-                              <div className="qualia-glossary-bar" aria-label="Explain key terms">
-                                <span className="qualia-glossary-kicker">Explain terms:</span>
+                              <div
+                                className="qualia-glossary-bar"
+                                aria-label="Specific terms explained"
+                              >
+                                <span className="qualia-glossary-kicker">
+                                  4. Specific terms explained:
+                                </span>
                                 <div className="qualia-term-dropdowns">
                                   {fact.glossary.map((entry, gIdx) => (
                                     <details
@@ -1290,8 +1374,7 @@ export function FeedPage({
                             )}
 
                             {(fact.matched_interests.length > 0 ||
-                              (fact.supporting_paper_ids &&
-                                fact.supporting_paper_ids.length > 1) ||
+                              isCombined ||
                               (fact.fact_status && fact.fact_status !== "active") ||
                               fact.proves_causation ||
                               fact.sample_size) && (
@@ -1301,18 +1384,17 @@ export function FeedPage({
                                     Matches: {fact.matched_interests.join(", ")}
                                   </span>
                                 )}
-                                {fact.supporting_paper_ids &&
-                                  fact.supporting_paper_ids.length > 1 && (
-                                    <span className="qualia-sample-pill">
-                                      Synthesized from {fact.supporting_paper_ids.length} papers
-                                    </span>
-                                  )}
+                                {isCombined && (
+                                  <span className="qualia-sample-pill">
+                                    Combined from {fact.supporting_paper_ids?.length} papers
+                                  </span>
+                                )}
                                 {fact.fact_status && fact.fact_status !== "active" && (
                                   <span className={`qualia-status-pill ${fact.fact_status}`}>
                                     {fact.fact_status === "updated"
                                       ? `Updated v${fact.version ?? 2}`
                                       : fact.fact_status === "contested"
-                                        ? "Contested by newer evidence"
+                                        ? "Conflicting evidence across studies"
                                         : "Superseded"}
                                   </span>
                                 )}
@@ -1329,19 +1411,15 @@ export function FeedPage({
                               <div className="qualia-details-drawer">
                                 {fact.revision_note && (
                                   <div className="qualia-detail-row">
-                                    <span className="qualia-detail-label">Evidence Update</span>
+                                    <span className="qualia-detail-label">
+                                      How papers connect
+                                    </span>
                                     <span>{fact.revision_note}</span>
-                                  </div>
-                                )}
-                                {fact.key_caveat && (
-                                  <div className="qualia-detail-row">
-                                    <span className="qualia-detail-label">Key Caveat</span>
-                                    <span>{fact.key_caveat}</span>
                                   </div>
                                 )}
                                 {fact.evidence_quote && (
                                   <div className="qualia-detail-row">
-                                    <span className="qualia-detail-label">Excerpt</span>
+                                    <span className="qualia-detail-label">Source quote</span>
                                     <blockquote className="qualia-quote">
                                       “{fact.evidence_quote}”
                                     </blockquote>
@@ -1375,7 +1453,7 @@ export function FeedPage({
                     })}
                   </div>
 
-                  {isMulti && (
+                  {isMulti && !group.isSynthesis && (
                     <footer className="paper-group-footer">
                       <span className="paper-group-footer-meta">
                         All {group.facts.length} findings from this paper
