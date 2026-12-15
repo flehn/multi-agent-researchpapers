@@ -18,6 +18,7 @@ Pipeline:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -1284,15 +1285,17 @@ async def _retrieve_similar_other_paper_content(
     if not callable(search_fn):
         return [], [], set()
 
-    # Paper-scoped fact cache (O(1) GSI1 query per retrieved paper — no global 300-fact cap!).
+    # Paper-scoped fact cache (O(1) GSI1 query per retrieved paper — no global 300-fact cap!),
+    # offloaded to a worker thread so sync FactStore I/O never blocks the event loop.
     paper_facts_cache: dict[str, list[PaperFact]] = {}
 
-    def _active_facts_for_paper(pid: str) -> list[PaperFact]:
+    async def _active_facts_for_paper(pid: str) -> list[PaperFact]:
         if pid in paper_facts_cache:
             return paper_facts_cache[pid]
         loaded: list[PaperFact] = []
         with contextlib.suppress(Exception):
-            for ef in fact_store.list_facts_for_paper(pid):
+            paper_facts = await asyncio.to_thread(fact_store.list_facts_for_paper, pid)
+            for ef in paper_facts:
                 if ef.fact_status == "superseded" or ef.verification_status == "rejected":
                     continue
                 if ef.paper_id == new_pid and set(ef.supporting_paper_ids or [ef.paper_id]) == {new_pid}:
@@ -1335,13 +1338,14 @@ async def _retrieve_similar_other_paper_content(
             chunk_type = str(meta.get("chunk_type") or "")
             if chunk_type == "verified_fact":
                 fid = str(meta.get("fact_id") or "").strip()
+                active_for_hit = await _active_facts_for_paper(hit_pid)
                 matched_fact = next(
-                    (ef for ef in _active_facts_for_paper(hit_pid) if ef.fact_id == fid),
+                    (ef for ef in active_for_hit if ef.fact_id == fid),
                     None,
                 )
                 if matched_fact is None and fid:
                     with contextlib.suppress(Exception):
-                        looked_up = fact_store.get_fact(fid)
+                        looked_up = await asyncio.to_thread(fact_store.get_fact, fid)
                         if (
                             looked_up is not None
                             and looked_up.fact_status != "superseded"
@@ -1368,7 +1372,7 @@ async def _retrieve_similar_other_paper_content(
                     }
                 )
             # Also surface active facts from that retrieved paper so synthesis can link/update them
-            for ef in _active_facts_for_paper(hit_pid)[:3]:
+            for ef in (await _active_facts_for_paper(hit_pid))[:3]:
                 related_facts_by_id[ef.fact_id] = ef
 
     return (
@@ -1701,7 +1705,7 @@ async def synthesize_cross_paper_facts(
 
     affected_paper_ids: set[str] = {new_pid}
     for combined_fact, supersedes_ids in accepted:
-        saved_combined = fact_store.upsert_fact(combined_fact)
+        saved_combined = await asyncio.to_thread(fact_store.upsert_fact, combined_fact)
         result.combined_facts.append(saved_combined)
         superseded_for_fact: list[str] = []
         for old_fid in supersedes_ids:
@@ -1714,7 +1718,7 @@ async def synthesize_cross_paper_facts(
                     "superseded_by_fact_id": saved_combined.fact_id,
                 }
             )
-            fact_store.upsert_fact(updated_old)
+            await asyncio.to_thread(fact_store.upsert_fact, updated_old)
             result.superseded_fact_ids.append(old_fid)
             superseded_for_fact.append(old_fid)
             affected_paper_ids.add(updated_old.paper_id)

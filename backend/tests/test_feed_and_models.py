@@ -839,5 +839,262 @@ def test_fact_only_search_ranking_and_endpoints(tmp_path: Path) -> None:
     assert res_paper_only.json()["items"] == []
 
 
+@pytest.mark.asyncio
+async def test_cross_paper_check_runs_in_background_without_blocking_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cross-Paper Check never blocks fact extraction, runs detached or via SQS, and records its own trace."""
+    import asyncio
+    import json
 
+    from app.agents.fact_extractor import CrossPaperSynthesisResult
+    from app.main import create_app
+    from paper_core.traces import LocalTraceStore
 
+    store = create_local_dynamodb_paper_store(tmp_path / "store", embedder=LocalHashEmbedder())
+    fact_store = LocalFactStore(tmp_path / "facts")
+    trace_store = LocalTraceStore(tmp_path / "traces")
+    interest_store = LocalInterestStore(tmp_path / "interests")
+
+    text1 = "In a controlled trial of 80 adults, eight hours of sleep improved recall by 24%."
+    text2 = "In a 140-adult replication study, eight hours of sleep boosted recall by 27%."
+    doc1 = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="bg-paper-1",
+            title="Prior Sleep Consolidation Trial",
+            authors=["Alice Smith"],
+            year=2023,
+            source_type="link",
+            source_ref="https://example.org/bg-paper-1.pdf",
+            content_type="application/pdf",
+            page_count=1,
+            char_count=len(text1),
+            topics=["Sleep", "Memory"],
+            summary="Sleep improves memory retention.",
+        ),
+        full_text=text1,
+    )
+    doc2 = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="bg-paper-2",
+            title="Follow-up Sleep Replication Study",
+            authors=["Bob Jones"],
+            year=2025,
+            source_type="link",
+            source_ref="https://example.org/bg-paper-2.pdf",
+            content_type="application/pdf",
+            page_count=1,
+            char_count=len(text2),
+            topics=["Sleep", "Memory"],
+            summary="Replication confirms sleep recall gains.",
+        ),
+        full_text=text2,
+    )
+    await store.asave(doc1)
+    await store.asave(doc2)
+
+    gate = asyncio.Event()
+    synth_started = asyncio.Event()
+    synth_calls: list[str] = []
+
+    async def _fake_extract(doc: PaperDocument, **_kwargs: Any) -> list[PaperFact]:
+        return [
+            PaperFact(
+                fact_id=f"f-{doc.metadata.paper_id}",
+                paper_id=doc.metadata.paper_id,
+                paper_title=doc.metadata.title,
+                claim_text="Eight hours of sleep boosted next-day memory recall by 27 percent.",
+                highlight_phrase="boosted next-day memory recall by 27 percent",
+                plain_description="Getting a full night of sleep consistently strengthens memory retention.",
+                key_caveat="Tested only in healthy young adults on word-pair tasks.",
+                methodology_summary="Randomized sleep vs. wake recall comparison across 140 participants.",
+                evidence_quote="eight hours of sleep boosted recall by 27%",
+                topics=["Sleep", "Memory"],
+                verification_status="verified",
+                verification_probability=0.95,
+            )
+        ]
+
+    async def _slow_synthesize(**kwargs: Any) -> CrossPaperSynthesisResult:
+        pid = kwargs["new_doc"].metadata.paper_id
+        synth_calls.append(pid)
+        synth_started.set()
+        await gate.wait()
+        combined = PaperFact(
+            fact_id="f-combined-bg",
+            paper_id=pid,
+            paper_title=kwargs["new_doc"].metadata.title,
+            claim_text="Across two controlled trials, getting eight hours of sleep boosted recall by roughly 25 percent.",
+            highlight_phrase="boosted recall by roughly 25 percent",
+            plain_description="Independent replication confirms sleep meaningfully strengthens memory.",
+            key_caveat="Both trials focused on short-term verbal recall in healthy adults.",
+            methodology_summary="Two randomized trials totaling 220 adults comparing sleep and wake groups.",
+            supporting_paper_ids=[pid, "bg-paper-1"],
+            supporting_citations=["JONES, 2025", "SMITH, 2023"],
+            fact_status="updated",
+            version=2,
+            verification_status="verified",
+            verification_probability=0.96,
+        )
+        fact_store.upsert_fact(combined)
+        return CrossPaperSynthesisResult(
+            combined_facts=[combined],
+            retrieved_candidate_count=2,
+            other_paper_ids_considered=["bg-paper-1"],
+            other_papers_considered=[
+                {"paper_id": "bg-paper-1", "title": doc1.metadata.title, "citation": "SMITH, 2023"}
+            ],
+            combined_fact_summaries=[
+                {
+                    "fact_id": combined.fact_id,
+                    "fact_status": "updated",
+                    "version": 2,
+                    "claim_text": combined.claim_text,
+                    "verification_status": "verified",
+                    "verification_probability": 0.96,
+                    "supporting_papers": [],
+                    "added_other_papers": [],
+                    "contradicting_paper_ids": [],
+                    "superseded_fact_ids": [],
+                }
+            ],
+            updated_paper_ids=[pid, "bg-paper-1"],
+        )
+
+    monkeypatch.setattr("app.agents.orchestrator.extract_and_verify_paper_facts", _fake_extract)
+    monkeypatch.setattr("app.agents.orchestrator.synthesize_cross_paper_facts", _slow_synthesize)
+
+    # 1. Local fallback mode (no SQS): extract_and_store_facts_for_paper returns immediately while gate is closed!
+    cfg_local = Settings(data_dir=str(tmp_path), paper_store_backend="local", enable_decision_model=False)
+    system_local = AgentSystemFactory(
+        cfg_local,
+        paper_store=store,
+        trace_store=trace_store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        paper_search_mcp_client=None,
+    )
+    from app.loop.working_memory import SharedWorkingMemory
+
+    parent_wm = SharedWorkingMemory()
+    saved = await asyncio.wait_for(
+        system_local.extract_and_store_facts_for_paper(
+            "bg-paper-2",
+            force=True,
+            use_llm=True,
+            user_id="user-1",
+            parent_trace_id="parent-trace-123",
+            trigger="ingest_upload",
+            wm=parent_wm,
+        ),
+        timeout=2.0,
+    )
+    assert len(saved) == 1
+    assert saved[0].fact_id == "f-bg-paper-2"
+    # Parent trace records only the instant scheduling handoff, NOT a blocking CrossPaperFactSynthesis span
+    parent_event_names = [e.event_name for e in parent_wm.get_trace()]
+    assert "FactExtraction" in parent_event_names
+    assert "CrossPaperSynthesisScheduled" in parent_event_names
+    assert "CrossPaperFactSynthesis" not in parent_event_names
+
+    # Background task starts without blocking the user, then completes cleanly when gate opens
+    await asyncio.wait_for(synth_started.wait(), timeout=2.0)
+    assert synth_calls == ["bg-paper-2"]
+    gate.set()
+    await system_local.drain_background_tasks(timeout=5.0)
+
+    assert fact_store.get_fact("f-combined-bg") is not None
+    bg_traces = [t for t in trace_store.list_traces(limit=10) if t.action == "cross_paper_synthesis"]
+    assert len(bg_traces) == 1
+    assert bg_traces[0].primary_agent == "fact_synthesizer"
+    assert bg_traces[0].metrics.get("parent_trace_id") == "parent-trace-123"
+    assert any(ev.get("event_name") == "CrossPaperFactSynthesis" for ev in bg_traces[0].events)
+
+    # 2. AWS SQS mode: enqueues durable SQS task instead of running in the user's microVM
+    sent_sqs: list[dict[str, Any]] = []
+
+    class _FakeSqs:
+        def send_message(self, *, QueueUrl: str, MessageBody: str) -> dict[str, str]:
+            sent_sqs.append({"queue_url": QueueUrl, "body": json.loads(MessageBody)})
+            return {"MessageId": "msg-xpaper-1"}
+
+    synth_calls.clear()
+    cfg_sqs = Settings(
+        data_dir=str(tmp_path),
+        paper_store_backend="local",
+        enable_decision_model=False,
+        ingestion_queue_url="https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-ingestion-queue",
+    )
+    system_sqs = AgentSystemFactory(
+        cfg_sqs,
+        paper_store=store,
+        trace_store=trace_store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        paper_search_mcp_client=None,
+        sqs_client=_FakeSqs(),
+    )
+    sqs_wm = SharedWorkingMemory()
+    saved_sqs = await system_sqs.extract_and_store_facts_for_paper(
+        "bg-paper-2",
+        force=True,
+        use_llm=True,
+        user_id="user-2",
+        parent_trace_id="parent-trace-sqs",
+        trigger="ingest_link",
+        wm=sqs_wm,
+    )
+    assert len(saved_sqs) == 1
+    assert synth_calls == []  # Never executed in-process when SQS is configured
+    assert len(sent_sqs) == 1
+    assert sent_sqs[0]["body"]["task_type"] == "cross_paper_synthesis"
+    assert sent_sqs[0]["body"]["paper_id"] == "bg-paper-2"
+    assert sent_sqs[0]["body"]["parent_trace_id"] == "parent-trace-sqs"
+    sched_ev = next(e for e in sqs_wm.get_trace() if e.event_name == "CrossPaperSynthesisScheduled")
+    assert sched_ev.details.get("mode") == "sqs"
+
+    # 3. Direct /invocations action="cross_paper_synthesis" executes isolated check for SQS worker
+    agent_app = create_app(
+        settings=cfg_local,
+        paper_store=store,
+        trace_store=trace_store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        agent_system=system_local,
+    )
+    agent_client = TestClient(agent_app)
+    inv_resp = agent_client.post(
+        "/invocations",
+        json={
+            "action": "cross_paper_synthesis",
+            "paper_id": "bg-paper-2",
+            "user_id": "user-2",
+            "metadata": {"parent_trace_id": "parent-trace-sqs", "trigger": "ingest_link"},
+        },
+    )
+    assert inv_resp.status_code == 200
+    inv_data = inv_resp.json()
+    assert inv_data["cross_paper_synthesis"]["paper_id"] == "bg-paper-2"
+    assert inv_data["cross_paper_synthesis"]["combined_facts_created"] == 1
+
+    # 4. Background failure never affects the user request (fail-open + error trace)
+    async def _failing_synthesize(**_kwargs: Any) -> CrossPaperSynthesisResult:
+        raise RuntimeError("simulated downstream LLM outage")
+
+    monkeypatch.setattr("app.agents.orchestrator.synthesize_cross_paper_facts", _failing_synthesize)
+    saved_after_err = await system_local.extract_and_store_facts_for_paper(
+        "bg-paper-1",
+        force=True,
+        use_llm=True,
+        user_id="user-3",
+        parent_trace_id="parent-err-test",
+    )
+    assert len(saved_after_err) == 1
+    await system_local.drain_background_tasks(timeout=5.0)
+    err_traces = [
+        t
+        for t in trace_store.list_traces(limit=10)
+        if t.action == "cross_paper_synthesis" and t.status == "error"
+    ]
+    assert err_traces and "simulated downstream LLM outage" in (err_traces[0].error or "")

@@ -347,6 +347,14 @@ interface CrossPaperSynthesisTraceItem {
   latencyMs: number;
 }
 
+interface CrossPaperScheduledItem {
+  id: string;
+  paperId: string;
+  title: string;
+  mode: string;
+  trigger: string;
+}
+
 interface ReferenceCrawlTraceItem {
   id: string;
   seedPaperId: string;
@@ -381,6 +389,7 @@ export function ExecutionStoryView({ trace, runtimeConfig }: Props) {
     const cyclesMap = new Map<number, CycleGroup>();
     const factExtractions: FactExtractionTraceItem[] = [];
     const crossPaperSyntheses: CrossPaperSynthesisTraceItem[] = [];
+    const crossPaperScheduled: CrossPaperScheduledItem[] = [];
     const referenceCrawls: ReferenceCrawlTraceItem[] = [];
 
     const getCycle = (num: number): CycleGroup => {
@@ -494,6 +503,17 @@ export function ExecutionStoryView({ trace, runtimeConfig }: Props) {
           startMs,
           endMs: ts,
           durationMs: latMs,
+        });
+        continue;
+      }
+
+      if (ev.event_name === "CrossPaperSynthesisScheduled") {
+        crossPaperScheduled.push({
+          id: `fact-synth-sched-${idx}`,
+          paperId: String(d.paper_id || ""),
+          title: String(d.title || d.paper_id || "Paper"),
+          mode: String(d.mode || "background"),
+          trigger: String(d.trigger || "post_ingest"),
         });
         continue;
       }
@@ -746,6 +766,7 @@ export function ExecutionStoryView({ trace, runtimeConfig }: Props) {
       cycles,
       factExtractions,
       crossPaperSyntheses,
+      crossPaperScheduled,
       referenceCrawls,
     };
   }, [trace, runtimeConfig]);
@@ -861,6 +882,34 @@ export function ExecutionStoryView({ trace, runtimeConfig }: Props) {
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Background Cross-Paper Check Handoff */}
+      {analysis.crossPaperScheduled.length > 0 && (
+        <div className="exec-cycles-wrap">
+          <div className="exec-section-head">
+            <strong>Cross-Paper Check (Background)</strong>
+            <span className="muted-sm">
+              Dispatched asynchronously without blocking the user request — inspect{" "}
+              <code>cross_paper_synthesis</code> traces for results
+            </span>
+          </div>
+          <div className="exec-cycles-list">
+            {analysis.crossPaperScheduled.map((item) => (
+              <div key={item.id} className="exec-cycle-card">
+                <div className="exec-cycle-head">
+                  <span className="exec-cycle-badge">Cross-Paper Check</span>
+                  <strong>{item.title}</strong>
+                  <span className="verify-pill ok">
+                    {item.mode === "sqs"
+                      ? "Queued in background (SQS worker)"
+                      : "Running in background (async)"}
+                  </span>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -1056,6 +1105,7 @@ export function ExecutionStoryView({ trace, runtimeConfig }: Props) {
         {analysis.cycles.length === 0 &&
         analysis.factExtractions.length === 0 &&
         analysis.crossPaperSyntheses.length === 0 &&
+        analysis.crossPaperScheduled.length === 0 &&
         analysis.referenceCrawls.length === 0 ? (
           <p className="muted-sm">
             No model cycles or tool calls were recorded for this trace (for example, a direct

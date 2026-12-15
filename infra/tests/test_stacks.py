@@ -132,7 +132,10 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
         {
             "PolicyDocument": {
                 "Statement": Match.array_with(
-                    [Match.object_like({"Sid": "AgentStorageVectorSearch", "Action": "dynamodb:SearchVectors"})]
+                    [
+                        Match.object_like({"Sid": "AgentStorageVectorSearch", "Action": "dynamodb:SearchVectors"}),
+                        Match.object_like({"Action": Match.array_with(["sqs:SendMessage"])}),
+                    ]
                 )
             }
         },

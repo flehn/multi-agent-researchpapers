@@ -679,10 +679,16 @@ def build_agents_overview(
         secondary_model_id=(
             settings.gemini_decision_model_id if settings.enable_decision_model else ""
         ),
-        actions=["extract_facts", "backfill_facts", "ingest_upload", "ingest_link"],
-        invoked_by=["SQS async fact worker", "Post-fact-extraction pipeline hook", "POST /api/feed/backfill"],
+        actions=["cross_paper_synthesis", "extract_facts", "backfill_facts", "ingest_upload", "ingest_link"],
+        invoked_by=[
+            "Background SQS worker (task_type=cross_paper_synthesis, isolated session)",
+            "SQS async fact worker",
+            "Detached async background task (local fallback)",
+            "POST /api/feed/backfill",
+        ],
         system_prompt=CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT,
         dynamic_prompt_notes=[
+            "Runs asynchronously in the background after single-paper fact extraction so user ingestion and chat requests never wait on cross-paper checks.",
             "Queries hybrid RAG excluding the new paper to find related prior facts and evidence chunks.",
             "Verifies any combined claim against all contributing papers via `decision_model` and marks superseded facts.",
         ],

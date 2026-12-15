@@ -92,8 +92,8 @@ from paper_core.reranker import (
 from paper_core.search_engine import build_search_engine
 from paper_core.store import (
     PaperStore,
-    build_document_view_payload,
-    resolve_paper_file_bytes,
+    abuild_document_view_payload,
+    aresolve_paper_file_bytes,
     safe_download_filename,
 )
 from paper_core.timeline import TraceTimelineResponse, build_trace_timeline
@@ -623,15 +623,18 @@ def create_app(
     )
     background_tasks_registry: set[asyncio.Task[Any]] = set()
     feed_cache_lock = threading.RLock()
+    feed_async_lock = asyncio.Lock()
     feed_cache: dict[str, Any] = {
         "expires_at": 0.0,
         "fetched_at_ms": 0,
         "papers": None,
         "facts": None,
+        "version": 0,
     }
 
     def _invalidate_feed_cache() -> None:
         with feed_cache_lock:
+            feed_cache["version"] = int(feed_cache["version"]) + 1
             feed_cache["expires_at"] = 0.0
             feed_cache["papers"] = None
             feed_cache["facts"] = None
@@ -642,9 +645,11 @@ def create_app(
             return list(list_all_fn())
         return list(facts.list_facts(limit=100_000))
 
-    def _get_feed_snapshot(*, force_refresh: bool = False) -> tuple[list[PaperMetadata], list[Any], int]:
-        now_mono = time.monotonic()
+    async def _aget_feed_snapshot(
+        *, force_refresh: bool = False
+    ) -> tuple[list[PaperMetadata], list[Any], int]:
         if not force_refresh and feed_cache_ttl_s > 0.0:
+            now_mono = time.monotonic()
             with feed_cache_lock:
                 if (
                     feed_cache["papers"] is not None
@@ -652,20 +657,44 @@ def create_app(
                     and now_mono < float(feed_cache["expires_at"])
                 ):
                     return (
-                        feed_cache["papers"],
-                        feed_cache["facts"],
+                        list(feed_cache["papers"]),
+                        list(feed_cache["facts"]),
                         int(feed_cache["fetched_at_ms"]),
                     )
-        all_papers = store.list_papers()
-        all_facts = _fetch_all_facts()
-        fetched_at_ms = int(time.time() * 1000)
-        if feed_cache_ttl_s > 0.0:
+        async with feed_async_lock:
+            if not force_refresh and feed_cache_ttl_s > 0.0:
+                now_mono = time.monotonic()
+                with feed_cache_lock:
+                    if (
+                        feed_cache["papers"] is not None
+                        and feed_cache["facts"] is not None
+                        and now_mono < float(feed_cache["expires_at"])
+                    ):
+                        return (
+                            list(feed_cache["papers"]),
+                            list(feed_cache["facts"]),
+                            int(feed_cache["fetched_at_ms"]),
+                        )
             with feed_cache_lock:
-                feed_cache["papers"] = all_papers
-                feed_cache["facts"] = all_facts
-                feed_cache["fetched_at_ms"] = fetched_at_ms
-                feed_cache["expires_at"] = time.monotonic() + feed_cache_ttl_s
-        return all_papers, all_facts, fetched_at_ms
+                version = int(feed_cache["version"])
+            papers_coro = (
+                store.alist_papers()
+                if isinstance(store, DynamoDBPaperStore)
+                else asyncio.to_thread(store.list_papers)
+            )
+            all_papers, all_facts = await asyncio.gather(
+                papers_coro,
+                asyncio.to_thread(_fetch_all_facts),
+            )
+            fetched_at_ms = int(time.time() * 1000)
+            if feed_cache_ttl_s > 0.0:
+                with feed_cache_lock:
+                    if int(feed_cache["version"]) == version:
+                        feed_cache["papers"] = list(all_papers)
+                        feed_cache["facts"] = list(all_facts)
+                        feed_cache["fetched_at_ms"] = fetched_at_ms
+                        feed_cache["expires_at"] = time.monotonic() + feed_cache_ttl_s
+            return all_papers, all_facts, fetched_at_ms
 
     app = FastAPI(
         title="Paper Q&A Edge BFF",
@@ -2332,23 +2361,24 @@ def create_app(
 
     @app.get("/api/papers/{paper_id}/document")
     @app.get("/papers/{paper_id}/document")
-    def get_paper_document(
+    async def get_paper_document(
         paper_id: str,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Return paper metadata, parsed pages/text, and short-lived presigned inline view URL."""
         user = _authenticate(authorization, x_origin_verify)
-        payload = build_document_view_payload(store, paper_id)
+        payload = await abuild_document_view_payload(store, paper_id)
         if payload is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
-        raw_paper = payload.get("paper")
-        if isinstance(raw_paper, dict):
-            payload["paper"] = sanitize_paper_for_user(
-                PaperMetadata.model_validate(raw_paper), user.user_id
-            ).model_dump()
-        elif isinstance(raw_paper, PaperMetadata):
-            payload["paper"] = sanitize_paper_for_user(raw_paper, user.user_id).model_dump()
+        for meta_key in ("metadata", "paper"):
+            raw_paper = payload.get(meta_key)
+            if isinstance(raw_paper, dict):
+                payload[meta_key] = sanitize_paper_for_user(
+                    PaperMetadata.model_validate(raw_paper), user.user_id
+                ).model_dump()
+            elif isinstance(raw_paper, PaperMetadata):
+                payload[meta_key] = sanitize_paper_for_user(raw_paper, user.user_id).model_dump()
         return payload
 
     @app.get("/api/chats", response_model=list[ChatSummary])
@@ -2391,14 +2421,18 @@ def create_app(
 
     @app.get("/api/papers/{paper_id}/file")
     @app.get("/papers/{paper_id}/file")
-    def get_paper_file(
+    async def get_paper_file(
         paper_id: str,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> Response:
         """Serve the stored PDF/document without buffering multi-MB blobs in BFF RAM."""
         _authenticate(authorization, x_origin_verify)
-        doc = store.get(paper_id)
+        doc = (
+            await store.aget(paper_id)
+            if isinstance(store, DynamoDBPaperStore)
+            else await asyncio.to_thread(store.get, paper_id)
+        )
         if doc is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         meta = doc.metadata
@@ -2416,7 +2450,8 @@ def create_app(
             and callable(getattr(store, "create_presigned_download_url", None))
         ):
             try:
-                presigned_url = store.create_presigned_download_url(  # type: ignore[union-attr]
+                presigned_url = await asyncio.to_thread(
+                    store.create_presigned_download_url,  # type: ignore[union-attr]
                     s3_key=meta.raw_storage_key,
                     content_type=media_type,
                     filename=safe_name,
@@ -2456,7 +2491,7 @@ def create_app(
                     },
                 )
 
-        resolved = resolve_paper_file_bytes(store, paper_id)
+        resolved = await aresolve_paper_file_bytes(store, paper_id)
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         data, resolved_media_type, resolved_name = resolved
@@ -2538,7 +2573,7 @@ def create_app(
 
     @app.get("/api/feed", response_model=PaginatedFeedResponse)
     @app.get("/feed", response_model=PaginatedFeedResponse)
-    def get_feed(
+    async def get_feed(
         topic: str | None = None,
         theme: str | None = None,
         q: str | None = None,
@@ -2553,16 +2588,17 @@ def create_app(
     ) -> PaginatedFeedResponse:
         """Return public or personalized paper-backed knowledge feed with full corpus counts & cursor pagination."""
         user = _authenticate_optional(authorization, x_origin_verify)
-        all_papers, all_facts, fetched_at_ms = _get_feed_snapshot(force_refresh=refresh)
+        all_papers, all_facts, fetched_at_ms = await _aget_feed_snapshot(force_refresh=refresh)
         if user is not None:
-            profile = interests.get_profile(user.user_id)
+            profile = await asyncio.to_thread(interests.get_profile, user.user_id)
             if not profile.interests and all_papers:
                 seed_topics: list[str] = []
                 for p in all_papers[:12]:
                     if user.user_id in p.added_by_user_ids:
                         seed_topics.extend(extract_topics_from_paper(p))
                 if seed_topics:
-                    profile = interests.record_passive_signals(
+                    profile = await asyncio.to_thread(
+                        interests.record_passive_signals,
                         user.user_id,
                         list(dict.fromkeys(seed_topics))[:10],
                         source="paper",
@@ -2939,7 +2975,7 @@ def create_app(
 
     @app.get("/api/rag-evals/overview")
     @app.get("/rag-evals/overview")
-    def get_rag_evals_overview(
+    async def get_rag_evals_overview(
         paper_id: str | None = None,
         search_limit: int = 40,
         include_chunks: bool = True,
@@ -2953,7 +2989,7 @@ def create_app(
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
-        return ddb_store.build_rag_evals_overview(
+        return await ddb_store.abuild_rag_evals_overview(
             paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
             search_limit=max(1, min(search_limit, 100)),
             include_chunks=include_chunks,
@@ -2964,7 +3000,7 @@ def create_app(
 
     @app.get("/api/rag-evals/searches", response_model=list[RagSearchTrace])
     @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])
-    def list_rag_eval_searches(
+    async def list_rag_eval_searches(
         limit: int = 50,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -2972,11 +3008,11 @@ def create_app(
         """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
-        return ddb_store.list_rag_searches(limit=max(1, min(limit, 100)))
+        return await ddb_store.alist_rag_searches(limit=max(1, min(limit, 100)))
 
     @app.post("/api/rag-evals/search", response_model=RagSearchTrace)
     @app.post("/rag-evals/search", response_model=RagSearchTrace)
-    def run_rag_eval_search(
+    async def run_rag_eval_search(
         payload: RagEvalSearchRequest,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -2987,7 +3023,7 @@ def create_app(
         cleaned = payload.query.strip()
         if not cleaned:
             raise HTTPException(status_code=400, detail="query must not be empty.")
-        _, trace = ddb_store.search_memory_with_trace(
+        _, trace = await ddb_store.asearch_memory_with_trace(
             cleaned,
             max_search_results=payload.top_k,
             allowed_paper_ids=payload.paper_ids or None,
@@ -3000,7 +3036,7 @@ def create_app(
 
     @app.post("/api/rag-evals/bm25/tokenize")
     @app.post("/rag-evals/bm25/tokenize")
-    def tokenize_bm25_query(
+    async def tokenize_bm25_query(
         payload: Bm25TokenizeRequest,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -3008,7 +3044,7 @@ def create_app(
         """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
         _authenticate(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
-        return ddb_store.analyze_bm25_query(payload.text)
+        return await ddb_store.aanalyze_bm25_query(payload.text)
 
     @app.get("/api/config")
     @app.get("/config")

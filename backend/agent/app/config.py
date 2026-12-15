@@ -193,6 +193,9 @@ class Settings(BaseSettings):
     image_agent_max_total_tokens: int = Field(default=96000, ge=256)
     image_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
 
+    # Background post-ingestion cross-paper fact synthesis (SQS worker in AWS; detached asyncio task locally)
+    background_cross_paper_synthesis: bool = True
+
     # Bundled + custom skill directories for Strands AgentSkills
     enable_default_skills: bool = True
     agent_skills_dirs: str = ""
@@ -381,5 +384,14 @@ class Settings(BaseSettings):
                 "traces_dynamodb_table_name": self.dynamodb_table_name,
                 "session_storage_backend": self.session_storage_backend,
                 "batch_worker_log_group_name": self.batch_worker_log_group_name or "(not configured)",
+                "cross_paper_synthesis_mode": (
+                    "background_sqs"
+                    if (self.background_cross_paper_synthesis and self.ingestion_queue_url.strip())
+                    else (
+                        "background_async"
+                        if self.background_cross_paper_synthesis
+                        else "inline"
+                    )
+                ),
             },
         }
