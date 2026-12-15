@@ -253,6 +253,10 @@ class EdgeStack(Stack):
             "ENABLE_WAF": str(config.enable_waf).lower(),
             "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
             "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
+            "AUTO_CRAWL_REFERENCES": str(config.auto_crawl_references).lower(),
+            "CRAWL_MAX_DEPTH": str(config.crawl_max_depth),
+            "CRAWL_MAX_PAPERS": str(config.crawl_max_papers),
+            "CRAWL_MAX_REFS_PER_PAPER": str(config.crawl_max_refs_per_paper),
         }
         if config.search_engine_url:
             bff_env["SEARCH_ENGINE_URL"] = config.search_engine_url

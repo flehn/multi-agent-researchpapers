@@ -159,6 +159,24 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
             "Runtime": "python3.12",
             "Handler": "ingestion_worker.handler",
             "Timeout": 300,
+            "Environment": {
+                "Variables": Match.object_like(
+                    {
+                        "DYNAMODB_TABLE_NAME": Match.any_value(),
+                        "AGENT_STORAGE_TABLE_NAME": "paper-qa-prod-agent-storage",
+                    }
+                )
+            },
+        },
+    )
+    ac_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [Match.object_like({"Sid": "WorkerCatalogDedupRead", "Action": "dynamodb:GetItem"})]
+                )
+            }
         },
     )
     ac_tpl.has_resource_properties(
@@ -167,6 +185,13 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
             "BatchSize": 1,
             "FunctionResponseTypes": ["ReportBatchItemFailures"],
             "ScalingConfig": {"MaximumConcurrency": 10},
+        },
+    )
+    data_tpl.has_resource_properties(
+        "AWS::SQS::Queue",
+        {
+            "QueueName": "paper-qa-prod-ingestion-queue",
+            "RedrivePolicy": Match.object_like({"maxReceiveCount": 3}),
         },
     )
 
@@ -185,6 +210,10 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                             "Environment": Match.array_with(
                                 [
                                     Match.object_like({"Name": "COGNITO_USER_POOL_ID"}),
+                                    {"Name": "AUTO_CRAWL_REFERENCES", "Value": "true"},
+                                    {"Name": "CRAWL_MAX_DEPTH", "Value": "3"},
+                                    {"Name": "CRAWL_MAX_PAPERS", "Value": "150"},
+                                    {"Name": "CRAWL_MAX_REFS_PER_PAPER", "Value": "25"},
                                     Match.object_like({"Name": "INGESTION_QUEUE_URL"}),
                                 ]
                             )

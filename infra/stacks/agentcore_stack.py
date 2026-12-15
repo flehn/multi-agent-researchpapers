@@ -357,6 +357,7 @@ class AgentCoreStack(Stack):
                 timeout=Duration.minutes(5),
                 environment={
                     "DYNAMODB_TABLE_NAME": sessions_table.table_name,
+                    "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
                     "AGENT_RUNTIME_ARN": self.runtime.attr_agent_runtime_arn,
                     "INGESTION_QUEUE_URL": ingestion_queue.queue_url,
                 },
@@ -364,6 +365,13 @@ class AgentCoreStack(Stack):
             )
             sessions_table.grant_read_write_data(self.batch_ingestion_worker)
             ingestion_queue.grant_send_messages(self.batch_ingestion_worker)
+            self.batch_ingestion_worker.add_to_role_policy(
+                iam.PolicyStatement(
+                    sid="WorkerCatalogDedupRead",
+                    actions=["dynamodb:GetItem"],
+                    resources=[agent_storage_table_arn],
+                )
+            )
             self.batch_ingestion_worker.add_to_role_policy(
                 iam.PolicyStatement(
                     sid="InvokeAgentCoreRuntime",

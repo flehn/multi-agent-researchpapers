@@ -308,8 +308,8 @@ def create_app(
         else os.getenv("AUTO_CRAWL_REFERENCES", "true").lower() == "true"
     )
     default_crawl_max_depth = max(1, min(int(os.getenv("CRAWL_MAX_DEPTH", "3")), 6))
-    default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "50")), 500))
-    default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "20")), 100))
+    default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "150")), 500))
+    default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "25")), 100))
     verifier = jwt_verifier or CognitoJwtVerifier(
         region=region,
         user_pool_id=(
@@ -1082,6 +1082,7 @@ def create_app(
         paper_id: str,
         paper_title: str = "",
         depth: int = 0,
+        extra_seed_papers: list[tuple[str, str]] | None = None,
     ) -> None:
         """Local/dev fallback when SQS is not configured: recursive multi-hop reference crawler."""
         try:
@@ -1093,6 +1094,9 @@ def create_app(
             sem = asyncio.Semaphore(batch_max_concurrency)
             frontier: asyncio.Queue[tuple[str, str, int]] = asyncio.Queue()
             await frontier.put((paper_id, paper_title, depth))
+            for extra_pid, extra_title in extra_seed_papers or []:
+                if extra_pid and extra_pid != paper_id:
+                    await frontier.put((extra_pid, extra_title, depth))
             visited_papers: set[str] = set()
 
             while not frontier.empty():
@@ -1305,6 +1309,29 @@ def create_app(
         background_tasks_registry.add(task)
         task.add_done_callback(background_tasks_registry.discard)
 
+    def _extract_crawlable_papers(payload_obj: dict[str, Any]) -> list[tuple[str, str]]:
+        """Collect all non-image saved papers from a runtime response or SSE done frame."""
+        raw_candidates: list[dict[str, Any]] = []
+        for list_key in ("papers", "ingested_papers"):
+            val = payload_obj.get(list_key)
+            if isinstance(val, list):
+                raw_candidates.extend(p for p in val if isinstance(p, dict))
+        single = payload_obj.get("paper")
+        if isinstance(single, dict):
+            raw_candidates.append(single)
+
+        seen_ids: set[str] = set()
+        seeds: list[tuple[str, str]] = []
+        for p in raw_candidates:
+            pid = str(p.get("paper_id") or "").strip()
+            if not pid or pid in seen_ids:
+                continue
+            if str(p.get("content_type") or "").lower().startswith("image/"):
+                continue
+            seen_ids.add(pid)
+            seeds.append((pid, str(p.get("title") or "").strip()))
+        return seeds
+
     def _start_reference_crawl_job(
         *,
         paper_id: str,
@@ -1313,20 +1340,35 @@ def create_app(
         max_depth: int | None = None,
         max_papers: int | None = None,
         max_refs_per_paper: int | None = None,
+        extra_seed_papers: list[tuple[str, str]] | None = None,
     ) -> BatchIngestionJob:
         """Create a durable recursive reference-crawl job and dispatch hop 0 to SQS or local worker."""
         eff_depth = max_depth if max_depth is not None else default_crawl_max_depth
         eff_papers = max_papers if max_papers is not None else default_crawl_max_papers
         eff_refs = max_refs_per_paper if max_refs_per_paper is not None else default_crawl_max_refs
-        label = f"References: {paper_title[:90]}" if paper_title else f"References: {paper_id}"
+
+        seeds: list[tuple[str, str]] = []
+        seen_seed_ids: set[str] = set()
+        for sid, stitle in [(paper_id, paper_title), *(extra_seed_papers or [])]:
+            clean_id = str(sid or "").strip()
+            if clean_id and clean_id not in seen_seed_ids:
+                seen_seed_ids.add(clean_id)
+                seeds.append((clean_id, str(stitle or "").strip()))
+
+        primary_id, primary_title = seeds[0] if seeds else (paper_id, paper_title)
+        if len(seeds) > 1:
+            base_label = primary_title[:75] if primary_title else primary_id
+            label = f"References: {base_label} (+{len(seeds) - 1} more)"
+        else:
+            label = f"References: {primary_title[:90]}" if primary_title else f"References: {primary_id}"
 
         job = batch_jobs.create_job(
             BatchIngestionJob(
                 user_id=user_id,
                 filename=label,
                 job_type="reference_crawl",
-                seed_paper_id=paper_id,
-                seed_paper_title=paper_title,
+                seed_paper_id=primary_id,
+                seed_paper_title=primary_title,
                 max_depth=eff_depth,
                 max_papers=eff_papers,
                 max_refs_per_paper=eff_refs,
@@ -1335,31 +1377,59 @@ def create_app(
             )
         )
         if sqs is not None and ingestion_queue_url:
-            msg_body = build_crawl_references_payload_for_sqs(
-                job,
-                paper_id=paper_id,
-                paper_title=paper_title,
-                depth=0,
-            )
-            sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=msg_body)
+            msg_bodies = [
+                build_crawl_references_payload_for_sqs(
+                    job,
+                    paper_id=sid,
+                    paper_title=stitle,
+                    depth=0,
+                )
+                for sid, stitle in seeds
+            ]
+            if len(msg_bodies) == 1:
+                sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=msg_bodies[0])
+            else:
+                for start in range(0, len(msg_bodies), 10):
+                    chunk = msg_bodies[start : start + 10]
+                    if hasattr(sqs, "send_message_batch"):
+                        entries = [
+                            {"Id": f"seed-{start + offset}", "MessageBody": body}
+                            for offset, body in enumerate(chunk)
+                        ]
+                        resp = sqs.send_message_batch(QueueUrl=ingestion_queue_url, Entries=entries)
+                        failed = (resp or {}).get("Failed") if isinstance(resp, dict) else None
+                        if failed:
+                            failed_ids = {str(f.get("Id")) for f in failed}
+                            for entry in entries:
+                                if entry["Id"] in failed_ids:
+                                    sqs.send_message(
+                                        QueueUrl=ingestion_queue_url,
+                                        MessageBody=entry["MessageBody"],
+                                    )
+                    else:
+                        for body in chunk:
+                            sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=body)
             logger.info(
-                "reference_crawl_enqueued_sqs job_id=%s seed_paper=%s max_depth=%d max_papers=%d",
+                "reference_crawl_enqueued_sqs job_id=%s seed_paper=%s seeds=%d max_depth=%d max_papers=%d",
                 job.job_id,
-                paper_id,
+                primary_id,
+                len(seeds),
                 eff_depth,
                 eff_papers,
             )
         else:
             _schedule_local_reference_crawl_worker(
                 job,
-                paper_id=paper_id,
-                paper_title=paper_title,
+                paper_id=primary_id,
+                paper_title=primary_title,
                 depth=0,
+                extra_seed_papers=seeds[1:],
             )
             logger.info(
-                "reference_crawl_started_local job_id=%s seed_paper=%s max_depth=%d max_papers=%d",
+                "reference_crawl_started_local job_id=%s seed_paper=%s seeds=%d max_depth=%d max_papers=%d",
                 job.job_id,
-                paper_id,
+                primary_id,
+                len(seeds),
                 eff_depth,
                 eff_papers,
             )
@@ -1371,7 +1441,7 @@ def create_app(
         session_id: str,
         user_id: str,
     ) -> StreamingResponse:
-        """Proxy an upload SSE stream and auto-trigger a background reference crawl when saved."""
+        """Proxy an upload/link SSE stream and auto-trigger a background reference crawl when saved."""
         base_response = _invoke_runtime_stream(payload_dict, session_id=session_id)
         if not enable_auto_crawl:
             return base_response
@@ -1405,22 +1475,16 @@ def create_app(
                             and parsed.get("type") == "done"
                             and parsed.get("status") == "ingested"
                         ):
-                            paper_obj = parsed.get("paper")
-                            if not paper_obj and isinstance(parsed.get("papers"), list) and parsed["papers"]:
-                                paper_obj = parsed["papers"][0]
-                            if (
-                                isinstance(paper_obj, dict)
-                                and paper_obj.get("paper_id")
-                                and not str(paper_obj.get("content_type") or "")
-                                .lower()
-                                .startswith("image/")
-                            ):
+                            seeds = _extract_crawlable_papers(parsed)
+                            if seeds:
                                 crawl_started = True
+                                primary_id, primary_title = seeds[0]
                                 try:
                                     crawl_job = _start_reference_crawl_job(
-                                        paper_id=str(paper_obj["paper_id"]),
-                                        paper_title=str(paper_obj.get("title") or ""),
+                                        paper_id=primary_id,
+                                        paper_title=primary_title,
                                         user_id=user_id,
+                                        extra_seed_papers=seeds[1:],
                                     )
                                     now_ms = int(time.time() * 1000)
                                     created_ev = {
@@ -1441,7 +1505,7 @@ def create_app(
                                 except Exception as exc:
                                     logger.warning(
                                         "auto_reference_crawl_trigger_failed paper_id=%s err=%s",
-                                        paper_obj.get("paper_id"),
+                                        primary_id,
                                         exc,
                                     )
                     if not emitted_modified:
@@ -1549,12 +1613,15 @@ def create_app(
             raise HTTPException(status_code=422, detail=detail)
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
         if enable_auto_crawl:
-            with contextlib.suppress(Exception):
-                _start_reference_crawl_job(
-                    paper_id=saved_meta.paper_id,
-                    paper_title=saved_meta.title,
-                    user_id=user.user_id,
-                )
+            seeds = _extract_crawlable_papers(resp)
+            if seeds:
+                with contextlib.suppress(Exception):
+                    _start_reference_crawl_job(
+                        paper_id=seeds[0][0],
+                        paper_title=seeds[0][1],
+                        user_id=user.user_id,
+                        extra_seed_papers=seeds[1:],
+                    )
         return saved_meta
 
     @app.post("/api/papers/ingest-staged/stream")
@@ -1637,12 +1704,15 @@ def create_app(
             raise HTTPException(status_code=422, detail=detail)
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
         if enable_auto_crawl:
-            with contextlib.suppress(Exception):
-                _start_reference_crawl_job(
-                    paper_id=saved_meta.paper_id,
-                    paper_title=saved_meta.title,
-                    user_id=user.user_id,
-                )
+            seeds = _extract_crawlable_papers(resp)
+            if seeds:
+                with contextlib.suppress(Exception):
+                    _start_reference_crawl_job(
+                        paper_id=seeds[0][0],
+                        paper_title=seeds[0][1],
+                        user_id=user.user_id,
+                        extra_seed_papers=seeds[1:],
+                    )
         return saved_meta
 
     @app.post("/api/papers/upload/stream")
@@ -1705,7 +1775,18 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Link ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
-        return sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
+        saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
+        if enable_auto_crawl:
+            seeds = _extract_crawlable_papers(resp)
+            if seeds:
+                with contextlib.suppress(Exception):
+                    _start_reference_crawl_job(
+                        paper_id=seeds[0][0],
+                        paper_title=seeds[0][1],
+                        user_id=user.user_id,
+                        extra_seed_papers=seeds[1:],
+                    )
+        return saved_meta
 
     @app.post("/api/papers/link/stream")
     @app.post("/papers/link/stream")
@@ -1714,9 +1795,9 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> StreamingResponse:
-        """Stream live ingestion progress for a paper URL via SSE."""
+        """Stream live ingestion progress for a paper URL via SSE and auto-crawl references."""
         user = _authenticate(authorization, x_origin_verify)
-        return _invoke_runtime_stream(
+        return _invoke_upload_stream_with_auto_crawl(
             {
                 "action": "ingest_link",
                 "user_id": user.user_id,
@@ -1724,6 +1805,7 @@ def create_app(
                 "title": payload.title,
             },
             session_id=f"link-{uuid.uuid4()}",
+            user_id=user.user_id,
         )
 
     @app.post("/api/images/generate", response_model=ImageGenerationResponse)

@@ -802,12 +802,21 @@ export function App() {
             const saved = ev.paper;
             setPapers((prev) => [saved, ...prev.filter((p) => p.paper_id !== saved.paper_id)]);
           }
+          if (ev.type === "batch_job_created" && ev.job) {
+            const created = ev.job;
+            setBatchJobs((prev) => [created, ...prev.filter((j) => j.job_id !== created.job_id)]);
+          }
         },
       });
       if (outcome.status === "ingested" && outcome.paper) {
         setLinkUrl("");
         const primary = outcome.paper;
         setPapers((prev) => [primary, ...prev.filter((p) => p.paper_id !== primary.paper_id)]);
+        if (outcome.batchJob) {
+          const crawlJob = outcome.batchJob;
+          setBatchJobs((prev) => [crawlJob, ...prev.filter((j) => j.job_id !== crawlJob.job_id)]);
+        }
+        await refreshPapers(accessToken);
       }
     } catch (err) {
       const isAbort = err instanceof DOMException && err.name === "AbortError";

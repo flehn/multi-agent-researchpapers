@@ -38,6 +38,10 @@ class PlatformConfig:
     enable_agentcore_gateway: bool = False
     enable_async_ingestion: bool = False
     async_ingestion_max_concurrency: int = 10
+    auto_crawl_references: bool = True
+    crawl_max_depth: int = 3
+    crawl_max_papers: int = 150
+    crawl_max_refs_per_paper: int = 25
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
@@ -123,6 +127,18 @@ class PlatformConfig:
             ),
             async_ingestion_max_concurrency=max(
                 2, min(50, int(scope.node.try_get_context("async_ingestion_max_concurrency") or 10))
+            ),
+            auto_crawl_references=_as_bool(
+                scope.node.try_get_context("auto_crawl_references"), True
+            ),
+            crawl_max_depth=max(
+                1, min(6, int(scope.node.try_get_context("crawl_max_depth") or 3))
+            ),
+            crawl_max_papers=max(
+                1, min(500, int(scope.node.try_get_context("crawl_max_papers") or 150))
+            ),
+            crawl_max_refs_per_paper=max(
+                1, min(100, int(scope.node.try_get_context("crawl_max_refs_per_paper") or 25))
             ),
             enable_code_interpreter=_as_bool(
                 scope.node.try_get_context("enable_code_interpreter"), True

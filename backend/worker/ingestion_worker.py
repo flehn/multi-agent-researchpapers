@@ -3,18 +3,26 @@
 Each SQS message represents either:
 - ``task_type == "acquire_paper"`` (default): download, verify, and save one paper via
   AgentCore Runtime ``action="acquire_paper"``. When ``job_type == "reference_crawl"``
-  and the paper is newly saved at ``depth < max_depth``, the worker automatically enqueues
-  a follow-up ``crawl_references`` message so the recursive crawl continues across hops
-  without ever exceeding Lambda/AgentCore timeouts.
-- ``task_type == "crawl_references"``: invoke AgentCore Runtime ``action="crawl_references"``
-  (running the ``reference_crawler_agent`` backed by ``meta/muse-ember-1.1:free``, Stash,
-  and Todos), deduplicate discovered references against the DynamoDB crawl job, respect
-  ``max_papers`` / ``max_depth`` / ``cancelled``, write new ``ITEM#`` rows, and enqueue
-  ``acquire_paper`` SQS messages for each newly discovered paper.
+  and the paper is newly saved at ``depth < max_depth`` (and the crawl job still has
+  remaining budget and is not cancelled), the worker enqueues a follow-up
+  ``crawl_references`` message so the recursive crawl continues safely across hops.
+  If acquisition ends in a non-saved terminal state (``failed``, ``rejected``,
+  ``paywalled``, ``duplicate``), the active budget slot is atomically released so
+  valid depth-2/depth-3 papers can still fill ``max_papers`` up to a hard attempt cap.
+- ``task_type == "crawl_references"``: atomically claim the paper in
+  ``PK=BATCHJOB_CRAWLED#<job_id>``, short-circuit before calling AgentCore if the job
+  is cancelled or at budget, invoke AgentCore Runtime ``action="crawl_references"``,
+  filter out papers already in the global library via O(1) ``AGENT_STORAGE_TABLE_NAME``
+  lookups, atomically deduplicate via ``PK=BATCHJOB_DEDUP#<job_id>`` conditional puts,
+  reserve collision-free ``next_index`` / ``active_count`` slots on ``META``, persist
+  new ``ITEM#`` rows, and fan out staggered ``acquire_paper`` SQS messages with
+  partial-batch retry.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -31,6 +39,12 @@ from botocore.exceptions import ClientError
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+DEFAULT_MAX_DEPTH = 3
+DEFAULT_MAX_PAPERS = 150
+DEFAULT_MAX_REFS_PER_PAPER = 25
+PAPERS_CATALOG_PK = "papers/catalog"
+_NON_SAVED_RELEASE_STATUSES = frozenset({"failed", "rejected", "paywalled", "duplicate", "cancelled"})
+
 _TRANSIENT_ERROR_CODES = frozenset(
     {
         "ThrottlingException",
@@ -40,10 +54,12 @@ _TRANSIENT_ERROR_CODES = frozenset(
         "RequestTimeout",
         "RequestTimeoutException",
         "ModelTimeoutException",
+        "ProvisionedThroughputExceededException",
     }
 )
 
 _DDB_TABLE: Any | None = None
+_CATALOG_TABLE: Any | None = None
 _AGENTCORE_CLIENT: Any | None = None
 _SQS_CLIENT: Any | None = None
 
@@ -54,6 +70,16 @@ def _get_ddb_table(table_name: str, region: str) -> Any:
         ddb = boto3.resource("dynamodb", region_name=region)
         _DDB_TABLE = ddb.Table(table_name)
     return _DDB_TABLE
+
+
+def _get_catalog_table(table_name: str, region: str) -> Any | None:
+    global _CATALOG_TABLE
+    if not table_name:
+        return None
+    if _CATALOG_TABLE is None:
+        ddb = boto3.resource("dynamodb", region_name=region)
+        _CATALOG_TABLE = ddb.Table(table_name)
+    return _CATALOG_TABLE
 
 
 def _get_agentcore_client(region: str) -> Any:
@@ -72,6 +98,11 @@ def _get_sqs_client(region: str) -> Any:
     if _SQS_CLIENT is None:
         _SQS_CLIENT = boto3.client("sqs", region_name=region)
     return _SQS_CLIENT
+
+
+def _hard_attempt_cap(max_papers: int) -> int:
+    bounded = max(1, int(max_papers))
+    return min(max(bounded * 2, bounded + 20), 1000)
 
 
 def _norm_doi(value: str) -> str:
@@ -107,25 +138,224 @@ def _dedup_keys(*, doi: str = "", arxiv_id: str = "", url: str = "", title: str 
     return keys
 
 
-def _is_job_cancelled(table: Any, job_id: str) -> bool:
+def _is_conditional_check_failed(exc: Exception) -> bool:
+    if isinstance(exc, ClientError):
+        return str(exc.response.get("Error", {}).get("Code", "")) == "ConditionalCheckFailedException"
+    return False
+
+
+def _load_job_meta(table: Any, job_id: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Fetch only the META row for ``job_id`` (O(1) single GetItem)."""
     if not job_id or not hasattr(table, "get_item"):
-        return False
+        return None, {}
     try:
         resp = table.get_item(Key={"PK": f"BATCHJOB#{job_id}", "SK": "META"})
     except Exception:
-        return False
+        return None, {}
     row = (resp or {}).get("Item")
+    if not row:
+        return None, {}
+    meta_json: dict[str, Any] = {}
+    if row.get("job_meta_json"):
+        try:
+            meta_json = json.loads(row["job_meta_json"])
+        except Exception:
+            meta_json = {}
+    return row, meta_json
+
+
+def _is_job_cancelled(table: Any, job_id: str) -> bool:
+    row, meta_json = _load_job_meta(table, job_id)
     if not row:
         return False
     if "cancelled" in row:
         return bool(row["cancelled"])
-    meta_raw = row.get("job_meta_json")
-    if meta_raw:
+    return bool(meta_json.get("cancelled", False))
+
+
+def _job_has_remaining_budget(table: Any, job_id: str, fallback_max_papers: int) -> bool:
+    """Cheap O(1) META check to short-circuit before calling AgentCore when cancelled or full."""
+    if not job_id:
+        return True
+    row, meta_json = _load_job_meta(table, job_id)
+    if not row:
+        return True
+    cancelled = bool(row.get("cancelled", meta_json.get("cancelled", False)))
+    if cancelled:
+        return False
+    eff_max = int(row.get("max_papers") or meta_json.get("max_papers") or fallback_max_papers or DEFAULT_MAX_PAPERS)
+    hard_cap = _hard_attempt_cap(eff_max)
+    active_count = int(row.get("active_count", 0) or 0)
+    total_dispatched = int(row.get("total_dispatched", 0) or 0)
+    return active_count < eff_max and total_dispatched < hard_cap
+
+
+def _is_in_global_library(catalog_table: Any | None, *, doi: str = "", arxiv_id: str = "") -> bool:
+    """O(1) DynamoDB GetItem pre-check against ``papers/catalog`` to skip already-ingested papers."""
+    if catalog_table is None or not hasattr(catalog_table, "get_item"):
+        return False
+    checks: list[str] = []
+    if arxiv_id:
+        checks.append(f"arxiv/{arxiv_id}")
+    if doi:
+        digest = hashlib.sha256(doi.encode("utf-8")).hexdigest()
+        checks.append(f"doi/{digest}")
+    for sk in checks:
         try:
-            return bool(json.loads(meta_raw).get("cancelled", False))
-        except Exception:
-            return False
+            resp = catalog_table.get_item(
+                Key={"pk": PAPERS_CATALOG_PK, "sk": sk},
+                ProjectionExpression="pk, sk",
+            )
+            if (resp or {}).get("Item"):
+                return True
+        except Exception as exc:
+            logger.debug("Catalog pre-check skipped for sk=%s: %s", sk, exc)
     return False
+
+
+def _try_claim_paper_crawl(table: Any, job_id: str, paper_id: str, expires_at: int) -> bool:
+    """Atomically claim ``paper_id`` in ``BATCHJOB_CRAWLED#<job_id>`` so it is crawled at most once."""
+    if not job_id or not paper_id or not hasattr(table, "put_item"):
+        return True
+    try:
+        table.put_item(
+            Item={
+                "PK": f"BATCHJOB_CRAWLED#{job_id}",
+                "SK": paper_id,
+                "job_id": job_id,
+                "paper_id": paper_id,
+                "expires_at": expires_at,
+            },
+            ConditionExpression="attribute_not_exists(PK)",
+        )
+        return True
+    except Exception as exc:
+        if _is_conditional_check_failed(exc):
+            return False
+        raise
+
+
+def _release_paper_crawl_claim(table: Any, job_id: str, paper_id: str) -> None:
+    """Release a paper crawl claim after a transient AgentCore failure so SQS retry can succeed."""
+    if not job_id or not paper_id or not hasattr(table, "delete_item"):
+        return
+    try:
+        table.delete_item(Key={"PK": f"BATCHJOB_CRAWLED#{job_id}", "SK": paper_id})
+    except Exception:
+        logger.debug("Could not release crawl claim job=%s paper=%s", job_id, paper_id)
+
+
+def _record_crawled_paper_on_meta(table: Any, job_id: str, paper_id: str) -> None:
+    """Append ``paper_id`` to ``META.crawled_paper_ids`` without read-modify-write overwrite races."""
+    if not job_id or not paper_id or not hasattr(table, "update_item"):
+        return
+    try:
+        table.update_item(
+            Key={"PK": f"BATCHJOB#{job_id}", "SK": "META"},
+            UpdateExpression=(
+                "SET crawled_paper_ids = list_append(if_not_exists(crawled_paper_ids, :empty), :new_pid), "
+                "updated_at_ms = :ts"
+            ),
+            ExpressionAttributeValues={
+                ":empty": [],
+                ":new_pid": [paper_id],
+                ":ts": int(time.time() * 1000),
+            },
+        )
+    except Exception:
+        logger.debug("Failed to append crawled_paper_ids on META job=%s paper=%s", job_id, paper_id)
+
+
+def _try_claim_dedup_keys(table: Any, job_id: str, keys: set[str], expires_at: int) -> bool:
+    """Atomically claim candidate dedup keys in ``BATCHJOB_DEDUP#<job_id>`` (O(1) per key)."""
+    if not keys:
+        return True
+    claimed: list[str] = []
+    for key in sorted(keys):
+        # DynamoDB SK limit is 1024 bytes; hash long normalized keys safely.
+        sk = key if len(key.encode("utf-8")) <= 200 else f"h:{hashlib.sha256(key.encode('utf-8')).hexdigest()}"
+        try:
+            table.put_item(
+                Item={
+                    "PK": f"BATCHJOB_DEDUP#{job_id}",
+                    "SK": sk,
+                    "job_id": job_id,
+                    "expires_at": expires_at,
+                },
+                ConditionExpression="attribute_not_exists(PK)",
+            )
+            claimed.append(sk)
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                # Roll back any partial keys claimed for this duplicate candidate
+                if hasattr(table, "delete_item"):
+                    for prev_sk in claimed:
+                        with contextlib.suppress(Exception):
+                            table.delete_item(Key={"PK": f"BATCHJOB_DEDUP#{job_id}", "SK": prev_sk})
+                return False
+            raise
+    return True
+
+
+def _reserve_crawl_slot(
+    table: Any,
+    job_id: str,
+    *,
+    max_papers: int,
+    hard_cap: int,
+) -> tuple[bool, int | None]:
+    """Atomically reserve 1 budget slot and allocate a collision-free ``next_index`` on ``META``.
+
+    Returns ``(reserved, allocated_index)``. ``allocated_index`` may be ``None`` if a
+    simplified mock table does not return ``Attributes``.
+    """
+    try:
+        resp = table.update_item(
+            Key={"PK": f"BATCHJOB#{job_id}", "SK": "META"},
+            UpdateExpression="ADD next_index :one, active_count :one, total_dispatched :one SET updated_at_ms = :ts",
+            ConditionExpression=(
+                "(attribute_not_exists(cancelled) OR cancelled = :false) "
+                "AND (attribute_not_exists(active_count) OR active_count < :max_papers) "
+                "AND (attribute_not_exists(total_dispatched) OR total_dispatched < :hard_cap)"
+            ),
+            ExpressionAttributeValues={
+                ":one": 1,
+                ":false": False,
+                ":max_papers": max_papers,
+                ":hard_cap": hard_cap,
+                ":ts": int(time.time() * 1000),
+            },
+            ReturnValues="UPDATED_NEW",
+        )
+    except Exception as exc:
+        if _is_conditional_check_failed(exc):
+            return False, None
+        raise
+
+    attrs = (resp or {}).get("Attributes") if isinstance(resp, dict) else None
+    if isinstance(attrs, dict) and "next_index" in attrs:
+        return True, int(attrs["next_index"]) - 1
+    return True, None
+
+
+def _release_budget_slot(table: Any, job_id: str) -> None:
+    """Atomically release 1 active budget slot when an item ends in failed/rejected/paywalled/duplicate."""
+    if not job_id or not hasattr(table, "update_item"):
+        return
+    try:
+        table.update_item(
+            Key={"PK": f"BATCHJOB#{job_id}", "SK": "META"},
+            UpdateExpression="ADD active_count :neg_one SET updated_at_ms = :ts",
+            ConditionExpression="active_count > :zero",
+            ExpressionAttributeValues={
+                ":neg_one": -1,
+                ":zero": 0,
+                ":ts": int(time.time() * 1000),
+            },
+        )
+    except Exception as exc:
+        if not _is_conditional_check_failed(exc):
+            logger.debug("Could not release budget slot for job=%s: %s", job_id, exc)
 
 
 def _update_job_item(
@@ -172,7 +402,7 @@ def _safe_session_id(prefix: str, job_id: str, suffix: str) -> str:
 
 
 def _classify_agent_response(resp_json: dict[str, Any]) -> tuple[str, str, str | None, str | None]:
-    """Map AgentCore `acquire_paper` JSON response into (item_status, message, paper_id, saved_title)."""
+    """Map AgentCore ``acquire_paper`` JSON response into (item_status, message, paper_id, saved_title)."""
     ingestion = resp_json.get("ingestion") or {}
     paper = resp_json.get("paper") or {}
     if not paper and isinstance(resp_json.get("ingested_papers"), list) and resp_json["ingested_papers"]:
@@ -204,17 +434,47 @@ def _is_transient_exception(exc: Exception) -> bool:
     return name in {"ReadTimeoutError", "ConnectTimeoutError", "EndpointConnectionError", "TimeoutError"}
 
 
-def _send_sqs_messages(sqs_client: Any, queue_url: str, bodies: list[str]) -> None:
+def _send_sqs_messages(
+    sqs_client: Any,
+    queue_url: str,
+    bodies: list[str],
+    *,
+    stagger_seconds: int = 0,
+) -> None:
+    """Send SQS messages in batches of 10 with optional burst-smoothing stagger and partial-failure retry."""
     if not sqs_client or not queue_url or not bodies:
         return
-    for start in range(0, len(bodies), 10):
+    total = len(bodies)
+    for start in range(0, total, 10):
         chunk = bodies[start : start + 10]
         if hasattr(sqs_client, "send_message_batch"):
-            entries = [
-                {"Id": f"msg-{start + offset}", "MessageBody": msg}
-                for offset, msg in enumerate(chunk)
-            ]
-            sqs_client.send_message_batch(QueueUrl=queue_url, Entries=entries)
+            entries: list[dict[str, Any]] = []
+            for offset, msg in enumerate(chunk):
+                idx = start + offset
+                entry: dict[str, Any] = {"Id": f"msg-{idx}", "MessageBody": msg}
+                if stagger_seconds > 0 and total > 5:
+                    delay = min(15, (idx * stagger_seconds) // max(total - 1, 1))
+                    if delay > 0:
+                        entry["DelaySeconds"] = delay
+                entries.append(entry)
+
+            pending = entries
+            for attempt in range(3):
+                resp = sqs_client.send_message_batch(QueueUrl=queue_url, Entries=pending)
+                failed = (resp or {}).get("Failed") if isinstance(resp, dict) else None
+                if not failed:
+                    break
+                failed_ids = {str(f.get("Id")) for f in failed}
+                pending = [e for e in pending if e["Id"] in failed_ids]
+                if not pending or attempt == 2:
+                    if pending:
+                        logger.warning(
+                            "SQS send_message_batch still failed %d/%d entries after retries",
+                            len(pending),
+                            len(entries),
+                        )
+                    break
+                time.sleep(0.2 * (2**attempt))
         else:
             for msg in chunk:
                 sqs_client.send_message(QueueUrl=queue_url, MessageBody=msg)
@@ -230,95 +490,135 @@ def _append_crawl_candidates_to_ddb(
     max_depth: int,
     max_papers: int,
     discovered: list[dict[str, Any]],
+    catalog_table: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Deduplicate and persist newly discovered references into the DynamoDB crawl job."""
+    """Deduplicate, budget-check, and persist newly discovered references into the DynamoDB crawl job.
+
+    Uses O(1) conditional puts in ``BATCHJOB_DEDUP#<job_id>`` + atomic ``META`` slot/index
+    reservation when the table supports ``put_item`` (real AWS DynamoDB), eliminating O(N^2)
+    partition scans and concurrent-worker race conditions. Falls back cleanly to a legacy
+    partition query for minimal test doubles that omit ``put_item``.
+    """
     pk = f"BATCHJOB#{job_id}"
-    meta_row: dict[str, Any] | None = None
-    existing_items: list[dict[str, Any]] = []
-
-    query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("PK").eq(pk)}
-    while True:
-        resp = table.query(**query_kwargs)
-        for row in resp.get("Items", []):
-            sk = str(row.get("SK", ""))
-            if sk == "META":
-                meta_row = row
-            elif sk.startswith("ITEM#") and row.get("item_json"):
-                try:
-                    existing_items.append(json.loads(row["item_json"]))
-                except Exception:
-                    continue
-        last_key = resp.get("LastEvaluatedKey")
-        if not last_key:
-            break
-        query_kwargs["ExclusiveStartKey"] = last_key
-
+    meta_row, meta_json = _load_job_meta(table, job_id)
     if meta_row is None:
         return []
 
-    meta_json: dict[str, Any] = {}
-    if meta_row.get("job_meta_json"):
-        try:
-            meta_json = json.loads(meta_row["job_meta_json"])
-        except Exception:
-            meta_json = {}
-
     cancelled = bool(meta_row.get("cancelled", meta_json.get("cancelled", False)))
-    crawled_ids = list(meta_row.get("crawled_paper_ids") or meta_json.get("crawled_paper_ids") or [])
-    if parent_paper_id and parent_paper_id not in crawled_ids:
-        crawled_ids.append(parent_paper_id)
-        table.update_item(
-            Key={"PK": pk, "SK": "META"},
-            UpdateExpression="SET crawled_paper_ids = :cids, updated_at_ms = :ts",
-            ExpressionAttributeValues={":cids": crawled_ids, ":ts": int(time.time() * 1000)},
-        )
+    _record_crawled_paper_on_meta(table, job_id, parent_paper_id)
 
     if cancelled or next_depth > max_depth:
         return []
 
-    effective_max_papers = int(meta_json.get("max_papers") or max_papers or 50)
-    budget_remaining = max(0, effective_max_papers - len(existing_items))
-    if budget_remaining <= 0:
-        return []
-
-    seen_keys: set[str] = set()
-    seed_title = str(meta_json.get("seed_paper_title") or "")
-    if seed_title:
-        seen_keys |= _dedup_keys(title=seed_title)
-    for it in existing_items:
-        seen_keys |= _dedup_keys(
-            doi=str(it.get("doi") or ""),
-            arxiv_id=str(it.get("arxiv_id") or ""),
-            url=str(it.get("url") or ""),
-            title=str(it.get("title") or it.get("saved_title") or ""),
-        )
-
-    next_index = max((int(it.get("index", -1)) for it in existing_items), default=-1) + 1
+    effective_max_papers = int(
+        meta_row.get("max_papers") or meta_json.get("max_papers") or max_papers or DEFAULT_MAX_PAPERS
+    )
+    hard_cap = _hard_attempt_cap(effective_max_papers)
     now_ms = int(time.time() * 1000)
     expires_at = int(time.time()) + 14 * 86400
+
+    seed_title = str(meta_json.get("seed_paper_title") or "")
+    seed_keys = _dedup_keys(title=seed_title) if seed_title else set()
+
+    use_atomic_claims = hasattr(table, "put_item")
+    legacy_seen_keys: set[str] = set(seed_keys)
+    legacy_next_index = 0
+    legacy_active_remaining = effective_max_papers
+    legacy_attempt_remaining = hard_cap
+
+    if not use_atomic_claims:
+        # Backward-compatible fallback for minimal test doubles without put_item.
+        existing_items: list[dict[str, Any]] = []
+        query_kwargs: dict[str, Any] = {"KeyConditionExpression": Key("PK").eq(pk)}
+        while True:
+            resp = table.query(**query_kwargs)
+            for row in resp.get("Items", []):
+                sk = str(row.get("SK", ""))
+                if sk.startswith("ITEM#") and row.get("item_json"):
+                    try:
+                        parsed_item = json.loads(row["item_json"])
+                        if "status" in row and row["status"]:
+                            parsed_item["status"] = str(row["status"])
+                        existing_items.append(parsed_item)
+                    except Exception:
+                        continue
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+
+        for it in existing_items:
+            legacy_seen_keys |= _dedup_keys(
+                doi=str(it.get("doi") or ""),
+                arxiv_id=str(it.get("arxiv_id") or ""),
+                url=str(it.get("url") or ""),
+                title=str(it.get("title") or it.get("saved_title") or ""),
+            )
+        active_existing = sum(
+            1 for it in existing_items if str(it.get("status") or "queued") in {"queued", "processing", "saved"}
+        )
+        legacy_active_remaining = max(0, effective_max_papers - active_existing)
+        legacy_attempt_remaining = max(0, hard_cap - len(existing_items))
+        legacy_next_index = max((int(it.get("index", -1)) for it in existing_items), default=-1) + 1
+        if legacy_active_remaining <= 0 or legacy_attempt_remaining <= 0:
+            return []
+
+    local_batch_seen: set[str] = set(seed_keys)
     appended: list[dict[str, Any]] = []
 
     for raw in discovered:
-        if len(appended) >= budget_remaining:
+        if not use_atomic_claims and (
+            len(appended) >= legacy_active_remaining or len(appended) >= legacy_attempt_remaining
+        ):
             break
         if not isinstance(raw, dict):
             continue
+
         url = str(raw.get("url") or "").strip()
         title = str(raw.get("title") or "").strip()[:240]
         doi = _norm_doi(str(raw.get("doi") or ""))
         arxiv_id = _norm_arxiv(str(raw.get("arxiv_id") or "") or url)
         if not (url or doi or arxiv_id or len(title) >= 12):
             continue
-        keys = _dedup_keys(doi=doi, arxiv_id=arxiv_id, url=url, title=title)
-        if keys and (keys & seen_keys):
-            continue
-        seen_keys |= keys
 
+        keys = _dedup_keys(doi=doi, arxiv_id=arxiv_id, url=url, title=title)
+        if keys and (keys & local_batch_seen):
+            continue
+
+        # O(1) global library pre-check: skip papers already saved in papers/catalog.
+        if _is_in_global_library(catalog_table, doi=doi, arxiv_id=arxiv_id):
+            local_batch_seen |= keys
+            continue
+
+        if use_atomic_claims:
+            if not _try_claim_dedup_keys(table, job_id, keys, expires_at):
+                local_batch_seen |= keys
+                continue
+            reserved, allocated_idx = _reserve_crawl_slot(
+                table,
+                job_id,
+                max_papers=effective_max_papers,
+                hard_cap=hard_cap,
+            )
+            if not reserved:
+                # Budget exhausted or job cancelled concurrently — stop immediately.
+                break
+            item_index = allocated_idx if allocated_idx is not None else legacy_next_index
+            if allocated_idx is None:
+                legacy_next_index += 1
+        else:
+            if keys and (keys & legacy_seen_keys):
+                continue
+            legacy_seen_keys |= keys
+            item_index = legacy_next_index
+            legacy_next_index += 1
+
+        local_batch_seen |= keys
         item_id = uuid.uuid4().hex[:10]
         notes = f"Cited by: {parent_title}" if parent_title else f"Depth {next_depth} reference"
         item_dict = {
             "item_id": item_id,
-            "index": next_index,
+            "index": item_index,
             "url": url,
             "title": title,
             "doi": doi,
@@ -333,7 +633,6 @@ def _append_crawl_candidates_to_ddb(
             "message": f"Queued from depth-{next_depth - 1} references...",
             "updated_at_ms": now_ms,
         }
-        next_index += 1
         appended.append(item_dict)
 
     if appended:
@@ -362,20 +661,31 @@ def _process_crawl_references_record(
     agent_runtime_arn: str,
     sqs_client: Any | None = None,
     queue_url: str = "",
+    catalog_table: Any | None = None,
 ) -> None:
     job_id = str(body.get("job_id") or "").strip()
     user_id = str(body.get("user_id") or "anonymous")
     paper_id = str(body.get("paper_id") or "").strip()
     paper_title = str(body.get("paper_title") or "").strip()
     depth = int(body.get("depth", 0))
-    max_depth = int(body.get("max_depth", 3))
-    max_papers = int(body.get("max_papers", 50))
-    max_refs_per_paper = int(body.get("max_refs_per_paper", 20))
+    max_depth = int(body.get("max_depth", DEFAULT_MAX_DEPTH))
+    max_papers = int(body.get("max_papers", DEFAULT_MAX_PAPERS))
+    max_refs_per_paper = int(body.get("max_refs_per_paper", DEFAULT_MAX_REFS_PER_PAPER))
 
     if not paper_id or depth >= max_depth:
         return
-    if job_id and _is_job_cancelled(table, job_id):
-        logger.info("Skipping crawl_references for cancelled job=%s paper=%s", job_id, paper_id)
+    if job_id and not _job_has_remaining_budget(table, job_id, max_papers):
+        logger.info(
+            "Skipping crawl_references (cancelled or budget reached) job=%s paper=%s depth=%d",
+            job_id,
+            paper_id,
+            depth,
+        )
+        return
+
+    expires_at = int(time.time()) + 14 * 86400
+    if job_id and not _try_claim_paper_crawl(table, job_id, paper_id, expires_at):
+        logger.info("Skipping duplicate crawl_references claim job=%s paper=%s", job_id, paper_id)
         return
 
     payload = {
@@ -386,15 +696,26 @@ def _process_crawl_references_record(
         "max_refs_per_paper": max_refs_per_paper,
     }
     session_id = _safe_session_id("crawl", job_id or "single", paper_id)
-    response = agentcore_client.invoke_agent_runtime(
-        agentRuntimeArn=agent_runtime_arn,
-        runtimeSessionId=session_id,
-        contentType="application/json",
-        accept="application/json",
-        payload=json.dumps(payload).encode("utf-8"),
-    )
-    raw_body = response["response"].read().decode("utf-8")
-    resp_json = json.loads(raw_body)
+    try:
+        response = agentcore_client.invoke_agent_runtime(
+            agentRuntimeArn=agent_runtime_arn,
+            runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="application/json",
+            payload=json.dumps(payload).encode("utf-8"),
+        )
+        raw_body = response["response"].read().decode("utf-8")
+        resp_json = json.loads(raw_body)
+    except Exception as exc:
+        logger.exception("crawl_references failed for job=%s paper=%s", job_id, paper_id)
+        if _is_transient_exception(exc):
+            if job_id:
+                _release_paper_crawl_claim(table, job_id, paper_id)
+            raise
+        if job_id:
+            _record_crawled_paper_on_meta(table, job_id, paper_id)
+        return
+
     crawl_result = resp_json.get("crawl_result") or {}
     discovered = list(crawl_result.get("discovered_references") or [])
     resolved_title = str(crawl_result.get("paper_title") or paper_title or "")
@@ -411,6 +732,7 @@ def _process_crawl_references_record(
         max_depth=max_depth,
         max_papers=max_papers,
         discovered=discovered,
+        catalog_table=catalog_table,
     )
     if appended and sqs_client and queue_url:
         msg_bodies = [
@@ -438,7 +760,7 @@ def _process_crawl_references_record(
             )
             for it in appended
         ]
-        _send_sqs_messages(sqs_client, queue_url, msg_bodies)
+        _send_sqs_messages(sqs_client, queue_url, msg_bodies, stagger_seconds=12)
 
 
 def process_record(
@@ -449,6 +771,7 @@ def process_record(
     agent_runtime_arn: str,
     sqs_client: Any | None = None,
     queue_url: str = "",
+    catalog_table: Any | None = None,
 ) -> None:
     """Process one SQS record (either ``acquire_paper`` or ``crawl_references``)."""
     body = json.loads(record.get("body") or "{}")
@@ -462,6 +785,7 @@ def process_record(
             agent_runtime_arn=agent_runtime_arn,
             sqs_client=sqs_client,
             queue_url=queue_url,
+            catalog_table=catalog_table,
         )
         return
 
@@ -475,9 +799,9 @@ def process_record(
     doi = str(body.get("doi") or "").strip()
     notes = str(body.get("notes") or "").strip()
     depth = int(body.get("depth", 0))
-    max_depth = int(body.get("max_depth", 3))
-    max_papers = int(body.get("max_papers", 50))
-    max_refs_per_paper = int(body.get("max_refs_per_paper", 20))
+    max_depth = int(body.get("max_depth", DEFAULT_MAX_DEPTH))
+    max_papers = int(body.get("max_papers", DEFAULT_MAX_PAPERS))
+    max_refs_per_paper = int(body.get("max_refs_per_paper", DEFAULT_MAX_REFS_PER_PAPER))
 
     if job_id and _is_job_cancelled(table, job_id):
         if item_id:
@@ -489,6 +813,8 @@ def process_record(
                 status="cancelled",
                 message="Crawl stopped by user.",
             )
+            if job_type == "reference_crawl":
+                _release_budget_slot(table, job_id)
         return
 
     if not (url or title or doi):
@@ -501,6 +827,8 @@ def process_record(
                 status="rejected",
                 message="No URL, title, or DOI provided.",
             )
+            if job_type == "reference_crawl":
+                _release_budget_slot(table, job_id)
         return
 
     if job_id and item_id:
@@ -545,8 +873,11 @@ def process_record(
                 paper_id=paper_id,
                 saved_title=saved_title,
             )
+        if job_type == "reference_crawl" and job_id and status in _NON_SAVED_RELEASE_STATUSES:
+            _release_budget_slot(table, job_id)
+
         # Durable multi-hop continuation: if this is a reference crawl and we saved a new paper
-        # below max_depth, enqueue a crawl_references task for it so the loop continues safely.
+        # below max_depth (and budget still remains), enqueue a crawl_references task for it.
         if (
             job_type == "reference_crawl"
             and status == "saved"
@@ -554,7 +885,7 @@ def process_record(
             and depth < max_depth
             and sqs_client
             and queue_url
-            and not (job_id and _is_job_cancelled(table, job_id))
+            and _job_has_remaining_budget(table, job_id, max_papers)
         ):
             next_hop_msg = json.dumps(
                 {
@@ -594,6 +925,8 @@ def process_record(
                 status="failed",
                 message=f"Worker error ({type(exc).__name__}): {exc}",
             )
+            if job_type == "reference_crawl":
+                _release_budget_slot(table, job_id)
 
 
 def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
@@ -602,8 +935,10 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
     table_name = os.environ["DYNAMODB_TABLE_NAME"]
     agent_runtime_arn = os.environ["AGENT_RUNTIME_ARN"]
     queue_url = os.environ.get("INGESTION_QUEUE_URL", "").strip()
+    catalog_table_name = os.environ.get("AGENT_STORAGE_TABLE_NAME", "").strip()
 
     table = _get_ddb_table(table_name, region)
+    catalog_table = _get_catalog_table(catalog_table_name, region)
     agentcore_client = _get_agentcore_client(region)
     sqs_client = _get_sqs_client(region) if queue_url else None
 
@@ -618,6 +953,7 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
                 agent_runtime_arn=agent_runtime_arn,
                 sqs_client=sqs_client,
                 queue_url=queue_url,
+                catalog_table=catalog_table,
             )
         except Exception:
             if msg_id:

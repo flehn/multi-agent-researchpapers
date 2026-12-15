@@ -40,6 +40,14 @@ TERMINAL_ITEM_STATUSES: frozenset[str] = frozenset(
     {"saved", "duplicate", "paywalled", "rejected", "failed", "cancelled"}
 )
 
+ACTIVE_BUDGET_STATUSES: frozenset[str] = frozenset({"queued", "processing", "saved"})
+
+
+def hard_attempt_cap_for(max_papers: int) -> int:
+    """Upper safety cap on total crawl attempts so dead/paywalled bibliographies cannot fan out forever."""
+    bounded = max(1, int(max_papers))
+    return min(max(bounded * 2, bounded + 20), 1000)
+
 
 class BatchPaperItem(BaseModel):
     """Single paper entry inside a batch reading-list or recursive reference-crawl job."""
@@ -71,8 +79,8 @@ class BatchIngestionJob(BaseModel):
     seed_paper_id: str | None = None
     seed_paper_title: str = ""
     max_depth: int = 3
-    max_papers: int = 50
-    max_refs_per_paper: int = 20
+    max_papers: int = 150
+    max_refs_per_paper: int = 25
     current_depth: int = 0
     cancelled: bool = False
     crawled_paper_ids: list[str] = Field(default_factory=list)
@@ -368,14 +376,20 @@ class LocalBatchJobStore(BatchJobStore):
                     doi=it.doi, arxiv_id=it.arxiv_id, url=it.url, title=it.title or (it.saved_title or "")
                 )
 
-            budget_remaining = max(0, job.max_papers - len(job.items))
+            active_count = sum(1 for it in job.items if it.status in ACTIVE_BUDGET_STATUSES)
+            active_remaining = max(0, job.max_papers - active_count)
+            attempt_remaining = max(0, hard_attempt_cap_for(job.max_papers) - len(job.items))
             next_index = max((it.index for it in job.items), default=-1) + 1
             now_ms = int(time.time() * 1000)
             appended: list[BatchPaperItem] = []
+            appended_active = 0
 
             for cand in candidates:
-                if len(appended) >= budget_remaining:
+                if len(appended) >= attempt_remaining:
                     break
+                is_active = cand.status in ACTIVE_BUDGET_STATUSES
+                if is_active and appended_active >= active_remaining:
+                    continue
                 if cand.depth > job.max_depth:
                     continue
                 keys = candidate_dedup_keys(
@@ -391,6 +405,8 @@ class LocalBatchJobStore(BatchJobStore):
                     }
                 )
                 next_index += 1
+                if is_active:
+                    appended_active += 1
                 appended.append(item)
 
             all_items = [*job.items, *appended]
@@ -460,6 +476,7 @@ class DynamoDBBatchJobStore(BatchJobStore):
         expires_at = int(time.time()) + self._ttl_days * 86400
         meta_payload = normalized.model_copy(update={"items": []}).model_dump_json()
 
+        initial_active = sum(1 for it in normalized.items if it.status in ACTIVE_BUDGET_STATUSES)
         with self._table.batch_writer() as writer:
             writer.put_item(
                 Item={
@@ -471,6 +488,12 @@ class DynamoDBBatchJobStore(BatchJobStore):
                     "user_id": normalized.user_id,
                     "cancelled": normalized.cancelled,
                     "crawled_paper_ids": list(normalized.crawled_paper_ids),
+                    "next_index": len(normalized.items),
+                    "active_count": initial_active,
+                    "total_dispatched": len(normalized.items),
+                    "max_papers": normalized.max_papers,
+                    "max_depth": normalized.max_depth,
+                    "max_refs_per_paper": normalized.max_refs_per_paper,
                     "expires_at": expires_at,
                     "job_meta_json": meta_payload,
                 }
@@ -508,7 +531,9 @@ class DynamoDBBatchJobStore(BatchJobStore):
                     if "cancelled" in row:
                         meta_overlay["cancelled"] = bool(row["cancelled"])
                     if "crawled_paper_ids" in row and isinstance(row["crawled_paper_ids"], list):
-                        meta_overlay["crawled_paper_ids"] = [str(p) for p in row["crawled_paper_ids"]]
+                        meta_overlay["crawled_paper_ids"] = list(
+                            dict.fromkeys(str(p) for p in row["crawled_paper_ids"] if p)
+                        )
                     if "updated_at_ms" in row and row["updated_at_ms"] is not None:
                         meta_overlay["updated_at_ms"] = int(row["updated_at_ms"])
                     meta_job = (
@@ -666,15 +691,21 @@ class DynamoDBBatchJobStore(BatchJobStore):
                 doi=it.doi, arxiv_id=it.arxiv_id, url=it.url, title=it.title or (it.saved_title or "")
             )
 
-        budget_remaining = max(0, job.max_papers - len(job.items))
+        active_count = sum(1 for it in job.items if it.status in ACTIVE_BUDGET_STATUSES)
+        active_remaining = max(0, job.max_papers - active_count)
+        attempt_remaining = max(0, hard_attempt_cap_for(job.max_papers) - len(job.items))
         next_index = max((it.index for it in job.items), default=-1) + 1
         now_ms = int(time.time() * 1000)
         expires_at = int(time.time()) + self._ttl_days * 86400
         appended: list[BatchPaperItem] = []
+        appended_active = 0
 
         for cand in candidates:
-            if len(appended) >= budget_remaining:
+            if len(appended) >= attempt_remaining:
                 break
+            is_active = cand.status in ACTIVE_BUDGET_STATUSES
+            if is_active and appended_active >= active_remaining:
+                continue
             if cand.depth > job.max_depth:
                 continue
             keys = candidate_dedup_keys(
@@ -685,6 +716,8 @@ class DynamoDBBatchJobStore(BatchJobStore):
             existing_keys |= keys
             item = cand.model_copy(update={"index": next_index, "updated_at_ms": now_ms})
             next_index += 1
+            if is_active:
+                appended_active += 1
             appended.append(item)
 
         if appended:
@@ -707,20 +740,18 @@ class DynamoDBBatchJobStore(BatchJobStore):
     def mark_paper_crawled(self, job_id: str, paper_id: str) -> None:
         if not paper_id:
             return
-        job = self.get_job(job_id, include_items=False)
-        if job is None:
-            return
-        crawled = list(job.crawled_paper_ids)
-        if paper_id not in crawled:
-            crawled.append(paper_id)
-            self._table.update_item(
-                Key={"PK": self.job_pk(job_id), "SK": "META"},
-                UpdateExpression="SET crawled_paper_ids = :cids, updated_at_ms = :ts",
-                ExpressionAttributeValues={
-                    ":cids": crawled,
-                    ":ts": int(time.time() * 1000),
-                },
-            )
+        self._table.update_item(
+            Key={"PK": self.job_pk(job_id), "SK": "META"},
+            UpdateExpression=(
+                "SET crawled_paper_ids = list_append(if_not_exists(crawled_paper_ids, :empty), :new_pid), "
+                "updated_at_ms = :ts"
+            ),
+            ExpressionAttributeValues={
+                ":empty": [],
+                ":new_pid": [paper_id],
+                ":ts": int(time.time() * 1000),
+            },
+        )
 
 
 def build_batch_job_payload_for_sqs(job: BatchIngestionJob, item: BatchPaperItem) -> str:

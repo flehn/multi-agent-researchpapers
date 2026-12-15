@@ -155,7 +155,7 @@ class DataStack(Stack):
                 visibility_timeout=Duration.minutes(6),
                 retention_period=Duration.days(4),
                 dead_letter_queue=sqs.DeadLetterQueue(
-                    max_receive_count=2,
+                    max_receive_count=3,
                     queue=self.ingestion_dlq,
                 ),
                 removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
