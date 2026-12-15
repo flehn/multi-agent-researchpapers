@@ -58,165 +58,197 @@ STUDY_DESIGN_LABELS: dict[str, str] = {
     "theoretical_review": "Review / Theory",
 }
 
+# Each entry is (theme, tuple of regex patterns matched with re.IGNORECASE).
+# Whole-word boundaries prevent false substring matches ("ai" in "maintaining",
+# "gene" in "general", "rag" in "storage", "cell" in "excellent", etc.).
 _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
     (
         "nutrition",
         (
-            "nutrition",
-            "protein",
-            "diet",
-            "dietary",
-            "meal",
-            "glucose",
-            "blood sugar",
-            "glycemic",
-            "metabolic",
-            "metabolism",
-            "fasting",
-            "micronutrient",
-            "vitamin",
-            "supplement",
-            "gut",
-            "microbiome",
-            "fiber",
-            "calorie",
-            "lipid",
-            "insulin",
-            "food",
-            "caffeine",
-            "creatine",
-            "omega",
+            r"\bnutrition(?:al)?\b",
+            r"\bprotein(?:s)?\b",
+            r"\bdiet(?:s|ary)?\b",
+            r"\bmeal(?:s)?\b",
+            r"\bglucose\b",
+            r"\bblood sugar\b",
+            r"\bglycemic\b",
+            r"\bmetabolic\b",
+            r"\bmetabolism\b",
+            r"\bfasting\b",
+            r"\bmicronutrient(?:s)?\b",
+            r"\bvitamin(?:s)?\b",
+            r"\bsupplement(?:s|ation)?\b",
+            r"\bgut\b",
+            r"\bmicrobiome\b",
+            r"\bfiber\b",
+            r"\bcalorie(?:s|ic)?\b",
+            r"\blipid(?:s)?\b",
+            r"\binsulin\b",
+            r"\bfood(?:s)?\b",
+            r"\bcaffeine\b",
+            r"\bcreatine\b",
+            r"\bomega-?[369]?\b",
         ),
     ),
     (
         "neuroscience",
         (
-            "neuroscience",
-            "brain",
-            "neural",
-            "cognitive",
-            "cognition",
-            "sleep",
-            "memory",
-            "dopamine",
-            "synap",
-            "cortex",
-            "alzheimer",
-            "neuro",
-            "circadian",
+            r"\bneuroscience\b",
+            r"\bbrain(?:s)?\b",
+            r"\bneuronal\b",
+            r"\bneuron(?:s)?\b",
+            r"\bcognitive\b",
+            r"\bcognition\b",
+            r"\bsleep\b",
+            r"\b(?:episodic|working|long-term|spatial)\s+memory\b",
+            r"\bdopamine\b",
+            r"\bserotonin\b",
+            r"\bsynap(?:se|ses|tic)\b",
+            r"\bcortex\b",
+            r"\bcortical\b",
+            r"\bhippocamp(?:us|al)\b",
+            r"\bprefrontal\b",
+            r"\balzheimer(?:'s)?\b",
+            r"\bneuro(?:logy|logical|imaging|degenerat\w*|plastic\w*)\b",
+            r"\bcircadian\b",
+            r"\bfmri\b",
+            r"\beeg\b",
         ),
     ),
     (
         "medicine",
         (
-            "clinical",
-            "patient",
-            "cardiovascular",
-            "cancer",
-            "oncology",
-            "therapy",
-            "drug",
-            "vaccine",
-            "longevity",
-            "aging",
-            "biomarker",
-            "hospital",
-            "mortality",
-            "disease",
-            "diabetes",
-            "hypertension",
-            "immun",
-            "health",
-            "exercise",
-            "vo2",
+            r"\bclinical\b",
+            r"\bpatient(?:s)?\b",
+            r"\bcardiovascular\b",
+            r"\bcancer\b",
+            r"\boncology\b",
+            r"\btherap(?:y|ies|eutic)\b",
+            r"\bdrug(?:s)?\b",
+            r"\bvaccine(?:s)?\b",
+            r"\blongevity\b",
+            r"\baging\b",
+            r"\bbiomarker(?:s)?\b",
+            r"\bhospital(?:s)?\b",
+            r"\bmortality\b",
+            r"\bdisease(?:s)?\b",
+            r"\bdiabetes\b",
+            r"\bhypertension\b",
+            r"\bimmun(?:e|ity|ology|otherapy)\b",
+            r"\bhealth(?:care)?\b",
+            r"\bexercise\b",
+            r"\bvo2\b",
         ),
     ),
     (
         "ai",
         (
-            "llm",
-            "language model",
-            "transformer",
-            "machine learning",
-            "deep learning",
-            "reinforcement learning",
-            "agent",
-            "retrieval",
-            "rag",
-            "embedding",
-            "reasoning",
-            "diffusion",
-            "neural network",
-            "benchmark",
-            "artificial intelligence",
-            "ai",
-            "nlp",
-            "vision",
+            r"\bllm(?:s)?\b",
+            r"\blanguage model(?:s)?\b",
+            r"\btransformer(?:s)?\b",
+            r"\bmachine learning\b",
+            r"\bdeep learning\b",
+            r"\breinforcement learning\b",
+            r"\bmulti-?agent\b",
+            r"\bagent(?:s|ic)?\b",
+            r"\bretrieval(?:-augmented)?\b",
+            r"\brag\b",
+            r"\bembedding(?:s)?\b",
+            r"\bdiffusion model(?:s)?\b",
+            r"\bneural network(?:s)?\b",
+            r"\bdeep neural\b",
+            r"\bconvolutional\b",
+            r"\bcnn(?:s)?\b",
+            r"\brnn(?:s)?\b",
+            r"\blstm(?:s)?\b",
+            r"\befficientnet\b",
+            r"\bwavenet\b",
+            r"\bresnet\b",
+            r"\bcomputer vision\b",
+            r"\bspeech synthesis\b",
+            r"\baudio generation\b",
+            r"\bgenerative model(?:s)?\b",
+            r"\bfoundation model(?:s)?\b",
+            r"\bpretrain(?:ing|ed)\b",
+            r"\bfine-?tun(?:ing|ed)\b",
+            r"\bbenchmark(?:s)?\b",
+            r"\bartificial intelligence\b",
+            r"\bai\b",
+            r"\bnlp\b",
+            r"\bimage classification\b",
+            r"\bobject detection\b",
+            r"\bmultimodal\b",
+            r"\bquantization\b",
         ),
     ),
     (
         "climate",
         (
-            "climate",
-            "carbon",
-            "solar",
-            "battery",
-            "renewable",
-            "energy",
-            "emission",
-            "ocean",
-            "atmosphere",
-            "ecology",
-            "sustainability",
+            r"\bclimate\b",
+            r"\bcarbon\b",
+            r"\bsolar\b",
+            r"\bbattery\b",
+            r"\brenewable(?:s)?\b",
+            r"\benergy\b",
+            r"\bemission(?:s)?\b",
+            r"\bocean(?:s|ic)?\b",
+            r"\batmospher(?:e|ic)\b",
+            r"\becology\b",
+            r"\bsustainability\b",
         ),
     ),
     (
         "psychology",
         (
-            "psychology",
-            "behavioral",
-            "behavior",
-            "habit",
-            "stress",
-            "anxiety",
-            "depression",
-            "wellbeing",
-            "motivation",
-            "decision making",
-            "social",
-            "mindfulness",
+            r"\bpsycholog(?:y|ical)\b",
+            r"\bbehavioral\b",
+            r"\bbehavio(?:u)?r(?:s)?\b",
+            r"\bhabit(?:s)?\b",
+            r"\bstress\b",
+            r"\banxiety\b",
+            r"\bdepression\b",
+            r"\bwell-?being\b",
+            r"\bmotivation\b",
+            r"\bdecision making\b",
+            r"\bmindfulness\b",
+            r"\bmental health\b",
         ),
     ),
     (
         "biology",
         (
-            "genomic",
-            "gene",
-            "crispr",
-            "rna",
-            "dna",
-            "cell",
-            "cellular",
-            "protein folding",
-            "molecular",
-            "microbiology",
-            "evolution",
-            "biology",
+            r"\bgenomic(?:s)?\b",
+            r"\bgene(?:s|tic|tics)?\b",
+            r"\bcrispr\b",
+            r"\brna\b",
+            r"\bdna\b",
+            r"\bcells?\b",
+            r"\bcellular\b",
+            r"\bprotein folding\b",
+            r"\bmolecular\b",
+            r"\bmicrobiology\b",
+            r"\bevolutionary\b",
+            r"\bbiolog(?:y|ical)\b",
         ),
     ),
     (
         "physics",
         (
-            "quantum",
-            "physics",
-            "material",
-            "superconduct",
-            "photon",
-            "astro",
-            "semiconductor",
-            "thermodynamic",
+            r"\bquantum\b",
+            r"\bphysics\b",
+            r"\bmaterial(?:s)?\s+science\b",
+            r"\bsuperconduct(?:or|ors|ivity|ing)\b",
+            r"\bphoton(?:s|ic|ics)?\b",
+            r"\bastrophysics\b",
+            r"\bsemiconductor(?:s)?\b",
+            r"\bthermodynamic(?:s)?\b",
         ),
     ),
+)
+
+_COMPILED_THEME_PATTERNS: tuple[tuple[VisualTheme, tuple[re.Pattern[str], ...]], ...] = tuple(
+    (theme, tuple(re.compile(pat, re.IGNORECASE) for pat in patterns))
+    for theme, patterns in _THEME_KEYWORDS
 )
 
 _STOPWORDS: frozenset[str] = frozenset(
@@ -376,13 +408,69 @@ def prettify_topic_label(raw: str) -> str:
     return " ".join(words)[:64]
 
 
+_CORPORATE_AUTHOR_WORDS: frozenset[str] = frozenset(
+    {
+        "team",
+        "group",
+        "collaboration",
+        "consortium",
+        "committee",
+        "institute",
+        "organization",
+        "organisation",
+        "foundation",
+        "labs",
+        "lab",
+        "research",
+        "ai",
+        "deepmind",
+        "openai",
+        "anthropic",
+        "google",
+        "meta",
+        "microsoft",
+        "nvidia",
+        "mistral",
+        "qwen",
+        "deepseek",
+        "huggingface",
+        "stability",
+        "cohere",
+        "allenai",
+    }
+)
+
+
+def _clean_citation_segment(text: str, max_len: int) -> str:
+    """Truncate a citation segment cleanly on word boundaries without unclosed parens or trailing punctuation."""
+    cleaned = " ".join((text or "").split()).strip()
+    if len(cleaned) > max_len:
+        cut = cleaned[: max_len + 1]
+        cleaned = cut.rsplit(" ", 1)[0] if " " in cut else cleaned[:max_len]
+    # Strip any trailing unclosed opening paren/bracket segment like "(v2" or "[preprint"
+    if cleaned.count("(") > cleaned.count(")"):
+        cleaned = cleaned[: cleaned.rfind("(")]
+    if cleaned.count("[") > cleaned.count("]"):
+        cleaned = cleaned[: cleaned.rfind("[")]
+    cleaned = cleaned.strip(" ,;:-/\\|(")
+    return cleaned
+
+
+def _is_corporate_author(author: str) -> bool:
+    tokens = [re.sub(r"[^a-z0-9]", "", tok.lower()) for tok in author.split()]
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return False
+    return any(tok in _CORPORATE_AUTHOR_WORDS for tok in tokens)
+
+
 def infer_visual_theme(topics: list[str], text: str = "") -> VisualTheme:
-    """Pick an atmospheric Qualia-style editorial visual theme from topics and text."""
-    haystack = " ".join([*(topics or []), text or ""]).lower()
+    """Pick an atmospheric Qualia-style editorial visual theme using word-boundary regexes."""
+    haystack = " ".join([*(topics or []), text or ""])
     best_theme: VisualTheme = "editorial"
     best_hits = 0
-    for theme, keywords in _THEME_KEYWORDS:
-        hits = sum(1 for kw in keywords if kw in haystack)
+    for theme, patterns in _COMPILED_THEME_PATTERNS:
+        hits = sum(1 for pat in patterns if pat.search(haystack))
         if hits > best_hits:
             best_hits = hits
             best_theme = theme
@@ -401,29 +489,39 @@ def format_short_citation(
     clean_authors = [a.strip() for a in (authors or []) if a and a.strip()]
     if clean_authors:
         first = clean_authors[0]
-        if "," in first:
-            surname = first.split(",", 1)[0].strip()
+        if _is_corporate_author(first):
+            team_label = _clean_citation_segment(re.sub(r"[^A-Za-z0-9\s\-&']", "", first), 32)
+            if team_label:
+                if len(clean_authors) > 1:
+                    parts.append(f"{team_label.upper()} ET AL.")
+                else:
+                    parts.append(team_label.upper())
         else:
-            tokens = first.split()
-            if (
-                len(tokens) >= 2
-                and len(tokens[-1].rstrip(".")) <= 2
-                and tokens[-1].rstrip(".").isalpha()
-            ):
-                surname = tokens[0].strip()
+            if "," in first:
+                surname = first.split(",", 1)[0].strip()
             else:
-                surname = tokens[-1].strip()
-        surname = re.sub(r"[^A-Za-z0-9\-']", "", surname) or first[:24]
-        if len(clean_authors) > 1:
-            parts.append(f"{surname.upper()} ET AL.")
-        else:
-            parts.append(surname.upper())
+                tokens = first.split()
+                if (
+                    len(tokens) >= 2
+                    and len(tokens[-1].rstrip(".")) <= 2
+                    and tokens[-1].rstrip(".").isalpha()
+                ):
+                    surname = tokens[0].strip()
+                else:
+                    surname = tokens[-1].strip()
+            surname = re.sub(r"[^A-Za-z0-9\-']", "", surname) or _clean_citation_segment(first, 24)
+            if len(clean_authors) > 1:
+                parts.append(f"{surname.upper()} ET AL.")
+            else:
+                parts.append(surname.upper())
     elif fallback_title.strip():
-        parts.append(fallback_title.strip()[:36].upper())
+        cleaned_title = _clean_citation_segment(fallback_title, 36)
+        if cleaned_title:
+            parts.append(cleaned_title.upper())
 
-    clean_journal = " ".join((journal or "").split()).strip()
+    clean_journal = _clean_citation_segment(journal, 42)
     if clean_journal:
-        parts.append(clean_journal[:42].upper())
+        parts.append(clean_journal.upper())
 
     if publication_year and 1900 <= publication_year <= 2100:
         parts.append(str(publication_year))
@@ -662,6 +760,39 @@ def _infer_methodology_summary(
     return base
 
 
+_STUDY_DESIGN_FAMILY_STEMS: tuple[tuple[str, ...], ...] = (
+    (
+        "randomized",
+        "randomised",
+        "rct",
+        "field experiment",
+        "controlled trial",
+        "clinical trial",
+        "crossover",
+        "cluster trial",
+    ),
+    ("meta analysis", "systematic review", "bayesian meta"),
+    (
+        "quasi experimental",
+        "difference in differences",
+        "regression discontinuity",
+        "instrumental variable",
+        "natural experiment",
+        "matched cohort",
+    ),
+    ("observational", "cohort", "cross sectional", "correlational", "longitudinal"),
+    ("benchmark", "ablation", "simulation"),
+    ("theoretical review", "conceptual framework", "literature review"),
+)
+
+
+def _study_design_family_index(norm_term: str) -> int | None:
+    for idx, stems in enumerate(_STUDY_DESIGN_FAMILY_STEMS):
+        if any(stem in norm_term for stem in stems):
+            return idx
+    return None
+
+
 def _enrich_fact_glossary(
     existing: list[FactGlossaryTerm],
     *,
@@ -672,10 +803,14 @@ def _enrich_fact_glossary(
     """Ensure specialized terms mentioned in a PaperFact are explained in plain English."""
     out: list[FactGlossaryTerm] = []
     seen: set[str] = set()
+    covered_design_families: set[int] = set()
     for item in existing:
         key = re.sub(r"[^a-z0-9]+", " ", item.term.lower()).strip()
         if key and key not in seen:
             seen.add(key)
+            fam = _study_design_family_index(key)
+            if fam is not None:
+                covered_design_families.add(fam)
             out.append(item)
 
     haystack = f"{framing} {claim_text}".lower()
@@ -683,6 +818,9 @@ def _enrich_fact_glossary(
     def _already_covered(label: str, triggers: tuple[str, ...]) -> bool:
         norm_label = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
         if norm_label in seen:
+            return True
+        fam = _study_design_family_index(norm_label)
+        if fam is not None and fam in covered_design_families:
             return True
         for s in seen:
             if norm_label in s or s in norm_label:
@@ -698,13 +836,21 @@ def _enrich_fact_glossary(
             matched_method = True
             if not _already_covered(label, triggers):
                 out.insert(0, FactGlossaryTerm(term=label, plain_meaning=meaning))
-                seen.add(re.sub(r"[^a-z0-9]+", " ", label.lower()).strip())
+                norm_l = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+                seen.add(norm_l)
+                fam = _study_design_family_index(norm_l)
+                if fam is not None:
+                    covered_design_families.add(fam)
             break
     if not matched_method and not out and study_design in _STUDY_DESIGN_FALLBACK_GLOSSARY:
         label, meaning = _STUDY_DESIGN_FALLBACK_GLOSSARY[study_design]
         if not _already_covered(label, (label.lower(),)):
             out.insert(0, FactGlossaryTerm(term=label, plain_meaning=meaning))
-            seen.add(re.sub(r"[^a-z0-9]+", " ", label.lower()).strip())
+            norm_l = re.sub(r"[^a-z0-9]+", " ", label.lower()).strip()
+            seen.add(norm_l)
+            fam = _study_design_family_index(norm_l)
+            if fam is not None:
+                covered_design_families.add(fam)
 
     # 2. Fill recognized outcome / technical terms if the card has fewer than 5 terms
     for triggers, label, meaning in _OUTCOME_GLOSSARY:
@@ -864,6 +1010,8 @@ class FeedResponse(BaseModel):
     papers_total: int = 0
     papers_with_facts: int = 0
     papers_needing_backfill: int = 0
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 class BackfillFactsResult(BaseModel):
@@ -982,6 +1130,7 @@ def rank_feed_facts(
     query: str | None = None,
     saved_only: bool = False,
     include_unverified: bool = False,
+    include_superseded: bool = False,
     limit: int = 40,
     now_ms: int | None = None,
 ) -> list[FeedFactCard]:
@@ -1000,7 +1149,7 @@ def rank_feed_facts(
         fact = raw_fact.ensure_defaults()
         if fact.fact_id in dismissed_set and not saved_only:
             continue
-        if fact.fact_status == "superseded" and not saved_only:
+        if fact.fact_status == "superseded" and not saved_only and not include_superseded:
             continue
         if fact.verification_status == "rejected":
             continue
@@ -1124,8 +1273,12 @@ class FactStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def list_facts(self, limit: int = 200) -> list[PaperFact]:
+    def list_facts(self, limit: int | None = 200) -> list[PaperFact]:
         raise NotImplementedError
+
+    def list_all_facts(self, *, max_items: int = 10_000) -> list[PaperFact]:
+        """Return all persisted facts via paginated retrieval (bounded by ``max_items``)."""
+        return self.list_facts(limit=max_items)
 
     @abstractmethod
     def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
@@ -1188,7 +1341,7 @@ class LocalFactStore(FactStore):
             path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return normalized
 
-    def list_facts(self, limit: int = 200) -> list[PaperFact]:
+    def list_facts(self, limit: int | None = 200) -> list[PaperFact]:
         import json
 
         with self._lock:
@@ -1201,7 +1354,12 @@ class LocalFactStore(FactStore):
                 except Exception:
                     continue
             all_facts.sort(key=lambda f: f.created_at_ms, reverse=True)
+            if limit is None:
+                return all_facts
             return all_facts[:limit]
+
+    def list_all_facts(self, *, max_items: int = 10_000) -> list[PaperFact]:
+        return self.list_facts(limit=max_items)
 
     def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
         import json
@@ -1220,7 +1378,7 @@ class LocalFactStore(FactStore):
                 return []
 
     def get_fact(self, fact_id: str) -> PaperFact | None:
-        for fact in self.list_facts(limit=1000):
+        for fact in self.list_all_facts():
             if fact.fact_id == fact_id:
                 return fact
         return None
@@ -1237,9 +1395,15 @@ class LocalFactStore(FactStore):
 class DynamoDBFactStore(FactStore):
     """Single-table DynamoDB FactStore backed by ``SessionsTable`` (PK/SK + GSI1)."""
 
-    def __init__(self, table_name: str, *, region_name: str = "us-east-1") -> None:
-        ddb = boto3.resource("dynamodb", region_name=region_name)
-        self._table = ddb.Table(table_name)
+    def __init__(
+        self,
+        table_name: str,
+        *,
+        region_name: str = "us-east-1",
+        dynamodb_resource: object | None = None,
+    ) -> None:
+        ddb = dynamodb_resource or boto3.resource("dynamodb", region_name=region_name)
+        self._table = ddb.Table(table_name)  # type: ignore[attr-defined]
 
     def save_facts_for_paper(self, paper_id: str, facts: list[PaperFact]) -> list[PaperFact]:
         self.delete_facts_for_paper(paper_id)
@@ -1283,15 +1447,16 @@ class DynamoDBFactStore(FactStore):
         )
         return normalized
 
-    def list_facts(self, limit: int = 200) -> list[PaperFact]:
+    def list_facts(self, limit: int | None = 200) -> list[PaperFact]:
+        cap = 10_000 if limit is None else max(1, int(limit))
         facts: list[PaperFact] = []
         last_key = None
-        while len(facts) < limit:
-            remaining = limit - len(facts)
+        while len(facts) < cap:
+            remaining = cap - len(facts)
             query_kwargs: dict[str, object] = {
                 "KeyConditionExpression": Key("PK").eq("FACT#GLOBAL"),
                 "ScanIndexForward": False,
-                "Limit": remaining,
+                "Limit": min(remaining, 500),
             }
             if last_key is not None:
                 query_kwargs["ExclusiveStartKey"] = last_key
@@ -1303,41 +1468,94 @@ class DynamoDBFactStore(FactStore):
                         facts.append(PaperFact.model_validate_json(payload).ensure_defaults())
                     except Exception:
                         continue
-                if len(facts) >= limit:
+                if len(facts) >= cap:
                     break
             last_key = resp.get("LastEvaluatedKey")
             if not last_key:
                 break
         return facts
 
+    def list_all_facts(self, *, max_items: int = 10_000) -> list[PaperFact]:
+        """Paginate across the full FACT#GLOBAL partition (never stopping at 400/500)."""
+        return self.list_facts(limit=max_items)
+
     def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
-        resp = self._table.query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq(f"PAPER_FACT#{paper_id}"),
-        )
         facts: list[PaperFact] = []
-        for item in resp.get("Items") or []:
-            payload = item.get("payload")
-            if isinstance(payload, str) and payload:
-                try:
-                    facts.append(PaperFact.model_validate_json(payload).ensure_defaults())
-                except Exception:
-                    continue
+        last_key = None
+        while True:
+            query_kwargs: dict[str, object] = {
+                "IndexName": "GSI1",
+                "KeyConditionExpression": Key("GSI1PK").eq(f"PAPER_FACT#{paper_id}"),
+            }
+            if last_key is not None:
+                query_kwargs["ExclusiveStartKey"] = last_key
+            resp = self._table.query(**query_kwargs)
+            for item in resp.get("Items") or []:
+                payload = item.get("payload")
+                if isinstance(payload, str) and payload:
+                    try:
+                        facts.append(PaperFact.model_validate_json(payload).ensure_defaults())
+                    except Exception:
+                        continue
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
         facts.sort(key=lambda f: f.created_at_ms, reverse=True)
         return facts
 
     def get_fact(self, fact_id: str) -> PaperFact | None:
-        for fact in self.list_facts(limit=500):
-            if fact.fact_id == fact_id:
-                return fact
+        """Paginate through FACT#GLOBAL until ``fact_id`` is found (never capped at 500)."""
+        target = (fact_id or "").strip()
+        if not target:
+            return None
+        last_key = None
+        scanned = 0
+        max_scan = 20_000
+        while scanned < max_scan:
+            query_kwargs: dict[str, object] = {
+                "KeyConditionExpression": Key("PK").eq("FACT#GLOBAL"),
+                "ScanIndexForward": False,
+                "Limit": 500,
+            }
+            if last_key is not None:
+                query_kwargs["ExclusiveStartKey"] = last_key
+            resp = self._table.query(**query_kwargs)
+            items = resp.get("Items") or []
+            scanned += len(items)
+            for item in items:
+                item_fid = str(item.get("fact_id") or "")
+                if item_fid and item_fid != target:
+                    continue
+                payload = item.get("payload")
+                if isinstance(payload, str) and payload:
+                    if not item_fid and target not in payload:
+                        continue
+                    try:
+                        fact = PaperFact.model_validate_json(payload).ensure_defaults()
+                    except Exception:
+                        continue
+                    if fact.fact_id == target:
+                        return fact
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
         return None
 
     def delete_facts_for_paper(self, paper_id: str) -> int:
-        resp = self._table.query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq(f"PAPER_FACT#{paper_id}"),
-        )
-        items = resp.get("Items") or []
+        items: list[dict[str, object]] = []
+        last_key = None
+        while True:
+            query_kwargs: dict[str, object] = {
+                "IndexName": "GSI1",
+                "KeyConditionExpression": Key("GSI1PK").eq(f"PAPER_FACT#{paper_id}"),
+            }
+            if last_key is not None:
+                query_kwargs["ExclusiveStartKey"] = last_key
+            resp = self._table.query(**query_kwargs)
+            items.extend(resp.get("Items") or [])
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
         if not items:
             return 0
         with self._table.batch_writer() as batch:

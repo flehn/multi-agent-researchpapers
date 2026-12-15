@@ -100,4 +100,39 @@ class NetworkStack(Stack):
             f"Allow HTTPS ingress from {ingress_source}",
         )
 
+        self.bff_sg = ec2.SecurityGroup(
+            self,
+            "BffSecurityGroup",
+            vpc=self.vpc,
+            security_group_name=f"{config.prefix}-bff-sg",
+            description="Security group for ECS Fargate Edge BFF tasks",
+            allow_all_outbound=True,
+        )
+        self.bff_sg.add_ingress_rule(
+            self.alb_sg,
+            ec2.Port.tcp(8080),
+            "Allow HTTP 8080 ingress from Application Load Balancer",
+        )
+
+        self.opensearch_sg = ec2.SecurityGroup(
+            self,
+            "OpenSearchSecurityGroup",
+            vpc=self.vpc,
+            security_group_name=f"{config.prefix}-opensearch-sg",
+            description="Security group for Amazon OpenSearch Service VPC ENIs",
+            allow_all_outbound=False,
+        )
+        self.opensearch_sg.add_ingress_rule(
+            self.agentcore_sg,
+            ec2.Port.tcp(443),
+            "Allow HTTPS 443 ingress from AgentCore Runtime",
+        )
+        self.opensearch_sg.add_ingress_rule(
+            self.bff_sg,
+            ec2.Port.tcp(443),
+            "Allow HTTPS 443 ingress from Edge BFF",
+        )
+
         CfnOutput(self, "VpcId", value=self.vpc.vpc_id)
+        CfnOutput(self, "BffSecurityGroupId", value=self.bff_sg.security_group_id)
+        CfnOutput(self, "OpenSearchSecurityGroupId", value=self.opensearch_sg.security_group_id)

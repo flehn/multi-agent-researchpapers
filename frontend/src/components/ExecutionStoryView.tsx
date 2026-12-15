@@ -1,8 +1,14 @@
 import { useMemo } from "react";
-import { ExecutionTraceRecord, LoopEvent, TraceThinkingStep } from "../lib/api";
+import {
+  ExecutionTraceRecord,
+  LoopEvent,
+  RuntimeConfigMap,
+  TraceThinkingStep,
+} from "../lib/api";
 
 interface Props {
   trace: ExecutionTraceRecord;
+  runtimeConfig?: RuntimeConfigMap | null;
 }
 
 interface WaterfallSpan {
@@ -37,6 +43,184 @@ interface CycleGroup {
   stopReason: string | null;
   thinking: TraceThinkingStep[];
   tools: ToolCallItem[];
+}
+
+interface RetrievalCallTelemetry {
+  backend?: string;
+  mode?: string;
+  total_ms?: number;
+  embed_ms?: number;
+  dense_ms?: number;
+  sparse_ms?: number;
+  fuse_ms?: number;
+  rerank_ms?: number;
+  embed_cache_hit?: boolean;
+  rerank_skipped?: boolean;
+  rerank_skip_reason?: string;
+  rerank_provider?: string;
+  rerank_model?: string;
+  rerank_active_model?: string;
+  rerank_fallback_used?: boolean;
+  rerank_fallback_reason?: string;
+  candidate_count?: number;
+  result_count?: number;
+}
+
+interface RetrievalMetricsSummary {
+  backend?: string;
+  call_count?: number;
+  avg_total_ms?: number;
+  max_total_ms?: number;
+  embed_cache_hits?: number;
+  reranker_provider?: string;
+  reranker_model_id?: string;
+  reranker_fallback_used?: boolean;
+  calls?: RetrievalCallTelemetry[];
+}
+
+/**
+ * Merges overlapping [start, end] intervals and returns total union duration.
+ * Prevents parallel tool calls from summing beyond 100% of wall-clock trace duration.
+ */
+function mergeIntervalsTotalMs(
+  intervals: Array<[number, number]>,
+  clampMaxMs: number
+): number {
+  const valid: Array<[number, number]> = [];
+  for (const [rawStart, rawEnd] of intervals) {
+    const s = Math.max(0, Math.min(clampMaxMs, rawStart));
+    const e = Math.max(s, Math.min(clampMaxMs, rawEnd));
+    if (e > s) valid.push([s, e]);
+  }
+  if (valid.length === 0) return 0;
+  valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let total = 0;
+  let [curStart, curEnd] = valid[0];
+  for (let i = 1; i < valid.length; i += 1) {
+    const [nextStart, nextEnd] = valid[i];
+    if (nextStart <= curEnd) {
+      curEnd = Math.max(curEnd, nextEnd);
+    } else {
+      total += curEnd - curStart;
+      curStart = nextStart;
+      curEnd = nextEnd;
+    }
+  }
+  total += curEnd - curStart;
+  return total;
+}
+
+export function getRetrievalSloThresholdMs(backend: string | undefined): {
+  thresholdMs: number;
+  label: string;
+} {
+  const b = (backend || "dynamodb").toLowerCase();
+  if (b.includes("opensearch") || b.includes("qdrant")) {
+    return { thresholdMs: 100, label: "100ms" };
+  }
+  return { thresholdMs: 1500, label: "1.5s" };
+}
+
+export function resolveRuntimeConfigField(
+  runtimeConfig: RuntimeConfigMap | null | undefined,
+  keys: string[]
+): string {
+  if (!runtimeConfig) return "";
+  const sections = [
+    runtimeConfig.storage_and_sessions,
+    runtimeConfig.aws_infrastructure,
+    runtimeConfig.retrieval,
+    runtimeConfig.search_and_retrieval,
+    runtimeConfig.model_and_agent,
+  ];
+  for (const section of sections) {
+    if (!section || typeof section !== "object") continue;
+    for (const key of keys) {
+      const val = section[key];
+      if (val !== undefined && val !== null && String(val).trim() !== "") {
+        return String(val).trim();
+      }
+    }
+  }
+  return "";
+}
+
+export function describeRerankerStatus(
+  retrieval: RetrievalMetricsSummary | null | undefined,
+  runtimeConfig?: RuntimeConfigMap | null
+): { label: string; tone: "ok" | "warn" | "neutral"; detail: string } {
+  const calls = Array.isArray(retrieval?.calls) ? retrieval.calls : [];
+
+  const anyFallback =
+    Boolean(retrieval?.reranker_fallback_used) ||
+    calls.some(
+      (c) =>
+        Boolean(c.rerank_fallback_used) ||
+        Boolean(c.rerank_fallback_reason) ||
+        (c.rerank_active_model || c.rerank_model || "").toLowerCase().includes("embedding") ||
+        (c.rerank_active_model || c.rerank_model || "").toLowerCase().includes("gemma")
+    );
+  const allSkipped = calls.length > 0 && calls.every((c) => Boolean(c.rerank_skipped));
+
+  const activeModel =
+    calls.find((c) => c.rerank_active_model)?.rerank_active_model ||
+    calls.find((c) => c.rerank_model)?.rerank_model ||
+    retrieval?.reranker_model_id ||
+    resolveRuntimeConfigField(runtimeConfig, ["reranker_model_id", "reranker_model"]);
+  const fallbackModel =
+    resolveRuntimeConfigField(runtimeConfig, ["reranker_fallback_embed_model"]) ||
+    "google/gemini-embedding-2";
+  const provider =
+    calls.find((c) => c.rerank_provider)?.rerank_provider ||
+    retrieval?.reranker_provider ||
+    resolveRuntimeConfigField(runtimeConfig, ["reranker_provider"]);
+
+  if (anyFallback) {
+    const reason = calls.find((c) => c.rerank_fallback_reason)?.rerank_fallback_reason;
+    const isGemma = `${activeModel} ${fallbackModel}`.toLowerCase().includes("gemma");
+    return {
+      label: isGemma ? "Gemma fallback" : "Gemma/Gemini fallback",
+      tone: "warn",
+      detail: reason ? `Fallback active (${reason})` : `Embedding fallback (${fallbackModel})`,
+    };
+  }
+  if (allSkipped) {
+    const skipReason = calls[0]?.rerank_skip_reason || "margin";
+    return {
+      label: `Rerank skipped (${skipReason})`,
+      tone: "neutral",
+      detail: "RRF margin exceeded threshold; cross-encoder skipped to save latency",
+    };
+  }
+  if (
+    activeModel.toLowerCase().includes("cohere.rerank") ||
+    provider.toLowerCase() === "bedrock"
+  ) {
+    return {
+      label: "Cohere v3.5",
+      tone: "ok",
+      detail: activeModel || "cohere.rerank-v3-5:0 (Amazon Bedrock)",
+    };
+  }
+  if (provider.toLowerCase() === "none") {
+    return {
+      label: "RRF only",
+      tone: "neutral",
+      detail: "Reranker disabled",
+    };
+  }
+  if (activeModel) {
+    return {
+      label: activeModel.split("/").pop() || activeModel,
+      tone: "ok",
+      detail: `${provider || "reranker"}: ${activeModel}`,
+    };
+  }
+  return {
+    label: "Cohere v3.5",
+    tone: "ok",
+    detail: "Default Bedrock Cohere Rerank v3.5 + Gemma/Gemini fallback",
+  };
 }
 
 function fmtDur(ms: number | null | undefined): string {
@@ -76,17 +260,35 @@ function summarizeInputInline(input: Record<string, unknown> | null | undefined)
 }
 
 function extractMetricsUsage(metrics: Record<string, unknown> | undefined) {
-  const usage = (metrics?.accumulated_usage ?? {}) as Record<string, unknown>;
-  const inputTokens = typeof usage.inputTokens === "number" ? usage.inputTokens : null;
-  const outputTokens = typeof usage.outputTokens === "number" ? usage.outputTokens : null;
+  const usage = (metrics?.accumulated_usage ?? metrics?.usage ?? {}) as Record<string, unknown>;
+  const inputTokens =
+    typeof usage.inputTokens === "number"
+      ? usage.inputTokens
+      : typeof usage.input_tokens === "number"
+        ? usage.input_tokens
+        : null;
+  const outputTokens =
+    typeof usage.outputTokens === "number"
+      ? usage.outputTokens
+      : typeof usage.output_tokens === "number"
+        ? usage.output_tokens
+        : null;
+  const totalTokens =
+    typeof usage.totalTokens === "number"
+      ? usage.totalTokens
+      : typeof usage.total_tokens === "number"
+        ? usage.total_tokens
+        : inputTokens !== null && outputTokens !== null
+          ? inputTokens + outputTokens
+          : null;
   const cacheRead =
-    typeof usage.cacheReadInputTokens === "number" ? usage.cacheReadInputTokens : null;
+    typeof usage.cacheReadInputTokens === "number"
+      ? usage.cacheReadInputTokens
+      : typeof usage.cache_read_input_tokens === "number"
+        ? usage.cache_read_input_tokens
+        : null;
   const totalCycles = typeof metrics?.total_cycles === "number" ? metrics.total_cycles : null;
-  const retrieval = (metrics?.retrieval ?? null) as {
-    call_count?: number;
-    avg_total_ms?: number;
-    max_total_ms?: number;
-  } | null;
+  const retrieval = (metrics?.retrieval ?? null) as RetrievalMetricsSummary | null;
   const toolUsage = (metrics?.tool_usage ?? {}) as Record<
     string,
     {
@@ -94,7 +296,7 @@ function extractMetricsUsage(metrics: Record<string, unknown> | undefined) {
       execution_stats?: { call_count?: number; error_count?: number; total_time?: number };
     }
   >;
-  return { inputTokens, outputTokens, cacheRead, totalCycles, retrieval, toolUsage };
+  return { inputTokens, outputTokens, totalTokens, cacheRead, totalCycles, retrieval, toolUsage };
 }
 
 interface LinkedPaperRef {
@@ -160,12 +362,19 @@ interface ReferenceCrawlTraceItem {
   latencyMs: number;
 }
 
-export function ExecutionStoryView({ trace }: Props) {
+export function ExecutionStoryView({ trace, runtimeConfig }: Props) {
   const analysis = useMemo(() => {
     const events: LoopEvent[] = trace.events ?? [];
     const thinkingSteps: TraceThinkingStep[] = trace.thinking_steps ?? [];
-    const { inputTokens, outputTokens, cacheRead, totalCycles, retrieval, toolUsage } =
-      extractMetricsUsage(trace.metrics);
+    const {
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      cacheRead,
+      totalCycles,
+      retrieval,
+      toolUsage,
+    } = extractMetricsUsage(trace.metrics);
 
     const totalMs = Math.max(1, trace.duration_ms || 1);
     const spans: WaterfallSpan[] = [];
@@ -203,8 +412,10 @@ export function ExecutionStoryView({ trace }: Props) {
     let currentCycle = 0;
     let firstModelStartMs: number | null = null;
     let lastDecisionEndMs = 0;
-    let totalModelMs = 0;
-    let totalToolMs = 0;
+
+    const modelIntervals: Array<[number, number]> = [];
+    const toolIntervals: Array<[number, number]> = [];
+    const decisionIntervals: Array<[number, number]> = [];
 
     const pendingTools = new Map<string, ToolCallItem>();
     const orderedTools: ToolCallItem[] = [];
@@ -216,6 +427,7 @@ export function ExecutionStoryView({ trace }: Props) {
 
       if (ev.event_name === "FactExtraction") {
         const latMs = typeof d.latency_ms === "number" ? d.latency_ms : 250;
+        const startMs = Math.max(0, ts - latMs);
         const factsCreated = Number(d.facts_created ?? 0);
         const factsVerified = Number(d.facts_verified ?? 0);
         const factsRejected = Number(d.facts_rejected ?? 0);
@@ -233,13 +445,13 @@ export function ExecutionStoryView({ trace }: Props) {
           latencyMs: latMs,
           factsPreview,
         });
-        totalToolMs += latMs;
+        toolIntervals.push([startMs, ts]);
         spans.push({
           id: `fact-ext-span-${idx}`,
           label: "Fact Extraction",
           sublabel: `${factsCreated} facts (${factsVerified} verified) · ${title.slice(0, 36)}`,
           kind: "tool",
-          startMs: Math.max(0, ts - latMs),
+          startMs,
           endMs: ts,
           durationMs: latMs,
         });
@@ -248,6 +460,7 @@ export function ExecutionStoryView({ trace }: Props) {
 
       if (ev.event_name === "CrossPaperFactSynthesis") {
         const latMs = typeof d.latency_ms === "number" ? d.latency_ms : 250;
+        const startMs = Math.max(0, ts - latMs);
         const otherPapersConsidered = Array.isArray(d.other_papers_considered)
           ? (d.other_papers_considered as LinkedPaperRef[])
           : [];
@@ -269,7 +482,7 @@ export function ExecutionStoryView({ trace }: Props) {
           supersededFactIds,
           latencyMs: latMs,
         });
-        totalToolMs += latMs;
+        toolIntervals.push([startMs, ts]);
         spans.push({
           id: `fact-synth-span-${idx}`,
           label: "Cross-Paper Synthesis",
@@ -278,7 +491,7 @@ export function ExecutionStoryView({ trace }: Props) {
               ? `${combinedFactsCreated} combined · ${otherPapersConsidered.length} other paper(s) checked`
               : `${otherPapersConsidered.length} other paper(s) checked · no merge`,
           kind: "decision",
-          startMs: Math.max(0, ts - latMs),
+          startMs,
           endMs: ts,
           durationMs: latMs,
         });
@@ -287,6 +500,7 @@ export function ExecutionStoryView({ trace }: Props) {
 
       if (ev.event_name === "ReferenceCrawlDiscovered") {
         const latMs = typeof d.latency_ms === "number" ? d.latency_ms : 250;
+        const startMs = Math.max(0, ts - latMs);
         const discoveredPapers = Array.isArray(d.discovered_papers)
           ? (d.discovered_papers as ReferenceCrawlTraceItem["discoveredPapers"])
           : [];
@@ -300,13 +514,13 @@ export function ExecutionStoryView({ trace }: Props) {
           discoveredPapers,
           latencyMs: latMs,
         });
-        totalToolMs += latMs;
+        toolIntervals.push([startMs, ts]);
         spans.push({
           id: `ref-crawl-span-${idx}`,
           label: "Reference Crawl",
           sublabel: `${discoveredCount} paper(s) discovered (depth ${Number(d.depth ?? 0)})`,
           kind: "tool",
-          startMs: Math.max(0, ts - latMs),
+          startMs,
           endMs: ts,
           durationMs: latMs,
         });
@@ -317,12 +531,17 @@ export function ExecutionStoryView({ trace }: Props) {
         ev.agent_name === "decision_model" ||
         ev.event_name.startsWith("QueryRouter") ||
         ev.event_name.startsWith("IngestionGate") ||
-        ev.event_name.startsWith("ClaimVerification")
+        ev.event_name.startsWith("ClaimVerification") ||
+        ev.event_name.startsWith("FactVerification")
       ) {
         const latMs = typeof d.latency_ms === "number" ? d.latency_ms : 200;
         const startMs = Math.max(0, ts - latMs);
         lastDecisionEndMs = Math.max(lastDecisionEndMs, ts);
-        const route = d.route || d.verdict || (d.needs_rag === true ? "RAG: on" : d.needs_rag === false ? "RAG: off" : "");
+        decisionIntervals.push([startMs, ts]);
+        const route =
+          d.route ||
+          d.verdict ||
+          (d.needs_rag === true ? "RAG: on" : d.needs_rag === false ? "RAG: off" : "");
         spans.push({
           id: `dec-${idx}`,
           label: `Decision 1 · ${ev.event_name}`,
@@ -365,15 +584,16 @@ export function ExecutionStoryView({ trace }: Props) {
             : grp.startMs !== null
               ? Math.max(0, ts - grp.startMs)
               : 0;
+        const startMs = grp.startMs ?? Math.max(0, ts - dur);
         grp.endMs = ts;
         grp.durationMs = dur;
-        totalModelMs += dur;
+        modelIntervals.push([startMs, Math.max(ts, startMs + dur)]);
         spans.push({
           id: `model-${c}-${idx}`,
           label: `Cycle ${c} · LLM`,
           sublabel: grp.projectedInputTokens ? `${fmtTokens(grp.projectedInputTokens)} in` : undefined,
           kind: "model",
-          startMs: grp.startMs ?? Math.max(0, ts - dur),
+          startMs,
           endMs: ts,
           durationMs: dur,
         });
@@ -415,7 +635,6 @@ export function ExecutionStoryView({ trace }: Props) {
         const tId = d.tool_use_id ? String(d.tool_use_id) : "";
         let item = tId ? pendingTools.get(tId) : undefined;
         if (!item) {
-          // Match earliest unfinished tool of same name
           item = orderedTools.find((t) => t.toolName === tName && t.durationMs === null);
         }
         const durMs =
@@ -447,14 +666,16 @@ export function ExecutionStoryView({ trace }: Props) {
           getCycle(cyc).tools.push(created);
           item = created;
         }
-        totalToolMs += durMs;
+        const spanStart = item.startMs;
+        const spanEnd = Math.max(ts, spanStart + durMs);
+        toolIntervals.push([spanStart, spanEnd]);
         const inlineArgs = summarizeInputInline(item.input);
         spans.push({
           id: `tool-${item.id}-${idx}`,
           label: item.toolName,
           sublabel: inlineArgs || undefined,
           kind: status === "error" ? "error" : "tool",
-          startMs: item.startMs,
+          startMs: spanStart,
           endMs: ts,
           durationMs: durMs,
         });
@@ -482,11 +703,27 @@ export function ExecutionStoryView({ trace }: Props) {
 
     const cycles = Array.from(cyclesMap.values()).sort((a, b) => a.cycle - b.cycle);
     const errorToolCount = orderedTools.filter((t) => t.status === "error").length;
-    const setupOverheadMs = Math.max(0, totalMs - totalModelMs - totalToolMs);
+
+    // Union overlapping intervals so parallel tools never exceed 100% of wall-clock time
+    const totalModelMs = mergeIntervalsTotalMs(modelIntervals, totalMs);
+    const totalToolMs = mergeIntervalsTotalMs(toolIntervals, totalMs);
+    const activeUnionMs = mergeIntervalsTotalMs(
+      [...modelIntervals, ...toolIntervals, ...decisionIntervals],
+      totalMs
+    );
+    const setupOverheadMs = Math.max(0, totalMs - activeUnionMs);
     const cachePct =
       inputTokens && inputTokens > 0 && cacheRead !== null
         ? Math.round((cacheRead / inputTokens) * 100)
         : null;
+
+    const retrievalBackend =
+      retrieval?.backend ||
+      retrieval?.calls?.[0]?.backend ||
+      resolveRuntimeConfigField(runtimeConfig, ["search_engine_backend"]) ||
+      "dynamodb";
+    const retrievalSlo = getRetrievalSloThresholdMs(retrievalBackend);
+    const rerankerStatus = describeRerankerStatus(retrieval, runtimeConfig);
 
     return {
       totalMs,
@@ -498,19 +735,29 @@ export function ExecutionStoryView({ trace }: Props) {
       errorToolCount,
       inputTokens,
       outputTokens,
+      totalTokens,
       cacheRead,
       cachePct,
       retrieval,
+      retrievalBackend,
+      retrievalSlo,
+      rerankerStatus,
       spans,
       cycles,
       factExtractions,
       crossPaperSyntheses,
       referenceCrawls,
     };
-  }, [trace]);
+  }, [trace, runtimeConfig]);
 
-  const modelPct = Math.round((analysis.totalModelMs / analysis.totalMs) * 100);
-  const toolPct = Math.round((analysis.totalToolMs / analysis.totalMs) * 100);
+  const modelPct = Math.min(100, Math.round((analysis.totalModelMs / analysis.totalMs) * 100));
+  const toolPct = Math.min(100, Math.round((analysis.totalToolMs / analysis.totalMs) * 100));
+  const overheadPct = Math.min(
+    100,
+    Math.round((analysis.setupOverheadMs / analysis.totalMs) * 100)
+  );
+  const retrievalMaxMs = analysis.retrieval?.max_total_ms ?? 0;
+  const retrievalUnderSlo = retrievalMaxMs < analysis.retrievalSlo.thresholdMs;
 
   return (
     <div className="exec-story">
@@ -521,6 +768,7 @@ export function ExecutionStoryView({ trace }: Props) {
           <strong className="exec-kpi-val">{fmtDur(trace.duration_ms)}</strong>
           <span className="exec-kpi-sub">
             LLM {modelPct}% · Tools {toolPct}%
+            {overheadPct >= 5 ? ` · Overhead ${overheadPct}%` : ""}
           </span>
         </div>
 
@@ -544,19 +792,30 @@ export function ExecutionStoryView({ trace }: Props) {
           <span className="exec-kpi-sub">
             {analysis.cachePct !== null
               ? `Cache hit: ${fmtTokens(analysis.cacheRead)} (${analysis.cachePct}%)`
-              : "No cache metrics"}
+              : analysis.totalTokens !== null
+                ? `${fmtTokens(analysis.totalTokens)} total tokens`
+                : "No token metrics reported"}
           </span>
         </div>
 
         {analysis.retrieval && (
           <div className="exec-kpi">
-            <span className="exec-kpi-label">Hybrid RAG</span>
+            <span className="exec-kpi-label">
+              Hybrid RAG ({analysis.retrievalBackend})
+            </span>
             <strong className="exec-kpi-val">
-              {analysis.retrieval.call_count ?? 0} calls
+              {analysis.retrieval.call_count ?? 0} calls{" "}
+              <span
+                className={`verify-pill ${retrievalUnderSlo ? "ok" : "warn"}`}
+                style={{ fontSize: "0.66rem", verticalAlign: "middle" }}
+                title={`SLO target for ${analysis.retrievalBackend}: < ${analysis.retrievalSlo.label}`}
+              >
+                max {fmtDur(retrievalMaxMs)}
+              </span>
             </strong>
-            <span className="exec-kpi-sub">
-              avg {fmtDur(analysis.retrieval.avg_total_ms)} · max{" "}
-              {fmtDur(analysis.retrieval.max_total_ms)}
+            <span className="exec-kpi-sub" title={analysis.rerankerStatus.detail}>
+              avg {fmtDur(analysis.retrieval.avg_total_ms)} · Rerank:{" "}
+              <strong>{analysis.rerankerStatus.label}</strong>
             </span>
           </div>
         )}

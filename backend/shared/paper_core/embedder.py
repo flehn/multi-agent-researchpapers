@@ -213,7 +213,8 @@ class NemotronEmbedder:
 
         self.last_cache_hit = False
         if purpose == "query":
-            cache_key = f"{self.model_id}:{self.dimensions}:{text.strip()}"
+            normalized_query = " ".join(text.strip().lower().split())
+            cache_key = f"{self.model_id}:{self.dimensions}:{normalized_query}"
             cached = self._query_cache.get(cache_key)
             if cached is not None:
                 self.last_cache_hit = True
@@ -273,14 +274,83 @@ class NemotronEmbedder:
         rest = await asyncio.gather(*(_embed_one(t) for t in batch[1:]))
         return [first_vec, *rest]
 
+    async def _embed_one_batch(
+        self,
+        batch: list[str],
+        *,
+        fmt: Literal["openrouter", "openai", "vllm", "sagemaker"],
+        purpose: EmbeddingPurpose,
+        use_single_fallback: bool,
+    ) -> tuple[list[list[float]], bool]:
+        if fmt == "sagemaker":
+            payload = {
+                "model": self.model_id,
+                "input_type": "query" if purpose == "query" else "document",
+                "inputs": [{"content": [{"type": "text", "text": t}]} for t in batch],
+                "embedding_types": ["float"],
+                "truncate": "END",
+            }
+            data = await self._invoke_sagemaker(payload)
+            return self._extract_vectors(data, expected_count=len(batch)), use_single_fallback
+
+        if fmt == "openrouter":
+            if use_single_fallback and len(batch) > 1:
+                return await self._embed_batch_single_fallback(batch, purpose=purpose), True
+            payload = {
+                "model": self.model_id,
+                "input": batch,
+                "input_type": self._openrouter_input_type(purpose),
+                "encoding_format": "float",
+                "dimensions": self.dimensions,
+                "provider": {"allow_fallbacks": True},
+            }
+            try:
+                data = await self._post_json(payload)
+                return self._extract_vectors(data, expected_count=len(batch)), use_single_fallback
+            except StorageError as exc:
+                if len(batch) > 1 and self._should_fallback_batch_to_single(exc):
+                    logger.warning(
+                        "OpenRouter batch embedding failed for '%s' (%d items); "
+                        "falling back to single-item embeddings: %s",
+                        self.model_id,
+                        len(batch),
+                        exc,
+                    )
+                    vecs = await self._embed_batch_single_fallback(batch, purpose=purpose)
+                    return vecs, True
+                raise
+
+        if fmt == "vllm":
+            payload = {
+                "model": self.model_id,
+                "input_type": "query" if purpose == "query" else "document",
+                "inputs": [{"content": [{"type": "text", "text": t}]} for t in batch],
+                "embedding_types": ["float"],
+                "truncate": "END",
+            }
+            data = await self._post_json(payload)
+            return self._extract_vectors(data, expected_count=len(batch)), use_single_fallback
+
+        payload = {
+            "model": self.model_id,
+            "input": batch,
+            "input_type": "query" if purpose == "query" else "passage",
+            "encoding_format": "float",
+            "truncate": "END",
+            "dimensions": self.dimensions,
+        }
+        data = await self._post_json(payload)
+        return self._extract_vectors(data, expected_count=len(batch)), use_single_fallback
+
     async def embed_batch(
         self,
         texts: list[str],
         *,
         purpose: EmbeddingPurpose = "document",
         batch_size: int = 32,
+        max_concurrency: int = 4,
     ) -> list[list[float]]:
-        """Embed a list of text passages in batched HTTP calls (32x fewer round-trips on ingest)."""
+        """Embed text passages in batched HTTP calls with bounded concurrency (Semaphore(4))."""
         if not texts:
             return []
         if purpose not in ("document", "query"):
@@ -292,72 +362,34 @@ class NemotronEmbedder:
 
         fmt = self.resolved_format
         size = max(1, int(batch_size))
-        results: list[list[float]] = []
-        use_single_fallback = False
+        batches = [cleaned[start : start + size] for start in range(0, len(cleaned), size)]
 
-        for start in range(0, len(cleaned), size):
-            batch = cleaned[start : start + size]
-            if fmt == "sagemaker":
-                payload = {
-                    "model": self.model_id,
-                    "input_type": "query" if purpose == "query" else "document",
-                    "inputs": [{"content": [{"type": "text", "text": t}]} for t in batch],
-                    "embedding_types": ["float"],
-                    "truncate": "END",
-                }
-                data = await self._invoke_sagemaker(payload)
-                vectors = self._extract_vectors(data, expected_count=len(batch))
-            elif fmt == "openrouter":
-                if use_single_fallback and len(batch) > 1:
-                    vectors = await self._embed_batch_single_fallback(batch, purpose=purpose)
-                else:
-                    payload = {
-                        "model": self.model_id,
-                        "input": batch,
-                        "input_type": self._openrouter_input_type(purpose),
-                        "encoding_format": "float",
-                        "dimensions": self.dimensions,
-                        "provider": {"allow_fallbacks": True},
-                    }
-                    try:
-                        data = await self._post_json(payload)
-                        vectors = self._extract_vectors(data, expected_count=len(batch))
-                    except StorageError as exc:
-                        if len(batch) > 1 and self._should_fallback_batch_to_single(exc):
-                            logger.warning(
-                                "OpenRouter batch embedding failed for '%s' (%d items); "
-                                "falling back to single-item embeddings: %s",
-                                self.model_id,
-                                len(batch),
-                                exc,
-                            )
-                            use_single_fallback = True
-                            vectors = await self._embed_batch_single_fallback(batch, purpose=purpose)
-                        else:
-                            raise
-            elif fmt == "vllm":
-                payload = {
-                    "model": self.model_id,
-                    "input_type": "query" if purpose == "query" else "document",
-                    "inputs": [{"content": [{"type": "text", "text": t}]} for t in batch],
-                    "embedding_types": ["float"],
-                    "truncate": "END",
-                }
-                data = await self._post_json(payload)
-                vectors = self._extract_vectors(data, expected_count=len(batch))
-            else:
-                payload = {
-                    "model": self.model_id,
-                    "input": batch,
-                    "input_type": "query" if purpose == "query" else "passage",
-                    "encoding_format": "float",
-                    "truncate": "END",
-                    "dimensions": self.dimensions,
-                }
-                data = await self._post_json(payload)
-                vectors = self._extract_vectors(data, expected_count=len(batch))
+        # Probe the first batch before fanning out so billing-cap 429s or auth errors fail fast.
+        first_vecs, use_single_fallback = await self._embed_one_batch(
+            batches[0],
+            fmt=fmt,
+            purpose=purpose,
+            use_single_fallback=False,
+        )
+        if len(batches) == 1:
+            return first_vecs
 
-            results.extend(vectors)
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        async def _run_batch(batch: list[str]) -> list[list[float]]:
+            async with sem:
+                vecs, _ = await self._embed_one_batch(
+                    batch,
+                    fmt=fmt,
+                    purpose=purpose,
+                    use_single_fallback=use_single_fallback,
+                )
+                return vecs
+
+        rest_batches = await asyncio.gather(*(_run_batch(b) for b in batches[1:]))
+        results = list(first_vecs)
+        for batch_vecs in rest_batches:
+            results.extend(batch_vecs)
         return results
 
     def _openrouter_input_type(self, purpose: EmbeddingPurpose) -> str:

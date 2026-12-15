@@ -47,6 +47,9 @@ function matchesPaperLocally(paper: PaperMetadata, query: string): boolean {
   return terms.every((t) => haystack.includes(t));
 }
 
+type PaperSortMode = "newest" | "title_asc" | "most_facts";
+const PAPERS_PAGE_SIZE = 24;
+
 export function PapersPage({
   papers,
   selectedPaperIds,
@@ -72,12 +75,48 @@ export function PapersPage({
 }: PapersPageProps) {
   const [scope, setScope] = useState<PaperScope>("all");
   const [query, setQuery] = useState("");
+  const [sortBy, setSortBy] = useState<PaperSortMode>("newest");
+  const [studyDesignFilter, setStudyDesignFilter] = useState<string>("all");
+  const [topicFilter, setTopicFilter] = useState<string>("all");
+  const [visibleCount, setVisibleCount] = useState<number>(PAPERS_PAGE_SIZE);
   const [serverHits, setServerHits] = useState<PaperSearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
+  const [confirmDeletePaperId, setConfirmDeletePaperId] = useState<string | null>(null);
+  const [deletingPaperId, setDeletingPaperId] = useState<string | null>(null);
 
   const myPapers = useMemo(() => papers.filter((p) => Boolean(p.added_by_me)), [papers]);
   const scopedPapers = scope === "mine" ? myPapers : papers;
+
+  const availableStudyDesigns = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of scopedPapers) {
+      const st = (p.analysis?.study_type ?? "").trim();
+      if (!st) continue;
+      counts.set(st, (counts.get(st) ?? 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 24);
+  }, [scopedPapers]);
+
+  const availableTopics = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of scopedPapers) {
+      for (const rawTopic of p.analysis?.topics ?? []) {
+        const t = rawTopic.trim();
+        if (!t) continue;
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 30);
+  }, [scopedPapers]);
+
+  useEffect(() => {
+    setVisibleCount(PAPERS_PAGE_SIZE);
+  }, [scope, query, sortBy, studyDesignFilter, topicFilter]);
 
   useEffect(() => {
     const q = query.trim();
@@ -111,20 +150,68 @@ export function PapersPage({
 
   const displayedPapers = useMemo(() => {
     const q = query.trim();
+    let base: { paper: PaperMetadata; matchField: string; snippet: string }[];
     if (!q) {
-      return scopedPapers.map((paper) => ({ paper, matchField: "", snippet: "" }));
-    }
-    if (serverHits !== null) {
-      return serverHits.map((hit) => ({
+      base = scopedPapers.map((paper) => ({ paper, matchField: "", snippet: "" }));
+    } else if (serverHits !== null) {
+      base = serverHits.map((hit) => ({
         paper: hit.paper,
         matchField: hit.match_field,
         snippet: hit.snippet,
       }));
+    } else {
+      base = scopedPapers
+        .filter((p) => matchesPaperLocally(p, q))
+        .map((paper) => ({ paper, matchField: "", snippet: "" }));
     }
-    return scopedPapers
-      .filter((p) => matchesPaperLocally(p, q))
-      .map((paper) => ({ paper, matchField: "", snippet: "" }));
-  }, [scopedPapers, query, serverHits]);
+
+    if (studyDesignFilter !== "all") {
+      base = base.filter(
+        ({ paper }) => (paper.analysis?.study_type ?? "").trim() === studyDesignFilter
+      );
+    }
+    if (topicFilter !== "all") {
+      const targetLower = topicFilter.toLowerCase();
+      base = base.filter(({ paper }) =>
+        (paper.analysis?.topics ?? []).some((t) => t.trim().toLowerCase() === targetLower)
+      );
+    }
+
+    const sorted = [...base];
+    if (sortBy === "title_asc") {
+      sorted.sort((a, b) => a.paper.title.localeCompare(b.paper.title));
+    } else if (sortBy === "most_facts") {
+      const factScore = (p: PaperMetadata) =>
+        p.fact_count ?? p.analysis?.key_findings?.length ?? 0;
+      sorted.sort(
+        (a, b) =>
+          factScore(b.paper) - factScore(a.paper) ||
+          (b.paper.created_at_ms || 0) - (a.paper.created_at_ms || 0)
+      );
+    } else if (!q) {
+      sorted.sort((a, b) => (b.paper.created_at_ms || 0) - (a.paper.created_at_ms || 0));
+    }
+
+    return sorted;
+  }, [scopedPapers, query, serverHits, studyDesignFilter, topicFilter, sortBy]);
+
+  const paginatedPapers = useMemo(
+    () => displayedPapers.slice(0, visibleCount),
+    [displayedPapers, visibleCount]
+  );
+  const hasMorePapers = displayedPapers.length > paginatedPapers.length;
+  const activeFilterCount =
+    (studyDesignFilter !== "all" ? 1 : 0) + (topicFilter !== "all" ? 1 : 0);
+
+  async function confirmAndDeletePaper(paperId: string) {
+    setDeletingPaperId(paperId);
+    try {
+      await onDeletePaper(paperId);
+    } finally {
+      setDeletingPaperId(null);
+      setConfirmDeletePaperId((curr) => (curr === paperId ? null : curr));
+    }
+  }
 
   return (
     <main className="papers-page" aria-label="Research Papers Library">
@@ -278,6 +365,79 @@ export function PapersPage({
               </div>
             </div>
 
+            {scopedPapers.length > 0 && (
+              <div className="papers-controls-bar" aria-label="Sort and filter papers">
+                <div className="papers-controls-group">
+                  <label className="papers-control-field">
+                    <span className="papers-control-label">Sort</span>
+                    <select
+                      aria-label="Sort papers"
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as PaperSortMode)}
+                    >
+                      <option value="newest">Newest</option>
+                      <option value="title_asc">Title A–Z</option>
+                      <option value="most_facts">Most Facts</option>
+                    </select>
+                  </label>
+
+                  {availableStudyDesigns.length > 0 && (
+                    <label className="papers-control-field">
+                      <span className="papers-control-label">Study Design</span>
+                      <select
+                        aria-label="Filter by study design"
+                        value={studyDesignFilter}
+                        onChange={(e) => setStudyDesignFilter(e.target.value)}
+                      >
+                        <option value="all">All designs</option>
+                        {availableStudyDesigns.map(([design, count]) => (
+                          <option key={design} value={design}>
+                            {design.length > 36 ? `${design.slice(0, 35)}…` : design} ({count})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {availableTopics.length > 0 && (
+                    <label className="papers-control-field">
+                      <span className="papers-control-label">Topic</span>
+                      <select
+                        aria-label="Filter by topic"
+                        value={topicFilter}
+                        onChange={(e) => setTopicFilter(e.target.value)}
+                      >
+                        <option value="all">All topics</option>
+                        {availableTopics.map(([topic, count]) => (
+                          <option key={topic} value={topic}>
+                            {topic} ({count})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {activeFilterCount > 0 && (
+                    <button
+                      type="button"
+                      className="text-toggle-btn"
+                      onClick={() => {
+                        setStudyDesignFilter("all");
+                        setTopicFilter("all");
+                      }}
+                    >
+                      Reset filters ({activeFilterCount})
+                    </button>
+                  )}
+                </div>
+
+                <span className="muted-sm papers-count-caption">
+                  Showing {paginatedPapers.length} of {displayedPapers.length}{" "}
+                  {displayedPapers.length === 1 ? "paper" : "papers"}
+                </span>
+              </div>
+            )}
+
             {scopedPapers.length === 0 ? (
               <div className="papers-empty-state">
                 <p className="muted">
@@ -300,144 +460,226 @@ export function PapersPage({
                 <p className="muted">
                   {searching
                     ? "Searching papers..."
-                    : `No papers match "${query.trim()}" in ${
+                    : `No papers match your current search/filters in ${
                         scope === "mine" ? "My Added Papers" : "All Available Papers"
                       }.`}
                 </p>
                 {!searching && (
-                  <button type="button" className="text-toggle-btn" onClick={() => setQuery("")}>
-                    Clear search
-                  </button>
+                  <div style={{ display: "inline-flex", gap: "0.75rem", flexWrap: "wrap" }}>
+                    {query && (
+                      <button type="button" className="text-toggle-btn" onClick={() => setQuery("")}>
+                        Clear search
+                      </button>
+                    )}
+                    {activeFilterCount > 0 && (
+                      <button
+                        type="button"
+                        className="text-toggle-btn"
+                        onClick={() => {
+                          setStudyDesignFilter("all");
+                          setTopicFilter("all");
+                        }}
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             ) : (
-              <div className="papers-grid">
-                {displayedPapers.map(({ paper, matchField, snippet }) => {
-                  const isSelected = selectedPaperIds.includes(paper.paper_id);
-                  const isExpanded = expandedPaperId === paper.paper_id;
-                  return (
-                    <div
-                      key={paper.paper_id}
-                      className={isSelected ? "paper-card selected" : "paper-card"}
+              <>
+                <div className="papers-grid">
+                  {paginatedPapers.map(({ paper, matchField, snippet }) => {
+                    const isSelected = selectedPaperIds.includes(paper.paper_id);
+                    const isExpanded = expandedPaperId === paper.paper_id;
+                    const isConfirmingDelete = confirmDeletePaperId === paper.paper_id;
+                    const isDeleting = deletingPaperId === paper.paper_id;
+                    const factCount = paper.fact_count ?? paper.analysis?.key_findings?.length ?? 0;
+
+                    return (
+                      <div
+                        key={paper.paper_id}
+                        className={isSelected ? "paper-card selected" : "paper-card"}
+                      >
+                        <div className="paper-card-head">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => onTogglePaperSelection(paper.paper_id)}
+                            title="Scope chat questions to this paper"
+                            aria-label={`Scope questions to ${paper.title}`}
+                          />
+                          <button
+                            type="button"
+                            className="paper-title-btn"
+                            onClick={() =>
+                              setExpandedPaperId(isExpanded ? null : paper.paper_id)
+                            }
+                          >
+                            {paper.title}
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            onClick={() =>
+                              setConfirmDeletePaperId(isConfirmingDelete ? null : paper.paper_id)
+                            }
+                            title="Delete paper"
+                            aria-label={`Delete ${paper.title}`}
+                            aria-expanded={isConfirmingDelete}
+                          >
+                            ×
+                          </button>
+                        </div>
+
+                        {isConfirmingDelete && (
+                          <div className="inline-confirm-bar" role="alert">
+                            <span>Remove this paper from the shared library?</span>
+                            <div className="inline-confirm-actions">
+                              <button
+                                type="button"
+                                className="btn danger btn-sm"
+                                disabled={isDeleting}
+                                onClick={() => void confirmAndDeletePaper(paper.paper_id)}
+                              >
+                                {isDeleting ? "Deleting..." : "Confirm Delete"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn secondary btn-sm"
+                                disabled={isDeleting}
+                                onClick={() => setConfirmDeletePaperId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="paper-meta-row">
+                          <div className="paper-meta">
+                            <span>{paper.page_count} pages</span>
+                            {factCount > 0 && (
+                              <span>
+                                {factCount} {factCount === 1 ? "fact" : "facts"}
+                              </span>
+                            )}
+                            <span className={`pill ${paper.status}`}>{paper.status}</span>
+                            {paper.added_by_me && (
+                              <span className="paper-mine-badge">Added by you</span>
+                            )}
+                            {paper.analysis?.study_type && (
+                              <span
+                                className="study-type-chip"
+                                title={paper.analysis.study_type}
+                              >
+                                {paper.analysis.study_type}
+                              </span>
+                            )}
+                          </div>
+                          <div className="paper-card-actions">
+                            <button
+                              type="button"
+                              className="paper-open-btn"
+                              onClick={() => onAskPapers([paper.paper_id])}
+                              title="Ask about this paper in Chat"
+                            >
+                              Ask
+                            </button>
+                            <button
+                              type="button"
+                              className="paper-open-btn"
+                              onClick={() => onOpenPaper(paper.paper_id)}
+                              title="Open actual paper document"
+                            >
+                              Open Paper
+                            </button>
+                          </div>
+                        </div>
+
+                        {snippet && (
+                          <div className="search-snippet">
+                            <span className="snippet-field">{matchField.replace("_", " ")}:</span>{" "}
+                            {snippet}
+                          </div>
+                        )}
+
+                        {!isExpanded && paper.analysis?.summary && (
+                          <p className="paper-card-summary">{paper.analysis.summary}</p>
+                        )}
+
+                        {isExpanded && paper.analysis && (
+                          <div className="paper-details">
+                            {paper.analysis.summary && <p>{paper.analysis.summary}</p>}
+                            {paper.analysis.sample_size && (
+                              <div className="paper-detail-kv">
+                                <strong>Sample:</strong> {paper.analysis.sample_size}
+                              </div>
+                            )}
+                            {paper.analysis.main_approach && (
+                              <div className="paper-detail-kv">
+                                <strong>Approach:</strong> {paper.analysis.main_approach}
+                              </div>
+                            )}
+                            {paper.analysis.key_findings.length > 0 && (
+                              <div className="paper-detail-block">
+                                <strong>Key findings</strong>
+                                <ul>
+                                  {paper.analysis.key_findings.map((finding, idx) => (
+                                    <li key={idx}>{finding}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {paper.analysis.limitations && paper.analysis.limitations.length > 0 && (
+                              <div className="paper-detail-block limitations">
+                                <strong>Limitations</strong>
+                                <ul>
+                                  {paper.analysis.limitations.map((lim, idx) => (
+                                    <li key={idx}>{lim}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {paper.analysis.topics.length > 0 && (
+                              <div className="topics">
+                                {paper.analysis.topics.map((topic) => (
+                                  <button
+                                    key={topic}
+                                    type="button"
+                                    className="topic-tag topic-tag-btn"
+                                    onClick={() =>
+                                      setTopicFilter((curr) => (curr === topic ? "all" : topic))
+                                    }
+                                    title={`Filter by topic: ${topic}`}
+                                  >
+                                    {topic}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {hasMorePapers && (
+                  <div className="load-more-bar">
+                    <span className="muted-sm">
+                      Showing {paginatedPapers.length} of {displayedPapers.length} papers
+                    </span>
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      onClick={() => setVisibleCount((prev) => prev + PAPERS_PAGE_SIZE)}
                     >
-                      <div className="paper-card-head">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => onTogglePaperSelection(paper.paper_id)}
-                          title="Scope chat questions to this paper"
-                          aria-label={`Scope questions to ${paper.title}`}
-                        />
-                        <button
-                          type="button"
-                          className="paper-title-btn"
-                          onClick={() =>
-                            setExpandedPaperId(isExpanded ? null : paper.paper_id)
-                          }
-                        >
-                          {paper.title}
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          onClick={() => void onDeletePaper(paper.paper_id)}
-                          title="Delete paper"
-                          aria-label={`Delete ${paper.title}`}
-                        >
-                          ×
-                        </button>
-                      </div>
-
-                      <div className="paper-meta-row">
-                        <div className="paper-meta">
-                          <span>{paper.page_count} pages</span>
-                          <span className={`pill ${paper.status}`}>{paper.status}</span>
-                          {paper.added_by_me && (
-                            <span className="paper-mine-badge">Added by you</span>
-                          )}
-                          {paper.analysis?.study_type && (
-                            <span className="study-type-chip">{paper.analysis.study_type}</span>
-                          )}
-                        </div>
-                        <div className="paper-card-actions">
-                          <button
-                            type="button"
-                            className="paper-open-btn"
-                            onClick={() => onAskPapers([paper.paper_id])}
-                            title="Ask about this paper in Chat"
-                          >
-                            Ask
-                          </button>
-                          <button
-                            type="button"
-                            className="paper-open-btn"
-                            onClick={() => onOpenPaper(paper.paper_id)}
-                            title="Open actual paper document"
-                          >
-                            Open Paper
-                          </button>
-                        </div>
-                      </div>
-
-                      {snippet && (
-                        <div className="search-snippet">
-                          <span className="snippet-field">{matchField.replace("_", " ")}:</span>{" "}
-                          {snippet}
-                        </div>
-                      )}
-
-                      {!isExpanded && paper.analysis?.summary && (
-                        <p className="paper-card-summary">{paper.analysis.summary}</p>
-                      )}
-
-                      {isExpanded && paper.analysis && (
-                        <div className="paper-details">
-                          {paper.analysis.summary && <p>{paper.analysis.summary}</p>}
-                          {paper.analysis.sample_size && (
-                            <div className="paper-detail-kv">
-                              <strong>Sample:</strong> {paper.analysis.sample_size}
-                            </div>
-                          )}
-                          {paper.analysis.main_approach && (
-                            <div className="paper-detail-kv">
-                              <strong>Approach:</strong> {paper.analysis.main_approach}
-                            </div>
-                          )}
-                          {paper.analysis.key_findings.length > 0 && (
-                            <div className="paper-detail-block">
-                              <strong>Key findings</strong>
-                              <ul>
-                                {paper.analysis.key_findings.map((finding, idx) => (
-                                  <li key={idx}>{finding}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {paper.analysis.limitations && paper.analysis.limitations.length > 0 && (
-                            <div className="paper-detail-block limitations">
-                              <strong>Limitations</strong>
-                              <ul>
-                                {paper.analysis.limitations.map((lim, idx) => (
-                                  <li key={idx}>{lim}</li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {paper.analysis.topics.length > 0 && (
-                            <div className="topics">
-                              {paper.analysis.topics.map((topic) => (
-                                <span key={topic} className="topic-tag">
-                                  {topic}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+                      Show more papers ({Math.min(PAPERS_PAGE_SIZE, displayedPapers.length - paginatedPapers.length)} more)
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </section>
         </div>

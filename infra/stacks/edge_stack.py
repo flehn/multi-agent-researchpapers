@@ -39,9 +39,12 @@ class EdgeStack(Stack):
         agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         agent_runtime_arn: str,
+        bff_sg: ec2.ISecurityGroup | None = None,
         cognito_user_pool_id: str = "",
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
+        opensearch_endpoint: str = "",
+        opensearch_arn: str = "",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -50,12 +53,14 @@ class EdgeStack(Stack):
         self.web_acl: wafv2.CfnWebACL | None = None
         self.site_bucket: s3.Bucket | None = None
         self.distribution: cloudfront.Distribution | None = None
+        self.spa_rewrite_function: cloudfront.Function | None = None
 
         if config.enable_alb:
             self._build_alb_layer(
                 config=config,
                 vpc=vpc,
                 alb_sg=alb_sg,
+                bff_sg=bff_sg,
                 sessions_table=sessions_table,
                 agent_storage_table_name=agent_storage_table_name,
                 agent_storage_table_arn=agent_storage_table_arn,
@@ -64,6 +69,8 @@ class EdgeStack(Stack):
                 cognito_user_pool_id=cognito_user_pool_id,
                 cognito_client_id=cognito_client_id,
                 ingestion_queue=ingestion_queue,
+                opensearch_endpoint=opensearch_endpoint,
+                opensearch_arn=opensearch_arn,
             )
 
         if config.enable_frontend:
@@ -80,9 +87,12 @@ class EdgeStack(Stack):
         agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         agent_runtime_arn: str,
+        bff_sg: ec2.ISecurityGroup | None = None,
         cognito_user_pool_id: str = "",
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
+        opensearch_endpoint: str = "",
+        opensearch_arn: str = "",
     ) -> None:
         self.alb = elbv2.ApplicationLoadBalancer(
             self,
@@ -173,6 +183,7 @@ class EdgeStack(Stack):
                 resources=[agent_runtime_arn, f"{agent_runtime_arn}/*"],
             )
         )
+        batch_worker_log_group_name = f"/aws/lambda/{config.prefix}-batch-ingestion-worker"
         task_def.task_role.add_to_policy(
             iam.PolicyStatement(
                 sid="ReadObservabilityCloudWatchLogs",
@@ -184,6 +195,7 @@ class EdgeStack(Stack):
                     f"arn:{self.partition}:logs:{self.region}:{self.account}:log-group:*",
                     f"arn:{self.partition}:logs:{self.region}:{self.account}:log-group:/aws/ecs/{config.prefix}-bff:*",
                     f"arn:{self.partition}:logs:{self.region}:{self.account}:log-group:/aws/bedrock-agentcore/*:*",
+                    f"arn:{self.partition}:logs:{self.region}:{self.account}:log-group:{batch_worker_log_group_name}:*",
                 ],
             )
         )
@@ -214,6 +226,7 @@ class EdgeStack(Stack):
             removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
         )
 
+        resolved_search_engine_url = config.search_engine_url or opensearch_endpoint
         bff_env: dict[str, str] = {
             "AWS_REGION": self.region,
             "AGENT_RUNTIME_ARN": agent_runtime_arn,
@@ -221,6 +234,7 @@ class EdgeStack(Stack):
             "DYNAMODB_TABLE_NAME": sessions_table.table_name,
             "PAPERS_S3_BUCKET": papers_bucket.bucket_name,
             "BFF_LOG_GROUP_NAME": log_group.log_group_name,
+            "BATCH_WORKER_LOG_GROUP_NAME": batch_worker_log_group_name,
             "AGENTCORE_LOG_GROUP_PREFIX": "/aws/bedrock-agentcore/runtimes/",
             "REQUIRE_AUTH_HEADER": "true",
             "COGNITO_USER_POOL_ID": cognito_user_pool_id,
@@ -257,24 +271,47 @@ class EdgeStack(Stack):
             "CRAWL_MAX_DEPTH": str(config.crawl_max_depth),
             "CRAWL_MAX_PAPERS": str(config.crawl_max_papers),
             "CRAWL_MAX_REFS_PER_PAPER": str(config.crawl_max_refs_per_paper),
+            "CRAWL_MAX_ACTIVE_JOBS": str(config.crawl_max_active_jobs),
         }
-        if config.search_engine_url:
-            bff_env["SEARCH_ENGINE_URL"] = config.search_engine_url
+        if config.reranker_aws_region:
+            bff_env["RERANKER_AWS_REGION"] = config.reranker_aws_region
+        if config.reranker_fallback_embed_model:
+            bff_env["RERANKER_FALLBACK_EMBED_MODEL"] = config.reranker_fallback_embed_model
+        if resolved_search_engine_url:
+            bff_env["SEARCH_ENGINE_URL"] = resolved_search_engine_url
         if config.origin_verify_secret:
             bff_env["ORIGIN_VERIFY_SECRET"] = config.origin_verify_secret
         if ingestion_queue is not None:
             bff_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
             bff_env["ASYNC_INGESTION_MAX_CONCURRENCY"] = str(config.async_ingestion_max_concurrency)
+            bff_env["ASYNC_FACT_EXTRACTION"] = "true"
         if config.nemotron_secret_name:
             bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
             bff_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if opensearch_arn:
+            task_def.task_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BffOpenSearchDomainAccess",
+                    actions=[
+                        "es:ESHttpGet",
+                        "es:ESHttpPost",
+                        "es:ESHttpPut",
+                        "es:ESHttpDelete",
+                        "es:ESHttpHead",
+                    ],
+                    resources=[f"{opensearch_arn}/*"],
+                )
+            )
         if config.reranker_provider == "bedrock":
             task_def.task_role.add_to_policy(
                 iam.PolicyStatement(
                     sid="BffBedrockRerankAccess",
                     actions=["bedrock:Rerank", "bedrock:InvokeModel"],
-                    resources=["*"],
+                    resources=[
+                        f"arn:{self.partition}:bedrock:*::foundation-model/cohere.rerank-*",
+                        f"arn:{self.partition}:bedrock:*::foundation-model/amazon.rerank-*",
+                    ],
                 )
             )
 
@@ -293,6 +330,7 @@ class EdgeStack(Stack):
             task_definition=task_def,
             desired_count=config.bff_min_capacity,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
+            security_groups=[bff_sg] if bff_sg is not None else None,
         )
 
         scaling = service.auto_scale_task_count(
@@ -512,6 +550,29 @@ class EdgeStack(Stack):
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
             )
 
+        self.spa_rewrite_function = cloudfront.Function(
+            self,
+            "SpaRoutingFunction",
+            function_name=f"{config.prefix}-spa-rewrite"[:64],
+            comment=f"Rewrite extensionless SPA paths to /index.html for {config.prefix}",
+            runtime=cloudfront.FunctionRuntime.JS_2_0,
+            code=cloudfront.FunctionCode.from_inline(
+                "function handler(event) {\n"
+                "  var request = event.request;\n"
+                "  var uri = request.uri || '/';\n"
+                "  if (uri === '/' || uri.endsWith('/')) {\n"
+                "    request.uri = '/index.html';\n"
+                "    return request;\n"
+                "  }\n"
+                "  var lastSegment = uri.substring(uri.lastIndexOf('/') + 1);\n"
+                "  if (!lastSegment.includes('.')) {\n"
+                "    request.uri = '/index.html';\n"
+                "  }\n"
+                "  return request;\n"
+                "}\n"
+            ),
+        )
+
         self.distribution = cloudfront.Distribution(
             self,
             "FrontendDistribution",
@@ -522,6 +583,12 @@ class EdgeStack(Stack):
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 response_headers_policy=cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
                 cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
+                function_associations=[
+                    cloudfront.FunctionAssociation(
+                        function=self.spa_rewrite_function,
+                        event_type=cloudfront.FunctionEventType.VIEWER_REQUEST,
+                    )
+                ],
             ),
             additional_behaviors=additional_behaviors,
         )

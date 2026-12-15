@@ -178,7 +178,7 @@ export function SessionStateDrawer({
                 <p className="muted-sm">
                   Send a message or load an older chat to inspect live Strands{" "}
                   <code>agent.state</code>, invocation context (<code>ctx</code>), and working
-                  memory / stash variables.
+                  memory variables.
                 </p>
               </div>
             ) : (
@@ -198,7 +198,7 @@ export function SessionStateDrawer({
                   <details className="sidewindow-card" open>
                     <summary className="sidewindow-card-head sidewindow-summary">
                       <span className="layer-pill tool">
-                        Stash / Working Memory ({stashEntries.length})
+                        Working Memory ({stashEntries.length})
                       </span>
                     </summary>
                     <div className="sidewindow-stash-list">

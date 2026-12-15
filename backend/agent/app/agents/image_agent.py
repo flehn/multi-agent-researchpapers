@@ -709,9 +709,14 @@ async def run_image_generation_agent(
         )
         final_text = str(result).strip()
     except Exception as exc:
-        err_msg = f"Image generation agent failed ({type(exc).__name__}): {exc}"
+        err_msg = (
+            f"Image generation agent timed out after {settings.image_agent_timeout_seconds:.0f}s."
+            if isinstance(exc, TimeoutError)
+            else f"Image generation agent failed ({type(exc).__name__}): {exc}"
+        )
         logger.warning("image_agent_failed err=%s", exc)
         if parent_wm is not None:
+            parent_wm.merge_child_trace(local_wm)
             parent_wm.record_trace(
                 IMAGE_GENERATION_AGENT_NAME,
                 "subagent",
@@ -752,6 +757,7 @@ async def run_image_generation_agent(
     if chosen_attempt is None or chosen_attempt.image_id not in raw_store:
         err_msg = final_text or "Image generation agent completed without producing an image."
         if parent_wm is not None:
+            parent_wm.merge_child_trace(local_wm)
             parent_wm.record_trace(
                 IMAGE_GENERATION_AGENT_NAME,
                 "subagent",
@@ -882,7 +888,7 @@ def build_generate_image_tool(
         resolution: str = "1K",
         context: str = "",
         max_iterations: int | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         """Delegate image creation to the dedicated `image_generation_agent` (FLUX 3 + visual self-critique).
 
         Use this subagent to create:
@@ -938,26 +944,38 @@ def build_generate_image_tool(
             parent_wm.put("generated_visuals", visuals, author=IMAGE_GENERATION_AGENT_NAME)
 
         # Return compact metadata (never dump megabytes of base64 into the main agent's context).
-        return json.dumps(
-            {
-                "status": outcome.status,
-                "image_id": outcome.image_id,
-                "storage_key": outcome.storage_key,
-                "image_url": outcome.image_url,
-                "style": outcome.style,
-                "caption": outcome.caption,
-                "prompt_used": outcome.prompt_used,
-                "aspect_ratio": outcome.aspect_ratio,
-                "resolution": outcome.resolution,
-                "attempts": outcome.attempts,
-                "quality_score": outcome.quality_score,
-                "critique": outcome.critique[:500],
-                "flux_model": outcome.flux_model,
-                "critic_model": outcome.critic_model,
-                "total_cost_usd": outcome.total_cost_usd,
-                "attached_to_visuals": outcome.status == "generated",
-                "error": outcome.error,
+        # Explicitly return status="error" on failure so paper_agent does not retry blindly in a loop.
+        payload = {
+            "status": outcome.status if outcome.status == "generated" else "error",
+            "image_id": outcome.image_id,
+            "storage_key": outcome.storage_key,
+            "image_url": outcome.image_url,
+            "style": outcome.style,
+            "caption": outcome.caption,
+            "prompt_used": outcome.prompt_used,
+            "aspect_ratio": outcome.aspect_ratio,
+            "resolution": outcome.resolution,
+            "attempts": outcome.attempts,
+            "quality_score": outcome.quality_score,
+            "critique": outcome.critique[:500],
+            "flux_model": outcome.flux_model,
+            "critic_model": outcome.critic_model,
+            "total_cost_usd": outcome.total_cost_usd,
+            "attached_to_visuals": outcome.status == "generated",
+            "error": outcome.error or (None if outcome.status == "generated" else outcome.message),
+        }
+        if outcome.status != "generated":
+            payload["instruction"] = (
+                "Image generation failed. Do NOT repeatedly call generate_image with the same request; "
+                "proceed to answer the user clearly and mention that visual generation was unavailable."
+            )
+            return {
+                "status": "error",
+                "content": [{"text": json.dumps(payload)}],
             }
-        )
+        return {
+            "status": "success",
+            "content": [{"text": json.dumps(payload)}],
+        }
 
     return generate_image

@@ -1671,8 +1671,6 @@ dependencies = [
     { name = "python-multipart" },
     { name = "strands-agents", extra = ["openai", "web-fetch"] },
     { name = "strands-dynamodb-storage" },
-    { name = "strands-stash" },
-    { name = "strands-stash-memory-manager" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -1712,8 +1710,6 @@ requires-dist = [
     { name = "strands-agents", extras = ["openai", "web-fetch"], specifier = ">=1.69.0" },
     { name = "strands-dynamodb-storage", specifier = ">=0.3.0" },
     { name = "strands-dynamodb-storage", marker = "extra == 'aws'", specifier = ">=0.3.0" },
-    { name = "strands-stash", specifier = ">=0.1.0" },
-    { name = "strands-stash-memory-manager", specifier = ">=0.1.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
 ]
 provides-extras = ["aws", "infra", "dev"]
@@ -2582,30 +2578,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/e3/49/c636fecc1d7e716819ae682e92084050f1924dfed7e85fe60604921de271/strands_dynamodb_storage-0.3.0.tar.gz", hash = "sha256:bf79dd90d8c0e13fdf343e5c8b10caa9393688bee80b7fcbc043803216e1812d", size = 64916, upload-time = "2026-11-10T10:56:00.52Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/96/58/bbf984db20257611467c3bc24c475f4cee447764c3aec8cbb1af123de769/strands_dynamodb_storage-0.3.0-py3-none-any.whl", hash = "sha256:974fbece4e86306f9fd00c3ab2cb5441993a55e324e415530211d46fac3317d9", size = 39383, upload-time = "2026-11-10T10:55:59.329Z" },
-]
-
-[[package]]
-name = "strands-stash"
-version = "0.1.0"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/54/b0b049c5c54f8284ae6dfdc1e5aca057792001c4f2e704c62e41dd962b10/strands_stash-0.1.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:bf4853ca8de31f70c4be17cd5b45fd203fb364d3a77e102dbf14f9814fc84609", size = 10251496, upload-time = "2026-12-01T13:46:34.564Z" },
-    { url = "https://files.pythonhosted.org/packages/1e/62/d70c1a629248fe4901c8e259550103a36e845815abaad460550af77cb010/strands_stash-0.1.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:ffc4c7771c669b6b5c9b6b059a9bd39474b61a3339be6b05051f9ac15b92a327", size = 10479900, upload-time = "2026-12-01T13:46:36.548Z" },
-    { url = "https://files.pythonhosted.org/packages/23/9b/53cf85ed441e2a17404a110e39bf52afcd188940344d61c38b3916512d25/strands_stash-0.1.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:14caa4a992e3331662f82545522a1241af293577406a328856cfa21c1149105b", size = 11131394, upload-time = "2026-12-01T13:46:38.673Z" },
-]
-
-[[package]]
-name = "strands-stash-memory-manager"
-version = "0.1.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "mcp" },
-    { name = "strands-agents" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d4/19/a160a8655837bf37e4454ec33c318dd47eeaab3bd7c4ebeb4e95a422c21d/strands_stash_memory_manager-0.1.1.tar.gz", hash = "sha256:2a6d9844531738427b95791b2c60527f2aa32c482c9ac0f5cacf4941378e9211", size = 37524, upload-time = "2026-12-01T22:04:44.873Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/35/13/4cfd1a2ea9cc55aeaaa1b45768bfb8e0b71243738b5d471317a70c3b1a3a/strands_stash_memory_manager-0.1.1-py3-none-any.whl", hash = "sha256:155cf40f7e084d80460232969e727634c0576debcf25ad3dae0562e474a012f1", size = 23413, upload-time = "2026-12-01T22:04:43.642Z" },
 ]
 
 [[package]]

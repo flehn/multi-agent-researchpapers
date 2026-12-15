@@ -34,7 +34,14 @@ def build_app(
 
     network = NetworkStack(app, f"{config.prefix}-network", config=config, env=resolved_env)
     auth = AuthStack(app, f"{config.prefix}-auth", config=config, env=resolved_env)
-    data = DataStack(app, f"{config.prefix}-data", config=config, env=resolved_env)
+    data = DataStack(
+        app,
+        f"{config.prefix}-data",
+        config=config,
+        vpc=network.vpc,
+        opensearch_sg=network.opensearch_sg,
+        env=resolved_env,
+    )
 
     agentcore = AgentCoreStack(
         app,
@@ -49,6 +56,8 @@ def build_app(
         oidc_discovery_url=auth.oidc_discovery_url,
         allowed_client_ids=[auth.web_client.user_pool_client_id],
         ingestion_queue=data.ingestion_queue,
+        opensearch_endpoint=data.opensearch_endpoint,
+        opensearch_arn=data.opensearch_arn,
         env=resolved_env,
     )
 
@@ -59,6 +68,7 @@ def build_app(
             config=config,
             vpc=network.vpc,
             alb_sg=network.alb_sg,
+            bff_sg=network.bff_sg,
             sessions_table=data.table,
             agent_storage_table_name=data.agent_storage_table_name,
             agent_storage_table_arn=data.agent_storage_table_arn,
@@ -67,6 +77,8 @@ def build_app(
             cognito_user_pool_id=auth.user_pool.user_pool_id,
             cognito_client_id=auth.web_client.user_pool_client_id,
             ingestion_queue=data.ingestion_queue,
+            opensearch_endpoint=data.opensearch_endpoint,
+            opensearch_arn=data.opensearch_arn,
             env=resolved_env,
         )
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
+import logging
 import re
 import threading
 import time
@@ -14,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+import boto3
 import httpx
 from paper_core.agents_catalog import (
     AgentsOverviewResponse,
@@ -47,7 +50,7 @@ from paper_core.parser import (
 )
 from paper_core.reading_list import is_reading_list_document
 from paper_core.search_engine import RetrievalTelemetry
-from paper_core.traces import ExecutionTraceRecord, TraceStore
+from paper_core.traces import ExecutionTraceRecord, TraceStore, trim_trace_for_dynamodb
 from strands import Agent
 from strands.agent.conversation_manager import SummarizingConversationManager
 from strands.memory import MemoryManager
@@ -231,14 +234,15 @@ class _ShortAnswerStreamExtractor:
         return "".join(out)
 
 
+logger = logging.getLogger("app.orchestrator")
+
 PAPER_AGENT_SYSTEM_PROMPT = (
     "You are the Paper Research Agent (multimodal VLM), a versatile assistant for a "
     "research paper knowledge base.\n\n"
     "Core working principles:\n"
-    "- If multiple steps are necessary to complete a task (such as finding and downloading "
-    "multiple papers, comparing sources, or guiding a multi-turn learning session), use "
-    "`todo_write` (when available) to maintain a live checklist and/or `notebook` for "
-    "assumptions, open questions, and issues encountered.\n"
+    "- Only use `todo_write` (when available) for multi-step ingestion/comparison tasks, and only "
+    "use `notebook` when actively running a multi-turn study/quiz session or when the user explicitly "
+    "asks to keep notes — do NOT call `notebook` on simple one-off Q&A turns.\n"
     "- Use the `skills` tool to activate specialized skills whenever a request matches "
     "one, and follow any pre-activated skill instructions below.\n"
     "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
@@ -246,6 +250,7 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "distinguish stored vs. external papers. Use `present_answer` for structured UI cards.\n"
     "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`."
 )
+
 
 @dataclass(slots=True)
 class InvocationOutput:
@@ -257,6 +262,7 @@ class InvocationOutput:
     user_id: str
     structured_answer: StructuredAnswer | None = None
     visuals: list[VisualEvidence] = field(default_factory=list)
+    sources: list[dict[str, Any]] = field(default_factory=list)
     loop_trace: list[TraceEntry] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
     decisions: dict[str, Any] = field(default_factory=dict)
@@ -446,6 +452,7 @@ class AgentSystemFactory:
         skills: list[Any] | None = None,
         sandbox_factory: Callable[[str], Sandbox | None] | None = None,
         paper_search_mcp_client: MCPClient | None = _UNSET,
+        sqs_client: Any | None = None,
     ) -> None:
         if not isinstance(paper_store, DynamoDBPaperStore):
             raise TypeError(
@@ -458,6 +465,7 @@ class AgentSystemFactory:
         self.chat_store = chat_store
         self.fact_store = fact_store
         self.interest_store = interest_store
+        self._sqs_client = sqs_client
         self.image_store: GeneratedImageStore = image_store or build_generated_image_store(
             backend=settings.paper_store_backend,
             data_dir=settings.data_dir,
@@ -487,6 +495,64 @@ class AgentSystemFactory:
             # tearing down and respawning python -m paper_search_mcp.server on every turn (4-8s).
             with contextlib.suppress(Exception):
                 self._paper_search_mcp_client.add_consumer("paper_qa_factory_keepalive")
+
+    @property
+    def _async_fact_extraction_enabled(self) -> bool:
+        return bool(
+            self.settings.async_fact_extraction
+            and (self.settings.ingestion_queue_url or "").strip()
+        )
+
+    def _get_sqs_client(self) -> Any:
+        if self._sqs_client is None:
+            self._sqs_client = boto3.client("sqs", region_name=self.settings.aws_region)
+        return self._sqs_client
+
+    async def _enqueue_extract_facts(
+        self,
+        paper: PaperMetadata,
+        *,
+        user_id: str,
+        job_id: str = "",
+        wm: SharedWorkingMemory | None = None,
+    ) -> bool:
+        """Enqueue an async SQS ``extract_facts`` task instead of blocking ingestion for 100-155s."""
+        queue_url = (self.settings.ingestion_queue_url or "").strip()
+        if not queue_url:
+            return False
+        payload: dict[str, Any] = {
+            "task_type": "extract_facts",
+            "paper_id": paper.paper_id,
+            "user_id": user_id or "anonymous",
+            "enqueued_at_ms": int(time.time() * 1000),
+        }
+        if job_id:
+            payload["job_id"] = job_id
+        try:
+            client = self._get_sqs_client()
+            await asyncio.to_thread(
+                client.send_message,
+                QueueUrl=queue_url,
+                MessageBody=json.dumps(payload),
+            )
+            if wm is not None:
+                wm.record_trace(
+                    "fact_extractor",
+                    "tool",
+                    "FactExtractionEnqueued",
+                    paper_id=paper.paper_id,
+                    title=paper.title[:120],
+                    job_id=job_id or None,
+                    async_queue=True,
+                )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "async_fact_extraction_enqueue_failed paper_id=%s err=%s",
+                paper.paper_id,
+                exc,
+            )
+            return False
 
     async def extract_and_store_facts_for_paper(
         self,
@@ -522,6 +588,7 @@ class AgentSystemFactory:
             raw_pdf_bytes=raw_bytes,
             http_client=http_client,
             use_llm=use_llm,
+            wm=wm,
         )
         extract_ms = round((time.perf_counter() - t_extract) * 1000, 1)
         if not facts:
@@ -581,6 +648,7 @@ class AgentSystemFactory:
                     raw_pdf_bytes=raw_bytes,
                     http_client=http_client,
                     use_llm=use_llm,
+                    wm=wm,
                 )
                 synth_ms = round((time.perf_counter() - t_synth) * 1000, 1)
                 if wm is not None:
@@ -613,26 +681,119 @@ class AgentSystemFactory:
 
         return saved
 
+    async def extract_facts_action(
+        self,
+        *,
+        paper_id: str,
+        user_id: str = "anonymous",
+        force: bool = False,
+        job_id: str = "",
+        http_client: httpx.AsyncClient | None = None,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        """Dedicated AgentCore ``action='extract_facts'`` entrypoint executed by the async worker."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+        try:
+            extracted = await self.extract_and_store_facts_for_paper(
+                paper_id,
+                force=force,
+                http_client=http_client,
+                use_llm=use_llm,
+                wm=wm,
+            )
+            verified_cnt = sum(1 for f in extracted if f.verification_status == "verified")
+            rejected_cnt = sum(1 for f in extracted if f.verification_status == "rejected")
+            combined_cnt = sum(
+                1 for f in extracted if len(getattr(f, "supporting_paper_ids", []) or []) > 1
+            )
+            summary_msg = (
+                f"Extracted {len(extracted)} fact(s) ({verified_cnt} verified, "
+                f"{combined_cnt} combined) for paper '{paper_id}'."
+            )
+            metrics: dict[str, Any] = {
+                "paper_id": paper_id,
+                "facts_created": len(extracted),
+                "facts_verified": verified_cnt,
+                "facts_rejected": rejected_cnt,
+                "combined_facts_created": combined_cnt,
+            }
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="extract_facts",
+                    status="ok",
+                    started_at_ms=started_ms,
+                    session_id=f"job:{job_id}" if job_id else "",
+                    user_id=user_id,
+                    job_id=job_id,
+                    primary_agent="fact_extractor",
+                    input_summary=f"extract_facts:{paper_id}",
+                    output_summary=summary_msg,
+                    metrics=metrics,
+                )
+            )
+            return {
+                "paper_id": paper_id,
+                "facts_created": len(extracted),
+                "facts_verified": verified_cnt,
+                "facts_rejected": rejected_cnt,
+                "combined_facts_created": combined_cnt,
+                "message": summary_msg,
+                "metrics": metrics,
+            }
+        except Exception as exc:
+            err_msg = f"Fact extraction failed for '{paper_id}' ({type(exc).__name__}): {exc}"
+            self._save_trace(
+                self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="extract_facts",
+                    status="error",
+                    started_at_ms=started_ms,
+                    session_id=f"job:{job_id}" if job_id else "",
+                    user_id=user_id,
+                    job_id=job_id,
+                    primary_agent="fact_extractor",
+                    input_summary=f"extract_facts:{paper_id}",
+                    error=err_msg,
+                )
+            )
+            raise
+
     async def _post_ingest_paper_hooks(
         self,
         papers: list[PaperMetadata],
         *,
-        user_id: str,
+        user_id: str | None = None,
+        job_id: str = "",
         http_client: httpx.AsyncClient | None = None,
         wm: SharedWorkingMemory | None = None,
     ) -> None:
-        """Fail-open post-ingestion hook: extract verified facts, synthesize cross-paper facts, and update interests."""
+        """Fail-open post-ingestion hook: update interests and extract facts (async via SQS when configured)."""
+        eff_user = (user_id or "").strip()
         for paper in papers:
-            if self.interest_store is not None and (user_id or "").strip():
+            if self.interest_store is not None and eff_user:
                 with contextlib.suppress(Exception):
                     topics = extract_topics_from_paper(paper)
                     if topics:
                         self.interest_store.record_passive_signals(
-                            user_id,
+                            eff_user,
                             topics,
                             source="paper",
                         )
             if self.fact_store is not None:
+                if self._async_fact_extraction_enabled:
+                    enqueued = await self._enqueue_extract_facts(
+                        paper,
+                        user_id=eff_user or "anonymous",
+                        job_id=job_id,
+                        wm=wm,
+                    )
+                    if enqueued:
+                        continue
                 with contextlib.suppress(Exception):
                     await self.extract_and_store_facts_for_paper(
                         paper.paper_id,
@@ -910,6 +1071,7 @@ class AgentSystemFactory:
             "ask",
             "ingest_link",
             "ingest_upload",
+            "extract_facts",
             "backfill_facts",
             "crawl_references",
             "generate_image",
@@ -918,10 +1080,12 @@ class AgentSystemFactory:
         started_at_ms: int,
         session_id: str = "",
         user_id: str = "anonymous",
+        job_id: str = "",
         primary_agent: str = "",
         input_summary: str = "",
         output_summary: str = "",
         error: str | None = None,
+        sources: list[dict[str, Any]] | None = None,
         metrics: dict[str, Any] | None = None,
     ) -> ExecutionTraceRecord:
         raw_stash = wm.snapshot()
@@ -933,7 +1097,24 @@ class AgentSystemFactory:
 
         events_payload = _sanitize_json_safe([e.to_dict() for e in wm.get_trace()])
         thinking_payload = _sanitize_json_safe(wm.get_thinking_steps())
-        metrics_payload = metrics or {}
+        metrics_payload: dict[str, Any] = dict(metrics or {})
+        if job_id and not metrics_payload.get("job_id"):
+            metrics_payload["job_id"] = job_id
+
+        # Automatically include Decision 1 FactVerification decisions recorded on wm.
+        fact_verif_list = wm.get("fact_verification_decisions")
+        if fact_verif_list:
+            decisions_dict = dict(metrics_payload.get("decisions") or {})
+            decisions_dict["fact_verification"] = _sanitize_json_safe(fact_verif_list)
+            metrics_payload["decisions"] = decisions_dict
+
+        # Automatically include retrieval telemetry on error/partial traces when not already set.
+        if "retrieval" not in metrics_payload:
+            ret_summary = self._summarize_retrieval_telemetry(wm)
+            if ret_summary is not None:
+                metrics_payload["retrieval"] = ret_summary
+
+        effective_session_id = session_id or (f"job:{job_id}" if job_id else "")
         resolved_primary, resolved_agents = extract_agents_from_trace_fields(
             action=action,
             primary_agent=primary_agent,
@@ -942,13 +1123,13 @@ class AgentSystemFactory:
             metrics=metrics_payload,
         )
 
-        return ExecutionTraceRecord(
+        record = ExecutionTraceRecord(
             trace_id=trace_id,
             action=action,
             status=status,
             started_at_ms=started_at_ms,
             duration_ms=int(time.time() * 1000) - started_at_ms,
-            session_id=session_id,
+            session_id=effective_session_id,
             user_id=user_id,
             primary_agent=resolved_primary,
             agents=resolved_agents,
@@ -961,14 +1142,23 @@ class AgentSystemFactory:
             notebooks=_sanitize_json_safe(wm.get_notebooks()),
             session_state=_sanitize_json_safe(wm.get_session_state()),
             stash=stash_payload,
+            sources=_sanitize_json_safe(list(sources or [])),
             events=events_payload,
-            metrics=metrics_payload,
+            metrics=_sanitize_json_safe(metrics_payload),
         )
+        return trim_trace_for_dynamodb(record)
 
     def _save_trace(self, record: ExecutionTraceRecord) -> None:
         if self.trace_store is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self.trace_store.save(record)
+            except Exception as exc:
+                logger.warning(
+                    "trace_save_failed trace_id=%s action=%s err=%s",
+                    record.trace_id,
+                    record.action,
+                    exc,
+                )
 
     def _save_chat_turn(
         self,
@@ -1057,7 +1247,7 @@ class AgentSystemFactory:
 
         if stash_workspace is not None:
             system_prompt += (
-                f"\n- Downloaded papers are staged in your Stash workspace at "
+                f"\n- Downloaded papers are staged in your temporary local workspace at "
                 f"`{stash_workspace.papers_dir}` so full PDFs stay outside the context window. "
                 "Verify each paper from its Page-1 preview first; only use `read` on a paper's "
                 "`stash_full_text_path` if Page 1 looks incomplete, non-paper, or unclear."
@@ -1082,8 +1272,6 @@ class AgentSystemFactory:
                 effective_tools.append(stash_read_tool)
 
         effective_memory_manager = memory_manager
-        if effective_memory_manager is None and stash_workspace is not None:
-            effective_memory_manager = stash_workspace.memory_manager
 
         session_manager = (
             SnapshotSessionManager(
@@ -1154,8 +1342,6 @@ class AgentSystemFactory:
         if sandbox is not None:
             agent_kwargs["sandbox"] = sandbox
 
-        # Fail fast on tool-name collisions (e.g. a MemoryManager or Strands Stash tool
-        # shadowing `search_papers`). Our tools may never use Stash's `search`/`status`.
         external_tools = (
             list(getattr(effective_memory_manager, "tools", None) or [])
             if effective_memory_manager is not None
@@ -1224,6 +1410,7 @@ class AgentSystemFactory:
         doi: str = "",
         notes: str = "",
         user_id: str = "anonymous",
+        job_id: str = "",
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
         """Directly invoke the dedicated ``paper_download_agent`` (OpenRouter primary + fallback)."""
@@ -1249,11 +1436,19 @@ class AgentSystemFactory:
             if loaded is not None:
                 saved_papers.append(loaded.metadata)
 
+        base_metrics: dict[str, Any] = {
+            **dl_result.metrics,
+            "download_agent_model": dl_result.model_used,
+        }
+        if dl_result.stop_reason:
+            base_metrics["stop_reason"] = dl_result.stop_reason
+
         if saved_papers:
             primary = saved_papers[0]
             await self._post_ingest_paper_hooks(
                 saved_papers,
                 user_id=user_id,
+                job_id=job_id,
                 http_client=http_client,
                 wm=wm,
             )
@@ -1264,10 +1459,13 @@ class AgentSystemFactory:
                     action="ingest_link",
                     status="ok",
                     started_at_ms=started_ms,
+                    session_id=f"job:{job_id}" if job_id else "",
+                    user_id=user_id,
+                    job_id=job_id,
                     input_summary=title or url or doi,
                     output_summary=f"Saved paper '{primary.title}' ({primary.paper_id})",
                     metrics={
-                        "download_agent_model": dl_result.model_used,
+                        **base_metrics,
                         "saved_paper_ids": [p.paper_id for p in saved_papers],
                     },
                 )
@@ -1287,6 +1485,11 @@ class AgentSystemFactory:
             if dl_result.status == "paywalled"
             else ("rejected" if dl_result.status == "rejected" else "failed")
         )
+        err_detail = dl_result.message or (
+            f"Download agent stopped ({dl_result.stop_reason}) without saving paper."
+            if dl_result.stop_reason
+            else "Paper was not saved."
+        )
         self._save_trace(
             self._build_trace_record(
                 wm,
@@ -1294,10 +1497,13 @@ class AgentSystemFactory:
                 action="ingest_link",
                 status="paywalled" if outcome_status == "paywalled" else ("rejected" if outcome_status == "rejected" else "error"),
                 started_at_ms=started_ms,
+                session_id=f"job:{job_id}" if job_id else "",
+                user_id=user_id,
+                job_id=job_id,
                 input_summary=title or url or doi,
-                output_summary=dl_result.message,
-                error=dl_result.message,
-                metrics={"download_agent_model": dl_result.model_used},
+                output_summary=err_detail,
+                error=err_detail,
+                metrics=base_metrics,
             )
         )
         return IngestionResult(
@@ -1306,7 +1512,7 @@ class AgentSystemFactory:
             papers=[],
             resolved_url=dl_result.resolved_url,
             method="none",
-            message=dl_result.message or "Paper was not saved.",
+            message=err_detail,
             warnings=dl_result.warnings,
         )
 
@@ -1317,9 +1523,10 @@ class AgentSystemFactory:
         depth: int = 0,
         max_refs_per_paper: int | None = None,
         user_id: str = "anonymous",
+        job_id: str = "",
         http_client: httpx.AsyncClient | None = None,
     ) -> ReferenceCrawlerResult:
-        """Invoke the dedicated ``reference_crawler_agent`` (OpenRouter + Stash + Todos)."""
+        """Invoke the dedicated ``reference_crawler_agent`` (OpenRouter + local staging + Todos)."""
         started_ms = int(time.time() * 1000)
         t0 = time.perf_counter()
         trace_id = uuid.uuid4().hex[:12]
@@ -1355,6 +1562,13 @@ class AgentSystemFactory:
             discovered_papers=discovered_preview,
             latency_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
+        crawl_metrics: dict[str, Any] = {
+            "reference_crawler_model": outcome.model_used,
+            "discovered_references_count": len(outcome.discovered_references),
+            "depth": depth,
+        }
+        if outcome.stop_reason:
+            crawl_metrics["stop_reason"] = outcome.stop_reason
         self._save_trace(
             self._build_trace_record(
                 wm,
@@ -1362,14 +1576,13 @@ class AgentSystemFactory:
                 action="crawl_references",
                 status="ok" if outcome.status in {"completed", "no_references"} else "error",
                 started_at_ms=started_ms,
+                session_id=f"job:{job_id}" if job_id else "",
+                user_id=user_id,
+                job_id=job_id,
                 input_summary=f"crawl_references:{paper_id} (depth={depth})",
                 output_summary=outcome.message[:500],
                 error=None if outcome.status in {"completed", "no_references"} else outcome.message,
-                metrics={
-                    "reference_crawler_model": outcome.model_used,
-                    "discovered_references_count": len(outcome.discovered_references),
-                    "depth": depth,
-                },
+                metrics=crawl_metrics,
             )
         )
         return outcome
@@ -2634,7 +2847,11 @@ class AgentSystemFactory:
                     "type": "stage",
                     "stage": "extracting_facts",
                     "progress": 97,
-                    "message": f"Extracting & verifying key facts for {len(saved_papers)} paper(s)...",
+                    "message": (
+                        f"Queued background fact extraction for {len(saved_papers)} paper(s)..."
+                        if self._async_fact_extraction_enabled
+                        else f"Extracting & verifying key facts for {len(saved_papers)} paper(s)..."
+                    ),
                     "timestamp_ms": int(time.time() * 1000),
                 }
                 await self._post_ingest_paper_hooks(
@@ -2650,6 +2867,7 @@ class AgentSystemFactory:
                         action="ingest_upload",
                         status="ok",
                         started_at_ms=started_ms,
+                        user_id=user_id or "anonymous",
                         input_summary=filename,
                         output_summary=summary_text,
                         metrics=metrics_summary,
@@ -2689,6 +2907,7 @@ class AgentSystemFactory:
                     action="ingest_upload",
                     status="rejected" if outcome_status == "rejected" else "error",
                     started_at_ms=started_ms,
+                    user_id=user_id or "anonymous",
                     input_summary=filename,
                     output_summary=message,
                     error=message or "Uploaded file was not saved.",
@@ -2715,6 +2934,7 @@ class AgentSystemFactory:
                     action="ingest_upload",
                     status="rejected",
                     started_at_ms=started_ms,
+                    user_id=user_id or "anonymous",
                     input_summary=filename,
                     error=str(exc),
                 )
@@ -2731,6 +2951,9 @@ class AgentSystemFactory:
                 if isinstance(exc, TimeoutError)
                 else f"Upload ingestion failed ({type(exc).__name__}): {exc}"
             )
+            partial_err_metrics: dict[str, Any] = {
+                "stop_reason": "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__,
+            }
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -2738,8 +2961,10 @@ class AgentSystemFactory:
                     action="ingest_upload",
                     status="error",
                     started_at_ms=started_ms,
+                    user_id=user_id or "anonymous",
                     input_summary=filename,
                     error=err_msg,
+                    metrics=partial_err_metrics,
                 )
             )
             yield {
@@ -3093,7 +3318,11 @@ class AgentSystemFactory:
                     "type": "stage",
                     "stage": "extracting_facts",
                     "progress": 97,
-                    "message": f"Extracting & verifying key facts for {len(saved_papers)} paper(s)...",
+                    "message": (
+                        f"Queued background fact extraction for {len(saved_papers)} paper(s)..."
+                        if self._async_fact_extraction_enabled
+                        else f"Extracting & verifying key facts for {len(saved_papers)} paper(s)..."
+                    ),
                     "timestamp_ms": int(time.time() * 1000),
                 }
                 await self._post_ingest_paper_hooks(
@@ -3109,6 +3338,7 @@ class AgentSystemFactory:
                         action="ingest_link",
                         status="ok",
                         started_at_ms=started_ms,
+                        user_id=user_id or "anonymous",
                         input_summary=cleaned_url,
                         output_summary=summary_text,
                         metrics=metrics_summary,
@@ -3153,6 +3383,7 @@ class AgentSystemFactory:
                     action="ingest_link",
                     status=trace_status,
                     started_at_ms=started_ms,
+                    user_id=user_id or "anonymous",
                     input_summary=cleaned_url,
                     output_summary=message,
                     error=message or "Paper was not saved.",
@@ -3179,6 +3410,7 @@ class AgentSystemFactory:
                     action="ingest_link",
                     status="rejected",
                     started_at_ms=started_ms,
+                    user_id=user_id or "anonymous",
                     input_summary=url,
                     error=str(exc),
                 )
@@ -3195,6 +3427,9 @@ class AgentSystemFactory:
                 if isinstance(exc, TimeoutError)
                 else f"Link ingestion failed ({type(exc).__name__}): {exc}"
             )
+            partial_err_metrics: dict[str, Any] = {
+                "stop_reason": "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__,
+            }
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -3202,8 +3437,10 @@ class AgentSystemFactory:
                     action="ingest_link",
                     status="error",
                     started_at_ms=started_ms,
+                    user_id=user_id or "anonymous",
                     input_summary=url,
                     error=err_msg,
+                    metrics=partial_err_metrics,
                 )
             )
             yield {
@@ -3366,6 +3603,93 @@ class AgentSystemFactory:
         )
         return payload
 
+    async def _collect_cited_paper_ids_and_sources(
+        self,
+        wm: SharedWorkingMemory,
+        *,
+        structured_answer: StructuredAnswer | None,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Collect deduplicated cited/read paper IDs and normalized source metadata dicts."""
+        cited_ids: list[str] = []
+        sources_by_id: dict[str, dict[str, Any]] = {}
+
+        if structured_answer is not None:
+            for ev in structured_answer.paper_evaluations:
+                pid = str(ev.paper_id or "").strip()
+                if pid and pid not in cited_ids:
+                    cited_ids.append(pid)
+                if pid:
+                    sources_by_id[pid] = {
+                        "paper_id": pid,
+                        "title": getattr(ev, "paper_title", "") or pid,
+                        "pages": list(ev.citation_pages or []),
+                    }
+
+        for raw_pid in list(wm.get("read_paper_ids") or []):
+            pid = str(raw_pid or "").strip()
+            if pid and pid not in cited_ids:
+                cited_ids.append(pid)
+
+        for pid in cited_ids[:8]:
+            if pid not in sources_by_id:
+                with contextlib.suppress(Exception):
+                    doc = await self.paper_store.aget(pid)
+                    if doc is not None:
+                        sources_by_id[pid] = {
+                            "paper_id": pid,
+                            "title": doc.metadata.title,
+                            "pages": [],
+                        }
+            elif sources_by_id[pid]["title"] == pid:
+                with contextlib.suppress(Exception):
+                    doc = await self.paper_store.aget(pid)
+                    if doc is not None:
+                        sources_by_id[pid]["title"] = doc.metadata.title
+
+        sources = [sources_by_id[pid] for pid in cited_ids if pid in sources_by_id]
+        return cited_ids, sources
+
+    async def _run_claim_verification_bounded(
+        self,
+        wm: SharedWorkingMemory,
+        *,
+        answer: str,
+        cited_paper_ids: list[str],
+        structured_answer: StructuredAnswer | None,
+    ) -> dict[str, Any] | None:
+        """Fail-open, timeout-bounded claim verification over cited library papers."""
+        if not self.settings.enable_claim_verification or not cited_paper_ids:
+            return None
+        try:
+            return await asyncio.wait_for(
+                self._run_claim_verification(
+                    wm,
+                    answer=answer,
+                    read_paper_ids=cited_paper_ids[:4],
+                    structured_answer=structured_answer,
+                ),
+                timeout=self.settings.claim_verification_timeout_seconds,
+            )
+        except TimeoutError:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "ClaimVerificationFallback",
+                error=(
+                    f"Claim verification exceeded "
+                    f"{self.settings.claim_verification_timeout_seconds:.1f}s timeout."
+                ),
+            )
+            return None
+        except Exception as exc:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "ClaimVerificationFallback",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return None
+
     def _make_memory_sinks(
         self,
         wm: SharedWorkingMemory,
@@ -3417,14 +3741,31 @@ class AgentSystemFactory:
             return None
         totals = [float(c.get("total_ms") or 0.0) for c in calls]
         cache_hits = sum(1 for c in calls if c.get("embed_cache_hit"))
-        return {
+        reranker_fallback_used = any(bool(c.get("rerank_fallback_used")) for c in calls)
+        reranker_model_id = ""
+        reranker_fallback_reason = ""
+        for c in reversed(calls):
+            candidate_model = str(c.get("rerank_active_model") or c.get("rerank_model") or "").strip()
+            if candidate_model and not reranker_model_id:
+                reranker_model_id = candidate_model
+            candidate_reason = str(c.get("rerank_fallback_reason") or "").strip()
+            if candidate_reason and not reranker_fallback_reason:
+                reranker_fallback_reason = candidate_reason
+            if reranker_model_id and reranker_fallback_reason:
+                break
+        summary: dict[str, Any] = {
             "backend": str(calls[-1].get("backend") or "dynamodb"),
             "call_count": len(calls),
             "avg_total_ms": round(sum(totals) / len(totals), 2),
             "max_total_ms": round(max(totals), 2),
             "embed_cache_hits": cache_hits,
+            "reranker_fallback_used": reranker_fallback_used,
+            "reranker_model_id": reranker_model_id,
             "calls": calls,
         }
+        if reranker_fallback_reason:
+            summary["reranker_fallback_reason"] = reranker_fallback_reason
+        return summary
 
     @staticmethod
     def _collect_answer_visuals(
@@ -3757,9 +4098,21 @@ class AgentSystemFactory:
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
 
+            cited_paper_ids, sources_payload = await self._collect_cited_paper_ids_and_sources(
+                wm,
+                structured_answer=structured_answer,
+            )
             decisions_payload: dict[str, Any] = {}
             if routing is not None:
                 decisions_payload["routing"] = routing.to_dict()
+            claim_verif = await self._run_claim_verification_bounded(
+                wm,
+                answer=answer,
+                cited_paper_ids=cited_paper_ids,
+                structured_answer=structured_answer,
+            )
+            if claim_verif is not None:
+                decisions_payload["claim_verification"] = claim_verif
             if decisions_payload:
                 metrics_summary["decisions"] = decisions_payload
 
@@ -3787,6 +4140,7 @@ class AgentSystemFactory:
                 user_id=user_id,
                 input_summary=input_summary,
                 output_summary=answer,
+                sources=sources_payload,
                 metrics=metrics_summary,
             )
             notebooks_snapshot = _sanitize_json_safe(wm.get_notebooks())
@@ -3834,6 +4188,7 @@ class AgentSystemFactory:
                 user_id=user_id,
                 structured_answer=structured_answer,
                 visuals=visuals,
+                sources=sources_payload,
                 loop_trace=wm.get_trace(),
                 metrics=metrics_summary,
                 decisions=decisions_payload,
@@ -3844,6 +4199,10 @@ class AgentSystemFactory:
                 model_id=effective_model_id,
             )
         except Exception as exc:
+            err_metrics: dict[str, Any] = {
+                "model_id": effective_model_id,
+                "stop_reason": "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__,
+            }
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -3854,7 +4213,12 @@ class AgentSystemFactory:
                     session_id=session_id,
                     user_id=user_id,
                     input_summary=prompt,
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=(
+                        "Agent invocation timed out."
+                        if isinstance(exc, TimeoutError)
+                        else f"{type(exc).__name__}: {exc}"
+                    ),
+                    metrics=err_metrics,
                 )
             )
             raise
@@ -3875,7 +4239,7 @@ class AgentSystemFactory:
             "web_fetch": "Fetching web research page",
             "notebook": "Updating research notebook",
             "todo_write": "Updating ingestion checklist",
-            "read": "Inspecting staged paper in Stash",
+            "read": "Inspecting staged paper file",
             "acquire_paper": "Downloading & verifying paper via paper_download_agent",
             "generate_image": "Generating & visually critiquing image via image_generation_agent",
             "python_repl": "Running Python in isolated sandbox",
@@ -3930,7 +4294,7 @@ class AgentSystemFactory:
             return "Updating checklist"
         if tool_name == "read":
             path = str(tool_input.get("path") or tool_input.get("file_path") or "").strip()
-            return f"Reading {path[-90:]}" if path else "Reading file from Stash"
+            return f"Reading {path[-90:]}" if path else "Reading staged paper file"
         if tool_name == "python_repl":
             code = str(tool_input.get("code") or "").strip()
             first_line = next((ln.strip() for ln in code.splitlines() if ln.strip()), "")
@@ -4345,9 +4709,21 @@ class AgentSystemFactory:
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
 
+            cited_paper_ids, sources_payload = await self._collect_cited_paper_ids_and_sources(
+                wm,
+                structured_answer=structured_answer,
+            )
             decisions_payload: dict[str, Any] = {}
             if routing is not None:
                 decisions_payload["routing"] = routing.to_dict()
+            claim_verif = await self._run_claim_verification_bounded(
+                wm,
+                answer=answer,
+                cited_paper_ids=cited_paper_ids,
+                structured_answer=structured_answer,
+            )
+            if claim_verif is not None:
+                decisions_payload["claim_verification"] = claim_verif
             if decisions_payload:
                 metrics_summary["decisions"] = decisions_payload
 
@@ -4378,6 +4754,7 @@ class AgentSystemFactory:
                 user_id=user_id,
                 input_summary=input_summary,
                 output_summary=output_summary,
+                sources=sources_payload,
                 metrics=metrics_summary,
             )
             notebooks_snapshot = _sanitize_json_safe(wm.get_notebooks())
@@ -4430,7 +4807,7 @@ class AgentSystemFactory:
                     structured_answer.model_dump() if structured_answer is not None else None
                 ),
                 "visuals": [v.model_dump() for v in visuals],
-                "sources": [],
+                "sources": sources_payload,
                 "loop_trace": [entry.to_dict() for entry in wm.get_trace()],
                 "metrics": metrics_summary,
                 "decisions": decisions_payload,
@@ -4446,6 +4823,10 @@ class AgentSystemFactory:
                 if isinstance(exc, TimeoutError)
                 else f"Agent invocation failed ({type(exc).__name__}): {exc}"
             )
+            err_metrics: dict[str, Any] = {
+                "model_id": effective_model_id,
+                "stop_reason": "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__,
+            }
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -4457,6 +4838,7 @@ class AgentSystemFactory:
                     user_id=user_id,
                     input_summary=prompt,
                     error=err_msg,
+                    metrics=err_metrics,
                 )
             )
             yield {

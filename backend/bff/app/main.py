@@ -5,18 +5,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import os
 import re
+import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Annotated, Any, Literal, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 import boto3
 from botocore.config import Config as BotoConfig
-from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi.responses import RedirectResponse, StreamingResponse
 from paper_core.agents_catalog import AgentsOverviewResponse
 from paper_core.auth import AuthenticatedUser, CognitoJwtVerifier, verify_origin_secret
 from paper_core.batch_jobs import (
@@ -80,6 +84,7 @@ from paper_core.reading_list import (
     is_text_reading_list_file,
 )
 from paper_core.reranker import (
+    DEFAULT_BEDROCK_RERANK_MODEL,
     DEFAULT_OPENROUTER_RERANK_MODEL,
     DEFAULT_OPENROUTER_RERANK_URL,
     build_reranker,
@@ -89,6 +94,7 @@ from paper_core.store import (
     PaperStore,
     build_document_view_payload,
     resolve_paper_file_bytes,
+    safe_download_filename,
 )
 from paper_core.timeline import TraceTimelineResponse, build_trace_timeline
 from paper_core.traces import (
@@ -122,6 +128,7 @@ class BffInvocationRequest(BaseModel):
 class BffPaperLinkRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
     title: str | None = Field(default=None, max_length=300)
+    auto_crawl: bool | None = None
 
 
 class PresignedUploadRequest(BaseModel):
@@ -140,6 +147,7 @@ class IngestStagedRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
     content_type: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=300)
+    auto_crawl: bool | None = None
 
 
 class AsyncIngestRequest(BaseModel):
@@ -148,6 +156,14 @@ class AsyncIngestRequest(BaseModel):
     filename: str = Field(default="paper.pdf", max_length=255)
     content_type: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=300)
+    auto_crawl: bool | None = None
+
+
+class PaginatedFeedResponse(FeedResponse):
+    """FeedResponse extended with cursor pagination metadata."""
+
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 class BatchIngestRequest(BaseModel):
@@ -265,6 +281,106 @@ def _iter_unbuffered_stream(raw_stream: Any) -> Iterator[bytes]:
 
 
 
+def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return only keyword arguments accepted by ``fn`` (or all if it accepts ``**kwargs``)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _encode_feed_cursor(offset: int) -> str:
+    payload = json.dumps({"offset": max(0, int(offset))}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii")
+
+
+def _decode_feed_cursor(cursor: str | None) -> int:
+    raw = (cursor or "").strip()
+    if not raw:
+        return 0
+    if raw.isdigit():
+        return int(raw)
+    try:
+        padded = raw + "=" * (-len(raw) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if isinstance(decoded, dict) and isinstance(decoded.get("offset"), int) and decoded["offset"] >= 0:
+            return int(decoded["offset"])
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid feed cursor.") from exc
+    raise HTTPException(status_code=400, detail="Invalid feed cursor.")
+
+
+def _parse_optional_bool(raw: Any) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in {"true", "1", "yes", "on"}:
+        return True
+    if text in {"false", "0", "no", "off"}:
+        return False
+    return None
+
+
+def _extract_trace_job_id(record: ExecutionTraceRecord) -> str:
+    metrics_jid = str((record.metrics or {}).get("job_id") or "").strip()
+    if metrics_jid:
+        return metrics_jid
+    state_jid = str((record.session_state or {}).get("job_id") or "").strip()
+    if state_jid:
+        return state_jid
+    sid = (record.session_id or "").strip()
+    if sid.startswith("job:"):
+        rest = sid[4:].strip()
+        candidate = rest.split(":", 1)[0].strip() if ":" in rest else rest
+        if candidate and candidate != "single":
+            return candidate
+    for prefix in ("crawl-", "batch-", "facts-"):
+        if sid.startswith(prefix):
+            rest = sid[len(prefix) :]
+            if "-" in rest:
+                candidate = rest.split("-", 1)[0].strip()
+                if candidate and candidate != "single":
+                    return candidate
+    return ""
+
+
+def _trace_matches_job_id(record: ExecutionTraceRecord, wanted_job_id: str) -> bool:
+    jid = wanted_job_id.strip()
+    if not jid:
+        return True
+    if _extract_trace_job_id(record) == jid:
+        return True
+    sid = (record.session_id or "").strip()
+    return sid == f"job:{jid}" or sid.startswith(
+        (
+            f"job:{jid}:",
+            f"job:{jid}-",
+            f"crawl-{jid}-",
+            f"batch-{jid}-",
+            f"facts-{jid}-",
+        )
+    )
+
+
+def _sanitize_url_for_config(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return "(not set)"
+    try:
+        parts = urlsplit(cleaned)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        return urlunsplit((parts.scheme, host, parts.path, "", "")) if host else "(configured)"
+    except Exception:
+        return "(configured)"
+
+
 def create_app(
     *,
     aws_region: str | None = None,
@@ -285,6 +401,8 @@ def create_app(
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
     auto_crawl_references: bool | None = None,
+    sse_keepalive_interval_seconds: float | None = None,
+    feed_cache_ttl_seconds: float | None = None,
 ) -> FastAPI:
     logger = configure_service_logging("bff")
     region = aws_region or os.getenv("AWS_REGION", "us-east-1")
@@ -308,9 +426,50 @@ def create_app(
         if auto_crawl_references is not None
         else os.getenv("AUTO_CRAWL_REFERENCES", "true").lower() == "true"
     )
-    default_crawl_max_depth = max(1, min(int(os.getenv("CRAWL_MAX_DEPTH", "3")), 6))
-    default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "150")), 500))
-    default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "25")), 100))
+    default_crawl_max_depth = max(1, min(int(os.getenv("CRAWL_MAX_DEPTH", "1")), 6))
+    default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "15")), 500))
+    default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "10")), 100))
+    crawl_max_active_per_user = max(1, int(os.getenv("CRAWL_MAX_ACTIVE_JOBS", "2")))
+    crawl_max_active_global = max(
+        crawl_max_active_per_user,
+        int(os.getenv("CRAWL_MAX_ACTIVE_JOBS_GLOBAL", str(max(3, crawl_max_active_per_user + 1)))),
+    )
+    bff_read_timeout_s = max(30, int(os.getenv("BFF_READ_TIMEOUT_SECONDS", "300")))
+    keepalive_interval_s = (
+        sse_keepalive_interval_seconds
+        if sse_keepalive_interval_seconds is not None
+        else float(os.getenv("SSE_KEEPALIVE_INTERVAL_SECONDS", "20"))
+    )
+    keepalive_interval_s = max(0.01, keepalive_interval_s)
+    feed_cache_ttl_s = (
+        feed_cache_ttl_seconds
+        if feed_cache_ttl_seconds is not None
+        else float(os.getenv("FEED_CACHE_TTL_SECONDS", "15"))
+    )
+    feed_cache_ttl_s = max(0.0, feed_cache_ttl_s)
+
+    reranker_provider = (os.getenv("RERANKER_PROVIDER", "bedrock") or "bedrock").strip()
+    default_reranker_model = (
+        DEFAULT_BEDROCK_RERANK_MODEL
+        if reranker_provider.lower() == "bedrock"
+        else DEFAULT_OPENROUTER_RERANK_MODEL
+    )
+    reranker_model_id = (
+        os.getenv("RERANKER_MODEL_ID", default_reranker_model).strip() or default_reranker_model
+    )
+    reranker_aws_region = os.getenv("RERANKER_AWS_REGION", "").strip()
+    reranker_fallback_embed_model = os.getenv(
+        "RERANKER_FALLBACK_EMBED_MODEL", "google/gemini-embedding-2"
+    ).strip()
+    reranker_budget_ms = float(os.getenv("RERANKER_BUDGET_MS", "2000"))
+    reranker_skip_margin = float(os.getenv("RERANKER_SKIP_MARGIN", "0.12"))
+    search_engine_backend = (os.getenv("SEARCH_ENGINE_BACKEND", "dynamodb") or "dynamodb").strip()
+    search_engine_url = os.getenv("SEARCH_ENGINE_URL", "").strip()
+    search_engine_collection = (
+        os.getenv("SEARCH_ENGINE_COLLECTION", "paper_chunks").strip() or "paper_chunks"
+    )
+    batch_worker_log_group = os.getenv("BATCH_WORKER_LOG_GROUP_NAME", "").strip()
+
     verifier = jwt_verifier or CognitoJwtVerifier(
         region=region,
         user_pool_id=(
@@ -331,7 +490,7 @@ def create_app(
     client: AgentCoreClient = agentcore_client or boto3.client(
         "bedrock-agentcore",
         region_name=region,
-        config=BotoConfig(read_timeout=180, connect_timeout=10),
+        config=BotoConfig(read_timeout=bff_read_timeout_s, connect_timeout=10),
     )
     ingestion_queue_url = os.getenv("INGESTION_QUEUE_URL", "").strip()
     sqs = sqs_client or (boto3.client("sqs", region_name=region) if ingestion_queue_url else None)
@@ -353,22 +512,34 @@ def create_app(
             nemotron_sagemaker_endpoint=os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT", ""),
             allow_local_fallback=False,
         )
-        reranker = build_reranker(
-            provider=os.getenv("RERANKER_PROVIDER", "openrouter"),
-            endpoint_url=os.getenv("RERANKER_URL", DEFAULT_OPENROUTER_RERANK_URL),
-            model_id=os.getenv("RERANKER_MODEL_ID", DEFAULT_OPENROUTER_RERANK_MODEL),
-            api_key=api_key,
-            api_key_secret_arn=secret_arn,
-            aws_region=region,
-            allow_disabled_without_credentials=False,
+        reranker_kwargs = _filter_supported_kwargs(
+            build_reranker,
+            {
+                "provider": reranker_provider,
+                "endpoint_url": os.getenv("RERANKER_URL", DEFAULT_OPENROUTER_RERANK_URL),
+                "model_id": reranker_model_id,
+                "api_key": api_key,
+                "api_key_secret_arn": secret_arn,
+                "aws_region": region,
+                "reranker_aws_region": reranker_aws_region,
+                "fallback_embed_model": reranker_fallback_embed_model,
+                "fallback_embed_url": os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
+                "allow_disabled_without_credentials": False,
+            },
         )
-        search_engine = build_search_engine(
-            backend=os.getenv("SEARCH_ENGINE_BACKEND", "dynamodb"),
-            url=os.getenv("SEARCH_ENGINE_URL", ""),
-            collection_name=os.getenv("SEARCH_ENGINE_COLLECTION", "research_papers"),
-            dimensions=dims,
-            api_key=os.getenv("SEARCH_ENGINE_API_KEY", ""),
+        reranker = build_reranker(**reranker_kwargs)
+        search_engine_kwargs = _filter_supported_kwargs(
+            build_search_engine,
+            {
+                "backend": search_engine_backend,
+                "url": search_engine_url,
+                "collection_name": search_engine_collection,
+                "dimensions": dims,
+                "api_key": os.getenv("SEARCH_ENGINE_API_KEY", ""),
+                "aws_region": region,
+            },
         )
+        search_engine = build_search_engine(**search_engine_kwargs)
         store = create_aws_dynamodb_paper_store(
             table_name=os.environ["AGENT_STORAGE_TABLE_NAME"],
             s3_bucket=os.environ["PAPERS_S3_BUCKET"],
@@ -376,8 +547,8 @@ def create_app(
             embedder=embedder,
             reranker=reranker,
             rerank_candidates=int(os.getenv("RERANKER_CANDIDATES", "20")),
-            rerank_budget_ms=float(os.getenv("RERANKER_BUDGET_MS", "0")),
-            rerank_skip_margin=float(os.getenv("RERANKER_SKIP_MARGIN", "0")),
+            rerank_budget_ms=reranker_budget_ms,
+            rerank_skip_margin=reranker_skip_margin,
             retrieval_mode=os.getenv("RETRIEVAL_MODE", "hybrid"),
             bm25_candidates=int(os.getenv("BM25_CANDIDATES", "20")),
             search_engine=search_engine,
@@ -451,6 +622,50 @@ def create_app(
         1, min(50, int(os.getenv("ASYNC_INGESTION_MAX_CONCURRENCY", "10")))
     )
     background_tasks_registry: set[asyncio.Task[Any]] = set()
+    feed_cache_lock = threading.RLock()
+    feed_cache: dict[str, Any] = {
+        "expires_at": 0.0,
+        "fetched_at_ms": 0,
+        "papers": None,
+        "facts": None,
+    }
+
+    def _invalidate_feed_cache() -> None:
+        with feed_cache_lock:
+            feed_cache["expires_at"] = 0.0
+            feed_cache["papers"] = None
+            feed_cache["facts"] = None
+
+    def _fetch_all_facts() -> list[Any]:
+        list_all_fn = getattr(facts, "list_all_facts", None)
+        if callable(list_all_fn):
+            return list(list_all_fn())
+        return list(facts.list_facts(limit=100_000))
+
+    def _get_feed_snapshot(*, force_refresh: bool = False) -> tuple[list[PaperMetadata], list[Any], int]:
+        now_mono = time.monotonic()
+        if not force_refresh and feed_cache_ttl_s > 0.0:
+            with feed_cache_lock:
+                if (
+                    feed_cache["papers"] is not None
+                    and feed_cache["facts"] is not None
+                    and now_mono < float(feed_cache["expires_at"])
+                ):
+                    return (
+                        feed_cache["papers"],
+                        feed_cache["facts"],
+                        int(feed_cache["fetched_at_ms"]),
+                    )
+        all_papers = store.list_papers()
+        all_facts = _fetch_all_facts()
+        fetched_at_ms = int(time.time() * 1000)
+        if feed_cache_ttl_s > 0.0:
+            with feed_cache_lock:
+                feed_cache["papers"] = all_papers
+                feed_cache["facts"] = all_facts
+                feed_cache["fetched_at_ms"] = fetched_at_ms
+                feed_cache["expires_at"] = time.monotonic() + feed_cache_ttl_s
+        return all_papers, all_facts, fetched_at_ms
 
     app = FastAPI(
         title="Paper Q&A Edge BFF",
@@ -571,7 +786,7 @@ def create_app(
         runtime_session_id = _normalize_runtime_session_id(session_id)
         request_body = json.dumps({**payload_dict, "stream": True}).encode("utf-8")
 
-        def _stream_gen() -> Iterator[bytes]:
+        def _iter_runtime_chunks() -> Iterator[bytes]:
             try:
                 result = client.invoke_agent_runtime(
                     agentRuntimeArn=runtime_arn,
@@ -628,8 +843,57 @@ def create_app(
                 ev = {"type": "done", **decoded}
                 yield f"event: done\ndata: {json.dumps(ev, default=str)}\n\n".encode()
 
+        async def _async_stream_gen() -> AsyncIterator[bytes]:
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[tuple[str, bytes | None]] = asyncio.Queue()
+            stop_event = threading.Event()
+
+            def _put(item: tuple[str, bytes | None]) -> None:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, item)
+
+            def _producer() -> None:
+                gen = _iter_runtime_chunks()
+                try:
+                    for chunk in gen:
+                        if stop_event.is_set():
+                            break
+                        if chunk:
+                            _put(("chunk", chunk))
+                except Exception as exc:
+                    err = {
+                        "type": "error",
+                        "error": f"AgentCore Runtime stream interrupted: {exc}",
+                        "session_id": runtime_session_id,
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+                    _put(("chunk", f"event: error\ndata: {json.dumps(err)}\n\n".encode()))
+                finally:
+                    with contextlib.suppress(Exception):
+                        gen.close()
+                    _put(("done", None))
+
+            worker = threading.Thread(target=_producer, daemon=True)
+            worker.start()
+            try:
+                while True:
+                    try:
+                        kind, chunk = await asyncio.wait_for(
+                            queue.get(),
+                            timeout=keepalive_interval_s,
+                        )
+                    except TimeoutError:
+                        yield b": keepalive\n\n"
+                        continue
+                    if kind == "chunk" and chunk is not None:
+                        yield chunk
+                    elif kind == "done":
+                        break
+            finally:
+                stop_event.set()
+
         return StreamingResponse(
-            _stream_gen(),
+            _async_stream_gen(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -718,6 +982,7 @@ def create_app(
     @app.post("/papers/ingest-async", status_code=202)
     def enqueue_async_ingestion(
         payload: AsyncIngestRequest,
+        auto_crawl: bool | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
@@ -731,6 +996,11 @@ def create_app(
                 detail="Async ingestion queue (INGESTION_QUEUE_URL) is not enabled in this environment.",
             )
         job_id = uuid.uuid4().hex
+        effective_auto_crawl = (
+            auto_crawl
+            if auto_crawl is not None
+            else (payload.auto_crawl if payload.auto_crawl is not None else enable_auto_crawl)
+        )
         message_body = json.dumps(
             {
                 "job_id": job_id,
@@ -740,6 +1010,7 @@ def create_app(
                 "filename": payload.filename,
                 "content_type": payload.content_type,
                 "title": payload.title,
+                "auto_crawl": effective_auto_crawl,
                 "enqueued_at_ms": int(time.time() * 1000),
             }
         )
@@ -1333,6 +1604,26 @@ def create_app(
             seeds.append((pid, str(p.get("title") or "").strip()))
         return seeds
 
+    def _resolve_auto_crawl(
+        query_override: bool | None = None,
+        body_override: bool | None = None,
+    ) -> bool:
+        if query_override is not None:
+            return query_override
+        if body_override is not None:
+            return body_override
+        return enable_auto_crawl
+
+    def _assert_job_owner(job: BatchIngestionJob, user: AuthenticatedUser) -> None:
+        if not enforce_auth:
+            return
+        job_owner = (job.user_id or "").strip()
+        if job_owner and job_owner != user.user_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: you do not have access to this ingestion job.",
+            )
+
     def _start_reference_crawl_job(
         *,
         paper_id: str,
@@ -1342,8 +1633,34 @@ def create_app(
         max_papers: int | None = None,
         max_refs_per_paper: int | None = None,
         extra_seed_papers: list[tuple[str, str]] | None = None,
-    ) -> BatchIngestionJob:
+        raise_on_cap: bool = False,
+    ) -> BatchIngestionJob | None:
         """Create a durable recursive reference-crawl job and dispatch hop 0 to SQS or local worker."""
+        active_user = batch_jobs.count_active_jobs(user_id=user_id, job_type="reference_crawl")
+        active_global = batch_jobs.count_active_jobs(job_type="reference_crawl")
+        if active_user >= crawl_max_active_per_user or active_global >= crawl_max_active_global:
+            logger.warning(
+                "reference_crawl_skipped_active_cap user_id=%s paper_id=%s "
+                "active_user=%d cap_user=%d active_global=%d cap_global=%d",
+                user_id,
+                paper_id,
+                active_user,
+                crawl_max_active_per_user,
+                active_global,
+                crawl_max_active_global,
+            )
+            if raise_on_cap:
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"Active reference crawl limit reached "
+                        f"({active_user}/{crawl_max_active_per_user} for user, "
+                        f"{active_global}/{crawl_max_active_global} global). "
+                        f"Cancel or wait for an active crawl to finish."
+                    ),
+                )
+            return None
+
         eff_depth = max_depth if max_depth is not None else default_crawl_max_depth
         eff_papers = max_papers if max_papers is not None else default_crawl_max_papers
         eff_refs = max_refs_per_paper if max_refs_per_paper is not None else default_crawl_max_refs
@@ -1441,15 +1758,15 @@ def create_app(
         *,
         session_id: str,
         user_id: str,
+        auto_crawl: bool | None = None,
     ) -> StreamingResponse:
         """Proxy an upload/link SSE stream and auto-trigger a background reference crawl when saved."""
         base_response = _invoke_runtime_stream(payload_dict, session_id=session_id)
-        if not enable_auto_crawl:
-            return base_response
+        should_crawl = enable_auto_crawl if auto_crawl is None else auto_crawl
 
-        async def _tapped_stream() -> Any:
+        async def _tapped_stream() -> AsyncIterator[bytes]:
             buffer = ""
-            crawl_started = False
+            crawl_handled = False
             async for raw_chunk in base_response.body_iterator:
                 chunk_bytes = (
                     raw_chunk if isinstance(raw_chunk, bytes) else str(raw_chunk).encode("utf-8")
@@ -1466,7 +1783,7 @@ def create_app(
                         if ln.startswith("data:")
                     ]
                     emitted_modified = False
-                    if data_lines and not crawl_started:
+                    if data_lines and not crawl_handled:
                         try:
                             parsed = json.loads("\n".join(data_lines))
                         except Exception:
@@ -1476,9 +1793,10 @@ def create_app(
                             and parsed.get("type") == "done"
                             and parsed.get("status") == "ingested"
                         ):
-                            seeds = _extract_crawlable_papers(parsed)
+                            _invalidate_feed_cache()
+                            crawl_handled = True
+                            seeds = _extract_crawlable_papers(parsed) if should_crawl else []
                             if seeds:
-                                crawl_started = True
                                 primary_id, primary_title = seeds[0]
                                 try:
                                     crawl_job = _start_reference_crawl_job(
@@ -1486,23 +1804,51 @@ def create_app(
                                         paper_title=primary_title,
                                         user_id=user_id,
                                         extra_seed_papers=seeds[1:],
+                                        raise_on_cap=False,
                                     )
                                     now_ms = int(time.time() * 1000)
-                                    created_ev = {
-                                        "type": "batch_job_created",
-                                        "job": crawl_job.model_dump(mode="json"),
-                                        "timestamp_ms": now_ms,
-                                    }
-                                    yield (
-                                        f"event: batch_job_created\n"
-                                        f"data: {json.dumps(created_ev)}\n\n"
-                                    ).encode()
-                                    parsed["batch_job"] = crawl_job.model_dump(mode="json")
-                                    yield (
-                                        f"event: done\n"
-                                        f"data: {json.dumps(parsed)}\n\n"
-                                    ).encode()
-                                    emitted_modified = True
+                                    if crawl_job is not None:
+                                        created_ev = {
+                                            "type": "batch_job_created",
+                                            "job": crawl_job.model_dump(mode="json"),
+                                            "timestamp_ms": now_ms,
+                                        }
+                                        yield (
+                                            f"event: batch_job_created\n"
+                                            f"data: {json.dumps(created_ev)}\n\n"
+                                        ).encode()
+                                        parsed["batch_job"] = crawl_job.model_dump(mode="json")
+                                        yield (
+                                            f"event: done\n"
+                                            f"data: {json.dumps(parsed)}\n\n"
+                                        ).encode()
+                                        emitted_modified = True
+                                    else:
+                                        notice_msg = (
+                                            f"Background reference crawl skipped: maximum active crawl "
+                                            f"limit ({crawl_max_active_per_user} per user / "
+                                            f"{crawl_max_active_global} global) reached."
+                                        )
+                                        notice_ev = {
+                                            "type": "crawl_skipped",
+                                            "reason": "max_active_jobs_reached",
+                                            "message": notice_msg,
+                                            "max_active_per_user": crawl_max_active_per_user,
+                                            "max_active_global": crawl_max_active_global,
+                                            "timestamp_ms": now_ms,
+                                        }
+                                        yield (
+                                            f"event: crawl_skipped\n"
+                                            f"data: {json.dumps(notice_ev)}\n\n"
+                                        ).encode()
+                                        warnings_list = list(parsed.get("warnings") or [])
+                                        warnings_list.append(notice_msg)
+                                        parsed["warnings"] = warnings_list
+                                        yield (
+                                            f"event: done\n"
+                                            f"data: {json.dumps(parsed)}\n\n"
+                                        ).encode()
+                                        emitted_modified = True
                                 except Exception as exc:
                                     logger.warning(
                                         "auto_reference_crawl_trigger_failed paper_id=%s err=%s",
@@ -1528,12 +1874,34 @@ def create_app(
     @app.get("/ingestion-jobs", response_model=list[BatchIngestionJob])
     def list_ingestion_jobs(
         limit: int = 10,
+        include_all: bool = False,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[BatchIngestionJob]:
-        """List recent batch reading-list & reference-crawl jobs for the current user."""
+        """List recent batch reading-list & reference-crawl jobs scoped to the current user."""
         user = _authenticate(authorization, x_origin_verify)
-        return batch_jobs.list_jobs(user_id=user.user_id, limit=max(1, min(limit, 50)))
+        capped = max(1, min(limit, 50))
+        if not enforce_auth:
+            return batch_jobs.list_jobs(
+                **_filter_supported_kwargs(
+                    batch_jobs.list_jobs,
+                    {
+                        "user_id": None if include_all else user.user_id,
+                        "limit": capped,
+                        "include_anonymous": True,
+                    },
+                )
+            )
+        return batch_jobs.list_jobs(
+            **_filter_supported_kwargs(
+                batch_jobs.list_jobs,
+                {
+                    "user_id": user.user_id,
+                    "limit": capped,
+                    "include_anonymous": False,
+                },
+            )
+        )
 
     @app.get("/api/ingestion-jobs/{job_id}", response_model=BatchIngestionJob)
     @app.get("/ingestion-jobs/{job_id}", response_model=BatchIngestionJob)
@@ -1543,10 +1911,11 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> BatchIngestionJob:
         """Return live per-paper progress for a batch ingestion or reference-crawl job."""
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
         job = batch_jobs.get_job(job_id, include_items=True)
         if job is None:
             raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
+        _assert_job_owner(job, user)
         return job
 
     @app.post("/api/ingestion-jobs/{job_id}/cancel", response_model=BatchIngestionJob)
@@ -1557,7 +1926,11 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> BatchIngestionJob:
         """Stop/cancel a running batch ingestion or recursive reference-crawl job."""
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
+        existing = batch_jobs.get_job(job_id, include_items=False)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
+        _assert_job_owner(existing, user)
         job = batch_jobs.cancel_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
@@ -1577,19 +1950,23 @@ def create_app(
         if doc is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         req = payload or ReferenceCrawlRequest()
-        return _start_reference_crawl_job(
+        job = _start_reference_crawl_job(
             paper_id=doc.metadata.paper_id,
             paper_title=doc.metadata.title,
             user_id=user.user_id,
             max_depth=req.max_depth,
             max_papers=req.max_papers,
             max_refs_per_paper=req.max_refs_per_paper,
+            raise_on_cap=True,
         )
+        assert job is not None
+        return job
 
     @app.post("/api/papers/ingest-staged", response_model=PaperMetadata)
     @app.post("/papers/ingest-staged", response_model=PaperMetadata)
     def ingest_staged_paper(
         payload: IngestStagedRequest,
+        auto_crawl: bool | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> PaperMetadata:
@@ -1612,8 +1989,9 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Upload ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
+        _invalidate_feed_cache()
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
-        if enable_auto_crawl:
+        if _resolve_auto_crawl(auto_crawl, payload.auto_crawl):
             seeds = _extract_crawlable_papers(resp)
             if seeds:
                 with contextlib.suppress(Exception):
@@ -1622,6 +2000,7 @@ def create_app(
                         paper_title=seeds[0][1],
                         user_id=user.user_id,
                         extra_seed_papers=seeds[1:],
+                        raise_on_cap=False,
                     )
         return saved_meta
 
@@ -1629,6 +2008,7 @@ def create_app(
     @app.post("/papers/ingest-staged/stream")
     async def ingest_staged_paper_stream(
         payload: IngestStagedRequest,
+        auto_crawl: bool | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> StreamingResponse:
@@ -1674,17 +2054,25 @@ def create_app(
             },
             session_id=f"ingest-{uuid.uuid4()}",
             user_id=user.user_id,
+            auto_crawl=_resolve_auto_crawl(auto_crawl, payload.auto_crawl),
         )
 
     @app.post("/api/papers/upload", response_model=PaperMetadata)
     @app.post("/papers/upload", response_model=PaperMetadata)
     async def upload_paper(
+        request: Request,
         file: Annotated[UploadFile, File(...)],
         title: Annotated[str | None, Form()] = None,
+        auto_crawl: bool | None = None,
         authorization: Annotated[str | None, Header()] = None,
         x_origin_verify: Annotated[str | None, Header()] = None,
     ) -> PaperMetadata:
         user = _authenticate(authorization, x_origin_verify)
+        form_auto_crawl: bool | None = None
+        if auto_crawl is None:
+            with contextlib.suppress(Exception):
+                form_data = await request.form()
+                form_auto_crawl = _parse_optional_bool(form_data.get("auto_crawl"))
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
@@ -1703,8 +2091,9 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Upload ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
+        _invalidate_feed_cache()
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
-        if enable_auto_crawl:
+        if _resolve_auto_crawl(auto_crawl, form_auto_crawl):
             seeds = _extract_crawlable_papers(resp)
             if seeds:
                 with contextlib.suppress(Exception):
@@ -1713,19 +2102,27 @@ def create_app(
                         paper_title=seeds[0][1],
                         user_id=user.user_id,
                         extra_seed_papers=seeds[1:],
+                        raise_on_cap=False,
                     )
         return saved_meta
 
     @app.post("/api/papers/upload/stream")
     @app.post("/papers/upload/stream")
     async def upload_paper_stream(
+        request: Request,
         file: Annotated[UploadFile, File(...)],
         title: Annotated[str | None, Form()] = None,
+        auto_crawl: bool | None = None,
         authorization: Annotated[str | None, Header()] = None,
         x_origin_verify: Annotated[str | None, Header()] = None,
     ) -> StreamingResponse:
         """Stream live ingestion progress for a multipart uploaded file via SSE."""
         user = _authenticate(authorization, x_origin_verify)
+        form_auto_crawl: bool | None = None
+        if auto_crawl is None:
+            with contextlib.suppress(Exception):
+                form_data = await request.form()
+                form_auto_crawl = _parse_optional_bool(form_data.get("auto_crawl"))
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
@@ -1753,12 +2150,14 @@ def create_app(
             },
             session_id=f"upload-{uuid.uuid4()}",
             user_id=user.user_id,
+            auto_crawl=_resolve_auto_crawl(auto_crawl, form_auto_crawl),
         )
 
     @app.post("/api/papers/link", response_model=PaperMetadata)
     @app.post("/papers/link", response_model=PaperMetadata)
     async def add_paper_link(
         payload: BffPaperLinkRequest,
+        auto_crawl: bool | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> PaperMetadata:
@@ -1776,8 +2175,9 @@ def create_app(
         if ingestion.get("status") != "ingested" or not resp.get("paper"):
             detail = ingestion.get("message") or resp.get("response") or "Link ingestion failed."
             raise HTTPException(status_code=422, detail=detail)
+        _invalidate_feed_cache()
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
-        if enable_auto_crawl:
+        if _resolve_auto_crawl(auto_crawl, payload.auto_crawl):
             seeds = _extract_crawlable_papers(resp)
             if seeds:
                 with contextlib.suppress(Exception):
@@ -1786,6 +2186,7 @@ def create_app(
                         paper_title=seeds[0][1],
                         user_id=user.user_id,
                         extra_seed_papers=seeds[1:],
+                        raise_on_cap=False,
                     )
         return saved_meta
 
@@ -1793,6 +2194,7 @@ def create_app(
     @app.post("/papers/link/stream")
     def add_paper_link_stream(
         payload: BffPaperLinkRequest,
+        auto_crawl: bool | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> StreamingResponse:
@@ -1807,6 +2209,7 @@ def create_app(
             },
             session_id=f"link-{uuid.uuid4()}",
             user_id=user.user_id,
+            auto_crawl=_resolve_auto_crawl(auto_crawl, payload.auto_crawl),
         )
 
     @app.post("/api/images/generate", response_model=ImageGenerationResponse)
@@ -1993,19 +2396,84 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> Response:
-        """Serve the actual stored PDF or text document inline."""
+        """Serve the stored PDF/document without buffering multi-MB blobs in BFF RAM."""
         _authenticate(authorization, x_origin_verify)
+        doc = store.get(paper_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        meta = doc.metadata
+        filename = safe_download_filename(meta)
+        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+        media_type = meta.content_type or (
+            "application/pdf" if meta.has_raw_pdf else "text/plain; charset=utf-8"
+        )
+
+        # Prefer redirecting directly to a short-lived presigned S3 GET URL when S3-backed
+        # so multi-MB PDFs bypass BFF memory completely.
+        if (
+            meta.raw_storage_key
+            and getattr(store, "supports_presigned_download", False)
+            and callable(getattr(store, "create_presigned_download_url", None))
+        ):
+            try:
+                presigned_url = store.create_presigned_download_url(  # type: ignore[union-attr]
+                    s3_key=meta.raw_storage_key,
+                    content_type=media_type,
+                    filename=safe_name,
+                    expires_in=300,
+                )
+                return RedirectResponse(
+                    url=str(presigned_url),
+                    status_code=307,
+                    headers={"Cache-Control": "private, no-store"},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "presigned_file_redirect_failed paper_id=%s err=%s; falling back to streaming",
+                    paper_id,
+                    exc,
+                )
+
+        # Local disk streaming path (avoids buffering large local PDFs into one bytes object)
+        if meta.raw_storage_key:
+            local_path = Path(meta.raw_storage_key)
+            if local_path.is_file():
+
+                def _stream_local_file() -> Iterator[bytes]:
+                    with local_path.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(65_536)
+                            if not chunk:
+                                break
+                            yield chunk
+
+                return StreamingResponse(
+                    _stream_local_file(),
+                    media_type=media_type,
+                    headers={
+                        "Content-Disposition": f'inline; filename="{safe_name}"',
+                        "Cache-Control": "private, max-age=300",
+                    },
+                )
+
         resolved = resolve_paper_file_bytes(store, paper_id)
         if resolved is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
-        data, media_type, filename = resolved
-        safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
-        return Response(
-            content=data,
-            media_type=media_type,
+        data, resolved_media_type, resolved_name = resolved
+        resolved_safe_name = resolved_name.replace('"', "").replace("\r", "").replace("\n", "")
+
+        def _stream_bytes() -> Iterator[bytes]:
+            chunk_size = 65_536
+            for idx in range(0, len(data), chunk_size):
+                yield data[idx : idx + chunk_size]
+
+        return StreamingResponse(
+            _stream_bytes(),
+            media_type=resolved_media_type,
             headers={
-                "Content-Disposition": f'inline; filename="{safe_name}"',
+                "Content-Disposition": f'inline; filename="{resolved_safe_name}"',
                 "Cache-Control": "private, max-age=300",
+                "Content-Length": str(len(data)),
             },
         )
 
@@ -2041,27 +2509,51 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
+        doc = store.get(paper_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
+        if enforce_auth:
+            meta = doc.metadata
+            owners: set[str] = {
+                uid.strip()
+                for uid in (meta.added_by_user_ids or [])
+                if isinstance(uid, str) and uid.strip()
+            }
+            for attr in ("uploaded_by", "user_id"):
+                val = getattr(meta, attr, None)
+                if isinstance(val, str) and val.strip():
+                    owners.add(val.strip())
+            if owners and user.user_id not in owners:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Forbidden: only the user who added this paper can delete it.",
+                )
         if not store.delete(paper_id):
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         with contextlib.suppress(Exception):
             facts.delete_facts_for_paper(paper_id)
+        _invalidate_feed_cache()
         return {"deleted": True, "paper_id": paper_id}
 
-    @app.get("/api/feed", response_model=FeedResponse)
-    @app.get("/feed", response_model=FeedResponse)
+    @app.get("/api/feed", response_model=PaginatedFeedResponse)
+    @app.get("/feed", response_model=PaginatedFeedResponse)
     def get_feed(
         topic: str | None = None,
+        theme: str | None = None,
         q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
+        include_superseded: bool = False,
         limit: int = 40,
+        cursor: str | None = None,
+        refresh: bool = False,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
-    ) -> FeedResponse:
-        """Return public or personalized paper-backed knowledge feed (viewable without sign-in)."""
+    ) -> PaginatedFeedResponse:
+        """Return public or personalized paper-backed knowledge feed with full corpus counts & cursor pagination."""
         user = _authenticate_optional(authorization, x_origin_verify)
-        all_papers = store.list_papers()
+        all_papers, all_facts, fetched_at_ms = _get_feed_snapshot(force_refresh=refresh)
         if user is not None:
             profile = interests.get_profile(user.user_id)
             if not profile.interests and all_papers:
@@ -2077,30 +2569,74 @@ def create_app(
                     )
         else:
             profile = UserInterestProfile()
-        fetch_limit = 1000 if (q and q.strip()) else 400
-        all_facts = facts.list_facts(limit=fetch_limit)
-        verified_count = sum(1 for f in all_facts if f.verification_status == "verified")
+
+        verified_count = sum(
+            1
+            for f in all_facts
+            if f.verification_status == "verified"
+            and (include_superseded or getattr(f, "fact_status", "active") != "superseded")
+        )
         papers_with_facts_ids = {f.paper_id for f in all_facts}
         papers_with_facts = sum(1 for p in all_papers if p.paper_id in papers_with_facts_ids)
         effective_include_unverified = (
             include_unverified if include_unverified is not None else (verified_count == 0)
         )
-        ranked = rank_feed_facts(
-            all_facts,
-            profile,
-            topic_filter=topic,
-            query=q,
-            saved_only=saved_only if user is not None else False,
-            include_unverified=effective_include_unverified,
-            limit=max(1, min(limit, 100)),
-        )
-        return FeedResponse(
-            items=ranked,
+
+        candidate_facts = all_facts
+        cleaned_theme = (theme or "").strip().lower()
+        if cleaned_theme and cleaned_theme != "all":
+            candidate_facts = [
+                f for f in all_facts if f.ensure_defaults().visual_theme.lower() == cleaned_theme
+            ]
+
+        rank_params = inspect.signature(rank_feed_facts).parameters
+        superseded_ids: set[str] = set()
+        facts_for_ranking = candidate_facts
+        if include_superseded and "include_superseded" not in rank_params:
+            remapped = []
+            for f in candidate_facts:
+                if getattr(f, "fact_status", "active") == "superseded":
+                    superseded_ids.add(f.fact_id)
+                    remapped.append(f.model_copy(update={"fact_status": "active"}))
+                else:
+                    remapped.append(f)
+            facts_for_ranking = remapped
+
+        page_size = max(1, min(limit, 100))
+        offset = _decode_feed_cursor(cursor)
+        rank_kwargs: dict[str, Any] = {
+            "topic_filter": topic,
+            "query": q,
+            "saved_only": saved_only if user is not None else False,
+            "include_unverified": effective_include_unverified,
+            "limit": offset + page_size + 1,
+            "now_ms": fetched_at_ms,
+        }
+        if "include_superseded" in rank_params:
+            rank_kwargs["include_superseded"] = include_superseded
+
+        ranked_all = rank_feed_facts(facts_for_ranking, profile, **rank_kwargs)
+        if superseded_ids:
+            ranked_all = [
+                card.model_copy(update={"fact_status": "superseded"})
+                if card.fact_id in superseded_ids
+                else card
+                for card in ranked_all
+            ]
+
+        has_more = len(ranked_all) > offset + page_size
+        page_items = ranked_all[offset : offset + page_size]
+        next_cursor = _encode_feed_cursor(offset + page_size) if has_more else None
+
+        return PaginatedFeedResponse(
+            items=page_items,
             profile=profile,
             total_verified_facts=verified_count,
             papers_total=len(all_papers),
             papers_with_facts=papers_with_facts,
             papers_needing_backfill=max(0, len(all_papers) - papers_with_facts),
+            next_cursor=next_cursor,
+            has_more=has_more,
         )
 
     @app.post("/api/feed/backfill", response_model=BackfillFactsResult)
@@ -2126,6 +2662,7 @@ def create_app(
         )
         if resp.get("error"):
             raise HTTPException(status_code=502, detail=str(resp["error"]))
+        _invalidate_feed_cache()
         raw_backfill = resp.get("backfill")
         if isinstance(raw_backfill, dict):
             return BackfillFactsResult.model_validate(raw_backfill)
@@ -2144,6 +2681,7 @@ def create_app(
         fact = facts.get_fact(fact_id)
         if fact is None:
             raise HTTPException(status_code=404, detail=f"Fact '{fact_id}' not found.")
+        _invalidate_feed_cache()
         return interests.record_fact_feedback(user.user_id, fact, payload.action)
 
     @app.get("/api/interests", response_model=UserInterestProfile)
@@ -2234,21 +2772,116 @@ def create_app(
         agents_overview_cache["expires_at"] = now + 60.0
         return overview
 
+    def _owned_job_ids_for_user(user_id: str) -> set[str]:
+        try:
+            jobs_for_user = batch_jobs.list_jobs(
+                **_filter_supported_kwargs(
+                    batch_jobs.list_jobs,
+                    {"user_id": user_id, "limit": 50, "include_anonymous": False},
+                )
+            )
+            return {j.job_id for j in jobs_for_user if j.job_id and j.user_id == user_id}
+        except Exception:
+            return set()
+
+    def _user_can_access_trace(
+        record: ExecutionTraceRecord,
+        user: AuthenticatedUser,
+        owned_job_ids: set[str] | None = None,
+    ) -> bool:
+        if not enforce_auth:
+            return True
+        rec_user = (record.user_id or "").strip()
+        if rec_user == user.user_id:
+            return True
+        if not rec_user or rec_user == "anonymous":
+            trace_job_id = _extract_trace_job_id(record)
+            if not trace_job_id:
+                return False
+            if owned_job_ids is not None:
+                return trace_job_id in owned_job_ids
+            job = batch_jobs.get_job(trace_job_id, include_items=False)
+            return job is not None and (job.user_id or "").strip() == user.user_id
+        return False
+
+    def _assert_trace_owner(record: ExecutionTraceRecord, user: AuthenticatedUser) -> None:
+        if not _user_can_access_trace(record, user):
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: you do not have access to this execution trace.",
+            )
+
     @app.get("/api/traces", response_model=list[ExecutionTraceRecord])
     @app.get("/traces", response_model=list[ExecutionTraceRecord])
     def list_traces(
         limit: int = 50,
         agent: str | None = None,
+        action: str | None = None,
+        status: str | None = None,
+        job_id: str | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[ExecutionTraceRecord]:
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
         capped = max(1, min(limit, 100))
         cleaned_agent = (agent or "").strip()
-        if cleaned_agent and cleaned_agent.lower() != "all":
-            items = traces.list_traces(limit=max(capped, 100))
-            return [t for t in items if t.matches_agent(cleaned_agent)][:capped]
-        return traces.list_traces(limit=capped)
+        if cleaned_agent.lower() == "all":
+            cleaned_agent = ""
+        cleaned_action = (action or "").strip()
+        if cleaned_action.lower() == "all":
+            cleaned_action = ""
+        cleaned_status = (status or "").strip()
+        if cleaned_status.lower() == "all":
+            cleaned_status = ""
+        cleaned_job_id = (job_id or "").strip()
+
+        if cleaned_job_id and enforce_auth:
+            target_job = batch_jobs.get_job(cleaned_job_id, include_items=False)
+            if target_job is not None:
+                _assert_job_owner(target_job, user)
+
+        owned_job_ids = _owned_job_ids_for_user(user.user_id) if enforce_auth else None
+        raw_kwargs: dict[str, Any] = {
+            "limit": capped,
+            "agent": cleaned_agent or None,
+            "action": cleaned_action or None,
+            "status": cleaned_status or None,
+            "job_id": cleaned_job_id or None,
+        }
+        if enforce_auth and not cleaned_job_id and not owned_job_ids:
+            raw_kwargs["user_id"] = user.user_id
+
+        supported_kwargs = _filter_supported_kwargs(traces.list_traces, raw_kwargs)
+        needs_post_filter = (
+            (bool(cleaned_agent) and "agent" not in supported_kwargs)
+            or (bool(cleaned_action) and "action" not in supported_kwargs)
+            or (bool(cleaned_status) and "status" not in supported_kwargs)
+            or (bool(cleaned_job_id) and "job_id" not in supported_kwargs)
+            or (enforce_auth and "user_id" not in supported_kwargs)
+        )
+        if needs_post_filter:
+            supported_kwargs["limit"] = max(capped * 2, 100)
+
+        items = traces.list_traces(**supported_kwargs)
+        filtered: list[ExecutionTraceRecord] = []
+        for record in items:
+            if not _user_can_access_trace(record, user, owned_job_ids):
+                continue
+            if not record.matches_filters(
+                action=cleaned_action or None,
+                agent=cleaned_agent or None,
+                status=cleaned_status or None,
+            ):
+                continue
+            if cleaned_job_id and not (
+                _trace_matches_job_id(record, cleaned_job_id)
+                or record.matches_filters(job_id=cleaned_job_id)
+            ):
+                continue
+            filtered.append(record)
+            if len(filtered) >= capped:
+                break
+        return filtered
 
     @app.get("/api/traces/{trace_id}", response_model=ExecutionTraceRecord)
     @app.get("/traces/{trace_id}", response_model=ExecutionTraceRecord)
@@ -2257,10 +2890,11 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> ExecutionTraceRecord:
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
         record = traces.get(trace_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
+        _assert_trace_owner(record, user)
         return record
 
     @app.get("/api/traces/{trace_id}/timeline", response_model=TraceTimelineResponse)
@@ -2271,19 +2905,29 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> TraceTimelineResponse:
-        _authenticate(authorization, x_origin_verify)
+        user = _authenticate(authorization, x_origin_verify)
         record = traces.get(trace_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
-        return build_trace_timeline(
-            record,
-            logs_client=logs_client,
-            region_name=region,
-            bff_log_group=os.getenv("BFF_LOG_GROUP_NAME", ""),
-            agentcore_log_group_prefix=os.getenv("AGENTCORE_LOG_GROUP_PREFIX", ""),
-            agent_runtime_arn=runtime_arn,
-            include_cloudwatch=include_cloudwatch,
+        _assert_trace_owner(record, user)
+        timeline_kwargs = _filter_supported_kwargs(
+            build_trace_timeline,
+            {
+                "logs_client": logs_client,
+                "region_name": region,
+                "bff_log_group": os.getenv("BFF_LOG_GROUP_NAME", ""),
+                "agentcore_log_group_prefix": os.getenv("AGENTCORE_LOG_GROUP_PREFIX", ""),
+                "batch_worker_log_group": os.getenv(
+                    "BATCH_WORKER_LOG_GROUP_NAME", batch_worker_log_group
+                ),
+                "worker_log_group": os.getenv(
+                    "BATCH_WORKER_LOG_GROUP_NAME", batch_worker_log_group
+                ),
+                "agent_runtime_arn": runtime_arn,
+                "include_cloudwatch": include_cloudwatch,
+            },
         )
+        return build_trace_timeline(record, **timeline_kwargs)
 
     def _require_dynamodb_store() -> DynamoDBPaperStore:
         if not isinstance(store, DynamoDBPaperStore):
@@ -2368,6 +3012,8 @@ def create_app(
 
     @app.get("/api/config")
     @app.get("/config")
+    @app.get("/api/observability/config")
+    @app.get("/observability/config")
     def get_runtime_config(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
@@ -2384,6 +3030,33 @@ def create_app(
             active_model = gemini_model
         else:
             active_model = bedrock_model
+        live_search_backend = (
+            os.getenv("SEARCH_ENGINE_BACKEND", search_engine_backend) or "dynamodb"
+        ).strip()
+        live_search_url = os.getenv("SEARCH_ENGINE_URL", search_engine_url).strip()
+        live_search_collection = (
+            os.getenv("SEARCH_ENGINE_COLLECTION", search_engine_collection).strip() or "paper_chunks"
+        )
+        live_rerank_provider = (
+            os.getenv("RERANKER_PROVIDER", reranker_provider) or "bedrock"
+        ).strip()
+        live_default_rr_model = (
+            DEFAULT_BEDROCK_RERANK_MODEL
+            if live_rerank_provider.lower() == "bedrock"
+            else DEFAULT_OPENROUTER_RERANK_MODEL
+        )
+        live_rerank_model = (
+            os.getenv("RERANKER_MODEL_ID", live_default_rr_model).strip() or live_default_rr_model
+        )
+        live_rerank_region = os.getenv("RERANKER_AWS_REGION", reranker_aws_region).strip()
+        live_fallback_embed = os.getenv(
+            "RERANKER_FALLBACK_EMBED_MODEL", reranker_fallback_embed_model
+        ).strip()
+        live_rerank_budget = float(os.getenv("RERANKER_BUDGET_MS", str(reranker_budget_ms)))
+        live_rerank_skip_margin = float(
+            os.getenv("RERANKER_SKIP_MARGIN", str(reranker_skip_margin))
+        )
+        live_worker_lg = os.getenv("BATCH_WORKER_LOG_GROUP_NAME", batch_worker_log_group).strip()
         return {
             "model_and_agent": {
                 "model_provider": provider,
@@ -2421,7 +3094,7 @@ def create_app(
                 "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
                 "bedrock_model_id": bedrock_model,
                 "agent_architecture": "single-agent (paper_agent) + bundled AgentSkills + hybrid retrieval + gemini-decision-1",
-                "paper_retrieval": f"search_engine={os.getenv('SEARCH_ENGINE_BACKEND', 'dynamodb')} + DynamoDBStorage S3 offload",
+                "paper_retrieval": f"search_engine={live_search_backend} + DynamoDBStorage S3 offload",
                 "pdf_ingestion_mode": "pymupdf-text-chunks + raw-bytes-direct-vlm",
                 "conversation_manager": "SummarizingConversationManager (proactive_threshold=0.15, preserve_recent=6)",
                 "agent_runtime_arn": runtime_arn,
@@ -2433,13 +3106,26 @@ def create_app(
                 "enable_waf": os.getenv("ENABLE_WAF", "true"),
                 "enable_frontend": os.getenv("ENABLE_FRONTEND", "true"),
                 "async_ingestion_queue": "enabled" if ingestion_queue_url else "disabled",
-                "bff_read_timeout_s": 180,
+                "batch_worker_log_group_name": live_worker_lg or "(not set)",
+                "bff_read_timeout_s": bff_read_timeout_s,
+                "sse_keepalive_interval_s": keepalive_interval_s,
                 "alb_idle_timeout_s": 300,
                 "cloudfront_read_timeout_s": 60,
+                "auto_crawl_references": enable_auto_crawl,
+                "auto_crawl_defaults": {
+                    "enabled": enable_auto_crawl,
+                    "max_depth": default_crawl_max_depth,
+                    "max_papers": default_crawl_max_papers,
+                    "max_refs_per_paper": default_crawl_max_refs,
+                    "max_active_jobs_per_user": crawl_max_active_per_user,
+                    "max_active_jobs_global": crawl_max_active_global,
+                },
             },
             "storage_and_sessions": {
                 "paper_store_backend": os.getenv("PAPER_STORE_BACKEND", "aws"),
-                "search_engine_backend": os.getenv("SEARCH_ENGINE_BACKEND", "dynamodb"),
+                "search_engine_backend": live_search_backend,
+                "search_engine_url": _sanitize_url_for_config(live_search_url),
+                "search_engine_collection": live_search_collection,
                 "agent_storage_table_name": os.getenv("AGENT_STORAGE_TABLE_NAME", "(local)"),
                 "vector_index_name": os.getenv("VECTOR_INDEX_NAME", "vector_index"),
                 "embedding_provider": os.getenv("EMBEDDING_PROVIDER", "nemotron"),
@@ -2449,10 +3135,14 @@ def create_app(
                 ),
                 "nemotron_endpoint": os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT")
                 or os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
-                "reranker_provider": os.getenv("RERANKER_PROVIDER", "openrouter"),
-                "reranker_budget_ms": float(os.getenv("RERANKER_BUDGET_MS", "0")),
+                "reranker_provider": live_rerank_provider,
+                "reranker_model": live_rerank_model,
+                "reranker_model_id": live_rerank_model,
+                "reranker_aws_region": live_rerank_region or region,
+                "reranker_fallback_embed_model": live_fallback_embed,
+                "reranker_budget_ms": live_rerank_budget,
+                "reranker_skip_margin": live_rerank_skip_margin,
                 "retrieval_mode": os.getenv("RETRIEVAL_MODE", "hybrid"),
-                "reranker_model": os.getenv("RERANKER_MODEL_ID", DEFAULT_OPENROUTER_RERANK_MODEL),
                 "papers_s3_bucket": os.getenv("PAPERS_S3_BUCKET", "(local)"),
                 "traces_dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),
                 "session_storage_backend": os.getenv("SESSION_STORAGE_BACKEND", "dynamodb"),

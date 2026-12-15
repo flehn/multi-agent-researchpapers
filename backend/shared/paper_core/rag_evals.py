@@ -25,7 +25,9 @@ logger = logging.getLogger(__name__)
 RAG_SEARCHES_NAMESPACE = "rag/searches"
 RAG_SEARCH_PREFIX = "run/"
 MAX_STORED_SEARCH_TRACES = 100
+DEFAULT_OVERVIEW_CHUNK_LIMIT = 200
 _INVERTED_TS_CEILING = 9_999_999_999_999
+_RAG_EVALS_CONCURRENCY = 20
 
 
 class RagSearchLatency(BaseModel):
@@ -126,12 +128,19 @@ class RagEvalSearchStore:
         return record
 
     async def alist(self, *, limit: int = 50) -> list[RagSearchTrace]:
+        """Fast bounded read of recent RAG search traces without loading full corpus metadata."""
         capped = max(1, min(int(limit), self._max_entries))
         keys = await self._storage.list(RAG_SEARCH_PREFIX)
         if not keys:
             return []
         selected = keys[:capped]
-        payloads = await asyncio.gather(*(self._storage.read(k) for k in selected))
+        sem = asyncio.Semaphore(_RAG_EVALS_CONCURRENCY)
+
+        async def _read(k: str) -> bytes | None:
+            async with sem:
+                return await self._storage.read(k)
+
+        payloads = await asyncio.gather(*(_read(k) for k in selected))
         items: list[RagSearchTrace] = []
         for raw in payloads:
             if not raw:
@@ -140,6 +149,10 @@ class RagEvalSearchStore:
                 items.append(RagSearchTrace.model_validate_json(raw.decode("utf-8")))
         items.sort(key=lambda r: r.timestamp_ms, reverse=True)
         return items
+
+    async def list_search_traces(self, *, limit: int = 50) -> list[RagSearchTrace]:
+        """Alias for ``alist`` for callers expecting ``list_search_traces``."""
+        return await self.alist(limit=limit)
 
 
 def _unmarshal_ddb_meta(attr: dict[str, Any] | None) -> dict[str, Any]:
@@ -160,17 +173,82 @@ def _unmarshal_ddb_meta(attr: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def _parse_raw_memory_item(
+    item: dict[str, Any],
+    *,
+    mem_storage: Any,
+    partition: str,
+    key_prefix: str,
+    vector_attr: str,
+    embedder_dims: int,
+    include_vectors: bool,
+    include_data: bool,
+) -> tuple[str, dict[str, Any]] | None:
+    full_key = item.get("k", {}).get("S") or f"{item.get('pk', {}).get('S', '')}/{item.get('sk', {}).get('S', '')}"
+    rel_key = (
+        full_key[len(mem_storage.prefix) :]
+        if full_key.startswith(mem_storage.prefix)
+        else item.get("sk", {}).get("S", "")
+    )
+    if not rel_key.startswith(key_prefix):
+        return None
+
+    meta_dict = _unmarshal_ddb_meta(item.get("meta"))
+    vec_list = item.get(vector_attr, {}).get("L") if include_vectors else None
+    vector_preview: list[float] = []
+    vector_l2_norm: float | None = None
+    if include_vectors:
+        vector_dims = len(vec_list) if isinstance(vec_list, list) else 0
+        if isinstance(vec_list, list) and vec_list:
+            nums = [float(elem["N"]) for elem in vec_list if isinstance(elem, dict) and "N" in elem]
+            if nums:
+                vector_preview = [round(v, 5) for v in nums[:8]]
+                vector_l2_norm = round(math.sqrt(sum(v * v for v in nums)), 5)
+        has_vector = vector_dims > 0
+    else:
+        meta_dims = meta_dict.get("vector_dimensions")
+        vector_dims = int(meta_dims) if isinstance(meta_dims, (int, float)) and meta_dims > 0 else embedder_dims
+        has_vector = vector_dims > 0
+
+    compressed = item.get("z", {}).get("BOOL") is True
+    s3_offloaded = item.get("s3", {}).get("BOOL") is True
+    raw_data = item.get("data", {}).get("B") if include_data else None
+    stored_bytes = len(raw_data) if isinstance(raw_data, (bytes, bytearray, memoryview)) else 0
+    text_content: str | None = None
+    if include_data and isinstance(raw_data, (bytes, bytearray, memoryview)):
+        with contextlib.suppress(Exception):
+            plain = gzip.decompress(bytes(raw_data)) if compressed else bytes(raw_data)
+            text_content = plain.decode("utf-8", errors="replace")
+
+    return rel_key, {
+        "key": rel_key,
+        "full_key": full_key,
+        "pk": item.get("pk", {}).get("S", partition),
+        "sk": item.get("sk", {}).get("S", rel_key),
+        "metadata": meta_dict,
+        "has_vector": has_vector,
+        "vector_dimensions": vector_dims,
+        "vector_l2_norm": vector_l2_norm,
+        "vector_preview": vector_preview,
+        "stored_bytes": stored_bytes,
+        "compressed": compressed,
+        "s3_offloaded": s3_offloaded,
+        "content": text_content,
+    }
+
+
 async def _inspect_raw_memory_items(
     store: DynamoDBPaperStore,
     *,
     include_vectors: bool = False,
     include_data: bool = True,
+    max_items: int = DEFAULT_OVERVIEW_CHUNK_LIMIT,
+    target_keys: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Query the ``library/papers`` partition directly to extract chunk metadata and storage flags.
+    """Inspect a bounded page of ``library/papers`` memory items (never scanning all 25k items).
 
-    Excludes the large 2048-d ``vector`` attribute via ``ProjectionExpression`` by default so
-    overview inspection stays sub-second and avoids Fargate OOM / 502s as the library grows.
-    Falls back gracefully to ``memory_storage.list()`` + ``read()`` if raw DynamoDB Query fails.
+    When ``target_keys`` is provided, fetches only those specific keys via bounded ``get_item``
+    calls. Otherwise executes a bounded DynamoDB ``Query`` capped at ``max_items``.
     """
     mem_storage = store.memory_storage
     table_name = getattr(mem_storage, "_table_name", "")
@@ -179,105 +257,99 @@ async def _inspect_raw_memory_items(
     key_prefix = f"memory/{store.memory_store.name}/"
     partition = mem_storage.partition_key(f"{key_prefix}0")
     full_prefix = f"{mem_storage.prefix}{key_prefix}"
+    cap = max(1, int(max_items))
 
     inspected: dict[str, dict[str, Any]] = {}
     try:
         client = mem_storage._get_client()
+        expr_names: dict[str, str] = {
+            "#pk": "pk",
+            "#sk": "sk",
+            "#k": "k",
+            "#meta": "meta",
+            "#z": "z",
+            "#s3": "s3",
+        }
+        proj_fields = ["#pk", "#sk", "#k", "#meta", "#z", "#s3"]
+        if include_data:
+            expr_names["#data"] = "data"
+            proj_fields.append("#data")
+        if include_vectors:
+            expr_names["#vec"] = vector_attr
+            proj_fields.append("#vec")
+        projection = ", ".join(proj_fields)
 
-        def _query_all() -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            expr_names: dict[str, str] = {
-                "#pk": "pk",
-                "#sk": "sk",
-                "#k": "k",
-                "#meta": "meta",
-                "#z": "z",
-                "#s3": "s3",
-            }
-            proj_fields = ["#pk", "#sk", "#k", "#meta", "#z", "#s3"]
-            if include_data:
-                expr_names["#data"] = "data"
-                proj_fields.append("#data")
-            if include_vectors:
-                expr_names["#vec"] = vector_attr
-                proj_fields.append("#vec")
+        if target_keys is not None:
+            bounded_keys = [k for k in target_keys if k.startswith(key_prefix)][:cap]
+            sem = asyncio.Semaphore(_RAG_EVALS_CONCURRENCY)
 
-            kwargs: dict[str, Any] = {
-                "TableName": table_name,
-                "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
-                "ProjectionExpression": ", ".join(proj_fields),
-                "ExpressionAttributeNames": expr_names,
-                "ExpressionAttributeValues": {
-                    ":pk": {"S": partition},
-                    ":sk": {"S": key_prefix},
-                },
-            }
-            while True:
-                resp = client.query(**kwargs)
-                rows.extend(resp.get("Items", []))
-                last_key = resp.get("LastEvaluatedKey")
-                if not last_key:
-                    break
-                kwargs["ExclusiveStartKey"] = last_key
-            return rows
+            async def _get_one(rel_key: str) -> dict[str, Any] | None:
+                async with sem:
+                    def _call() -> dict[str, Any] | None:
+                        resp = client.get_item(
+                            TableName=table_name,
+                            Key={"pk": {"S": partition}, "sk": {"S": rel_key}},
+                            ProjectionExpression=projection,
+                            ExpressionAttributeNames=expr_names,
+                        )
+                        return resp.get("Item")
 
-        raw_items = await asyncio.to_thread(_query_all)
+                    return await asyncio.to_thread(_call)
+
+            raw_items = [item for item in await asyncio.gather(*(_get_one(k) for k in bounded_keys)) if item]
+        else:
+            def _query_bounded() -> list[dict[str, Any]]:
+                rows: list[dict[str, Any]] = []
+                kwargs: dict[str, Any] = {
+                    "TableName": table_name,
+                    "KeyConditionExpression": "#pk = :pk AND begins_with(#sk, :sk)",
+                    "ProjectionExpression": projection,
+                    "ExpressionAttributeNames": expr_names,
+                    "ExpressionAttributeValues": {
+                        ":pk": {"S": partition},
+                        ":sk": {"S": key_prefix},
+                    },
+                    "Limit": cap,
+                }
+                while len(rows) < cap:
+                    kwargs["Limit"] = cap - len(rows)
+                    resp = client.query(**kwargs)
+                    rows.extend(resp.get("Items", []))
+                    last_key = resp.get("LastEvaluatedKey")
+                    if not last_key or len(rows) >= cap:
+                        break
+                    kwargs["ExclusiveStartKey"] = last_key
+                return rows[:cap]
+
+            raw_items = await asyncio.to_thread(_query_bounded)
+
         for item in raw_items:
-            full_key = item.get("k", {}).get("S") or f"{item.get('pk', {}).get('S', '')}/{item.get('sk', {}).get('S', '')}"
-            rel_key = full_key[len(mem_storage.prefix) :] if full_key.startswith(mem_storage.prefix) else item.get("sk", {}).get("S", "")
-            if not rel_key.startswith(key_prefix):
-                continue
-
-            meta_dict = _unmarshal_ddb_meta(item.get("meta"))
-            vec_list = item.get(vector_attr, {}).get("L") if include_vectors else None
-            vector_preview: list[float] = []
-            vector_l2_norm: float | None = None
-            if include_vectors:
-                vector_dims = len(vec_list) if isinstance(vec_list, list) else 0
-                if isinstance(vec_list, list) and vec_list:
-                    nums = [float(elem["N"]) for elem in vec_list if isinstance(elem, dict) and "N" in elem]
-                    if nums:
-                        vector_preview = [round(v, 5) for v in nums[:8]]
-                        vector_l2_norm = round(math.sqrt(sum(v * v for v in nums)), 5)
-                has_vector = vector_dims > 0
-            else:
-                meta_dims = meta_dict.get("vector_dimensions")
-                vector_dims = int(meta_dims) if isinstance(meta_dims, (int, float)) and meta_dims > 0 else embedder_dims
-                has_vector = vector_dims > 0
-
-            compressed = item.get("z", {}).get("BOOL") is True
-            s3_offloaded = item.get("s3", {}).get("BOOL") is True
-            raw_data = item.get("data", {}).get("B") if include_data else None
-            stored_bytes = len(raw_data) if isinstance(raw_data, (bytes, bytearray, memoryview)) else 0
-            text_content: str | None = None
-            if include_data and isinstance(raw_data, (bytes, bytearray, memoryview)):
-                with contextlib.suppress(Exception):
-                    plain = gzip.decompress(bytes(raw_data)) if compressed else bytes(raw_data)
-                    text_content = plain.decode("utf-8", errors="replace")
-
-            inspected[rel_key] = {
-                "key": rel_key,
-                "full_key": full_key,
-                "pk": item.get("pk", {}).get("S", partition),
-                "sk": item.get("sk", {}).get("S", rel_key),
-                "metadata": meta_dict,
-                "has_vector": has_vector,
-                "vector_dimensions": vector_dims,
-                "vector_l2_norm": vector_l2_norm,
-                "vector_preview": vector_preview,
-                "stored_bytes": stored_bytes,
-                "compressed": compressed,
-                "s3_offloaded": s3_offloaded,
-                "content": text_content,
-            }
+            parsed = _parse_raw_memory_item(
+                item,
+                mem_storage=mem_storage,
+                partition=partition,
+                key_prefix=key_prefix,
+                vector_attr=vector_attr,
+                embedder_dims=embedder_dims,
+                include_vectors=include_vectors,
+                include_data=include_data,
+            )
+            if parsed is not None:
+                inspected[parsed[0]] = parsed[1]
         if inspected or raw_items == []:
             return inspected
     except Exception:
-        logger.warning("Direct DynamoDB memory partition inspection failed; falling back to list/read.", exc_info=True)
+        logger.warning("Direct DynamoDB memory partition inspection failed; falling back to bounded read.", exc_info=True)
 
-    # Fallback via public DynamoDBStorage list/read API
-    keys = await mem_storage.list(key_prefix)
-    payloads = await asyncio.gather(*(mem_storage.read(k) for k in keys))
+    # Bounded fallback via public DynamoDBStorage API
+    keys = (target_keys[:cap] if target_keys is not None else (await mem_storage.list(key_prefix))[:cap])
+    sem = asyncio.Semaphore(_RAG_EVALS_CONCURRENCY)
+
+    async def _read_one(k: str) -> bytes | None:
+        async with sem:
+            return await mem_storage.read(k)
+
+    payloads = await asyncio.gather(*(_read_one(k) for k in keys))
     for rel_key, raw in zip(keys, payloads, strict=True):
         text_content = raw.decode("utf-8", errors="replace") if raw else ""
         inspected[rel_key] = {
@@ -317,12 +389,23 @@ def _describe_reranker(reranker: Any | None) -> dict[str, Any]:
             "model_id": "(disabled)",
             "endpoint_url": "",
         }
-    return {
+    info: dict[str, Any] = {
         "enabled": True,
         "class": type(reranker).__name__,
         "model_id": getattr(reranker, "model_id", type(reranker).__name__),
+        "active_model_id": getattr(reranker, "active_model_id", getattr(reranker, "model_id", "")),
         "endpoint_url": getattr(reranker, "endpoint_url", ""),
     }
+    fallback_model = getattr(reranker, "fallback_model_id", "")
+    if fallback_model:
+        info["fallback_model_id"] = fallback_model
+        info["fallback_used"] = bool(getattr(reranker, "fallback_used", False))
+    rerank_region = getattr(reranker, "rerank_region", "") or getattr(
+        getattr(reranker, "primary", None), "rerank_region", ""
+    )
+    if rerank_region:
+        info["rerank_region"] = rerank_region
+    return info
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -390,7 +473,13 @@ async def _inspect_memory_from_memkeys(store: DynamoDBPaperStore) -> dict[str, d
     all_manifest_keys = [*mem_keys, *fact_keys]
     if not all_manifest_keys:
         return {}
-    payloads = await asyncio.gather(*(store.catalog_storage.read(k) for k in all_manifest_keys))
+    sem = asyncio.Semaphore(_RAG_EVALS_CONCURRENCY)
+
+    async def _read(k: str) -> bytes | None:
+        async with sem:
+            return await store.catalog_storage.read(k)
+
+    payloads = await asyncio.gather(*(_read(k) for k in all_manifest_keys))
     inspected: dict[str, dict[str, Any]] = {}
     for mkey, raw in zip(all_manifest_keys, payloads, strict=True):
         if not raw:
@@ -450,7 +539,12 @@ async def build_rag_evals_overview(
     include_vectors: bool = False,
     compact_searches: bool = False,
 ) -> dict[str, Any]:
-    """Collect live database structure, documents, embedding chunks, BM25 index, latency, and searches."""
+    """Collect live database structure, documents, bounded chunks, index stats, latency, and searches.
+
+    Never scans all 25k+ vector items: uses O(papers) manifests for corpus counts, bounds raw
+    chunk hydration to ``chunk_limit`` (default 200), and reports OpenSearch stats directly
+    without loading an in-memory BM25Index when ``store.search_engine`` is active.
+    """
     from paper_core.dynamodb_store import (
         LEXICAL_PREFIX,
         LEXICAL_VERSION_KEY,
@@ -462,6 +556,11 @@ async def build_rag_evals_overview(
     )
 
     t_total = time.perf_counter()
+    effective_chunk_limit = (
+        max(1, int(chunk_limit))
+        if (chunk_limit is not None and chunk_limit > 0)
+        else DEFAULT_OVERVIEW_CHUNK_LIMIT
+    )
 
     async def _load_catalog() -> tuple[Any, float]:
         t0 = time.perf_counter()
@@ -476,22 +575,29 @@ async def build_rag_evals_overview(
         )
         return res, round((time.perf_counter() - t0) * 1000, 2)
 
-    async def _load_memory() -> tuple[dict[str, dict[str, Any]], float]:
+    async def _load_memory_manifest() -> tuple[dict[str, dict[str, Any]], float]:
         t0 = time.perf_counter()
-        if not include_chunks and not include_vectors:
-            res = await _inspect_memory_from_memkeys(store)
-        else:
-            res = await _inspect_raw_memory_items(
-                store,
-                include_vectors=include_vectors,
-                include_data=include_chunks,
-            )
+        res = await _inspect_memory_from_memkeys(store)
         return res, round((time.perf_counter() - t0) * 1000, 2)
 
-    async def _load_bm25() -> tuple[BM25Index, float]:
+    async def _load_bm25_or_engine() -> tuple[BM25Index | None, dict[str, Any] | None, float]:
         t0 = time.perf_counter()
-        res = await store._load_bm25_index()
-        return res, round((time.perf_counter() - t0) * 1000, 2)
+        if store.search_engine is not None:
+            stats_fn = getattr(store.search_engine, "index_stats", None)
+            if callable(stats_fn):
+                stats = await stats_fn()
+            else:
+                stats = {
+                    "backend": store.search_engine.backend_name,
+                    "index_name": getattr(
+                        store.search_engine,
+                        "index_name",
+                        getattr(store.search_engine, "collection_name", ""),
+                    ),
+                }
+            return None, stats, round((time.perf_counter() - t0) * 1000, 2)
+        idx = await store._load_bm25_index()
+        return idx, None, round((time.perf_counter() - t0) * 1000, 2)
 
     async def _load_searches() -> tuple[list[RagSearchTrace], float]:
         t0 = time.perf_counter()
@@ -501,19 +607,23 @@ async def build_rag_evals_overview(
     (
         ((papers, meta_keys, doc_keys, raw_keys, memkeys_keys, lexical_keys, lexical_ver_raw), catalog_list_ms),
         (memory_items, memory_inspect_ms),
-        (bm25_index, bm25_load_ms),
+        (bm25_index, search_engine_stats, bm25_load_ms),
         (recent_searches, searches_load_ms),
         search_keys,
     ) = await asyncio.gather(
         _load_catalog(),
-        _load_memory(),
-        _load_bm25(),
+        _load_memory_manifest(),
+        _load_bm25_or_engine(),
         _load_searches(),
         store.rag_search_store._storage.list(RAG_SEARCH_PREFIX),
     )
 
-    # Index lexical documents by key so we can unify vector + BM25 views of every chunk
-    lexical_by_key = {doc.key: doc for doc in bm25_index.documents}
+    # Index active lexical documents by key (when local BM25 is active)
+    lexical_by_key = (
+        {doc.key: doc for doc in bm25_index.active_documents()}
+        if bm25_index is not None
+        else {}
+    )
     all_chunk_keys = list(dict.fromkeys([*memory_items.keys(), *lexical_by_key.keys()]))
 
     papers_by_id = {p.paper_id: p for p in papers}
@@ -521,8 +631,7 @@ async def build_rag_evals_overview(
     per_paper_lexical_counts: dict[str, int] = {}
     per_paper_chunk_chars: dict[str, int] = {}
 
-    chunks: list[dict[str, Any]] = []
-    matching_chunk_count = 0
+    matching_keys: list[str] = []
     for key in all_chunk_keys:
         mem_info = memory_items.get(key)
         lex_doc = lexical_by_key.get(key)
@@ -544,58 +653,105 @@ async def build_rag_evals_overview(
             or (lex_doc.content if lex_doc else "")
             or ""
         )
-        if pid:
+        if pid and content:
             per_paper_chunk_chars[pid] = per_paper_chunk_chars.get(pid, 0) + len(content)
 
         if paper_id and pid != paper_id:
             continue
+        matching_keys.append(key)
 
-        matching_chunk_count += 1
-        if not include_chunks:
-            continue
-
-        bm25_doc_stats = bm25_index.inspect_document(key, top_terms_limit=20) if lex_doc else None
-        paper_meta = papers_by_id.get(pid)
-
-        chunks.append(
-            {
-                "key": key,
-                "full_key": (mem_info or {}).get("full_key") or f"{PAPERS_MEMORY_NAMESPACE}/{key}",
-                "pk": (mem_info or {}).get("pk") or PAPERS_MEMORY_NAMESPACE,
-                "sk": (mem_info or {}).get("sk") or key,
-                "paper_id": pid,
-                "title": str(merged_meta.get("title") or (paper_meta.title if paper_meta else "")),
-                "chunk_type": str(merged_meta.get("chunk_type") or "unknown"),
-                "page_number": merged_meta.get("page_number"),
-                "chunk_index": merged_meta.get("chunk_index"),
-                "content": content,
-                "char_count": len(content),
-                "word_count": len(content.split()),
-                "metadata": merged_meta,
-                "vector_indexed": bool(mem_info and mem_info.get("has_vector")),
-                "vector_dimensions": (mem_info or {}).get("vector_dimensions", 0),
-                "vector_l2_norm": (mem_info or {}).get("vector_l2_norm"),
-                "vector_preview": (mem_info or {}).get("vector_preview", []),
-                "stored_bytes": (mem_info or {}).get("stored_bytes", 0),
-                "compressed": bool((mem_info or {}).get("compressed", False)),
-                "s3_offloaded": bool((mem_info or {}).get("s3_offloaded", False)),
-                "lexical_indexed": lex_doc is not None,
-                "bm25": bm25_doc_stats,
-            }
-        )
-
-    chunks.sort(
-        key=lambda c: (
-            c["paper_id"],
-            0 if "profile" in str(c["chunk_type"]) else 1,
-            c["chunk_index"] if isinstance(c["chunk_index"], int) else -1,
-            c["key"],
-        )
-    )
+    matching_chunk_count = len(matching_keys)
+    chunks: list[dict[str, Any]] = []
     chunks_truncated = False
-    if include_chunks and chunk_limit is not None and chunk_limit > 0 and len(chunks) > chunk_limit:
-        chunks = chunks[:chunk_limit]
-        chunks_truncated = True
+
+    if include_chunks and matching_keys:
+        # Sort deterministically before truncating to a bounded page of keys.
+        def _sort_key(k: str) -> tuple[str, int, int, str]:
+            mem_info = memory_items.get(k) or {}
+            lex_doc = lexical_by_key.get(k)
+            meta: dict[str, Any] = {}
+            if lex_doc and lex_doc.metadata:
+                meta.update(lex_doc.metadata)
+            if mem_info.get("metadata"):
+                meta.update(mem_info["metadata"])
+            ctype = str(meta.get("chunk_type") or "unknown")
+            cidx = meta.get("chunk_index")
+            return (
+                str(meta.get("paper_id") or ""),
+                0 if "profile" in ctype else 1,
+                cidx if isinstance(cidx, int) else -1,
+                k,
+            )
+
+        ordered_matching = sorted(matching_keys, key=_sort_key)
+        if len(ordered_matching) > effective_chunk_limit:
+            chunks_truncated = True
+        page_keys = ordered_matching[:effective_chunk_limit]
+
+        # Only fetch raw DynamoDB items for the bounded page when vectors or missing text are needed.
+        keys_needing_raw = (
+            page_keys
+            if include_vectors
+            else [k for k in page_keys if k not in lexical_by_key and k in memory_items]
+        )
+        if keys_needing_raw:
+            t_raw = time.perf_counter()
+            hydrated = await _inspect_raw_memory_items(
+                store,
+                include_vectors=include_vectors,
+                include_data=True,
+                max_items=len(keys_needing_raw),
+                target_keys=keys_needing_raw,
+            )
+            memory_items.update(hydrated)
+            memory_inspect_ms = round(memory_inspect_ms + (time.perf_counter() - t_raw) * 1000, 2)
+
+        for key in page_keys:
+            mem_info = memory_items.get(key)
+            lex_doc = lexical_by_key.get(key)
+            merged_meta = {}
+            if lex_doc and lex_doc.metadata:
+                merged_meta.update(lex_doc.metadata)
+            if mem_info and mem_info.get("metadata"):
+                merged_meta.update(mem_info["metadata"])
+            pid = str(merged_meta.get("paper_id") or "")
+            content = (
+                (mem_info.get("content") if mem_info else None)
+                or (lex_doc.content if lex_doc else "")
+                or ""
+            )
+            bm25_doc_stats = (
+                bm25_index.inspect_document(key, top_terms_limit=20)
+                if (bm25_index is not None and lex_doc is not None)
+                else None
+            )
+            paper_meta = papers_by_id.get(pid)
+            chunks.append(
+                {
+                    "key": key,
+                    "full_key": (mem_info or {}).get("full_key") or f"{PAPERS_MEMORY_NAMESPACE}/{key}",
+                    "pk": (mem_info or {}).get("pk") or PAPERS_MEMORY_NAMESPACE,
+                    "sk": (mem_info or {}).get("sk") or key,
+                    "paper_id": pid,
+                    "title": str(merged_meta.get("title") or (paper_meta.title if paper_meta else "")),
+                    "chunk_type": str(merged_meta.get("chunk_type") or "unknown"),
+                    "page_number": merged_meta.get("page_number"),
+                    "chunk_index": merged_meta.get("chunk_index"),
+                    "content": content,
+                    "char_count": len(content),
+                    "word_count": len(content.split()),
+                    "metadata": merged_meta,
+                    "vector_indexed": bool(mem_info and mem_info.get("has_vector")),
+                    "vector_dimensions": (mem_info or {}).get("vector_dimensions", 0),
+                    "vector_l2_norm": (mem_info or {}).get("vector_l2_norm"),
+                    "vector_preview": (mem_info or {}).get("vector_preview", []),
+                    "stored_bytes": (mem_info or {}).get("stored_bytes", 0),
+                    "compressed": bool((mem_info or {}).get("compressed", False)),
+                    "s3_offloaded": bool((mem_info or {}).get("s3_offloaded", False)),
+                    "lexical_indexed": lex_doc is not None,
+                    "bm25": bm25_doc_stats,
+                }
+            )
 
     documents_payload: list[dict[str, Any]] = []
     for paper in papers:
@@ -607,7 +763,11 @@ async def build_rag_evals_overview(
                 "vector_chunk_count": vec_cnt,
                 "lexical_chunk_count": lex_cnt,
                 "total_chunk_chars": per_paper_chunk_chars.get(paper.paper_id, 0),
-                "in_sync": vec_cnt == lex_cnt and vec_cnt > 0,
+                "in_sync": (
+                    True
+                    if store.search_engine is not None
+                    else (vec_cnt == lex_cnt and vec_cnt > 0)
+                ),
             }
         )
 
@@ -619,11 +779,21 @@ async def build_rag_evals_overview(
     compressed_enabled = bool(getattr(base_storage, "_compress", False))
     ttl_attr = getattr(base_storage, "_ttl_attribute", "expireAt")
 
-    database_structure = {
-        "storage_engine": "strands-dynamodb-storage (DynamoDBStorage + DynamoDBMemoryStore)",
+    storage_engine_desc = (
+        f"Amazon {store.search_engine.backend_name.title()} Hybrid Search + strands-dynamodb-storage"
+        if store.search_engine is not None
+        else "strands-dynamodb-storage (DynamoDBStorage + DynamoDBMemoryStore)"
+    )
+
+    database_structure: dict[str, Any] = {
+        "storage_engine": storage_engine_desc,
         "table_name": table_name,
         "vector_index": {
-            "index_name": index_name,
+            "index_name": (
+                search_engine_stats.get("index_name", index_name)
+                if search_engine_stats
+                else index_name
+            ),
             "vector_attribute": getattr(base_storage, "_vector_attribute", "vector"),
             "distance_function": "COSINE",
             "dimensions": getattr(store.embedder, "dimensions", None),
@@ -637,6 +807,7 @@ async def build_rag_evals_overview(
             "compression": "gzip" if compressed_enabled else "none",
         },
         "retrieval_pipeline": {
+            "backend": store.search_engine.backend_name if store.search_engine else "dynamodb",
             "retrieval_mode": store.retrieval_mode,
             "default_search_results": store._default_search_results,
             "rerank_candidates": store._rerank_candidates,
@@ -644,6 +815,7 @@ async def build_rag_evals_overview(
             "rrf_k": 60,
             "text_chunk_chars": TEXT_CHUNK_CHARS,
             "max_text_chunks_per_paper": MAX_TEXT_CHUNKS_PER_PAPER,
+            "skip_reference_embeddings": bool(getattr(store, "_skip_reference_embeddings", True)),
             "embedder": _describe_embedder(store.embedder),
             "reranker": _describe_reranker(store.reranker),
         },
@@ -704,7 +876,11 @@ async def build_rag_evals_overview(
                 "pk": PAPERS_MEMORY_NAMESPACE,
                 "prefix": f"memory/{PAPERS_MEMORY_STORE_NAME}/",
                 "purpose": "Embedded vector chunks + inline metadata indexed by DynamoDB vector_index",
-                "item_count": len(memory_items),
+                "item_count": (
+                    int(search_engine_stats.get("doc_count", 0))
+                    if search_engine_stats is not None
+                    else len(memory_items)
+                ),
                 "sample_keys": list(memory_items.keys())[:5],
             },
             {
@@ -717,14 +893,47 @@ async def build_rag_evals_overview(
             },
         ],
     }
+    if search_engine_stats is not None:
+        database_structure["search_engine"] = search_engine_stats
 
-    bm25_payload = bm25_index.inspect_index(top_terms_limit=120)
-    bm25_payload["lexical_version"] = (
-        lexical_ver_raw.decode("utf-8", errors="replace") if lexical_ver_raw else "(unset)"
-    )
-    bm25_payload["load_latency_ms"] = bm25_load_ms
+    if bm25_index is not None:
+        bm25_payload = bm25_index.inspect_index(top_terms_limit=120)
+        bm25_payload["lexical_version"] = (
+            lexical_ver_raw.decode("utf-8", errors="replace") if lexical_ver_raw else "(unset)"
+        )
+        bm25_payload["load_latency_ms"] = bm25_load_ms
+    else:
+        assert search_engine_stats is not None
+        bm25_payload = {
+            "algorithm": "Amazon OpenSearch Lucene BM25 + FAISS HNSW",
+            "managed_by": search_engine_stats.get("backend", "opensearch"),
+            "opensearch_stats": search_engine_stats,
+            "parameters": {
+                "analyzer": "english",
+                "hybrid_pipeline": search_engine_stats.get("hybrid_pipeline", ""),
+                "hybrid_pipeline_active": bool(search_engine_stats.get("hybrid_pipeline_active", False)),
+            },
+            "corpus_stats": {
+                "doc_count": int(search_engine_stats.get("doc_count", 0)),
+                "deleted_count": int(search_engine_stats.get("deleted_count", 0)),
+                "store_size_bytes": int(search_engine_stats.get("store_size_bytes", 0)),
+                "vocab_size": 0,
+                "total_tokens": 0,
+                "avg_doc_len": 0.0,
+                "min_doc_len": 0,
+                "max_doc_len": 0,
+            },
+            "top_terms": [],
+            "lexical_version": f"{search_engine_stats.get('backend', 'opensearch')}-managed",
+            "load_latency_ms": bm25_load_ms,
+        }
 
     total_ms = round((time.perf_counter() - t_total) * 1000, 2)
+    total_chunks_reported = (
+        int(search_engine_stats.get("doc_count", matching_chunk_count))
+        if (search_engine_stats is not None and not paper_id and matching_chunk_count == 0)
+        else matching_chunk_count
+    )
 
     return {
         "measured_at_ms": int(time.time() * 1000),
@@ -738,7 +947,7 @@ async def build_rag_evals_overview(
         },
         "database_structure": database_structure,
         "documents": documents_payload,
-        "total_chunks": matching_chunk_count,
+        "total_chunks": total_chunks_reported,
         "chunks_truncated": chunks_truncated,
         "chunks": chunks,
         "bm25_index": bm25_payload,

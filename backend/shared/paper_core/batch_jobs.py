@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 import boto3
 from boto3.dynamodb.conditions import Key
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 BatchPaperItemStatus = Literal[
     "queued",
@@ -41,6 +41,7 @@ TERMINAL_ITEM_STATUSES: frozenset[str] = frozenset(
 )
 
 ACTIVE_BUDGET_STATUSES: frozenset[str] = frozenset({"queued", "processing", "saved"})
+ACTIVE_JOB_STATUSES: frozenset[str] = frozenset({"queued", "running"})
 
 
 def hard_attempt_cap_for(max_papers: int) -> int:
@@ -78,9 +79,9 @@ class BatchIngestionJob(BaseModel):
     job_type: BatchJobType = "reading_list"
     seed_paper_id: str | None = None
     seed_paper_title: str = ""
-    max_depth: int = 3
-    max_papers: int = 150
-    max_refs_per_paper: int = 25
+    max_depth: int = 1
+    max_papers: int = 15
+    max_refs_per_paper: int = 10
     current_depth: int = 0
     cancelled: bool = False
     crawled_paper_ids: list[str] = Field(default_factory=list)
@@ -100,6 +101,30 @@ class BatchIngestionJob(BaseModel):
     skipped_non_paper_count: int = 0
     truncated_count: int = 0
     items: list[BatchPaperItem] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def seed_title(self) -> str:
+        """Frontend Observability alias for ``seed_paper_title``."""
+        return self.seed_paper_title
+
+    @computed_field
+    @property
+    def total_dispatched(self) -> int:
+        """Frontend Observability alias for ``total_items``."""
+        return self.total_items
+
+    @computed_field
+    @property
+    def created_at(self) -> int:
+        """Frontend Observability alias for ``created_at_ms``."""
+        return self.created_at_ms
+
+    @computed_field
+    @property
+    def updated_at(self) -> int:
+        """Frontend Observability alias for ``updated_at_ms``."""
+        return self.updated_at_ms
 
 
 def recompute_job_summary(job: BatchIngestionJob) -> BatchIngestionJob:
@@ -175,8 +200,30 @@ class BatchJobStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def list_jobs(self, *, user_id: str | None = None, limit: int = 20) -> list[BatchIngestionJob]:
+    def list_jobs(
+        self,
+        *,
+        user_id: str | None = None,
+        limit: int = 20,
+        include_anonymous: bool = False,
+    ) -> list[BatchIngestionJob]:
         raise NotImplementedError
+
+    def count_active_jobs(
+        self,
+        *,
+        user_id: str | None = None,
+        job_type: BatchJobType | None = None,
+    ) -> int:
+        """Count currently active (queued or running, non-cancelled) jobs."""
+        jobs = self.list_jobs(user_id=user_id, limit=50, include_anonymous=False)
+        return sum(
+            1
+            for job in jobs
+            if not job.cancelled
+            and job.status in ACTIVE_JOB_STATUSES
+            and (job_type is None or job.job_type == job_type)
+        )
 
     @abstractmethod
     def update_item(
@@ -252,7 +299,13 @@ class LocalBatchJobStore(BatchJobStore):
                 return job.model_copy(update={"items": []})
             return job
 
-    def list_jobs(self, *, user_id: str | None = None, limit: int = 20) -> list[BatchIngestionJob]:
+    def list_jobs(
+        self,
+        *,
+        user_id: str | None = None,
+        limit: int = 20,
+        include_anonymous: bool = False,
+    ) -> list[BatchIngestionJob]:
         with self._lock:
             jobs: list[BatchIngestionJob] = []
             for path in self._dir.glob("*.json"):
@@ -262,11 +315,37 @@ class LocalBatchJobStore(BatchJobStore):
                     )
                 except Exception:
                     continue
-                if user_id and job.user_id not in {user_id, "anonymous"}:
-                    continue
+                if user_id:
+                    allowed = {user_id, "anonymous"} if include_anonymous else {user_id}
+                    if job.user_id not in allowed:
+                        continue
                 jobs.append(job)
             jobs.sort(key=lambda j: j.created_at_ms, reverse=True)
             return jobs[: max(1, min(limit, 50))]
+
+    def count_active_jobs(
+        self,
+        *,
+        user_id: str | None = None,
+        job_type: BatchJobType | None = None,
+    ) -> int:
+        with self._lock:
+            count = 0
+            for path in self._dir.glob("*.json"):
+                try:
+                    job = recompute_job_summary(
+                        BatchIngestionJob.model_validate_json(path.read_text(encoding="utf-8"))
+                    )
+                except Exception:
+                    continue
+                if job.cancelled or job.status not in ACTIVE_JOB_STATUSES:
+                    continue
+                if user_id is not None and job.user_id != user_id:
+                    continue
+                if job_type is not None and job.job_type != job_type:
+                    continue
+                count += 1
+            return count
 
     def update_item(
         self,
@@ -566,27 +645,81 @@ class DynamoDBBatchJobStore(BatchJobStore):
             return full_job.model_copy(update={"items": []})
         return full_job
 
-    def list_jobs(self, *, user_id: str | None = None, limit: int = 20) -> list[BatchIngestionJob]:
+    def list_jobs(
+        self,
+        *,
+        user_id: str | None = None,
+        limit: int = 20,
+        include_anonymous: bool = False,
+    ) -> list[BatchIngestionJob]:
+        target = max(1, min(limit, 50))
+        allowed_users = (
+            ({user_id, "anonymous"} if include_anonymous else {user_id}) if user_id else None
+        )
+        jobs: list[BatchIngestionJob] = []
+        query_kwargs: dict[str, Any] = {
+            "IndexName": "GSI1",
+            "KeyConditionExpression": Key("GSI1PK").eq("BATCHJOBS"),
+            "ScanIndexForward": False,
+            "Limit": max(target * 2, 40),
+        }
+        for _ in range(5):
+            resp = self._table.query(**query_kwargs)
+            for row in resp.get("Items", []):
+                job_id = str(row.get("job_id", "")).strip()
+                row_user = str(row.get("user_id", "anonymous"))
+                if not job_id:
+                    continue
+                if allowed_users is not None and row_user not in allowed_users:
+                    continue
+                loaded = self.get_job(job_id, include_items=True)
+                if loaded is not None:
+                    jobs.append(loaded)
+                if len(jobs) >= target:
+                    return jobs
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            query_kwargs["ExclusiveStartKey"] = last_key
+        return jobs
+
+    def count_active_jobs(
+        self,
+        *,
+        user_id: str | None = None,
+        job_type: BatchJobType | None = None,
+    ) -> int:
         resp = self._table.query(
             IndexName="GSI1",
             KeyConditionExpression=Key("GSI1PK").eq("BATCHJOBS"),
             ScanIndexForward=False,
-            Limit=max(1, min(limit * 2, 100)),
+            Limit=50,
         )
-        jobs: list[BatchIngestionJob] = []
+        count = 0
         for row in resp.get("Items", []):
+            if row.get("cancelled") is True:
+                continue
             job_id = str(row.get("job_id", "")).strip()
-            row_user = str(row.get("user_id", "anonymous"))
             if not job_id:
                 continue
-            if user_id and row_user not in {user_id, "anonymous"}:
+            row_user = str(row.get("user_id", "anonymous"))
+            if user_id is not None and row_user != user_id:
                 continue
+            raw_meta = row.get("job_meta_json")
+            if job_type is not None and isinstance(raw_meta, str) and raw_meta:
+                try:
+                    meta_obj = json.loads(raw_meta)
+                    if meta_obj.get("job_type", "reading_list") != job_type:
+                        continue
+                except Exception:
+                    pass
             loaded = self.get_job(job_id, include_items=True)
-            if loaded is not None:
-                jobs.append(loaded)
-            if len(jobs) >= limit:
-                break
-        return jobs
+            if loaded is None or loaded.cancelled or loaded.status not in ACTIVE_JOB_STATUSES:
+                continue
+            if job_type is not None and loaded.job_type != job_type:
+                continue
+            count += 1
+        return count
 
     def update_item(
         self,

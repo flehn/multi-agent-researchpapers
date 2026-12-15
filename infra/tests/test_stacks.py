@@ -110,9 +110,17 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     "VECTOR_INDEX_NAME": "vector_index",
                     "NEMOTRON_EMBED_URL": "https://openrouter.ai/api/v1/embeddings",
                     "NEMOTRON_EMBED_MODEL": "nvidia/nemotron-3.5-embed-1b",
-                    "RERANKER_PROVIDER": "openrouter",
-                    "RERANKER_MODEL_ID": "nvidia/nemotron-3.5-rerank-8b:free",
+                    "RERANKER_PROVIDER": "bedrock",
+                    "RERANKER_MODEL_ID": "cohere.rerank-v3-5:0",
+                    "RERANKER_FALLBACK_EMBED_MODEL": "google/gemini-embedding-2",
+                    "RERANKER_BUDGET_MS": "2000",
+                    "RERANKER_SKIP_MARGIN": "0.12",
                     "RETRIEVAL_MODE": "hybrid",
+                    "SEARCH_ENGINE_BACKEND": "opensearch",
+                    "SEARCH_ENGINE_COLLECTION": "paper_chunks",
+                    "SEARCH_ENGINE_URL": Match.any_value(),
+                    "INGESTION_QUEUE_URL": Match.any_value(),
+                    "ASYNC_FACT_EXTRACTION": "true",
                     "SANDBOX_BACKEND": "agentcore",
                     "SANDBOX_AGENTCORE_CODE_INTERPRETER_ID": "aws.codeinterpreter.v1",
                 }
@@ -125,6 +133,62 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
             "PolicyDocument": {
                 "Statement": Match.array_with(
                     [Match.object_like({"Sid": "AgentStorageVectorSearch", "Action": "dynamodb:SearchVectors"})]
+                )
+            }
+        },
+    )
+    ac_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Action": Match.array_with(["sqs:SendMessage"]),
+                            }
+                        ),
+                        Match.object_like(
+                            {
+                                "Sid": "OpenSearchDomainAccess",
+                                "Action": [
+                                    "es:ESHttpGet",
+                                    "es:ESHttpPost",
+                                    "es:ESHttpPut",
+                                    "es:ESHttpDelete",
+                                    "es:ESHttpHead",
+                                ],
+                            }
+                        ),
+                        Match.object_like(
+                            {
+                                "Sid": "BedrockRerankAccess",
+                                "Action": ["bedrock:Rerank", "bedrock:InvokeModel"],
+                                "Resource": [
+                                    {
+                                        "Fn::Join": [
+                                            "",
+                                            [
+                                                "arn:",
+                                                {"Ref": "AWS::Partition"},
+                                                ":bedrock:*::foundation-model/cohere.rerank-*",
+                                            ],
+                                        ]
+                                    },
+                                    {
+                                        "Fn::Join": [
+                                            "",
+                                            [
+                                                "arn:",
+                                                {"Ref": "AWS::Partition"},
+                                                ":bedrock:*::foundation-model/amazon.rerank-*",
+                                            ],
+                                        ]
+                                    },
+                                ],
+                            }
+                        ),
+                    ]
                 )
             }
         },
@@ -174,7 +238,14 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
         {
             "PolicyDocument": {
                 "Statement": Match.array_with(
-                    [Match.object_like({"Sid": "WorkerCatalogDedupRead", "Action": "dynamodb:GetItem"})]
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "WorkerCatalogDedupRead",
+                                "Action": ["dynamodb:GetItem", "dynamodb:Query"],
+                            }
+                        )
+                    ]
                 )
             }
         },
@@ -214,26 +285,218 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     edge_tpl.has_resource_properties(
         "AWS::ECS::TaskDefinition",
         {
-            "ContainerDefinitions": Match.array_with(
-                [
-                    Match.object_like(
-                        {
-                            "Environment": Match.array_with(
-                                [
-                                    Match.object_like({"Name": "COGNITO_USER_POOL_ID"}),
-                                    {"Name": "RERANKER_BUDGET_MS", "Value": "800"},
-                                    {"Name": "AUTO_CRAWL_REFERENCES", "Value": "true"},
-                                    {"Name": "CRAWL_MAX_DEPTH", "Value": "3"},
-                                    {"Name": "CRAWL_MAX_PAPERS", "Value": "150"},
-                                    {"Name": "CRAWL_MAX_REFS_PER_PAPER", "Value": "25"},
-                                    Match.object_like({"Name": "INGESTION_QUEUE_URL"}),
-                                ]
-                            )
-                        }
-                    )
-                ]
-            )
+            "Cpu": "512",
+            "Memory": "2048",
         },
+    )
+    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
+    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
+    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    assert "COGNITO_USER_POOL_ID" in bff_env
+    assert bff_env["RERANKER_PROVIDER"] == "bedrock"
+    assert bff_env["RERANKER_MODEL_ID"] == "cohere.rerank-v3-5:0"
+    assert bff_env["RERANKER_FALLBACK_EMBED_MODEL"] == "google/gemini-embedding-2"
+    assert bff_env["RERANKER_BUDGET_MS"] == "2000"
+    assert bff_env["SEARCH_ENGINE_BACKEND"] == "opensearch"
+    assert "SEARCH_ENGINE_URL" in bff_env
+    assert bff_env["BATCH_WORKER_LOG_GROUP_NAME"] == "/aws/lambda/paper-qa-prod-batch-ingestion-worker"
+    assert bff_env["AUTO_CRAWL_REFERENCES"] == "true"
+    assert bff_env["CRAWL_MAX_DEPTH"] == "1"
+    assert bff_env["CRAWL_MAX_PAPERS"] == "15"
+    assert bff_env["CRAWL_MAX_REFS_PER_PAPER"] == "10"
+    assert bff_env["CRAWL_MAX_ACTIVE_JOBS"] == "2"
+    assert bff_env["ASYNC_FACT_EXTRACTION"] == "true"
+    assert "INGESTION_QUEUE_URL" in bff_env
+    edge_tpl.has_resource_properties(
+        "AWS::ECS::Service",
+        {
+            "DesiredCount": 2,
+            "NetworkConfiguration": {
+                "AwsvpcConfiguration": Match.object_like(
+                    {"SecurityGroups": [Match.any_value()]}
+                )
+            },
+        },
+    )
+    edge_tpl.has_resource_properties(
+        "AWS::ApplicationAutoScaling::ScalableTarget",
+        {"MinCapacity": 2, "MaxCapacity": 10},
+    )
+    edge_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "ReadObservabilityCloudWatchLogs",
+                                "Resource": Match.array_with(
+                                    [
+                                        {
+                                            "Fn::Join": [
+                                                "",
+                                                [
+                                                    "arn:",
+                                                    {"Ref": "AWS::Partition"},
+                                                    ":logs:eu-north-1:123456789012:log-group:/aws/lambda/paper-qa-prod-batch-ingestion-worker:*",
+                                                ],
+                                            ]
+                                        }
+                                    ]
+                                ),
+                            }
+                        ),
+                        Match.object_like(
+                            {
+                                "Sid": "BffOpenSearchDomainAccess",
+                                "Action": [
+                                    "es:ESHttpGet",
+                                    "es:ESHttpPost",
+                                    "es:ESHttpPut",
+                                    "es:ESHttpDelete",
+                                    "es:ESHttpHead",
+                                ],
+                            }
+                        ),
+                        Match.object_like(
+                            {
+                                "Sid": "BffBedrockRerankAccess",
+                                "Action": ["bedrock:Rerank", "bedrock:InvokeModel"],
+                                "Resource": [
+                                    {
+                                        "Fn::Join": [
+                                            "",
+                                            [
+                                                "arn:",
+                                                {"Ref": "AWS::Partition"},
+                                                ":bedrock:*::foundation-model/cohere.rerank-*",
+                                            ],
+                                        ]
+                                    },
+                                    {
+                                        "Fn::Join": [
+                                            "",
+                                            [
+                                                "arn:",
+                                                {"Ref": "AWS::Partition"},
+                                                ":bedrock:*::foundation-model/amazon.rerank-*",
+                                            ],
+                                        ]
+                                    },
+                                ],
+                            }
+                        ),
+                    ]
+                )
+            }
+        },
+    )
+
+
+def test_opensearch_domain_and_vpc_security_groups(prod_templates: dict[str, Template]) -> None:
+    """Verify in-VPC OpenSearch domain and least-privilege TCP 443 / 8080 security groups."""
+    data_tpl = prod_templates["paper-qa-prod-data"]
+    data_tpl.resource_count_is("AWS::OpenSearchService::Domain", 1)
+    data_tpl.has_resource_properties(
+        "AWS::OpenSearchService::Domain",
+        {
+            "DomainName": "paper-qa-prod-search",
+            "EngineVersion": "OpenSearch_2.17",
+            "ClusterConfig": {
+                "InstanceType": "t3.medium.search",
+                "InstanceCount": 1,
+                "ZoneAwarenessEnabled": False,
+                "MultiAZWithStandbyEnabled": False,
+            },
+            "EBSOptions": {
+                "EBSEnabled": True,
+                "VolumeSize": 30,
+                "VolumeType": "gp3",
+            },
+            "DomainEndpointOptions": {
+                "EnforceHTTPS": True,
+                "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07",
+            },
+            "EncryptionAtRestOptions": {"Enabled": True},
+            "NodeToNodeEncryptionOptions": {"Enabled": True},
+        },
+    )
+    os_domains = data_tpl.find_resources("AWS::OpenSearchService::Domain")
+    os_domain = next(iter(os_domains.values()))
+    assert os_domain["DeletionPolicy"] == "Retain"
+    # Single-node OpenSearch requires exactly 1 VPC subnet when zone awareness is disabled.
+    assert len(os_domain["Properties"]["VPCOptions"]["SubnetIds"]) == 1
+
+    net_tpl = prod_templates["paper-qa-prod-network"]
+    net_tpl.has_resource_properties(
+        "AWS::EC2::SecurityGroup",
+        {"GroupName": "paper-qa-prod-bff-sg"},
+    )
+    net_tpl.has_resource_properties(
+        "AWS::EC2::SecurityGroup",
+        {"GroupName": "paper-qa-prod-opensearch-sg"},
+    )
+    ingress_rules = net_tpl.find_resources("AWS::EC2::SecurityGroupIngress")
+    os_port_443_rules = [
+        r["Properties"]
+        for r in ingress_rules.values()
+        if r["Properties"].get("FromPort") == 443
+        and r["Properties"].get("ToPort") == 443
+        and "SourceSecurityGroupId" in r["Properties"]
+    ]
+    assert len(os_port_443_rules) == 2
+    bff_port_8080_rules = [
+        r["Properties"]
+        for r in ingress_rules.values()
+        if r["Properties"].get("FromPort") == 8080
+        and r["Properties"].get("ToPort") == 8080
+        and "SourceSecurityGroupId" in r["Properties"]
+    ]
+    assert len(bff_port_8080_rules) == 1
+
+
+def test_cloudfront_spa_function_leaves_api_errors_untouched(
+    prod_templates: dict[str, Template],
+) -> None:
+    """SPA deep-link rewrite runs only on S3 default behavior; /api/* errors are untouched."""
+    edge_tpl = prod_templates["paper-qa-prod-edge"]
+    edge_tpl.resource_count_is("AWS::CloudFront::Function", 1)
+    edge_tpl.has_resource_properties(
+        "AWS::CloudFront::Function",
+        {
+            "Name": "paper-qa-prod-spa-rewrite",
+            "FunctionConfig": Match.object_like({"Runtime": "cloudfront-js-2.0"}),
+        },
+    )
+    dists = edge_tpl.find_resources("AWS::CloudFront::Distribution")
+    dist_cfg = next(iter(dists.values()))["Properties"]["DistributionConfig"]
+    assert "CustomErrorResponses" not in dist_cfg
+    default_fn_assocs = dist_cfg["DefaultCacheBehavior"].get("FunctionAssociations", [])
+    assert len(default_fn_assocs) == 1
+    assert default_fn_assocs[0]["EventType"] == "viewer-request"
+    for behavior in dist_cfg.get("CacheBehaviors", []):
+        if behavior.get("PathPattern") == "/api/*":
+            assert not behavior.get("FunctionAssociations")
+
+
+def test_opensearch_can_be_disabled_cleanly() -> None:
+    """Switching search_engine_backend=dynamodb omits the OpenSearch domain cleanly."""
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "dev",
+            "search_engine_backend": "dynamodb",
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+        },
+        env=TEST_ENV,
+    )
+    stacks = {s.stack_name: Template.from_stack(s) for s in app.node.children}
+    stacks["paper-qa-dev-data"].resource_count_is("AWS::OpenSearchService::Domain", 0)
+    stacks["paper-qa-dev-edge"].has_resource_properties(
+        "AWS::ECS::Service",
+        {"DesiredCount": 1},
     )
 
 

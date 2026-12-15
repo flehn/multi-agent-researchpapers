@@ -1,4 +1,13 @@
-import { ClipboardEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ClipboardEvent,
+  FormEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
 import { AnswerView } from "./components/AnswerView";
 import { ArchitecturePage } from "./components/ArchitecturePage";
@@ -354,6 +363,115 @@ function formatChatTime(ms: number): string {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+const AUTH_GATE_COPY: Record<
+  "workspace" | "papers" | "observability" | "rag_evals",
+  { kicker: string; title: string; description: string; bullets: string[] }
+> = {
+  workspace: {
+    kicker: "Private Research Workspace",
+    title: "Sign in to chat with the research library",
+    description:
+      "Ask plain-English questions across all indexed papers, attach figures or screenshots, and keep private multi-turn chat history with claim-level verification.",
+    bullets: [
+      "Stream live answers grounded in source PDFs and figures",
+      "Switch models and scope conversations to specific papers",
+      "Inspect agent notebooks and verification scores per turn",
+    ],
+  },
+  papers: {
+    kicker: "Research Papers Library",
+    title: "Sign in to browse, search, and upload papers",
+    description:
+      "Upload PDFs, arXiv links, or reading lists to build the shared research archive and open full source documents with citation page jumps.",
+    bullets: [
+      "Upload PDFs, journal URLs, or Markdown reading lists",
+      "Search full paper text and filter by study design or topic",
+      "Open original PDFs and trigger automatic fact extraction",
+    ],
+  },
+  observability: {
+    kicker: "Lab / Ops · Telemetry",
+    title: "Sign in to inspect traces and background crawls",
+    description:
+      "View AgentCore execution traces, CloudWatch timelines, Decision 1 routing steps, and live background reference-crawl jobs.",
+    bullets: [
+      "Filter server-side traces by action, agent, status, or crawl job",
+      "Monitor and cancel active background reference crawls",
+      "Inspect retrieval latency SLOs, token usage, and error reasons",
+    ],
+  },
+  rag_evals: {
+    kicker: "Lab / Ops · Retrieval Diagnostics",
+    title: "Sign in to open the RAG Evals workbench",
+    description:
+      "Run live hybrid search queries, inspect OpenSearch and BM25 rankings, compare reranker scores, and audit chunk-level index coverage.",
+    bullets: [
+      "Benchmark hybrid, semantic, and keyword retrieval side-by-side",
+      "Inspect Cohere Rerank v3.5 and embedding fallback behavior",
+      "Audit indexed documents and recent retrieval search traces",
+    ],
+  },
+};
+
+function AuthGateCard({
+  section,
+  onSignIn,
+  onRegister,
+  onExploreFeed,
+}: {
+  section: "workspace" | "papers" | "observability" | "rag_evals";
+  onSignIn: () => void;
+  onRegister: () => void;
+  onExploreFeed: () => void;
+}) {
+  const copy = AUTH_GATE_COPY[section];
+  return (
+    <main className="auth-gate-page" aria-label={copy.title}>
+      <section className="auth-gate-card">
+        <div className="auth-gate-lock-badge" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+            <rect
+              x="4"
+              y="9"
+              width="12"
+              height="8.5"
+              rx="1.5"
+              stroke="currentColor"
+              strokeWidth="1.5"
+            />
+            <path
+              d="M6.75 9V6.5a3.25 3.25 0 0 1 6.5 0V9"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </svg>
+          <span>Sign in required</span>
+        </div>
+        <span className="auth-gate-kicker">{copy.kicker}</span>
+        <h2 className="auth-gate-title">{copy.title}</h2>
+        <p className="auth-gate-desc">{copy.description}</p>
+        <ul className="auth-gate-bullets">
+          {copy.bullets.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+        <div className="auth-gate-actions">
+          <button type="button" className="btn primary" onClick={onSignIn}>
+            Sign in
+          </button>
+          <button type="button" className="btn secondary" onClick={onRegister}>
+            Create account
+          </button>
+          <button type="button" className="text-toggle-btn" onClick={onExploreFeed}>
+            Browse public Research Briefings →
+          </button>
+        </div>
+      </section>
+    </main>
+  );
+}
+
 export function App() {
   const [view, setViewState] = useState<AppView>(() => resolveViewFromLocation());
   const [selectedModelId, setSelectedModelIdState] = useState<string>(() => readInitialModelId());
@@ -396,18 +514,21 @@ export function App() {
   const [papers, setPapers] = useState<PaperMetadata[]>([]);
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
   const [viewingPaperId, setViewingPaperId] = useState<string | null>(null);
+  const [viewingPaperPage, setViewingPaperPage] = useState<number | undefined>(undefined);
 
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [chatsLoading, setChatsLoading] = useState(false);
   const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
+  const [confirmDeleteChatId, setConfirmDeleteChatId] = useState<string | null>(null);
   const [chatSearch, setChatSearch] = useState("");
 
   const [sessionNotebooks, setSessionNotebooks] = useState<Record<string, string>>({});
   const [sessionState, setSessionState] = useState<Record<string, unknown>>({});
   const [sessionStash, setSessionStash] = useState<Record<string, unknown>>({});
   const [sideWindowOpen, setSideWindowOpen] = useState<boolean>(
-    () => typeof window !== "undefined" && window.innerWidth >= 1100
+    () => typeof window !== "undefined" && window.innerWidth >= 1440
   );
+  const prevNotebookCountRef = useRef<number>(0);
 
   const [linkUrl, setLinkUrl] = useState("");
   const [ingestionJob, setIngestionJob] = useState<IngestionJobState | null>(null);
@@ -422,15 +543,57 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [labMenuOpen, setLabMenuOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatImageInputRef = useRef<HTMLInputElement | null>(null);
-  const questionInputRef = useRef<HTMLInputElement | null>(null);
+  const questionInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef<boolean>(true);
+  const labMenuRef = useRef<HTMLDivElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const ingestionAbortRef = useRef<AbortController | null>(null);
   const ingestionPreviewUrlRef = useRef<string | null>(null);
   const cognitoReady = isCognitoConfigured();
+
+  useEffect(() => {
+    const nbCount = Object.keys(sessionNotebooks).length;
+    if (
+      nbCount > 0 &&
+      prevNotebookCountRef.current === 0 &&
+      typeof window !== "undefined" &&
+      window.innerWidth >= 1100
+    ) {
+      setSideWindowOpen(true);
+    }
+    prevNotebookCountRef.current = nbCount;
+  }, [sessionNotebooks]);
+
+  useEffect(() => {
+    const el = questionInputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [prompt]);
+
+  useEffect(() => {
+    if (!labMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (labMenuRef.current && !labMenuRef.current.contains(e.target as Node)) {
+        setLabMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLabMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [labMenuOpen]);
 
   useEffect(() => {
     if (!mobileDrawerOpen) return;
@@ -447,7 +610,15 @@ export function App() {
     });
   }, []);
 
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom <= 80;
+  }, []);
+
   useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, loading]);
 
@@ -527,6 +698,7 @@ export function App() {
       try {
         await deleteChat(targetSessionId, accessToken);
         setChats((prev) => prev.filter((c) => c.session_id !== targetSessionId));
+        setConfirmDeleteChatId((curr) => (curr === targetSessionId ? null : curr));
         if (sessionId === targetSessionId) {
           streamAbortRef.current?.abort();
           setMessages([]);
@@ -555,6 +727,7 @@ export function App() {
       setSessionStash({});
       setSelectedPaperIds([]);
       setViewingPaperId(null);
+      setViewingPaperPage(undefined);
       setLoading(false);
       setError(reason);
     });
@@ -598,9 +771,15 @@ export function App() {
     [papers, viewingPaperId]
   );
 
-  function openPaperByIdOrTitle(paperId: string, paperTitle: string) {
+  function openPaperAtPage(paperId: string, initialPage?: number) {
+    setViewingPaperId(paperId);
+    setViewingPaperPage(initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined);
+  }
+
+  function openPaperByIdOrTitle(paperId: string, paperTitle: string, initialPage?: number) {
+    const cleanPage = initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined;
     if (paperId && papers.some((p) => p.paper_id === paperId)) {
-      setViewingPaperId(paperId);
+      openPaperAtPage(paperId, cleanPage);
       return;
     }
     const lowerTitle = paperTitle.trim().toLowerCase();
@@ -611,9 +790,9 @@ export function App() {
         lowerTitle.includes(p.title.toLowerCase())
     );
     if (matched) {
-      setViewingPaperId(matched.paper_id);
+      openPaperAtPage(matched.paper_id, cleanPage);
     } else if (paperId) {
-      setViewingPaperId(paperId);
+      openPaperAtPage(paperId, cleanPage);
     } else {
       setError(`Could not find paper "${paperTitle}" in your library.`);
     }
@@ -902,7 +1081,7 @@ export function App() {
     }
   }
 
-  function handleComposerPaste(event: ClipboardEvent<HTMLInputElement>) {
+  function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
     const items = Array.from(event.clipboardData?.items ?? []);
     const imageFiles = items
       .filter((item) => item.kind === "file" && /^image\/(png|jpeg|jpg)$/i.test(item.type))
@@ -911,6 +1090,15 @@ export function App() {
     if (imageFiles.length > 0) {
       event.preventDefault();
       void addChatImageFiles(imageFiles);
+    }
+  }
+
+  function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      if ((prompt.trim() || pendingImages.length > 0) && !loading) {
+        void submitQuestion(prompt, pendingImages);
+      }
     }
   }
 
@@ -931,6 +1119,7 @@ export function App() {
       trimmed ||
       `Analyze ${attachedImages.length} attached image${attachedImages.length > 1 ? "s" : ""}`;
 
+    shouldAutoScrollRef.current = true;
     setError(null);
     setPrompt("");
     setPendingImages([]);
@@ -1090,6 +1279,9 @@ export function App() {
   }
 
   const authAvailable = cognitoReady || isDirectCognitoConfigured();
+  const isGuest = authAvailable && !accessToken;
+  const isLabView =
+    view === "observability" || view === "rag_evals" || view === "architecture";
 
   return (
     <div className="shell">
@@ -1148,7 +1340,7 @@ export function App() {
           </div>
         </div>
         <div className="topbar-actions">
-          <div className="seg-group topbar-desktop-nav" role="tablist" aria-label="View">
+          <div className="seg-group topbar-desktop-nav" role="tablist" aria-label="Primary navigation">
             <button
               id="tab-feed"
               type="button"
@@ -1174,31 +1366,77 @@ export function App() {
               Papers
               {papers.length > 0 && <span className="tab-count-badge">{papers.length}</span>}
             </button>
+          </div>
+
+          <div ref={labMenuRef} className="lab-ops-menu-wrap topbar-desktop-nav">
             <button
-              id="tab-rag-evals"
+              id="btn-lab-ops-menu"
               type="button"
-              className={view === "rag_evals" ? "seg-btn active" : "seg-btn"}
-              onClick={() => setView("rag_evals")}
+              className={isLabView ? "lab-ops-trigger active" : "lab-ops-trigger"}
+              aria-haspopup="menu"
+              aria-expanded={labMenuOpen}
+              onClick={() => setLabMenuOpen((prev) => !prev)}
             >
-              RAG Evals
-            </button>
-            <button
-              id="tab-observability"
-              type="button"
-              className={view === "observability" ? "seg-btn active" : "seg-btn"}
-              onClick={() => setView("observability")}
-            >
-              Observability
+              <span>
+                {view === "observability"
+                  ? "Lab / Ops · Observability"
+                  : view === "rag_evals"
+                    ? "Lab / Ops · RAG Evals"
+                    : view === "architecture"
+                      ? "Lab / Ops · Architecture"
+                      : "Lab / Ops"}
+              </span>
               {apiErrorCount > 0 && <span className="err-badge">{apiErrorCount}</span>}
+              <span className="lab-ops-chevron" aria-hidden="true">
+                ▾
+              </span>
             </button>
-            <button
-              id="tab-architecture"
-              type="button"
-              className={view === "architecture" ? "seg-btn active" : "seg-btn"}
-              onClick={() => setView("architecture")}
-            >
-              Architecture
-            </button>
+            {labMenuOpen && (
+              <div className="lab-ops-dropdown" role="menu" aria-label="Developer and operations views">
+                <button
+                  id="tab-observability"
+                  type="button"
+                  role="menuitem"
+                  className={view === "observability" ? "lab-ops-item active" : "lab-ops-item"}
+                  onClick={() => {
+                    setView("observability");
+                    setLabMenuOpen(false);
+                  }}
+                >
+                  <span className="lab-ops-item-title">
+                    Observability
+                    {apiErrorCount > 0 && <span className="err-badge">{apiErrorCount}</span>}
+                  </span>
+                  <span className="lab-ops-item-sub">Traces, CloudWatch &amp; background crawls</span>
+                </button>
+                <button
+                  id="tab-rag-evals"
+                  type="button"
+                  role="menuitem"
+                  className={view === "rag_evals" ? "lab-ops-item active" : "lab-ops-item"}
+                  onClick={() => {
+                    setView("rag_evals");
+                    setLabMenuOpen(false);
+                  }}
+                >
+                  <span className="lab-ops-item-title">RAG Evals</span>
+                  <span className="lab-ops-item-sub">Hybrid search, reranker &amp; index audit</span>
+                </button>
+                <button
+                  id="tab-architecture"
+                  type="button"
+                  role="menuitem"
+                  className={view === "architecture" ? "lab-ops-item active" : "lab-ops-item"}
+                  onClick={() => {
+                    setView("architecture");
+                    setLabMenuOpen(false);
+                  }}
+                >
+                  <span className="lab-ops-item-title">Architecture</span>
+                  <span className="lab-ops-item-sub">Interactive AWS &amp; OpenSearch flow diagram</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {accessToken ? (
@@ -1226,7 +1464,7 @@ export function App() {
             </>
           )}
 
-          {view === "workspace" && (
+          {view === "workspace" && !isGuest && (
             <button
               id="btn-new-chat"
               type="button"
@@ -1240,7 +1478,7 @@ export function App() {
         </div>
       </header>
 
-      {error && (view === "workspace" || view === "papers") && (
+      {error && (view === "workspace" || view === "papers") && !isGuest && (
         <div className="banner-error" role="alert">
           <span>{error}</span>
           <button
@@ -1258,27 +1496,45 @@ export function App() {
       {view === "architecture" ? (
         <ArchitecturePage />
       ) : view === "observability" ? (
-        <ObservabilityDashboard accessToken={accessToken} cognitoReady={cognitoReady} />
+        isGuest ? (
+          <AuthGateCard
+            section="observability"
+            onSignIn={() => setView("login")}
+            onRegister={() => setView("register")}
+            onExploreFeed={() => setView("feed")}
+          />
+        ) : (
+          <ObservabilityDashboard accessToken={accessToken} cognitoReady={cognitoReady} />
+        )
       ) : view === "rag_evals" ? (
-        <RagEvalsPage
-          accessToken={accessToken}
-          cognitoReady={cognitoReady}
-          onOpenPaper={(pid) => setViewingPaperId(pid)}
-        />
+        isGuest ? (
+          <AuthGateCard
+            section="rag_evals"
+            onSignIn={() => setView("login")}
+            onRegister={() => setView("register")}
+            onExploreFeed={() => setView("feed")}
+          />
+        ) : (
+          <RagEvalsPage
+            accessToken={accessToken}
+            cognitoReady={cognitoReady}
+            onOpenPaper={(pid) => openPaperAtPage(pid)}
+          />
+        )
       ) : view === "feed" ? (
         <FeedPage
           accessToken={accessToken}
           cognitoReady={cognitoReady}
           onRequireAuth={() => setView("login")}
-          onOpenPaper={(pid) => {
-            if (cognitoReady && !accessToken) {
+          onOpenPaper={(pid, page) => {
+            if (isGuest) {
               setView("login");
               return;
             }
-            setViewingPaperId(pid);
+            openPaperAtPage(pid, page);
           }}
           onAskAgentAboutFact={(fact: FeedFactCard) => {
-            if (cognitoReady && !accessToken) {
+            if (isGuest) {
               setView("login");
               return;
             }
@@ -1289,44 +1545,60 @@ export function App() {
           }}
         />
       ) : view === "papers" ? (
-        <PapersPage
-          papers={papers}
-          selectedPaperIds={selectedPaperIds}
-          accessToken={accessToken}
-          cognitoReady={cognitoReady}
-          ingestionJob={ingestionJob}
-          batchJobs={batchJobs}
-          onDismissBatchJob={(jobId) =>
-            setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
-          }
-          onCancelBatchJob={(jobId) => {
-            void cancelIngestionJob(jobId, accessToken)
-              .then((updated) => {
-                setBatchJobs((prev) =>
-                  prev.map((j) => (j.job_id === updated.job_id ? updated : j))
-                );
-              })
-              .catch(() => {
-                /* ignore transient cancel failure; next poll reconciles */
-              });
-          }}
-          linkUrl={linkUrl}
-          fileInputRef={fileInputRef}
-          onLinkUrlChange={setLinkUrl}
-          onFileSelected={(file) => void handleFileUpload(file)}
-          onLinkSubmit={handleLinkSubmit}
-          onCancelIngestion={handleCancelIngestion}
-          onRetryIngestion={handleRetryIngestion}
-          onDismissIngestion={handleDismissIngestion}
-          onTogglePaperSelection={togglePaperSelection}
-          onClearSelection={() => setSelectedPaperIds([])}
-          onOpenPaper={(pid) => setViewingPaperId(pid)}
-          onAskPapers={(pids) => {
-            setSelectedPaperIds(pids);
-            setView("workspace");
-            setTimeout(() => questionInputRef.current?.focus(), 60);
-          }}
-          onDeletePaper={handleDeletePaper}
+        isGuest ? (
+          <AuthGateCard
+            section="papers"
+            onSignIn={() => setView("login")}
+            onRegister={() => setView("register")}
+            onExploreFeed={() => setView("feed")}
+          />
+        ) : (
+          <PapersPage
+            papers={papers}
+            selectedPaperIds={selectedPaperIds}
+            accessToken={accessToken}
+            cognitoReady={cognitoReady}
+            ingestionJob={ingestionJob}
+            batchJobs={batchJobs}
+            onDismissBatchJob={(jobId) =>
+              setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
+            }
+            onCancelBatchJob={(jobId) => {
+              void cancelIngestionJob(jobId, accessToken)
+                .then((updated) => {
+                  setBatchJobs((prev) =>
+                    prev.map((j) => (j.job_id === updated.job_id ? updated : j))
+                  );
+                })
+                .catch(() => {
+                  /* ignore transient cancel failure; next poll reconciles */
+                });
+            }}
+            linkUrl={linkUrl}
+            fileInputRef={fileInputRef}
+            onLinkUrlChange={setLinkUrl}
+            onFileSelected={(file) => void handleFileUpload(file)}
+            onLinkSubmit={handleLinkSubmit}
+            onCancelIngestion={handleCancelIngestion}
+            onRetryIngestion={handleRetryIngestion}
+            onDismissIngestion={handleDismissIngestion}
+            onTogglePaperSelection={togglePaperSelection}
+            onClearSelection={() => setSelectedPaperIds([])}
+            onOpenPaper={(pid) => openPaperAtPage(pid)}
+            onAskPapers={(pids) => {
+              setSelectedPaperIds(pids);
+              setView("workspace");
+              setTimeout(() => questionInputRef.current?.focus(), 60);
+            }}
+            onDeletePaper={handleDeletePaper}
+          />
+        )
+      ) : isGuest ? (
+        <AuthGateCard
+          section="workspace"
+          onSignIn={() => setView("login")}
+          onRegister={() => setView("register")}
+          onExploreFeed={() => setView("feed")}
         />
       ) : (
         <main className={sideWindowOpen ? "workspace with-sidewindow" : "workspace"}>
@@ -1406,6 +1678,7 @@ export function App() {
                 filteredChats.map((chat) => {
                   const isActive = chat.session_id === sessionId;
                   const isLoadingThis = loadingChatId === chat.session_id;
+                  const isConfirmingDelete = confirmDeleteChatId === chat.session_id;
                   return (
                     <div
                       key={chat.session_id}
@@ -1429,15 +1702,34 @@ export function App() {
                           </span>
                         </span>
                       </button>
-                      <button
-                        type="button"
-                        className="icon-btn chat-delete-btn"
-                        onClick={() => void handleDeleteChat(chat.session_id)}
-                        title="Delete chat"
-                        aria-label={`Delete chat ${chat.title}`}
-                      >
-                        ×
-                      </button>
+                      {isConfirmingDelete ? (
+                        <div className="chat-confirm-inline" role="alert">
+                          <button
+                            type="button"
+                            className="chat-confirm-btn danger"
+                            onClick={() => void handleDeleteChat(chat.session_id)}
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            className="chat-confirm-btn"
+                            onClick={() => setConfirmDeleteChatId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-btn chat-delete-btn"
+                          onClick={() => setConfirmDeleteChatId(chat.session_id)}
+                          title="Delete chat"
+                          aria-label={`Delete chat ${chat.title}`}
+                        >
+                          ×
+                        </button>
+                      )}
                     </div>
                   );
                 })
@@ -1509,7 +1801,11 @@ export function App() {
               </div>
             </div>
 
-            <div className="messages">
+            <div
+              ref={messagesContainerRef}
+              className="messages"
+              onScroll={handleMessagesScroll}
+            >
               {messages.length === 0 ? (
                 <div className="editorial-welcome">
                   <div className="editorial-hero">
@@ -1874,15 +2170,18 @@ export function App() {
                   />
                 </label>
 
-                <input
+                <textarea
                   id="input-question"
                   ref={questionInputRef}
-                  type="text"
-                  placeholder="Ask a knowledge question or paste a screenshot..."
+                  rows={1}
+                  className="composer-textarea"
+                  placeholder="Ask a knowledge question or paste a screenshot... (Shift+Enter for newline)"
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={handleComposerKeyDown}
                   onPaste={handleComposerPaste}
                   disabled={loading}
+                  aria-label="Ask a knowledge question"
                 />
 
                 {loading ? (
@@ -1974,15 +2273,12 @@ export function App() {
         </div>
 
         <nav className="mobile-drawer-nav" aria-label="All sections">
-          <span className="mobile-drawer-kicker">Pages</span>
+          <span className="mobile-drawer-kicker">Explore</span>
           {(
             [
               { id: "feed", label: "Feed" },
               { id: "workspace", label: "Chat" },
               { id: "papers", label: "Papers", count: papers.length },
-              { id: "rag_evals", label: "RAG Evals" },
-              { id: "observability", label: "Observability", errors: apiErrorCount },
-              { id: "architecture", label: "Architecture" },
             ] as const
           ).map((item) => (
             <button
@@ -1998,6 +2294,27 @@ export function App() {
               {"count" in item && item.count > 0 && (
                 <span className="tab-count-badge">{item.count}</span>
               )}
+            </button>
+          ))}
+
+          <span className="mobile-drawer-kicker mobile-drawer-kicker-ops">Lab / Ops</span>
+          {(
+            [
+              { id: "observability", label: "Observability", errors: apiErrorCount },
+              { id: "rag_evals", label: "RAG Evals" },
+              { id: "architecture", label: "Architecture" },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={view === item.id ? "mobile-drawer-link active" : "mobile-drawer-link"}
+              onClick={() => {
+                setView(item.id);
+                setMobileDrawerOpen(false);
+              }}
+            >
+              <span>{item.label}</span>
               {"errors" in item && item.errors > 0 && (
                 <span className="err-badge">{item.errors}</span>
               )}
@@ -2005,111 +2322,133 @@ export function App() {
           ))}
         </nav>
 
-        <div className="mobile-drawer-chats">
-          <div className="sidebar-head">
-            <h2>Chats</h2>
-            <button
-              type="button"
-              className="btn secondary btn-sm"
-              onClick={() => {
-                handleNewChat();
-                setMobileDrawerOpen(false);
-              }}
-            >
-              + New
-            </button>
-          </div>
-          <div className="paper-search-box">
-            <svg
-              className="paper-search-icon"
-              viewBox="0 0 18 18"
-              width="14"
-              height="14"
-              fill="none"
-              aria-hidden="true"
-            >
-              <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
-              <path
-                d="M12.2 12.2L15.5 15.5"
-                stroke="currentColor"
-                strokeWidth="1.25"
-                strokeLinecap="round"
-              />
-            </svg>
-            <input
-              type="text"
-              placeholder="Search chats..."
-              value={chatSearch}
-              onChange={(e) => setChatSearch(e.target.value)}
-              aria-label="Search chats"
-            />
-            {chatSearch && (
+        {!isGuest && (
+          <div className="mobile-drawer-chats">
+            <div className="sidebar-head">
+              <h2>Chats</h2>
               <button
                 type="button"
-                className="search-clear-btn"
-                onClick={() => setChatSearch("")}
-                aria-label="Clear chat filter"
+                className="btn secondary btn-sm"
+                onClick={() => {
+                  handleNewChat();
+                  setMobileDrawerOpen(false);
+                }}
               >
-                ×
+                + New
               </button>
-            )}
-          </div>
-          <div className="chat-list mobile-drawer-chat-list">
-            {chatsLoading && chats.length === 0 ? (
-              <div className="sidebar-empty">
-                <p className="muted">Loading your chats...</p>
-              </div>
-            ) : filteredChats.length === 0 ? (
-              <div className="sidebar-empty">
-                <p className="muted">
-                  {chats.length === 0
-                    ? "No previous chats yet."
-                    : `No chats match "${chatSearch.trim()}".`}
-                </p>
-              </div>
-            ) : (
-              filteredChats.map((chat) => {
-                const isActive = chat.session_id === sessionId;
-                const isLoadingThis = loadingChatId === chat.session_id;
-                return (
-                  <div
-                    key={chat.session_id}
-                    className={isActive ? "chat-item active" : "chat-item"}
-                  >
-                    <button
-                      type="button"
-                      className="chat-item-btn"
-                      disabled={isLoadingThis}
-                      onClick={() => {
-                        setMobileDrawerOpen(false);
-                        void handleSelectChat(chat.session_id);
-                      }}
+            </div>
+            <div className="paper-search-box">
+              <svg
+                className="paper-search-icon"
+                viewBox="0 0 18 18"
+                width="14"
+                height="14"
+                fill="none"
+                aria-hidden="true"
+              >
+                <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+                <path
+                  d="M12.2 12.2L15.5 15.5"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                />
+              </svg>
+              <input
+                type="text"
+                placeholder="Search chats..."
+                value={chatSearch}
+                onChange={(e) => setChatSearch(e.target.value)}
+                aria-label="Search chats"
+              />
+              {chatSearch && (
+                <button
+                  type="button"
+                  className="search-clear-btn"
+                  onClick={() => setChatSearch("")}
+                  aria-label="Clear chat filter"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+            <div className="chat-list mobile-drawer-chat-list">
+              {chatsLoading && chats.length === 0 ? (
+                <div className="sidebar-empty">
+                  <p className="muted">Loading your chats...</p>
+                </div>
+              ) : filteredChats.length === 0 ? (
+                <div className="sidebar-empty">
+                  <p className="muted">
+                    {chats.length === 0
+                      ? "No previous chats yet."
+                      : `No chats match "${chatSearch.trim()}".`}
+                  </p>
+                </div>
+              ) : (
+                filteredChats.map((chat) => {
+                  const isActive = chat.session_id === sessionId;
+                  const isLoadingThis = loadingChatId === chat.session_id;
+                  const isConfirmingDelete = confirmDeleteChatId === chat.session_id;
+                  return (
+                    <div
+                      key={chat.session_id}
+                      className={isActive ? "chat-item active" : "chat-item"}
                     >
-                      <span className="chat-item-title">
-                        {isLoadingThis ? "Loading..." : chat.title}
-                      </span>
-                      <span className="chat-item-meta">
-                        <span>{formatChatTime(chat.updated_at_ms)}</span>
-                        <span>
-                          {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
-                          {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
+                      <button
+                        type="button"
+                        className="chat-item-btn"
+                        disabled={isLoadingThis}
+                        onClick={() => {
+                          setMobileDrawerOpen(false);
+                          void handleSelectChat(chat.session_id);
+                        }}
+                      >
+                        <span className="chat-item-title">
+                          {isLoadingThis ? "Loading..." : chat.title}
                         </span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn chat-delete-btn"
-                      onClick={() => void handleDeleteChat(chat.session_id)}
-                      aria-label={`Delete chat ${chat.title}`}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              })
-            )}
+                        <span className="chat-item-meta">
+                          <span>{formatChatTime(chat.updated_at_ms)}</span>
+                          <span>
+                            {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
+                            {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
+                          </span>
+                        </span>
+                      </button>
+                      {isConfirmingDelete ? (
+                        <div className="chat-confirm-inline" role="alert">
+                          <button
+                            type="button"
+                            className="chat-confirm-btn danger"
+                            onClick={() => void handleDeleteChat(chat.session_id)}
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            className="chat-confirm-btn"
+                            onClick={() => setConfirmDeleteChatId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-btn chat-delete-btn"
+                          onClick={() => setConfirmDeleteChatId(chat.session_id)}
+                          aria-label={`Delete chat ${chat.title}`}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
         <div className="mobile-drawer-footer">
           {accessToken ? (
@@ -2215,7 +2554,7 @@ export function App() {
             <circle cx="10" cy="10" r="1.4" fill="currentColor" />
             <circle cx="15" cy="10" r="1.4" fill="currentColor" />
           </svg>
-          <span>More</span>
+          <span>Lab / Ops</span>
           {apiErrorCount > 0 && <span className="mobile-bottom-dot" aria-hidden="true" />}
         </button>
       </nav>
@@ -2226,7 +2565,11 @@ export function App() {
           initialPaper={viewingPaper}
           accessToken={accessToken}
           initialSearchQuery=""
-          onClose={() => setViewingPaperId(null)}
+          initialPage={viewingPaperPage}
+          onClose={() => {
+            setViewingPaperId(null);
+            setViewingPaperPage(undefined);
+          }}
           onAskAboutPaper={(pid) => {
             setSelectedPaperIds([pid]);
             setView("workspace");

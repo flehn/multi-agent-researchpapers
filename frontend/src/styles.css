@@ -1,6 +1,6 @@
 :root {
   color-scheme: light;
-  --font-sans: "DM Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --font-display: "Cormorant Garamond", Georgia, "Times New Roman", serif;
   --font-serif: "Cormorant Garamond", Georgia, "Times New Roman", serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -14,12 +14,13 @@
   --border-strong: #cbc6bc;
 
   --obsidian: #141413;
+  --ink: #141413;
   --obsidian-soft: #22211f;
   --obsidian-muted: #9e9a92;
 
   --text: #141413;
   --text-secondary: #484641;
-  --muted: #7f7b73;
+  --muted: #5f5c55;
 
   --accent: #141413;
   --accent-hover: #2d2c29;
@@ -71,18 +72,20 @@ body {
 
 button,
 input,
+textarea,
 select {
   font-family: inherit;
 }
 
 button:focus-visible,
-select:focus-visible {
-  outline: 1px solid var(--obsidian);
+a:focus-visible,
+summary:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--ink);
   outline-offset: 2px;
-}
-
-input:focus-visible {
-  outline: none;
 }
 
 /* Shell & Topbar */
@@ -176,6 +179,17 @@ input:focus-visible {
 
 .btn.secondary:hover:not(:disabled) {
   background: var(--surface-soft);
+}
+
+.btn.danger {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: var(--danger);
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: #732126;
+  border-color: #732126;
 }
 
 .btn:disabled {
@@ -1037,6 +1051,12 @@ input:focus-visible {
   background: var(--surface-tint);
   color: var(--text-secondary);
   font-weight: 500;
+  max-width: 195px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 .paper-details {
@@ -2638,7 +2658,8 @@ input:focus-visible {
   object-fit: cover;
 }
 
-.composer input[type="text"] {
+.composer input[type="text"],
+.composer textarea {
   flex: 1;
   padding: 0.68rem 0.95rem;
   border: 1px solid var(--border-strong);
@@ -2649,7 +2670,8 @@ input:focus-visible {
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
-.composer input:focus {
+.composer input:focus,
+.composer textarea:focus {
   background: var(--panel);
   border-color: var(--accent);
 }

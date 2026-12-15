@@ -40,6 +40,8 @@ class AgentCoreStack(Stack):
         oidc_discovery_url: str,
         allowed_client_ids: list[str],
         ingestion_queue: sqs.IQueue | None = None,
+        opensearch_endpoint: str = "",
+        opensearch_arn: str = "",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -232,6 +234,8 @@ class AgentCoreStack(Stack):
             )
         )
 
+        resolved_search_engine_url = config.search_engine_url or opensearch_endpoint
+
         # AWS::BedrockAgentCore::Runtime enforces a hard maximum of 50 EnvironmentVariables.
         # Only pass dynamic AWS resource references, CDK-configurable overrides, and values
         # that differ from backend/agent/app/config.py Settings defaults; static feature flags,
@@ -259,7 +263,6 @@ class AgentCoreStack(Stack):
             "NEMOTRON_EMBED_URL": config.nemotron_embed_url,
             "NEMOTRON_EMBED_MODEL": config.nemotron_embed_model,
             "RERANKER_PROVIDER": config.reranker_provider,
-            "RERANKER_URL": config.reranker_url,
             "RERANKER_MODEL_ID": config.reranker_model_id,
             "RERANKER_CANDIDATES": str(config.reranker_candidates),
             "RERANKER_BUDGET_MS": str(config.reranker_budget_ms),
@@ -270,18 +273,45 @@ class AgentCoreStack(Stack):
             "SEARCH_ENGINE_COLLECTION": config.search_engine_collection,
             "ENVIRONMENT": config.environment,
         }
-        if config.search_engine_url:
-            runtime_env["SEARCH_ENGINE_URL"] = config.search_engine_url
+        if config.reranker_provider == "openrouter" and config.reranker_url:
+            runtime_env["RERANKER_URL"] = config.reranker_url
+        if config.reranker_aws_region:
+            runtime_env["RERANKER_AWS_REGION"] = config.reranker_aws_region
+        if config.reranker_fallback_embed_model:
+            runtime_env["RERANKER_FALLBACK_EMBED_MODEL"] = config.reranker_fallback_embed_model
+        if resolved_search_engine_url:
+            runtime_env["SEARCH_ENGINE_URL"] = resolved_search_engine_url
         if config.nemotron_secret_name:
             runtime_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
             runtime_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if ingestion_queue is not None:
+            ingestion_queue.grant_send_messages(self.execution_role)
+            runtime_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
+            runtime_env["ASYNC_FACT_EXTRACTION"] = "true"
+        if opensearch_arn:
+            self.execution_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="OpenSearchDomainAccess",
+                    actions=[
+                        "es:ESHttpGet",
+                        "es:ESHttpPost",
+                        "es:ESHttpPut",
+                        "es:ESHttpDelete",
+                        "es:ESHttpHead",
+                    ],
+                    resources=[f"{opensearch_arn}/*"],
+                )
+            )
         if config.reranker_provider == "bedrock":
             self.execution_role.add_to_policy(
                 iam.PolicyStatement(
                     sid="BedrockRerankAccess",
                     actions=["bedrock:Rerank", "bedrock:InvokeModel"],
-                    resources=["*"],
+                    resources=[
+                        f"arn:{self.partition}:bedrock:*::foundation-model/cohere.rerank-*",
+                        f"arn:{self.partition}:bedrock:*::foundation-model/amazon.rerank-*",
+                    ],
                 )
             )
 
@@ -368,7 +398,7 @@ class AgentCoreStack(Stack):
             self.batch_ingestion_worker.add_to_role_policy(
                 iam.PolicyStatement(
                     sid="WorkerCatalogDedupRead",
-                    actions=["dynamodb:GetItem"],
+                    actions=["dynamodb:GetItem", "dynamodb:Query"],
                     resources=[agent_storage_table_arn],
                 )
             )

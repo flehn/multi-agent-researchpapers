@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_ec2 as ec2
+from aws_cdk import aws_iam as iam
+from aws_cdk import aws_opensearchservice as opensearch
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_sqs as sqs
 from config import PlatformConfig
@@ -9,7 +12,7 @@ from constructs import Construct
 
 
 class DataStack(Stack):
-    """Amazon DynamoDB tables, S3 Papers bucket, and optional SQS async ingestion queue."""
+    """Amazon DynamoDB tables, S3 Papers bucket, optional SQS queue, and optional OpenSearch domain."""
 
     def __init__(
         self,
@@ -17,6 +20,8 @@ class DataStack(Stack):
         construct_id: str,
         *,
         config: PlatformConfig,
+        vpc: ec2.IVpc | None = None,
+        opensearch_sg: ec2.ISecurityGroup | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -162,6 +167,77 @@ class DataStack(Stack):
             )
             CfnOutput(self, "IngestionQueueUrl", value=self.ingestion_queue.queue_url)
             CfnOutput(self, "IngestionQueueArn", value=self.ingestion_queue.queue_arn)
+
+        self.opensearch_domain: opensearch.Domain | None = None
+        self.opensearch_endpoint: str = ""
+        self.opensearch_arn: str = ""
+        if config.enable_opensearch and vpc is not None and opensearch_sg is not None:
+            domain_name = f"{config.prefix}-search"[:28].rstrip("-").lower()
+            private_subnets = vpc.select_subnets(
+                subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS,
+                one_per_az=True,
+            ).subnets
+            if config.opensearch_data_nodes == 1:
+                selected_subnets = private_subnets[:1]
+                zone_awareness = opensearch.ZoneAwarenessConfig(enabled=False)
+            else:
+                az_count = (
+                    3
+                    if len(private_subnets) >= 3 and config.opensearch_data_nodes % 3 == 0
+                    else min(2, len(private_subnets))
+                )
+                selected_subnets = private_subnets[:az_count]
+                zone_awareness = opensearch.ZoneAwarenessConfig(
+                    enabled=az_count > 1,
+                    availability_zone_count=az_count if az_count > 1 else None,
+                )
+
+            self.opensearch_domain = opensearch.Domain(
+                self,
+                "HybridSearchDomain",
+                domain_name=domain_name,
+                version=opensearch.EngineVersion.OPENSEARCH_2_17,
+                vpc=vpc,
+                vpc_subnets=[ec2.SubnetSelection(subnets=selected_subnets)],
+                security_groups=[opensearch_sg],
+                capacity=opensearch.CapacityConfig(
+                    data_nodes=config.opensearch_data_nodes,
+                    data_node_instance_type=config.opensearch_instance_type,
+                    multi_az_with_standby_enabled=False,
+                ),
+                ebs=opensearch.EbsOptions(
+                    enabled=True,
+                    volume_size=config.opensearch_volume_size_gb,
+                    volume_type=ec2.EbsDeviceVolumeType.GP3,
+                ),
+                zone_awareness=zone_awareness,
+                enforce_https=True,
+                tls_security_policy=opensearch.TLSSecurityPolicy.TLS_1_2,
+                node_to_node_encryption=True,
+                encryption_at_rest=opensearch.EncryptionAtRestOptions(enabled=True),
+                access_policies=[
+                    iam.PolicyStatement(
+                        sid="AllowAccountOpenSearchHttpAccess",
+                        effect=iam.Effect.ALLOW,
+                        principals=[iam.AccountRootPrincipal()],
+                        actions=[
+                            "es:ESHttpGet",
+                            "es:ESHttpPost",
+                            "es:ESHttpPut",
+                            "es:ESHttpDelete",
+                            "es:ESHttpHead",
+                        ],
+                        resources=[
+                            f"arn:{self.partition}:es:{self.region}:{self.account}:domain/{domain_name}/*"
+                        ],
+                    )
+                ],
+                removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+            )
+            self.opensearch_endpoint = f"https://{self.opensearch_domain.domain_endpoint}"
+            self.opensearch_arn = self.opensearch_domain.domain_arn
+            CfnOutput(self, "OpenSearchDomainEndpoint", value=self.opensearch_endpoint)
+            CfnOutput(self, "OpenSearchDomainArn", value=self.opensearch_arn)
 
         CfnOutput(self, "SessionsTableName", value=self.table.table_name)
         CfnOutput(self, "SessionsTableArn", value=self.table.table_arn)

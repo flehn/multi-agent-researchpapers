@@ -39,9 +39,10 @@ class PlatformConfig:
     enable_async_ingestion: bool = False
     async_ingestion_max_concurrency: int = 10
     auto_crawl_references: bool = True
-    crawl_max_depth: int = 3
-    crawl_max_papers: int = 150
-    crawl_max_refs_per_paper: int = 25
+    crawl_max_depth: int = 1
+    crawl_max_papers: int = 15
+    crawl_max_refs_per_paper: int = 10
+    crawl_max_active_jobs: int = 2
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
@@ -49,8 +50,8 @@ class PlatformConfig:
 
     max_azs: int = 2
     nat_gateways: int = 1
-    bff_cpu: int = 256
-    bff_memory_mib: int = 512
+    bff_cpu: int = 512
+    bff_memory_mib: int = 2048
     bff_min_capacity: int = 1
     agentcore_network_mode: str = "VPC"
     model_provider: str = "openrouter"
@@ -68,18 +69,24 @@ class PlatformConfig:
     nemotron_secret_name: str = "prod_openrouter_api_key_research_papers"
     nemotron_sagemaker_endpoint: str = ""
 
-    reranker_provider: str = "openrouter"
+    reranker_provider: str = "bedrock"
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
-    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
+    reranker_model_id: str = "cohere.rerank-v3-5:0"
+    reranker_aws_region: str = ""
+    reranker_fallback_embed_model: str = "google/gemini-embedding-2"
     reranker_candidates: int = 20
-    reranker_budget_ms: int = 800
+    reranker_budget_ms: int = 2000
     reranker_skip_margin: float = 0.12
 
     retrieval_mode: str = "hybrid"
     bm25_candidates: int = 20
-    search_engine_backend: str = "dynamodb"
+    search_engine_backend: str = "opensearch"
     search_engine_url: str = ""
     search_engine_collection: str = "paper_chunks"
+    enable_opensearch: bool = True
+    opensearch_instance_type: str = "t3.medium.search"
+    opensearch_volume_size_gb: int = 30
+    opensearch_data_nodes: int = 1
 
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
@@ -110,6 +117,20 @@ class PlatformConfig:
         env_name = str(scope.node.try_get_context("environment") or "dev")
         is_prod = env_name.lower() == "prod"
 
+        search_engine_backend = str(
+            scope.node.try_get_context("search_engine_backend") or "opensearch"
+        ).lower()
+        enable_opensearch = _as_bool(
+            scope.node.try_get_context("enable_opensearch"),
+            search_engine_backend == "opensearch",
+        )
+        raw_fallback_embed = scope.node.try_get_context("reranker_fallback_embed_model")
+        reranker_fallback_embed_model = (
+            str(raw_fallback_embed).strip()
+            if raw_fallback_embed is not None
+            else "google/gemini-embedding-2"
+        )
+
         return cls(
             project_name=str(scope.node.try_get_context("project_name") or "paper-qa"),
             environment=env_name,
@@ -132,13 +153,16 @@ class PlatformConfig:
                 scope.node.try_get_context("auto_crawl_references"), True
             ),
             crawl_max_depth=max(
-                1, min(6, int(scope.node.try_get_context("crawl_max_depth") or 3))
+                1, min(6, int(scope.node.try_get_context("crawl_max_depth") or 1))
             ),
             crawl_max_papers=max(
-                1, min(500, int(scope.node.try_get_context("crawl_max_papers") or 150))
+                1, min(500, int(scope.node.try_get_context("crawl_max_papers") or 15))
             ),
             crawl_max_refs_per_paper=max(
-                1, min(100, int(scope.node.try_get_context("crawl_max_refs_per_paper") or 25))
+                1, min(100, int(scope.node.try_get_context("crawl_max_refs_per_paper") or 10))
+            ),
+            crawl_max_active_jobs=max(
+                1, min(20, int(scope.node.try_get_context("crawl_max_active_jobs") or 2))
             ),
             enable_code_interpreter=_as_bool(
                 scope.node.try_get_context("enable_code_interpreter"), True
@@ -154,9 +178,15 @@ class PlatformConfig:
             ),
             max_azs=int(scope.node.try_get_context("max_azs") or (3 if is_prod else 2)),
             nat_gateways=int(scope.node.try_get_context("nat_gateways") or (2 if is_prod else 1)),
-            bff_cpu=int(scope.node.try_get_context("bff_cpu") or 256),
-            bff_memory_mib=int(scope.node.try_get_context("bff_memory_mib") or 512),
-            bff_min_capacity=max(1, int(scope.node.try_get_context("bff_min_capacity") or 1)),
+            bff_cpu=int(scope.node.try_get_context("bff_cpu") or 512),
+            bff_memory_mib=int(scope.node.try_get_context("bff_memory_mib") or 2048),
+            bff_min_capacity=max(
+                1,
+                int(
+                    scope.node.try_get_context("bff_min_capacity")
+                    or (2 if is_prod else 1)
+                ),
+            ),
             agentcore_network_mode=str(
                 scope.node.try_get_context("agentcore_network_mode") or "VPC"
             ).upper(),
@@ -206,7 +236,7 @@ class PlatformConfig:
                 scope.node.try_get_context("nemotron_sagemaker_endpoint") or ""
             ),
             reranker_provider=str(
-                scope.node.try_get_context("reranker_provider") or "openrouter"
+                scope.node.try_get_context("reranker_provider") or "bedrock"
             ).lower(),
             reranker_url=str(
                 scope.node.try_get_context("reranker_url")
@@ -214,15 +244,19 @@ class PlatformConfig:
             ),
             reranker_model_id=str(
                 scope.node.try_get_context("reranker_model_id")
-                or "nvidia/nemotron-3.5-rerank-8b:free"
+                or "cohere.rerank-v3-5:0"
             ),
+            reranker_aws_region=str(
+                scope.node.try_get_context("reranker_aws_region") or ""
+            ).strip(),
+            reranker_fallback_embed_model=reranker_fallback_embed_model,
             reranker_candidates=int(
                 scope.node.try_get_context("reranker_candidates") or 20
             ),
             reranker_budget_ms=int(
                 scope.node.try_get_context("reranker_budget_ms")
                 if scope.node.try_get_context("reranker_budget_ms") is not None
-                else 800
+                else 2000
             ),
             reranker_skip_margin=float(
                 scope.node.try_get_context("reranker_skip_margin")
@@ -233,12 +267,20 @@ class PlatformConfig:
                 scope.node.try_get_context("retrieval_mode") or "hybrid"
             ).lower(),
             bm25_candidates=int(scope.node.try_get_context("bm25_candidates") or 20),
-            search_engine_backend=str(
-                scope.node.try_get_context("search_engine_backend") or "dynamodb"
-            ).lower(),
+            search_engine_backend=search_engine_backend,
             search_engine_url=str(scope.node.try_get_context("search_engine_url") or ""),
             search_engine_collection=str(
                 scope.node.try_get_context("search_engine_collection") or "paper_chunks"
+            ),
+            enable_opensearch=enable_opensearch,
+            opensearch_instance_type=str(
+                scope.node.try_get_context("opensearch_instance_type") or "t3.medium.search"
+            ),
+            opensearch_volume_size_gb=max(
+                10, int(scope.node.try_get_context("opensearch_volume_size_gb") or 30)
+            ),
+            opensearch_data_nodes=max(
+                1, int(scope.node.try_get_context("opensearch_data_nodes") or 1)
             ),
             auth_callback_urls=_as_str_tuple(
                 scope.node.try_get_context("auth_callback_urls"),

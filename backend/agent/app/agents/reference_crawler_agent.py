@@ -241,20 +241,31 @@ def build_reference_crawler_tools(
     ) -> str:
         """Search arXiv and OpenAlex for an open-access PDF URL given a paper title or DOI."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
-        res = await search_open_access_pdf(
-            query=query,
-            doi=doi,
+        raw_res = await search_open_access_pdf(
+            query=query or None,
+            doi=doi or None,
             http_client=http_client,
         )
+        candidates: list[dict[str, Any]] = (
+            list(raw_res) if isinstance(raw_res, list) else ([raw_res] if isinstance(raw_res, dict) else [])
+        )
+        found = bool(candidates)
         wm.record_trace(
             REFERENCE_CRAWLER_AGENT_NAME,
             "tool",
             "lookup_open_access_pdf",
             query=query[:120],
             doi=doi[:80],
-            found=bool(res.get("found")),
+            found=found,
+            count=len(candidates),
         )
-        return json.dumps(res)
+        return json.dumps(
+            {
+                "found": found,
+                "count": len(candidates),
+                "candidates": candidates,
+            }
+        )
 
     @tool(context=True)
     async def inspect_webpage(
@@ -514,6 +525,7 @@ async def run_reference_crawler_agent(
     for idx, model_override in enumerate(candidate_overrides):
         local_wm = SharedWorkingMemory()
         agent: Agent | None = None
+        merged_wm = False
         try:
             agent, model_used = build_reference_crawler_agent(
                 settings=settings,
@@ -556,6 +568,7 @@ async def run_reference_crawler_agent(
             saved_ids = list(local_wm.get("saved_paper_ids") or [])
             if parent_wm is not None:
                 parent_wm.merge_child_trace(local_wm)
+                merged_wm = True
             return ReferenceCrawlerResult(
                 status="completed" if merged else "no_references",
                 paper_id=doc.metadata.paper_id,
@@ -579,6 +592,8 @@ async def run_reference_crawler_agent(
                 )
                 continue
         finally:
+            if parent_wm is not None and not merged_wm:
+                parent_wm.merge_child_trace(local_wm)
             if owns_workspace:
                 await workspace.flush_and_cleanup(agent)
             elif agent is not None and hasattr(agent, "cleanup"):

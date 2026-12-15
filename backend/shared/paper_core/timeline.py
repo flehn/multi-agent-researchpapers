@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from paper_core.traces import ExecutionTraceRecord
 
-TimelineSource = Literal["BFF ECS", "AgentCore", "Decision 1", "Tool", "Trace"]
+TimelineSource = Literal["BFF ECS", "AgentCore", "Batch Worker", "Decision 1", "Tool", "Trace"]
 TimelineLevel = Literal["info", "warn", "error"]
 
 _PING_PATTERNS = ('"GET /ping', "GET /ping HTTP", "/ping HTTP/1.1")
@@ -87,6 +87,102 @@ def _trace_event_to_entry(
     layer = str(ev.get("layer") or "")
     d = ev.get("details") or {}
 
+    if name in ("FactVerification", "FactVerificationFallback"):
+        model_id = d.get("model_id") or "gemini-decision-1"
+        lat_ms = d.get("latency_ms")
+        lat_str = f", {lat_ms / 1000:.2f}s" if isinstance(lat_ms, (int, float)) else ""
+        ctx = str(d.get("context") or "").strip()
+        ctx_str = f" [{ctx[:60]}]" if ctx else ""
+        if name == "FactVerificationFallback":
+            err = str(d.get("error") or "verification unavailable")[:180]
+            return TimelineEntry(
+                timestamp_ms=ts_ms,
+                time_utc=_format_utc(ts_ms),
+                offset_ms=offset_ms,
+                source="Decision 1",
+                level="warn",
+                event=f"FactVerificationFallback{ctx_str}: {err}",
+            )
+        verified = int(d.get("verified_count") or 0)
+        total = int(d.get("total_claims") or 0)
+        rejected = int(d.get("rejected_count") or 0)
+        avg_p = d.get("avg_support_probability")
+        avg_str = f", avg_p={float(avg_p):.2f}" if isinstance(avg_p, (int, float)) else ""
+        rej_str = f", {rejected} rejected" if rejected else ""
+        return TimelineEntry(
+            timestamp_ms=ts_ms,
+            time_utc=_format_utc(ts_ms),
+            offset_ms=offset_ms,
+            source="Decision 1",
+            level="info",
+            event=f"FactVerification ({model_id}{lat_str}){ctx_str}: {verified}/{total} verified{rej_str}{avg_str}",
+        )
+
+    if name == "FactExtraction":
+        created = int(d.get("facts_created") or 0)
+        verified = int(d.get("facts_verified") or 0)
+        rejected = int(d.get("facts_rejected") or 0)
+        title = str(d.get("title") or d.get("paper_id") or "paper")[:80]
+        lat_ms = d.get("latency_ms")
+        lat_str = f", {lat_ms / 1000:.2f}s" if isinstance(lat_ms, (int, float)) else ""
+        rej_str = f", {rejected} rejected" if rejected else ""
+        return TimelineEntry(
+            timestamp_ms=ts_ms,
+            time_utc=_format_utc(ts_ms),
+            offset_ms=offset_ms,
+            source="Tool",
+            level="info",
+            event=f"FactExtraction: {created} fact(s) extracted ({verified} verified{rej_str}) for '{title}'{lat_str}",
+        )
+
+    if name == "FactExtractionEnqueued":
+        title = str(d.get("title") or d.get("paper_id") or "paper")[:80]
+        pid = str(d.get("paper_id") or "")
+        return TimelineEntry(
+            timestamp_ms=ts_ms,
+            time_utc=_format_utc(ts_ms),
+            offset_ms=offset_ms,
+            source="Tool",
+            level="info",
+            event=f"FactExtractionEnqueued: queued async extraction for '{title}' ({pid})",
+        )
+
+    if name == "CrossPaperFactSynthesis":
+        combined = int(d.get("combined_facts_created") or 0)
+        others = d.get("other_papers_considered") or []
+        other_cnt = len(others) if isinstance(others, list) else int(d.get("retrieved_candidate_count") or 0)
+        superseded = d.get("superseded_fact_ids") or []
+        sup_cnt = len(superseded) if isinstance(superseded, list) else 0
+        lat_ms = d.get("latency_ms")
+        lat_str = f" ({lat_ms / 1000:.2f}s)" if isinstance(lat_ms, (int, float)) else ""
+        sup_str = f", {sup_cnt} superseded" if sup_cnt else ""
+        return TimelineEntry(
+            timestamp_ms=ts_ms,
+            time_utc=_format_utc(ts_ms),
+            offset_ms=offset_ms,
+            source="Tool",
+            level="info",
+            event=f"CrossPaperFactSynthesis: {combined} combined fact(s) across {other_cnt} related paper(s){sup_str}{lat_str}",
+        )
+
+    if name == "ReferenceCrawlDiscovered":
+        count = int(d.get("discovered_count") or 0)
+        seed_title = str(d.get("seed_paper_title") or d.get("seed_paper_id") or "paper")[:80]
+        depth = d.get("depth")
+        depth_str = f"depth={depth}" if depth is not None else ""
+        lat_ms = d.get("latency_ms")
+        lat_str = f"{lat_ms / 1000:.2f}s" if isinstance(lat_ms, (int, float)) else ""
+        meta_bits = ", ".join(b for b in (depth_str, lat_str) if b)
+        suffix = f" ({meta_bits})" if meta_bits else ""
+        return TimelineEntry(
+            timestamp_ms=ts_ms,
+            time_utc=_format_utc(ts_ms),
+            offset_ms=offset_ms,
+            source="Tool",
+            level="info",
+            event=f"ReferenceCrawlDiscovered: {count} reference(s) found from '{seed_title}'{suffix}",
+        )
+
     if agent_name == "decision_model" or name.startswith(("IngestionGate", "QueryRouter", "ClaimVerification")):
         verdict = d.get("verdict") or d.get("route") or d.get("action") or ""
         model_id = d.get("model_id") or "gemini-decision-1"
@@ -99,6 +195,8 @@ def _trace_event_to_entry(
             parts.append(f"paywalled={d['is_paywalled_prob']:.2f}")
         if isinstance(d.get("prompt_injection_prob"), (int, float)):
             parts.append(f"injection={d['prompt_injection_prob']:.2f}")
+        if isinstance(d.get("supported_count"), int) and isinstance(d.get("total_claims"), int):
+            parts.append(f"supported={d['supported_count']}/{d['total_claims']}")
         if d.get("image_kind"):
             parts.append(f"image_kind={d['image_kind']}")
         extra = f" ({', '.join(parts)})" if parts else ""
@@ -388,12 +486,19 @@ def build_trace_timeline(
     region_name: str = "us-east-1",
     bff_log_group: str = "",
     agentcore_log_group_prefix: str = "",
+    batch_worker_log_group: str = "",
     agent_runtime_arn: str = "",
     include_cloudwatch: bool = True,
     pre_window_ms: int = 15_000,
     post_window_ms: int = 30_000,
 ) -> TraceTimelineResponse:
     """Build a unified End-to-End Timeline merging trace events and CloudWatch Logs."""
+    import os
+
+    effective_batch_worker_lg = (
+        batch_worker_log_group or os.getenv("BATCH_WORKER_LOG_GROUP_NAME", "")
+    ).strip()
+
     entries: list[TimelineEntry] = [
         TimelineEntry(
             timestamp_ms=trace.started_at_ms,
@@ -415,7 +520,9 @@ def build_trace_timeline(
     cw_groups: list[str] = []
     cw_error: str | None = None
 
-    wants_cw = include_cloudwatch and bool(bff_log_group or agentcore_log_group_prefix)
+    wants_cw = include_cloudwatch and bool(
+        bff_log_group or agentcore_log_group_prefix or effective_batch_worker_lg
+    )
     if wants_cw:
         try:
             client = logs_client or boto3.client("logs", region_name=region_name)
@@ -432,6 +539,8 @@ def build_trace_timeline(
                     agent_runtime_arn=agent_runtime_arn,
                 ):
                     targets.append((lg, "AgentCore"))
+            if effective_batch_worker_lg:
+                targets.append((effective_batch_worker_lg, "Batch Worker"))
 
             for lg_name, src in targets:
                 try:

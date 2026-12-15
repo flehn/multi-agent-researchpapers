@@ -181,8 +181,8 @@ def build_agents_overview(
             name="download_and_preview_paper",
             category="ingestion",
             description=(
-                "Download a paper PDF/text into Strands Stash outside context and return Page 1 "
-                "preview plus `paper_key` and `stash_full_text_path`."
+                "Download a paper PDF/text into an ephemeral local staging directory outside context "
+                "and return Page 1 preview plus `paper_key` and `stash_full_text_path`."
             ),
             source="app.agents.tools.build_ingestion_tools",
         ),
@@ -202,7 +202,7 @@ def build_agents_overview(
             disabled_reason="" if settings.enable_download_agent else "ENABLE_DOWNLOAD_AGENT=false",
             delegates_to_agent=PAPER_DOWNLOAD_AGENT_NAME,
             description=(
-                "Delegate finding, downloading into Stash, verifying Page 1, and saving one paper "
+                "Delegate finding, downloading into local staging, verifying Page 1, and saving one paper "
                 "in parallel to the isolated `paper_download_agent` specialist."
             ),
             source="app.agents.download_agent.build_acquire_paper_tool",
@@ -262,11 +262,10 @@ def build_agents_overview(
         AgentToolSpec(
             name="read",
             category="vended",
-            enabled=settings.enable_stash,
-            disabled_reason="" if settings.enable_stash else "ENABLE_STASH=false",
+            enabled=True,
             description=(
-                "Read stashed full-paper text files from the per-session Strands Stash workspace "
-                "without bloating the main context window."
+                "Read staged full-paper text files from the ephemeral per-request local staging "
+                "workspace without bloating the main context window."
             ),
             source="strands.vended_tools.read",
         ),
@@ -323,8 +322,6 @@ def build_agents_overview(
         paper_agent_plugins.insert(0, f"AgentSkills ({len(skill_specs)} skills)")
     if settings.enable_todos:
         paper_agent_plugins.append("Todos")
-    if settings.enable_stash:
-        paper_agent_plugins.append(f"StrandsStash (mount={settings.stash_mount_name})")
 
     paper_agent = AgentDefinitionSpec(
         agent_id="paper_agent",
@@ -341,7 +338,7 @@ def build_agents_overview(
         invoked_by=["POST /api/invocations", "POST /api/invocations/stream", "POST /api/papers/upload"],
         system_prompt=paper_agent_system_prompt,
         dynamic_prompt_notes=[
-            "Appends Stash workspace instructions when ingesting files/links with Stash enabled.",
+            "Appends ephemeral local staging directory instructions when ingesting multi-paper files/links.",
             "Injects `<active_skill name=\"...\">` blocks upfront for skills selected by Gemini Decision 1.",
             "Appends `<available_skills>` catalog via Strands `AgentSkills` plugin for on-demand activation.",
         ],
@@ -385,7 +382,7 @@ def build_agents_overview(
         AgentToolSpec(
             name="download_and_preview_paper",
             category="ingestion",
-            description="Download full PDF into Stash outside context and return Page 1 preview.",
+            description="Download full PDF into ephemeral local staging outside context and return Page 1 preview.",
             source="app.agents.tools.build_ingestion_tools",
         ),
         AgentToolSpec(
@@ -405,7 +402,7 @@ def build_agents_overview(
         AgentToolSpec(
             name="read",
             category="vended",
-            description="Read deeper pages from `stash_full_text_path` only if Page 1 looks suspicious.",
+            description="Read deeper pages from the staged `full_text.md` only if Page 1 looks suspicious.",
             source="strands.vended_tools.read",
         ),
     ]
@@ -414,7 +411,7 @@ def build_agents_overview(
         display_name="Paper Download Specialist",
         role="specialist",
         summary=(
-            "Isolated specialist for single-paper discovery, open-access PDF download into Stash, "
+            "Isolated specialist for single-paper discovery, open-access PDF download into local staging, "
             "Page-1 verification, and persistence with automatic OpenRouter fallback."
         ),
         enabled=settings.enable_download_agent,
@@ -433,12 +430,12 @@ def build_agents_overview(
         ],
         system_prompt=PAPER_DOWNLOAD_SYSTEM_PROMPT,
         dynamic_prompt_notes=[
-            "Appends the per-session Stash paper directory path (`Your Stash paper workspace directory is ...`).",
+            "Appends the ephemeral local staging directory path (`Your local paper staging directory is ...`).",
         ],
         tools=download_tools,
         skill_names=[],
         skill_notes="Purpose-built specialist prompt; delegated to by `paper_agent` during the `paper-ingestion` skill.",
-        plugins=["StrandsStash (memory_manager)", "AgentLoopTracerPlugin", "ToolQuotaHook"],
+        plugins=["LocalStagingWorkspace (ephemeral temp dir)", "AgentLoopTracerPlugin", "ToolQuotaHook"],
         limits={
             "max_turns": settings.download_agent_max_turns,
             "max_total_tokens": settings.download_agent_max_total_tokens,
@@ -458,7 +455,7 @@ def build_agents_overview(
             name="load_paper_references",
             category="ingestion",
             description=(
-                "Extract an ingested paper's references section into Stash (`references.md` + "
+                "Extract an ingested paper's references section into local staging (`references.md` + "
                 "`references_candidates.json`) and return a compact preview."
             ),
             source="app.agents.reference_crawler_agent.build_reference_crawler_tools",
@@ -478,7 +475,7 @@ def build_agents_overview(
         AgentToolSpec(
             name="record_discovered_references",
             category="ingestion",
-            description="Commit curated, deduplicated reference candidates to Stash and the crawl frontier.",
+            description="Commit curated, deduplicated reference candidates to local staging and the crawl frontier.",
             source="app.agents.reference_crawler_agent.build_reference_crawler_tools",
         ),
         AgentToolSpec(
@@ -492,7 +489,7 @@ def build_agents_overview(
         AgentToolSpec(
             name="read",
             category="vended",
-            description="Read full stashed `references.md` if the initial preview is truncated.",
+            description="Read full staged `references.md` if the initial preview is truncated.",
             source="strands.vended_tools.read",
         ),
         AgentToolSpec(
@@ -515,7 +512,7 @@ def build_agents_overview(
             source="app.agents.download_agent.build_acquire_paper_tool",
         ),
     ]
-    crawler_plugins = ["StrandsStash (memory_manager)", "AgentLoopTracerPlugin", "ToolQuotaHook"]
+    crawler_plugins = ["LocalStagingWorkspace (ephemeral temp dir)", "AgentLoopTracerPlugin", "ToolQuotaHook"]
     if settings.enable_todos:
         crawler_plugins.append("Todos")
 
@@ -524,7 +521,7 @@ def build_agents_overview(
         display_name="Reference Crawler Specialist",
         role="specialist",
         summary=(
-            "Inspects bibliographies of newly ingested papers in Stash, resolves open-access DOIs/arXiv "
+            "Inspects bibliographies of newly ingested papers in ephemeral local staging, resolves open-access DOIs/arXiv "
             "links, and feeds deduplicated citation candidates into the durable multi-hop crawl frontier."
         ),
         enabled=settings.enable_reference_crawler,
@@ -539,12 +536,12 @@ def build_agents_overview(
         invoked_by=["Auto-crawl after paper ingestion", "SQS crawl frontier worker"],
         system_prompt=REFERENCE_CRAWLER_SYSTEM_PROMPT,
         dynamic_prompt_notes=[
-            "Appends `max_refs` cap and per-session Stash workspace directory path.",
+            "Appends `max_refs` cap and ephemeral local staging workspace directory path.",
             "Falls back to deterministic bibliography extraction if LLM attempts fail.",
         ],
         tools=crawler_tools,
         skill_names=[],
-        skill_notes="Purpose-built specialist using Stash + Todos checklist; no external SKILL.md skills.",
+        skill_notes="Purpose-built specialist using ephemeral local staging + Todos checklist; no external SKILL.md skills.",
         plugins=crawler_plugins,
         limits={
             "max_depth": settings.reference_crawler_max_depth,
@@ -632,8 +629,8 @@ def build_agents_overview(
         secondary_model_id=(
             settings.gemini_decision_model_id if settings.enable_decision_model else ""
         ),
-        actions=["backfill_facts", "ingest_upload", "ingest_link"],
-        invoked_by=["Post-ingestion pipeline hook", "POST /api/feed/backfill"],
+        actions=["extract_facts", "backfill_facts", "ingest_upload", "ingest_link"],
+        invoked_by=["SQS async fact worker", "Post-ingestion pipeline hook", "POST /api/feed/backfill"],
         system_prompt=FACT_EXTRACTION_SYSTEM_PROMPT,
         dynamic_prompt_notes=[
             f"Builds a section-aware main-body excerpt (up to {DEFAULT_PAPER_EXCERPT_MAX_CHARS:,} chars before References/Appendix).",
@@ -682,8 +679,8 @@ def build_agents_overview(
         secondary_model_id=(
             settings.gemini_decision_model_id if settings.enable_decision_model else ""
         ),
-        actions=["backfill_facts", "ingest_upload", "ingest_link"],
-        invoked_by=["Post-fact-extraction pipeline hook", "POST /api/feed/backfill"],
+        actions=["extract_facts", "backfill_facts", "ingest_upload", "ingest_link"],
+        invoked_by=["SQS async fact worker", "Post-fact-extraction pipeline hook", "POST /api/feed/backfill"],
         system_prompt=CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT,
         dynamic_prompt_notes=[
             "Queries hybrid RAG excluding the new paper to find related prior facts and evidence chunks.",
@@ -727,7 +724,7 @@ def build_agents_overview(
         enabled=settings.enable_decision_model,
         model_id=settings.gemini_decision_model_id,
         provider="gemini",
-        actions=["ask", "ingest_upload", "ingest_link", "backfill_facts"],
+        actions=["ask", "ingest_upload", "ingest_link", "extract_facts", "backfill_facts"],
         invoked_by=[
             "Pre-ingestion gatekeeper",
             "Pre-flight query router & skill selector",

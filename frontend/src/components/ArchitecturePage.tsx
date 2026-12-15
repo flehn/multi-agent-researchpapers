@@ -500,11 +500,14 @@ export function ArchitecturePage() {
           />
           <div className="arch-editorial-banner-scrim" aria-hidden="true" />
           <div className="arch-editorial-banner-copy">
-            <span className="editorial-kicker">AWS Bedrock AgentCore · Strands Multi-Agent</span>
+            <span className="editorial-kicker">
+              Bedrock AgentCore · OpenSearch Hybrid RAG · Cohere Rerank v3.5
+            </span>
             <h2 className="arch-page-title">System Architecture &amp; Live Flow Simulator</h2>
             <p className="arch-page-subtitle">
-              Select a scenario below to animate live requests, parallel hybrid RAG, S3 presigned
-              uploads, and external MCP paper discovery—or inspect any service node directly.
+              Select a scenario below to animate live requests, Amazon OpenSearch hybrid k-NN +
+              BM25 retrieval, Bedrock Cohere Rerank v3.5 with Gemma/Gemini fallback, S3 presigned
+              uploads, and async SQS/Lambda fact extraction—or inspect any service node directly.
             </p>
           </div>
         </div>
@@ -1163,8 +1166,9 @@ export function ArchitecturePage() {
                 <div className="arch-card arch-empty-node">
                   <h3 className="arch-card-heading">Select any node on the diagram</h3>
                   <p className="arch-card-detail">
-                    Click any AWS service, Bedrock AgentCore component, DynamoDB table, or model API
-                    on the canvas to inspect its role, endpoints, tools, and security boundaries.
+                    Click any AWS service, Bedrock AgentCore component, Amazon OpenSearch +
+                    DynamoDB store, or Cohere/Gemma model API on the canvas to inspect its role,
+                    endpoints, tools, and security boundaries.
                   </p>
                 </div>
               )}

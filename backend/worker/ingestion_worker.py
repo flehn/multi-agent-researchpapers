@@ -190,16 +190,80 @@ def _job_has_remaining_budget(table: Any, job_id: str, fallback_max_papers: int)
     return active_count < eff_max and total_dispatched < hard_cap
 
 
-def _is_in_global_library(catalog_table: Any | None, *, doi: str = "", arxiv_id: str = "") -> bool:
-    """O(1) DynamoDB GetItem pre-check against ``papers/catalog`` to skip already-ingested papers."""
+def _load_catalog_title_url_keys(catalog_table: Any | None) -> set[str]:
+    """Load normalized title/URL dedup keys from ``papers/catalog`` ``meta/`` rows (fail-open)."""
+    if catalog_table is None or not hasattr(catalog_table, "query"):
+        return set()
+    keys: set[str] = set()
+    last_key = None
+    pages = 0
+    try:
+        while pages < 10:
+            query_kwargs: dict[str, Any] = {
+                "KeyConditionExpression": Key("pk").eq(PAPERS_CATALOG_PK)
+                & Key("sk").begins_with("meta/"),
+            }
+            if last_key is not None:
+                query_kwargs["ExclusiveStartKey"] = last_key
+            resp = catalog_table.query(**query_kwargs)
+            pages += 1
+            for item in (resp or {}).get("Items") or []:
+                raw_data = item.get("data") or item.get("value") or item.get("payload")
+                parsed: dict[str, Any] | None = None
+                if isinstance(raw_data, dict):
+                    parsed = raw_data
+                elif isinstance(raw_data, str) and raw_data:
+                    with contextlib.suppress(Exception):
+                        obj = json.loads(raw_data)
+                        if isinstance(obj, dict):
+                            parsed = obj
+                if parsed is None:
+                    # Fallback if item stores top-level title/source_ref directly
+                    parsed = item if isinstance(item, dict) else {}
+                title_val = str(parsed.get("title") or "")
+                url_val = str(parsed.get("source_ref") or parsed.get("url") or "")
+                doi_val = str(parsed.get("doi") or "")
+                arxiv_val = str(parsed.get("arxiv_id") or "")
+                keys |= _dedup_keys(doi=doi_val, arxiv_id=arxiv_val, url=url_val, title=title_val)
+            last_key = (resp or {}).get("LastEvaluatedKey")
+            if not last_key:
+                break
+    except Exception as exc:
+        logger.debug("Catalog meta title/URL preload skipped: %s", exc)
+    return keys
+
+
+def _is_in_global_library(
+    catalog_table: Any | None,
+    *,
+    doi: str = "",
+    arxiv_id: str = "",
+    url: str = "",
+    title: str = "",
+    catalog_keys: set[str] | None = None,
+) -> bool:
+    """O(1) DynamoDB GetItem + title/URL pre-check against ``papers/catalog`` to skip already-ingested papers."""
+    if catalog_keys:
+        cand_keys = _dedup_keys(doi=doi, arxiv_id=arxiv_id, url=url, title=title)
+        if cand_keys and (cand_keys & catalog_keys):
+            return True
+
     if catalog_table is None or not hasattr(catalog_table, "get_item"):
         return False
+
     checks: list[str] = []
     if arxiv_id:
         checks.append(f"arxiv/{arxiv_id}")
     if doi:
         digest = hashlib.sha256(doi.encode("utf-8")).hexdigest()
         checks.append(f"doi/{digest}")
+    norm_url = (url or "").strip().rstrip("/").lower()
+    if norm_url:
+        checks.append(f"url/{hashlib.sha256(norm_url.encode('utf-8')).hexdigest()}")
+    norm_title = _norm_title(title)
+    if len(norm_title) >= 12:
+        checks.append(f"title/{hashlib.sha256(norm_title.encode('utf-8')).hexdigest()}")
+
     for sk in checks:
         try:
             resp = catalog_table.get_item(
@@ -564,6 +628,7 @@ def _append_crawl_candidates_to_ddb(
             return []
 
     local_batch_seen: set[str] = set(seed_keys)
+    catalog_keys = _load_catalog_title_url_keys(catalog_table)
     appended: list[dict[str, Any]] = []
 
     for raw in discovered:
@@ -585,8 +650,15 @@ def _append_crawl_candidates_to_ddb(
         if keys and (keys & local_batch_seen):
             continue
 
-        # O(1) global library pre-check: skip papers already saved in papers/catalog.
-        if _is_in_global_library(catalog_table, doi=doi, arxiv_id=arxiv_id):
+        # Global library pre-check (arxiv/doi + title/URL): skip papers already in papers/catalog.
+        if _is_in_global_library(
+            catalog_table,
+            doi=doi,
+            arxiv_id=arxiv_id,
+            url=url,
+            title=title,
+            catalog_keys=catalog_keys,
+        ):
             local_batch_seen |= keys
             continue
 
@@ -653,6 +725,51 @@ def _append_crawl_candidates_to_ddb(
     return appended
 
 
+def _process_extract_facts_record(
+    body: dict[str, Any],
+    *,
+    agentcore_client: Any,
+    agent_runtime_arn: str,
+) -> None:
+    """Invoke AgentCore ``action="extract_facts"`` asynchronously for a newly ingested paper."""
+    paper_id = str(body.get("paper_id") or "").strip()
+    user_id = str(body.get("user_id") or "anonymous")
+    job_id = str(body.get("job_id") or "").strip()
+    force = bool(body.get("force", False))
+    if not paper_id:
+        return
+
+    payload: dict[str, Any] = {
+        "action": "extract_facts",
+        "paper_id": paper_id,
+        "user_id": user_id,
+        "metadata": {"force": force, "job_id": job_id} if job_id else {"force": force},
+    }
+    if job_id:
+        payload["job_id"] = job_id
+    session_id = _safe_session_id("facts", job_id or "async", paper_id)
+    try:
+        response = agentcore_client.invoke_agent_runtime(
+            agentRuntimeArn=agent_runtime_arn,
+            runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="application/json",
+            payload=json.dumps(payload).encode("utf-8"),
+        )
+        raw_body = response["response"].read().decode("utf-8")
+        resp_json = json.loads(raw_body)
+        logger.info(
+            "extract_facts completed paper_id=%s job_id=%s response=%s",
+            paper_id,
+            job_id or "-",
+            str(resp_json.get("response") or "")[:200],
+        )
+    except Exception as exc:
+        logger.exception("extract_facts failed for paper_id=%s job_id=%s", paper_id, job_id)
+        if _is_transient_exception(exc):
+            raise
+
+
 def _process_crawl_references_record(
     body: dict[str, Any],
     *,
@@ -688,13 +805,16 @@ def _process_crawl_references_record(
         logger.info("Skipping duplicate crawl_references claim job=%s paper=%s", job_id, paper_id)
         return
 
-    payload = {
+    payload: dict[str, Any] = {
         "action": "crawl_references",
         "user_id": user_id,
         "paper_id": paper_id,
         "depth": depth,
         "max_refs_per_paper": max_refs_per_paper,
     }
+    if job_id:
+        payload["job_id"] = job_id
+        payload["metadata"] = {"job_id": job_id}
     session_id = _safe_session_id("crawl", job_id or "single", paper_id)
     try:
         response = agentcore_client.invoke_agent_runtime(
@@ -773,9 +893,17 @@ def process_record(
     queue_url: str = "",
     catalog_table: Any | None = None,
 ) -> None:
-    """Process one SQS record (either ``acquire_paper`` or ``crawl_references``)."""
+    """Process one SQS record (``acquire_paper``, ``crawl_references``, or ``extract_facts``)."""
     body = json.loads(record.get("body") or "{}")
     task_type = str(body.get("task_type") or "acquire_paper").strip()
+
+    if task_type == "extract_facts":
+        _process_extract_facts_record(
+            body,
+            agentcore_client=agentcore_client,
+            agent_runtime_arn=agent_runtime_arn,
+        )
+        return
 
     if task_type == "crawl_references":
         _process_crawl_references_record(
@@ -841,7 +969,7 @@ def process_record(
             message="Downloading and verifying paper...",
         )
 
-    payload = {
+    payload: dict[str, Any] = {
         "action": "acquire_paper",
         "user_id": user_id,
         "url": url,
@@ -849,6 +977,9 @@ def process_record(
         "doi": doi,
         "prompt": notes,
     }
+    if job_id:
+        payload["job_id"] = job_id
+        payload["metadata"] = {"job_id": job_id}
     session_id = _safe_session_id("batch", job_id or "single", item_id or str(index))
 
     try:

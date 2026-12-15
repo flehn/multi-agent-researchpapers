@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   CausalStrength,
   ClaimStance,
@@ -19,8 +19,15 @@ interface AnswerViewProps {
   traceCount?: number;
   modelId?: string;
   onFollowUp?: (question: string) => void;
-  onOpenPaper?: (paperId: string, paperTitle: string) => void;
+  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number) => void;
   disabled?: boolean;
+}
+
+function parseCitationPageNumber(cite: string): number | undefined {
+  const match = cite.match(/\d+/);
+  if (!match) return undefined;
+  const num = parseInt(match[0], 10);
+  return Number.isFinite(num) && num > 0 ? num : undefined;
 }
 
 interface ConfidenceMeta {
@@ -147,15 +154,17 @@ function EvidenceLadder({ rung, label }: { rung: 1 | 2 | 3 | 4; label: string })
 function PaperEvaluationCard({
   paper,
   index,
+  idPrefix,
   expanded,
   onToggle,
   onOpenPaper,
 }: {
   paper: PaperEvidenceEvaluation;
   index: number;
+  idPrefix: string;
   expanded: boolean;
   onToggle: () => void;
-  onOpenPaper?: (paperId: string, paperTitle: string) => void;
+  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number) => void;
 }) {
   const designInfo = DESIGN_META[paper.study_design] ?? DESIGN_META.correlational;
   const stanceInfo = STANCE_META[paper.relevance_stance] ?? STANCE_META.supports;
@@ -164,7 +173,10 @@ function PaperEvaluationCard({
   const ratingLabel = paper.evidence_rating_label || defaultRatingLabel(paper.evidence_rating);
 
   return (
-    <article className={`eval-card ${expanded ? "expanded" : "collapsed"}`} id={`paper-eval-${index}`}>
+    <article
+      className={`eval-card ${expanded ? "expanded" : "collapsed"}`}
+      id={`paper-eval-${idPrefix}-${index}`}
+    >
       <button
         type="button"
         className="eval-card-header"
@@ -343,11 +355,28 @@ function PaperEvaluationCard({
                 {paper.citation_pages.length > 0 && (
                   <>
                     <span className="citation-label">Referenced in paper:</span>
-                    {paper.citation_pages.map((cite, idx) => (
-                      <span key={idx} className="citation-chip">
-                        {cite}
-                      </span>
-                    ))}
+                    {paper.citation_pages.map((cite, idx) => {
+                      const pageNum = parseCitationPageNumber(cite);
+                      return onOpenPaper ? (
+                        <button
+                          key={idx}
+                          type="button"
+                          className="citation-chip citation-chip-btn"
+                          title={
+                            pageNum
+                              ? `Open "${paper.paper_title}" at page ${pageNum}`
+                              : `Open "${paper.paper_title}"`
+                          }
+                          onClick={() => onOpenPaper(paper.paper_id, paper.paper_title, pageNum)}
+                        >
+                          {cite}
+                        </button>
+                      ) : (
+                        <span key={idx} className="citation-chip">
+                          {cite}
+                        </span>
+                      );
+                    })}
                   </>
                 )}
               </div>
@@ -355,7 +384,13 @@ function PaperEvaluationCard({
                 <button
                   type="button"
                   className="open-paper-inline-btn"
-                  onClick={() => onOpenPaper(paper.paper_id, paper.paper_title)}
+                  onClick={() => {
+                    const firstPage =
+                      paper.citation_pages.length > 0
+                        ? parseCitationPageNumber(paper.citation_pages[0])
+                        : undefined;
+                    onOpenPaper(paper.paper_id, paper.paper_title, firstPage);
+                  }}
                 >
                   <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
                     <path
@@ -388,6 +423,7 @@ export function AnswerView({
   onOpenPaper,
   disabled = false,
 }: AnswerViewProps) {
+  const uid = useId();
   const confidence = CONFIDENCE_META[answer.confidence_level] ?? CONFIDENCE_META.moderate;
   const resolvedVisuals = visuals && visuals.length > 0 ? visuals : (answer.visuals ?? []);
   const [selectedGlossaryIdx, setSelectedGlossaryIdx] = useState<number>(0);
@@ -416,7 +452,7 @@ export function AnswerView({
 
   function focusPaper(idx: number) {
     setExpandedPapers((prev) => ({ ...prev, [idx]: true }));
-    const el = document.getElementById(`paper-eval-${idx}`);
+    const el = document.getElementById(`paper-eval-${uid}-${idx}`);
     el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
@@ -669,6 +705,7 @@ export function AnswerView({
                 key={`${paper.paper_id || paper.paper_title}-${idx}`}
                 paper={paper}
                 index={idx}
+                idPrefix={uid}
                 expanded={Boolean(expandedPapers[idx])}
                 onToggle={() => togglePaper(idx)}
                 onOpenPaper={onOpenPaper}

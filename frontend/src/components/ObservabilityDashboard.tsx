@@ -4,23 +4,31 @@ import {
   AgentRole,
   AgentsOverviewResponse,
   ApiCallLog,
+  BatchIngestionJob,
   ClaimVerificationSummary,
   ExecutionTraceRecord,
   LoopEvent,
   QueryRoutingDecision,
   RuntimeConfigMap,
   TraceTimelineResponse,
+  cancelIngestionJob,
   clearApiCallLogs,
   getAgentsOverview,
   getApiCallLogs,
   getRuntimeConfig,
   getTraceTimeline,
+  listIngestionJobs,
   listTraces,
   subscribeApiCallLogs,
 } from "../lib/api";
 import { getAuthConfig, isCognitoConfigured } from "../lib/auth";
 import { AgentsOverviewView } from "./AgentsOverviewView";
-import { ExecutionStoryView } from "./ExecutionStoryView";
+import {
+  ExecutionStoryView,
+  describeRerankerStatus,
+  getRetrievalSloThresholdMs,
+  resolveRuntimeConfigField,
+} from "./ExecutionStoryView";
 
 const AGENT_NAME_ALIASES: Record<string, string> = {
   reference_crawler: "reference_crawler_agent",
@@ -178,8 +186,62 @@ function isDecisionEvent(ev: LoopEvent): boolean {
     ev.agent_name === "decision_model" ||
     ev.event_name.startsWith("IngestionGate") ||
     ev.event_name.startsWith("QueryRouter") ||
-    ev.event_name.startsWith("ClaimVerification")
+    ev.event_name.startsWith("ClaimVerification") ||
+    ev.event_name.startsWith("FactVerification")
   );
+}
+
+function deriveFailureReason(trace: ExecutionTraceRecord): string | null {
+  const directErr = (trace.error ?? "").trim();
+  if (directErr) return directErr;
+
+  const metrics = (trace.metrics ?? {}) as Record<string, unknown>;
+  const stopReason = String(trace.stop_reason ?? metrics.stop_reason ?? "").trim();
+  const metricError = String(metrics.error ?? metrics.failure_reason ?? "").trim();
+
+  if (metricError) {
+    return stopReason && !metricError.includes(stopReason)
+      ? `${metricError} (stop_reason: ${stopReason})`
+      : metricError;
+  }
+
+  const events = trace.events ?? [];
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    const d = (ev.details ?? {}) as Record<string, unknown>;
+    const evErr = String(d.error ?? d.reason ?? d.message ?? "").trim();
+    const isErrEvent =
+      ev.layer === "error" ||
+      String(d.status ?? "").toLowerCase() === "error" ||
+      ev.event_name.toLowerCase().includes("error") ||
+      ev.event_name.toLowerCase().includes("failed") ||
+      ev.event_name.toLowerCase().includes("timeout");
+    if (isErrEvent && evErr) {
+      return `${ev.event_name}: ${evErr}${stopReason ? ` (stop_reason: ${stopReason})` : ""}`;
+    }
+  }
+
+  if (stopReason && trace.status !== "ok") {
+    return `Stopped with reason: ${stopReason}`;
+  }
+
+  if (trace.status === "error") {
+    return "Trace ended with status 'error' without an explicit error payload. Inspect Timeline & CloudWatch Logs for container timeouts, limit exits, or upstream 429/5xx errors.";
+  }
+
+  return null;
+}
+
+function formatJobTimestamp(job: BatchIngestionJob): string {
+  const raw = job.updated_at_ms || job.created_at_ms || job.updated_at || job.created_at;
+  if (typeof raw === "number" && raw > 0) {
+    return new Date(raw).toLocaleString();
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    return Number.isNaN(parsed) ? raw : new Date(parsed).toLocaleString();
+  }
+  return "—";
 }
 
 function extractDecisionSteps(trace: ExecutionTraceRecord): DecisionStepRecord[] {
@@ -451,12 +513,18 @@ function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
 }
 
 export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
-  const [subTab, setSubTab] = useState<"traces" | "agents" | "decisions" | "api">("traces");
+  const [subTab, setSubTab] = useState<"traces" | "jobs" | "agents" | "decisions" | "api">(
+    "traces"
+  );
   const [traces, setTraces] = useState<ExecutionTraceRecord[]>([]);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap | null>(null);
   const [agentsOverview, setAgentsOverview] = useState<AgentsOverviewResponse | null>(null);
   const [agentsLoading, setAgentsLoading] = useState(false);
   const [agentsError, setAgentsError] = useState<string | null>(null);
+  const [jobs, setJobs] = useState<BatchIngestionJob[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(false);
+  const [jobsError, setJobsError] = useState<string | null>(null);
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null);
   const [apiLogs, setApiLogs] = useState<ApiCallLog[]>(() => getApiCallLogs());
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [traceDetailTab, setTraceDetailTab] = useState<
@@ -466,6 +534,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "issues">("all");
   const [agentFilter, setAgentFilter] = useState<string>("all");
   const [actionFilter, setActionFilter] = useState<string>("all");
+  const [jobIdFilter, setJobIdFilter] = useState<string | null>(null);
   const [roleFilter, setRoleFilter] = useState<"all" | AgentRole>("all");
   const [decisionStepFilter, setDecisionStepFilter] = useState<string>("all");
   const [eventAgentFilter, setEventAgentFilter] = useState<string>("all");
@@ -494,32 +563,137 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     [accessToken, cognitoReady]
   );
 
+  const refreshJobs = useCallback(
+    async (silent = false) => {
+      if (cognitoReady && !accessToken) return;
+      if (!silent) {
+        setJobsLoading(true);
+        setJobsError(null);
+      }
+      try {
+        const items = await listIngestionJobs(accessToken, 30);
+        setJobs(items);
+      } catch (err) {
+        if (!silent) {
+          setJobsError(err instanceof Error ? err.message : "Failed to load background crawl jobs");
+        }
+      } finally {
+        if (!silent) setJobsLoading(false);
+      }
+    },
+    [accessToken, cognitoReady]
+  );
+
   const refreshTraces = useCallback(
     async (forceAgentsRefresh = false) => {
       if (cognitoReady && !accessToken) return;
       setLoading(true);
       setFetchError(null);
       try {
+        const serverStatus =
+          statusFilter === "ok" ? "ok" : statusFilter === "issues" ? "error" : undefined;
+        const baseOpts = {
+          limit: 50,
+          agent: agentFilter !== "all" ? agentFilter : undefined,
+          status: serverStatus,
+          jobId: jobIdFilter ?? undefined,
+        };
+
+        const tracesPromise =
+          actionFilter === "ingestion"
+            ? Promise.all([
+                listTraces(accessToken, { ...baseOpts, action: "ingest_upload" }),
+                listTraces(accessToken, { ...baseOpts, action: "ingest_link" }),
+              ]).then(([uploads, links]) => {
+                const seen = new Set<string>();
+                const merged: ExecutionTraceRecord[] = [];
+                for (const item of [...uploads, ...links]) {
+                  if (!seen.has(item.trace_id)) {
+                    seen.add(item.trace_id);
+                    merged.push(item);
+                  }
+                }
+                merged.sort((a, b) => b.started_at_ms - a.started_at_ms);
+                return merged.slice(0, 50);
+              })
+            : listTraces(accessToken, {
+                ...baseOpts,
+                action: actionFilter !== "all" ? actionFilter : undefined,
+              });
+
         const [items, cfg] = await Promise.all([
-          listTraces(accessToken, 50),
-          getRuntimeConfig(accessToken).catch(() => null),
+          tracesPromise,
+          runtimeConfig ? Promise.resolve(runtimeConfig) : getRuntimeConfig(accessToken).catch(() => null),
         ]);
         setTraces(items);
         if (cfg) setRuntimeConfig(cfg);
-        setSelectedTraceId((prev) => prev ?? items[0]?.trace_id ?? null);
+        setSelectedTraceId((prev) =>
+          prev && items.some((t) => t.trace_id === prev) ? prev : items[0]?.trace_id ?? null
+        );
       } catch (err) {
         setFetchError(err instanceof Error ? err.message : "Failed to load traces");
       } finally {
         setLoading(false);
       }
-      void refreshAgentsOverview(forceAgentsRefresh);
+      if (forceAgentsRefresh || !agentsOverview) {
+        void refreshAgentsOverview(forceAgentsRefresh);
+      }
     },
-    [accessToken, cognitoReady, refreshAgentsOverview]
+    [
+      accessToken,
+      cognitoReady,
+      agentFilter,
+      actionFilter,
+      statusFilter,
+      jobIdFilter,
+      runtimeConfig,
+      agentsOverview,
+      refreshAgentsOverview,
+    ]
   );
 
   useEffect(() => {
     void refreshTraces(false);
   }, [refreshTraces]);
+
+  useEffect(() => {
+    void refreshJobs(false);
+  }, [refreshJobs]);
+
+  const hasActiveJobs = useMemo(
+    () => jobs.some((j) => j.status === "running" || j.status === "queued"),
+    [jobs]
+  );
+
+  useEffect(() => {
+    if (subTab !== "jobs" || !hasActiveJobs) return;
+    const timer = window.setInterval(() => {
+      void refreshJobs(true);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [subTab, hasActiveJobs, refreshJobs]);
+
+  const handleCancelJob = async (jobId: string) => {
+    setCancellingJobId(jobId);
+    setJobsError(null);
+    try {
+      const updated = await cancelIngestionJob(jobId, accessToken);
+      setJobs((prev) => prev.map((j) => (j.job_id === updated.job_id ? updated : j)));
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : "Failed to cancel crawl job");
+    } finally {
+      setCancellingJobId(null);
+    }
+  };
+
+  const handleInspectJobTraces = (jobId: string) => {
+    setJobIdFilter(jobId);
+    setActionFilter("all");
+    setAgentFilter("all");
+    setStatusFilter("all");
+    setSearch("");
+    setSubTab("traces");
+  };
 
   const combinedInfraConfig = useMemo<RuntimeConfigMap>(() => {
     const authCfg = getAuthConfig();
@@ -615,7 +789,19 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     return traces.filter((t) => {
       if (statusFilter === "ok" && t.status !== "ok") return false;
       if (statusFilter === "issues" && t.status === "ok") return false;
-      if (actionFilter !== "all" && t.action !== actionFilter) return false;
+      if (actionFilter === "ingestion") {
+        if (t.action !== "ingest_upload" && t.action !== "ingest_link") return false;
+      } else if (actionFilter !== "all" && t.action !== actionFilter) {
+        return false;
+      }
+      if (jobIdFilter) {
+        const metricsJobId = String((t.metrics as Record<string, unknown> | undefined)?.job_id ?? "");
+        const matchesJob =
+          t.job_id === jobIdFilter ||
+          metricsJobId === jobIdFilter ||
+          (t.session_id || "").includes(jobIdFilter);
+        if (!matchesJob) return false;
+      }
       const agentInfo = traceAgentsMap.get(t.trace_id) ?? getTraceAgents(t);
       if (agentFilter !== "all" && !agentInfo.all.includes(agentFilter)) return false;
       if (q) {
@@ -632,7 +818,30 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
       }
       return true;
     });
-  }, [traces, statusFilter, actionFilter, agentFilter, search, traceAgentsMap, agentsById]);
+  }, [traces, statusFilter, actionFilter, agentFilter, jobIdFilter, search, traceAgentsMap, agentsById]);
+
+  const filteredJobs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (statusFilter === "ok" && job.status !== "completed" && job.status !== "running") {
+        return false;
+      }
+      if (
+        statusFilter === "issues" &&
+        job.status !== "failed" &&
+        job.status !== "completed_with_errors" &&
+        job.status !== "cancelled" &&
+        (job.failed_count ?? 0) === 0
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = `${job.job_id} ${job.job_type ?? ""} ${job.status} ${job.seed_title ?? ""} ${job.seed_paper_title ?? ""} ${job.filename ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [jobs, statusFilter, search]);
 
   const filteredDecisionSteps = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -854,6 +1063,13 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           </button>
           <button
             type="button"
+            className={subTab === "jobs" ? "seg-btn active" : "seg-btn"}
+            onClick={() => setSubTab("jobs")}
+          >
+            Background Crawls &amp; Jobs ({jobs.length})
+          </button>
+          <button
+            type="button"
             className={subTab === "agents" ? "seg-btn active" : "seg-btn"}
             onClick={() => setSubTab("agents")}
           >
@@ -910,8 +1126,10 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
               >
                 <option value="all">All actions</option>
                 <option value="ask">ask</option>
+                <option value="ingestion">ingestion (upload + link)</option>
                 <option value="ingest_link">ingest_link</option>
                 <option value="ingest_upload">ingest_upload</option>
+                <option value="extract_facts">extract_facts</option>
                 <option value="backfill_facts">backfill_facts</option>
                 <option value="crawl_references">crawl_references</option>
                 <option value="generate_image">generate_image</option>
@@ -943,6 +1161,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
               <option value="IngestionGate">IngestionGate</option>
               <option value="QueryRouter">QueryRouter</option>
               <option value="ClaimVerification">ClaimVerification</option>
+              <option value="FactVerification">FactVerification</option>
             </select>
           )}
 
@@ -951,13 +1170,24 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             placeholder={
               subTab === "agents"
                 ? "Search agents, tools, prompts, skills..."
-                : "Search traces, agents, prompts, skills, thoughts..."
+                : subTab === "jobs"
+                  ? "Search crawl jobs by seed title or job_id..."
+                  : "Search traces, agents, prompts, skills, thoughts..."
             }
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
 
-          {subTab !== "api" ? (
+          {subTab === "jobs" ? (
+            <button
+              type="button"
+              className="btn secondary"
+              disabled={jobsLoading}
+              onClick={() => void refreshJobs(false)}
+            >
+              {jobsLoading ? "Refreshing..." : "Refresh Jobs"}
+            </button>
+          ) : subTab !== "api" ? (
             <button
               type="button"
               className="btn secondary"
@@ -974,16 +1204,73 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         </div>
       </div>
 
-      {fetchError && subTab !== "agents" && <div className="banner-error">{fetchError}</div>}
+      {subTab === "traces" && (
+        <div className="obs-quick-filters" role="group" aria-label="Quick trace filters">
+          <span className="obs-quick-label">Quick filter:</span>
+          {(
+            [
+              { id: "all", label: "All", action: "all", agent: "all" },
+              { id: "ask", label: "Q&A (ask)", action: "ask", agent: "all" },
+              { id: "ingestion", label: "Ingestion", action: "ingestion", agent: "all" },
+              {
+                id: "crawler",
+                label: "Reference Crawler",
+                action: "crawl_references",
+                agent: "all",
+              },
+            ] as const
+          ).map((pill) => {
+            const isActive =
+              !jobIdFilter && actionFilter === pill.action && agentFilter === pill.agent;
+            return (
+              <button
+                key={pill.id}
+                type="button"
+                className={isActive ? "chip-btn active" : "chip-btn"}
+                onClick={() => {
+                  setJobIdFilter(null);
+                  setActionFilter(pill.action);
+                  setAgentFilter(pill.agent);
+                }}
+              >
+                {pill.label}
+              </button>
+            );
+          })}
+
+          {jobIdFilter && (
+            <span className="obs-active-job-pill">
+              <span>
+                Job: <code>{jobIdFilter}</code>
+              </span>
+              <button
+                type="button"
+                className="obs-active-job-clear"
+                onClick={() => setJobIdFilter(null)}
+                aria-label="Clear job filter"
+              >
+                × Clear
+              </button>
+            </span>
+          )}
+        </div>
+      )}
+
+      {fetchError && subTab !== "agents" && subTab !== "jobs" && (
+        <div className="banner-error">{fetchError}</div>
+      )}
+      {jobsError && subTab === "jobs" && <div className="banner-error">{jobsError}</div>}
 
       {subTab === "traces" ? (
         <div className="obs-split">
           <div className="trace-list">
             {filteredTraces.length === 0 ? (
               <p className="muted">
-                {agentFilter !== "all"
-                  ? `No traces found for agent "${agentFilter}". Select "All agents" or click Refresh.`
-                  : "No traces recorded yet. Ingest a paper or ask a question, then click Refresh."}
+                {jobIdFilter
+                  ? `No child traces found yet for job "${jobIdFilter}". Click Refresh or clear the job filter.`
+                  : agentFilter !== "all" || actionFilter !== "all"
+                    ? `No traces matched the current server filter. Try selecting "All" or click Refresh.`
+                    : "No traces recorded yet. Ingest a paper or ask a question, then click Refresh."}
               </p>
             ) : (
               filteredTraces.map((trace) => {
@@ -1052,7 +1339,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                           <span className="layer-pill tool">NB: {notebookCount}</span>
                         )}
                         {stashCount > 0 && (
-                          <span className="layer-pill middleware">Stash: {stashCount}</span>
+                          <span className="layer-pill middleware">WM: {stashCount}</span>
                         )}
                       </span>
                       <span className="muted-sm">{trace.duration_ms} ms</span>
@@ -1110,12 +1397,16 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   </span>
                 </div>
 
-                {selectedTrace.error && (
-                  <div className="error-box">
-                    <strong>Error / Rejection Reason:</strong>
-                    <pre>{selectedTrace.error}</pre>
-                  </div>
-                )}
+                {(() => {
+                  const failureReason = deriveFailureReason(selectedTrace);
+                  if (!failureReason) return null;
+                  return (
+                    <div className="error-box" role="alert">
+                      <strong>Failure / Stop Reason:</strong>
+                      <pre>{failureReason}</pre>
+                    </div>
+                  );
+                })()}
 
                 <div className="detail-grid">
                   <div>
@@ -1124,7 +1415,12 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   </div>
                   <div>
                     <strong>Output</strong>
-                    <pre className="code-block">{selectedTrace.output_summary || "—"}</pre>
+                    <pre className="code-block">
+                      {selectedTrace.output_summary ||
+                        (selectedTrace.status === "error"
+                          ? "(no output produced before failure — see Failure / Stop Reason above)"
+                          : "—")}
+                    </pre>
                   </div>
                 </div>
 
@@ -1159,7 +1455,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   </button>
                 </div>
 
-                {traceDetailTab === "story" && <ExecutionStoryView trace={selectedTrace} />}
+                {traceDetailTab === "story" && (
+                  <ExecutionStoryView trace={selectedTrace} runtimeConfig={runtimeConfig} />
+                )}
 
                 {/* End-to-End Timeline (Trace + CloudWatch Logs) */}
                 {traceDetailTab === "timeline" && (
@@ -1573,14 +1871,14 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   </div>
                 </details>
 
-                {/* Stash / Working Memory Variables */}
+                {/* Working Memory Variables */}
                 <details
                   className="detail-section trace-inspector-panel"
                   open={selectedTraceStash.length > 0}
                 >
                   <summary className="trace-panel-summary">
                     <span className="trace-panel-title">
-                      Stash / Working Memory ({selectedTraceStash.length})
+                      Working Memory ({selectedTraceStash.length})
                     </span>
                     <span className="trace-panel-meta">
                       {selectedTraceStash.length > 0 ? (
@@ -1596,7 +1894,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   <div className="trace-panel-body">
                     {selectedTraceStash.length === 0 ? (
                       <p className="muted">
-                        No working-memory / stash variables were recorded during this invocation.
+                        No working-memory variables were recorded during this invocation.
                       </p>
                     ) : (
                       <div className="thinking-steps-stack">
@@ -1667,6 +1965,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                         avg_total_ms?: number;
                         max_total_ms?: number;
                         embed_cache_hits?: number;
+                        reranker_provider?: string;
+                        reranker_model_id?: string;
+                        reranker_fallback_used?: boolean;
                         calls?: Array<{
                           backend?: string;
                           mode?: string;
@@ -1679,6 +1980,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                           embed_cache_hit?: boolean;
                           rerank_skipped?: boolean;
                           rerank_skip_reason?: string;
+                          rerank_provider?: string;
+                          rerank_model?: string;
+                          rerank_active_model?: string;
+                          rerank_fallback_used?: boolean;
+                          rerank_fallback_reason?: string;
                           candidate_count?: number;
                           result_count?: number;
                         }>;
@@ -1686,16 +1992,31 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                     }
                   )?.retrieval;
                   if (!retrieval) return null;
-                  const underSlo = (retrieval.max_total_ms ?? 0) < 100;
+                  const backendName =
+                    retrieval.backend ||
+                    retrieval.calls?.[0]?.backend ||
+                    resolveRuntimeConfigField(runtimeConfig, ["search_engine_backend"]) ||
+                    "dynamodb";
+                  const slo = getRetrievalSloThresholdMs(backendName);
+                  const underSlo = (retrieval.max_total_ms ?? 0) < slo.thresholdMs;
+                  const rerankInfo = describeRerankerStatus(retrieval, runtimeConfig);
                   return (
                     <div className="detail-section retrieval-telemetry-box">
                       <div className="decision-step-head">
                         <strong>Retrieval Latency Telemetry</strong>
-                        <span className={`verify-pill ${underSlo ? "ok" : "warn"}`}>
-                          max {retrieval.max_total_ms ?? 0} ms {underSlo ? "(sub-100ms)" : "(>100ms)"}
+                        <span
+                          className={`verify-pill ${underSlo ? "ok" : "warn"}`}
+                          title={`SLO threshold for ${backendName}: < ${slo.label}`}
+                        >
+                          max {retrieval.max_total_ms ?? 0} ms{" "}
+                          {underSlo ? `(<${slo.label} SLO)` : `(>${slo.label})`}
                         </span>
-                        <span className="decision-pill">
-                          backend: {retrieval.backend ?? "dynamodb"}
+                        <span className="decision-pill">backend: {backendName}</span>
+                        <span
+                          className={`verify-pill ${rerankInfo.tone === "warn" ? "warn" : rerankInfo.tone === "ok" ? "ok" : ""}`}
+                          title={rerankInfo.detail}
+                        >
+                          rerank: {rerankInfo.label}
                         </span>
                         <span className="decision-pill">
                           avg: {retrieval.avg_total_ms ?? 0} ms · calls: {retrieval.call_count ?? 0}
@@ -1709,7 +2030,8 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                           {retrieval.calls.map((c, cIdx) => (
                             <div key={cIdx} className="retrieval-call-row">
                               <span>
-                                #{cIdx + 1} <code>{c.mode ?? "hybrid"}</code> ({c.backend ?? "ddb"})
+                                #{cIdx + 1} <code>{c.mode ?? "hybrid"}</code> (
+                                {c.backend ?? backendName})
                               </span>
                               <span>
                                 total <strong>{c.total_ms ?? 0}ms</strong> (embed {c.embed_ms ?? 0}ms ·
@@ -1719,9 +2041,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                               <span>
                                 {c.result_count ?? 0}/{c.candidate_count ?? 0} hits
                                 {c.embed_cache_hit ? " · cache-hit" : ""}
-                                {c.rerank_skipped
-                                  ? ` · rerank-skipped(${c.rerank_skip_reason || "auto"})`
-                                  : ""}
+                                {c.rerank_fallback_used
+                                  ? ` · fallback(${c.rerank_fallback_reason || "embedding"})`
+                                  : c.rerank_skipped
+                                    ? ` · rerank-skipped(${c.rerank_skip_reason || "auto"})`
+                                    : ""}
                               </span>
                             </div>
                           ))}
@@ -1831,6 +2155,181 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             )}
           </div>
         </div>
+      ) : subTab === "jobs" ? (
+        <div className="obs-jobs-view">
+          {jobsLoading && jobs.length === 0 ? (
+            <p className="muted">Loading background crawl and batch ingestion jobs...</p>
+          ) : filteredJobs.length === 0 ? (
+            <p className="muted">
+              No background crawl or batch ingestion jobs recorded yet. Upload a paper or reading
+              list in the Papers tab to track reference discovery jobs here.
+            </p>
+          ) : (
+            <div className="obs-jobs-grid">
+              {filteredJobs.map((job) => {
+                const seedTitle =
+                  job.seed_title || job.seed_paper_title || job.filename || job.job_id;
+                const totalDispatched = job.total_dispatched ?? job.total_items ?? 0;
+                const doneCount =
+                  (job.saved_count ?? 0) +
+                  (job.duplicate_count ?? 0) +
+                  (job.paywalled_count ?? 0) +
+                  (job.rejected_count ?? 0) +
+                  (job.failed_count ?? 0) +
+                  (job.cancelled_count ?? 0);
+                const progressDenom = Math.max(1, totalDispatched, job.max_papers ?? 1);
+                const pct = Math.min(100, Math.round((doneCount / progressDenom) * 100));
+                const isRunning =
+                  (job.status === "running" || job.status === "queued") && !job.cancelled;
+                const statusTone =
+                  job.status === "completed"
+                    ? "ok"
+                    : job.status === "failed"
+                      ? "error"
+                      : job.status === "cancelled"
+                        ? "rejected"
+                        : "paywalled";
+
+                return (
+                  <article key={job.job_id} className="obs-job-card">
+                    <div className="obs-job-head">
+                      <div className="obs-job-title-block">
+                        <div className="obs-job-kicker-row">
+                          <span className={`status-pill ${statusTone}`}>
+                            {job.cancelled ? "cancelled" : job.status}
+                          </span>
+                          <span className="action-tag">
+                            {job.job_type === "reference_crawl"
+                              ? "Reference Crawl"
+                              : "Reading List Batch"}
+                          </span>
+                          <code className="muted-sm">{job.job_id}</code>
+                        </div>
+                        <h4 className="obs-job-title" title={seedTitle}>
+                          {seedTitle}
+                        </h4>
+                        <span className="muted-sm">
+                          Updated {formatJobTimestamp(job)}
+                          {job.max_depth !== undefined
+                            ? ` · Depth ${job.current_depth ?? 0}/${job.max_depth}`
+                            : ""}
+                          {job.max_papers !== undefined ? ` · Cap ${job.max_papers} papers` : ""}
+                        </span>
+                      </div>
+
+                      <div className="obs-job-actions">
+                        <button
+                          type="button"
+                          className="btn secondary btn-sm"
+                          onClick={() => handleInspectJobTraces(job.job_id)}
+                        >
+                          View Child Traces →
+                        </button>
+                        {isRunning && (
+                          <button
+                            type="button"
+                            className="btn danger btn-sm"
+                            disabled={cancellingJobId === job.job_id}
+                            onClick={() => void handleCancelJob(job.job_id)}
+                          >
+                            {cancellingJobId === job.job_id ? "Cancelling..." : "Cancel Crawl"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="obs-job-progress">
+                      <div className="obs-job-progress-track">
+                        <div
+                          className={`obs-job-progress-fill status-${job.status}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <span className="muted-sm">
+                        {doneCount} / {totalDispatched} dispatched ({pct}%)
+                      </span>
+                    </div>
+
+                    <div className="obs-job-stats">
+                      <span className="verify-pill ok">Saved: {job.saved_count ?? 0}</span>
+                      {(job.processing_count ?? 0) > 0 && (
+                        <span className="decision-pill">
+                          In-flight: {job.processing_count}
+                        </span>
+                      )}
+                      {(job.queued_count ?? 0) > 0 && (
+                        <span className="decision-pill">Queued: {job.queued_count}</span>
+                      )}
+                      {(job.failed_count ?? 0) > 0 && (
+                        <span className="verify-pill bad">Failed: {job.failed_count}</span>
+                      )}
+                      {(job.paywalled_count ?? 0) > 0 && (
+                        <span className="verify-pill warn">
+                          Paywalled: {job.paywalled_count}
+                        </span>
+                      )}
+                      {(job.rejected_count ?? 0) > 0 && (
+                        <span className="verify-pill warn">
+                          Rejected: {job.rejected_count}
+                        </span>
+                      )}
+                      {(job.duplicate_count ?? 0) > 0 && (
+                        <span className="decision-pill">
+                          Duplicates: {job.duplicate_count}
+                        </span>
+                      )}
+                      {(job.cancelled_count ?? 0) > 0 && (
+                        <span className="decision-pill">
+                          Cancelled: {job.cancelled_count}
+                        </span>
+                      )}
+                    </div>
+
+                    {Array.isArray(job.items) && job.items.length > 0 && (
+                      <details className="obs-job-items-drawer">
+                        <summary>
+                          Inspect {job.items.length} dispatched item
+                          {job.items.length === 1 ? "" : "s"}
+                        </summary>
+                        <div className="obs-job-items-list">
+                          {job.items.slice(0, 40).map((item) => (
+                            <div key={item.item_id} className="obs-job-item-row">
+                              <span
+                                className={`status-pill ${
+                                  item.status === "saved" || item.status === "duplicate"
+                                    ? "ok"
+                                    : item.status === "failed"
+                                      ? "error"
+                                      : "paywalled"
+                                }`}
+                              >
+                                {item.status}
+                              </span>
+                              <span className="obs-job-item-title" title={item.title || item.url}>
+                                {item.saved_title || item.title || item.url || item.arxiv_id}
+                              </span>
+                              {item.depth !== undefined && (
+                                <span className="muted-sm">d{item.depth}</span>
+                              )}
+                              {item.message && (
+                                <span className="obs-job-item-msg">{item.message}</span>
+                              )}
+                            </div>
+                          ))}
+                          {job.items.length > 40 && (
+                            <p className="muted-sm">
+                              Showing first 40 of {job.items.length} items.
+                            </p>
+                          )}
+                        </div>
+                      </details>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
       ) : subTab === "agents" ? (
         <AgentsOverviewView
           overview={agentsOverview}
@@ -1889,6 +2388,23 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         </div>
       ) : (
         <div className="api-log-list">
+          <div className="obs-api-scope-note" role="note">
+            <div>
+              <strong>Client-Session HTTP Log</strong> — Tracks requests initiated by this browser
+              tab in memory (clears on page reload). For persistent server-side execution logs,
+              worker runs, and CloudWatch events, inspect Agent Traces.
+            </div>
+            <button
+              type="button"
+              className="btn secondary btn-sm"
+              onClick={() => {
+                setTraceDetailTab("timeline");
+                setSubTab("traces");
+              }}
+            >
+              Open Server Traces &amp; CloudWatch →
+            </button>
+          </div>
           {filteredApiLogs.length === 0 ? (
             <p className="muted">No API calls captured in this browser session yet.</p>
           ) : (

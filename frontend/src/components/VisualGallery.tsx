@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { VisualEvidence, fetchVisualAssetBlobUrl } from "../lib/api";
 
 interface VisualGalleryProps {
   visuals: VisualEvidence[];
   accessToken?: string | null;
-  onOpenPaper?: (paperId: string, paperTitle: string) => void;
+  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number) => void;
 }
 
 const KIND_LABELS: Record<string, string> = {
@@ -21,7 +21,7 @@ function VisualCardImage({
 }: {
   visual: VisualEvidence;
   accessToken?: string | null;
-  onZoom: (src: string, visual: VisualEvidence) => void;
+  onZoom: (src: string, visual: VisualEvidence, triggerEl: HTMLElement | null) => void;
 }) {
   const [src, setSrc] = useState<string | null>(visual.image_data_url || null);
   const [failed, setFailed] = useState(false);
@@ -79,7 +79,7 @@ function VisualCardImage({
     <button
       type="button"
       className="visual-img-btn"
-      onClick={() => onZoom(src, visual)}
+      onClick={(e) => onZoom(src, visual, e.currentTarget)}
       title="Click to enlarge figure"
     >
       <img
@@ -94,6 +94,30 @@ function VisualCardImage({
 
 export function VisualGallery({ visuals, accessToken, onOpenPaper }: VisualGalleryProps) {
   const [zoomed, setZoomed] = useState<{ src: string; visual: VisualEvidence } | null>(null);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const closeLightbox = () => {
+    setZoomed(null);
+    const prevEl = lastFocusedRef.current;
+    lastFocusedRef.current = null;
+    if (prevEl && typeof prevEl.focus === "function") {
+      window.setTimeout(() => prevEl.focus(), 0);
+    }
+  };
+
+  useEffect(() => {
+    if (!zoomed) return;
+    closeBtnRef.current?.focus();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeLightbox();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [zoomed]);
 
   if (!visuals || visuals.length === 0) return null;
 
@@ -113,6 +137,10 @@ export function VisualGallery({ visuals, accessToken, onOpenPaper }: VisualGalle
             visual.kind === "figure_page" || visual.kind === "generated_plot"
               ? "graph_page"
               : "figure";
+          const targetPage =
+            visual.page_number > 0 && visual.kind !== "generated_plot"
+              ? visual.page_number
+              : undefined;
           return (
             <figure
               key={`${visual.paper_id}-${visual.asset_id}-${idx}`}
@@ -121,13 +149,16 @@ export function VisualGallery({ visuals, accessToken, onOpenPaper }: VisualGalle
               <VisualCardImage
                 visual={visual}
                 accessToken={accessToken}
-                onZoom={(src, v) => setZoomed({ src, visual: v })}
+                onZoom={(src, v, triggerEl) => {
+                  lastFocusedRef.current = triggerEl ?? (document.activeElement as HTMLElement | null);
+                  setZoomed({ src, visual: v });
+                }}
               />
               <figcaption className="visual-card-meta">
                 <div className="visual-card-badges">
                   <span className={`visual-kind-pill ${pillTone}`}>{kindLabel}</span>
-                  {visual.page_number > 0 && visual.kind !== "generated_plot" && (
-                    <span className="visual-page-pill">Page {visual.page_number}</span>
+                  {targetPage && (
+                    <span className="visual-page-pill">Page {targetPage}</span>
                   )}
                 </div>
                 {visual.caption && <p className="visual-caption">{visual.caption}</p>}
@@ -139,10 +170,15 @@ export function VisualGallery({ visuals, accessToken, onOpenPaper }: VisualGalle
                     type="button"
                     className="link-inline-btn visual-open-btn"
                     onClick={() =>
-                      onOpenPaper(visual.paper_id, visual.paper_title || visual.paper_id)
+                      onOpenPaper(
+                        visual.paper_id,
+                        visual.paper_title || visual.paper_id,
+                        targetPage
+                      )
                     }
                   >
-                    Open {visual.paper_title || "source paper"} →
+                    Open {visual.paper_title || "source paper"}
+                    {targetPage ? ` (p. ${targetPage})` : ""} →
                   </button>
                 )}
               </figcaption>
@@ -157,7 +193,7 @@ export function VisualGallery({ visuals, accessToken, onOpenPaper }: VisualGalle
           role="dialog"
           aria-modal="true"
           aria-label="Enlarged figure preview"
-          onClick={() => setZoomed(null)}
+          onClick={closeLightbox}
         >
           <div className="visual-lightbox-content" onClick={(e) => e.stopPropagation()}>
             <div className="visual-lightbox-header">
@@ -168,11 +204,12 @@ export function VisualGallery({ visuals, accessToken, onOpenPaper }: VisualGalle
                 )}
               </div>
               <button
+                ref={closeBtnRef}
                 type="button"
                 className="text-toggle-btn"
-                onClick={() => setZoomed(null)}
+                onClick={closeLightbox}
               >
-                Close
+                Close (Esc)
               </button>
             </div>
             <img

@@ -18,8 +18,15 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from paper_core.auth import AuthenticatedUser, CognitoJwtVerifier, verify_origin_secret
+from paper_core.batch_jobs import (
+    BatchIngestionJob,
+    BatchPaperItem,
+    DynamoDBBatchJobStore,
+    LocalBatchJobStore,
+)
 from paper_core.chats import ChatMessageRecord, LocalChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore, create_local_dynamodb_paper_store
+from paper_core.feed import LocalFactStore, LocalInterestStore, PaperFact
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
 from paper_core.traces import ExecutionTraceRecord, LocalTraceStore
@@ -453,3 +460,663 @@ def test_agent_and_bff_prod_startup_smoke_without_injected_store(
     )
     bff_ping = TestClient(bff_app).get("/ping")
     assert bff_ping.status_code == 200 and bff_ping.json()["status"] == "Healthy"
+
+
+def test_bff_idor_protection_jobs_delete_and_traces(tmp_path: Path) -> None:
+    """Verify strict 403 cross-user IDOR protection on ingestion jobs, paper deletes, and traces."""
+
+    class MultiUserVerifier:
+        verifies_cryptographically = True
+
+        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
+            if authorization == "Bearer token-alice":
+                return AuthenticatedUser(user_id="user-alice")
+            if authorization == "Bearer token-bob":
+                return AuthenticatedUser(user_id="user-bob")
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    job_store = LocalBatchJobStore(tmp_path / "jobs")
+    trace_store = LocalTraceStore(tmp_path / "traces")
+    fact_store = LocalFactStore(tmp_path / "facts")
+
+    # Seed papers owned by Alice and Bob
+    doc_alice = parse_paper_bytes(b"Alice paper content.", filename="alice.txt")
+    doc_alice.metadata.paper_id = "paper-alice"
+    doc_alice.metadata.added_by_user_ids = ["user-alice"]
+    store.save(doc_alice)
+
+    doc_bob = parse_paper_bytes(b"Bob paper content.", filename="bob.txt")
+    doc_bob.metadata.paper_id = "paper-bob"
+    doc_bob.metadata.added_by_user_ids = ["user-bob"]
+    store.save(doc_bob)
+
+    # Seed ingestion jobs owned by Alice, Bob, and anonymous
+    job_alice = job_store.create_job(
+        BatchIngestionJob(
+            job_id="jobalice01",
+            user_id="user-alice",
+            job_type="reference_crawl",
+            seed_paper_id="paper-alice",
+            seed_paper_title="Alice Seed Paper",
+            status="running",
+            items=[BatchPaperItem(index=0, url="https://arxiv.org/abs/2401.00001", title="Ref A")],
+        )
+    )
+    job_bob = job_store.create_job(
+        BatchIngestionJob(
+            job_id="jobbob0001",
+            user_id="user-bob",
+            job_type="reference_crawl",
+            seed_paper_id="paper-bob",
+            seed_paper_title="Bob Seed Paper",
+            status="running",
+            items=[BatchPaperItem(index=0, url="https://arxiv.org/abs/2401.00002", title="Ref B")],
+        )
+    )
+    job_store.create_job(
+        BatchIngestionJob(
+            job_id="jobanon001",
+            user_id="anonymous",
+            job_type="reference_crawl",
+            seed_paper_id="paper-anon",
+            seed_paper_title="Anon Seed",
+            status="running",
+        )
+    )
+
+    # Seed traces: Alice ask, Bob ask, anonymous crawler trace for Alice's job, anonymous crawler trace for Bob's job, unowned anonymous trace
+    trace_store.save(
+        ExecutionTraceRecord(trace_id="tr-alice", action="ask", status="ok", user_id="user-alice")
+    )
+    trace_store.save(
+        ExecutionTraceRecord(trace_id="tr-bob", action="ask", status="ok", user_id="user-bob")
+    )
+    trace_store.save(
+        ExecutionTraceRecord(
+            trace_id="tr-crawl-alice",
+            action="crawl_references",
+            status="ok",
+            user_id="anonymous",
+            session_id=f"crawl-{job_alice.job_id}-paper-alice",
+        )
+    )
+    trace_store.save(
+        ExecutionTraceRecord(
+            trace_id="tr-crawl-bob",
+            action="crawl_references",
+            status="ok",
+            user_id="anonymous",
+            session_id=f"crawl-{job_bob.job_id}-paper-bob",
+        )
+    )
+    trace_store.save(
+        ExecutionTraceRecord(
+            trace_id="tr-anon-orphan",
+            action="ask",
+            status="ok",
+            user_id="anonymous",
+            session_id="orphan-session",
+        )
+    )
+
+    app = create_bff_app(
+        aws_region="eu-north-1",
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+        require_auth=True,
+        jwt_verifier=MultiUserVerifier(),  # type: ignore[arg-type]
+        agentcore_client=FakeAgentCoreClient(store),
+        paper_store=store,
+        trace_store=trace_store,
+        batch_job_store=job_store,
+        fact_store=fact_store,
+    )
+    client = TestClient(app)
+    alice_h = {"Authorization": "Bearer token-alice"}
+
+    # 1. Ingestion jobs list & single-job IDOR protection + observability contract aliases
+    alice_jobs = client.get("/api/ingestion-jobs", headers=alice_h)
+    assert alice_jobs.status_code == 200
+    jobs_payload = alice_jobs.json()
+    assert [j["job_id"] for j in jobs_payload] == ["jobalice01"]
+    assert jobs_payload[0]["seed_title"] == "Alice Seed Paper"
+    assert jobs_payload[0]["total_dispatched"] == 1
+    assert jobs_payload[0]["created_at"] == jobs_payload[0]["created_at_ms"]
+    assert jobs_payload[0]["updated_at"] == jobs_payload[0]["updated_at_ms"]
+
+    assert client.get(f"/api/ingestion-jobs/{job_bob.job_id}", headers=alice_h).status_code == 403
+    assert client.post(f"/api/ingestion-jobs/{job_bob.job_id}/cancel", headers=alice_h).status_code == 403
+    assert job_store.get_job(job_bob.job_id).cancelled is False  # type: ignore[union-attr]
+
+    assert client.get(f"/api/ingestion-jobs/{job_alice.job_id}", headers=alice_h).status_code == 200
+    cancel_own = client.post(f"/api/ingestion-jobs/{job_alice.job_id}/cancel", headers=alice_h)
+    assert cancel_own.status_code == 200 and cancel_own.json()["status"] == "cancelled"
+
+    # 2. Paper DELETE IDOR protection
+    assert client.delete("/api/papers/paper-bob", headers=alice_h).status_code == 403
+    assert store.get("paper-bob") is not None
+    del_own = client.delete("/api/papers/paper-alice", headers=alice_h)
+    assert del_own.status_code == 200 and del_own.json()["deleted"] is True
+    assert store.get("paper-alice") is None
+
+    # 3. Trace list, detail, timeline, and job_id filter IDOR protection
+    alice_traces = client.get("/api/traces", headers=alice_h)
+    assert alice_traces.status_code == 200
+    assert {t["trace_id"] for t in alice_traces.json()} == {"tr-alice", "tr-crawl-alice"}
+
+    assert client.get("/api/traces/tr-bob", headers=alice_h).status_code == 403
+    assert client.get("/api/traces/tr-bob/timeline?include_cloudwatch=false", headers=alice_h).status_code == 403
+    assert client.get("/api/traces/tr-crawl-bob", headers=alice_h).status_code == 403
+    assert client.get("/api/traces/tr-anon-orphan", headers=alice_h).status_code == 403
+    assert client.get(f"/api/traces?job_id={job_bob.job_id}", headers=alice_h).status_code == 403
+
+    assert client.get("/api/traces/tr-crawl-alice", headers=alice_h).status_code == 200
+    assert client.get("/api/traces/tr-crawl-alice/timeline?include_cloudwatch=false", headers=alice_h).status_code == 200
+    by_job = client.get(f"/api/traces?job_id={job_alice.job_id}", headers=alice_h)
+    assert by_job.status_code == 200
+    assert [t["trace_id"] for t in by_job.json()] == ["tr-crawl-alice"]
+
+
+def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_path: Path) -> None:
+    """Verify full-corpus fact counts (>400), cursor pagination, theme/superseded filters, and TTL cache invalidation."""
+    store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    fact_store = LocalFactStore(tmp_path / "facts")
+    interest_store = LocalInterestStore(tmp_path / "interests")
+
+    # 5 papers: 4 with facts (450 total verified active + 1 superseded), 1 needing backfill
+    for p_idx in range(5):
+        doc = parse_paper_bytes(f"Paper {p_idx} body text.".encode(), filename=f"p{p_idx}.txt")
+        doc.metadata.paper_id = f"paper-{p_idx}"
+        doc.metadata.title = f"Research Study {p_idx}"
+        store.save(doc)
+
+    now_ms = int(time.time() * 1000)
+    for p_idx in range(4):
+        paper_facts: list[PaperFact] = []
+        count_for_paper = 113 if p_idx < 2 else 112  # 113 + 113 + 112 + 112 = 450
+        for f_idx in range(count_for_paper):
+            is_nutrition = p_idx == 0 and f_idx < 5
+            paper_facts.append(
+                PaperFact(
+                    fact_id=f"fact-p{p_idx}-{f_idx:03d}",
+                    paper_id=f"paper-{p_idx}",
+                    paper_title=f"Research Study {p_idx}",
+                    claim_text=(
+                        f"Whey protein trial {f_idx} lowered post-meal glucose by {10 + f_idx} mg/dL."
+                        if is_nutrition
+                        else f"Transformer scaling study p{p_idx} finding {f_idx} improved benchmark accuracy."
+                    ),
+                    visual_theme="nutrition" if is_nutrition else "ai",
+                    topics=["Nutrition"] if is_nutrition else ["AI"],
+                    verification_status="verified",
+                    verification_probability=0.95,
+                    created_at_ms=now_ms - (p_idx * 1000 + f_idx),
+                )
+            )
+        if p_idx == 0:
+            paper_facts.append(
+                PaperFact(
+                    fact_id="fact-superseded-1",
+                    paper_id="paper-0",
+                    paper_title="Research Study 0",
+                    claim_text="Earlier superseded estimate of glucose reduction.",
+                    visual_theme="nutrition",
+                    topics=["Nutrition"],
+                    verification_status="verified",
+                    fact_status="superseded",
+                    created_at_ms=now_ms - 500_000,
+                )
+            )
+        fact_store.save_facts_for_paper(f"paper-{p_idx}", paper_facts)
+
+    # Wrap list_all_facts / list_facts to verify 15s TTL caching & mutation invalidation
+    fetch_calls = 0
+    orig_list_all = getattr(fact_store, "list_all_facts", None)
+    orig_list = fact_store.list_facts
+
+    if callable(orig_list_all):
+
+        def _counting_list_all(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return orig_list_all(*args, **kwargs)
+
+        fact_store.list_all_facts = _counting_list_all  # type: ignore[method-assign]
+    else:
+
+        def _counting_list(*args: Any, **kwargs: Any) -> Any:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return orig_list(*args, **kwargs)
+
+        fact_store.list_facts = _counting_list  # type: ignore[method-assign]
+
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+        require_auth=False,
+        agentcore_client=FakeAgentCoreClient(store),
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        feed_cache_ttl_seconds=15.0,
+    )
+    client = TestClient(app)
+
+    # Page through ALL 450 verified active facts in pages of 100
+    seen_ids: list[str] = []
+    cursor: str | None = None
+    pages_fetched = 0
+    while True:
+        params: dict[str, Any] = {"limit": 100}
+        if cursor:
+            params["cursor"] = cursor
+        res = client.get("/api/feed", params=params)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["total_verified_facts"] == 450
+        assert body["papers_total"] == 5
+        assert body["papers_with_facts"] == 4
+        assert body["papers_needing_backfill"] == 1
+        seen_ids.extend(item["fact_id"] for item in body["items"])
+        pages_fetched += 1
+        if not body["has_more"]:
+            assert body["next_cursor"] is None
+            break
+        cursor = body["next_cursor"]
+        assert cursor is not None
+
+    assert pages_fetched == 5
+    assert len(seen_ids) == 450
+    assert len(set(seen_ids)) == 450
+    assert "fact-superseded-1" not in seen_ids
+    # All 5 page requests hit the single cached snapshot!
+    assert fetch_calls == 1
+
+    # Theme filter works while preserving full corpus counts
+    nut_res = client.get("/api/feed", params={"theme": "nutrition", "limit": 20})
+    assert nut_res.status_code == 200
+    nut_body = nut_res.json()
+    assert len(nut_body["items"]) == 5
+    assert all(item["visual_theme"] == "nutrition" for item in nut_body["items"])
+    assert nut_body["total_verified_facts"] == 450
+
+    # include_superseded=true surfaces superseded fact
+    sup_res = client.get(
+        "/api/feed", params={"theme": "nutrition", "include_superseded": "true", "limit": 20}
+    )
+    assert sup_res.status_code == 200
+    assert "fact-superseded-1" in [item["fact_id"] for item in sup_res.json()["items"]]
+
+    # Invalid cursor returns 400
+    assert client.get("/api/feed", params={"cursor": "!!!not-valid-base64!!!"}).status_code == 400
+
+    # Feedback invalidates feed cache
+    assert fetch_calls == 1
+    fb = client.post("/api/feed/fact-p0-000/feedback", json={"action": "save"})
+    assert fb.status_code == 200
+    calls_after_feedback = fetch_calls
+    client.get("/api/feed", params={"limit": 10})
+    assert fetch_calls == calls_after_feedback + 1
+
+
+def test_bff_traces_server_side_filter_params(tmp_path: Path) -> None:
+    """Verify GET /api/traces forwards limit, agent, action, status, and job_id and supports action aliases & job prefixes."""
+    recorded_calls: list[dict[str, Any]] = []
+    sample_records = [
+        ExecutionTraceRecord(
+            trace_id="t-ask-ok",
+            action="ask",
+            status="ok",
+            primary_agent="paper_agent",
+            agents=["paper_agent"],
+            session_id="sess-1",
+            user_id="user-1",
+        ),
+        ExecutionTraceRecord(
+            trace_id="t-ingest-link",
+            action="ingest_link",
+            status="ok",
+            primary_agent="ingestion_agent",
+            agents=["ingestion_agent"],
+            session_id="job:job777",
+            user_id="user-1",
+        ),
+        ExecutionTraceRecord(
+            trace_id="t-ingest-upload",
+            action="ingest_upload",
+            status="ok",
+            primary_agent="ingestion_agent",
+            agents=["ingestion_agent"],
+            session_id="facts-job777-paper2",
+            user_id="user-1",
+        ),
+        ExecutionTraceRecord(
+            trace_id="t-crawl-err",
+            action="crawl_references",
+            status="error",
+            primary_agent="reference_crawler_agent",
+            agents=["reference_crawler_agent"],
+            session_id="crawl-job999-paper1",
+            metrics={"job_id": "job999"},
+            user_id="user-1",
+        ),
+    ]
+
+    class SpyTraceStore(LocalTraceStore):
+        def list_traces(
+            self,
+            limit: int = 50,
+            *,
+            agent: str | None = None,
+            action: str | None = None,
+            status: str | None = None,
+            job_id: str | None = None,
+            user_id: str | None = None,
+        ) -> list[ExecutionTraceRecord]:
+            recorded_calls.append(
+                {
+                    "limit": limit,
+                    "agent": agent,
+                    "action": action,
+                    "status": status,
+                    "job_id": job_id,
+                    "user_id": user_id,
+                }
+            )
+            return list(sample_records)
+
+    spy_store = SpyTraceStore(tmp_path / "traces")
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+        require_auth=False,
+        agentcore_client=FakeAgentCoreClient(create_local_dynamodb_paper_store(tmp_path / "papers")),
+        paper_store=create_local_dynamodb_paper_store(tmp_path / "papers"),
+        trace_store=spy_store,
+    )
+    client = TestClient(app)
+
+    resp = client.get(
+        "/api/traces",
+        params={
+            "limit": 15,
+            "agent": "reference_crawler_agent",
+            "action": "crawl_references",
+            "status": "error",
+            "job_id": "job999",
+        },
+    )
+    assert resp.status_code == 200
+    assert [t["trace_id"] for t in resp.json()] == ["t-crawl-err"]
+    assert recorded_calls[-1] == {
+        "limit": 15,
+        "agent": "reference_crawler_agent",
+        "action": "crawl_references",
+        "status": "error",
+        "job_id": "job999",
+        "user_id": None,
+    }
+
+    # action=ingestion alias matches both ingest_link and ingest_upload
+    ing_resp = client.get("/api/traces", params={"action": "ingestion"})
+    assert ing_resp.status_code == 200
+    assert {t["trace_id"] for t in ing_resp.json()} == {"t-ingest-link", "t-ingest-upload"}
+
+    # Comma-separated actions match union
+    combo_resp = client.get("/api/traces", params={"action": "ask,crawl_references"})
+    assert combo_resp.status_code == 200
+    assert {t["trace_id"] for t in combo_resp.json()} == {"t-ask-ok", "t-crawl-err"}
+
+    # job_id matches both job:<id> and facts-<id>-... session_id prefixes
+    job777_resp = client.get("/api/traces", params={"job_id": "job777"})
+    assert job777_resp.status_code == 200
+    assert {t["trace_id"] for t in job777_resp.json()} == {"t-ingest-link", "t-ingest-upload"}
+
+
+def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify count_active_jobs, CRAWL_MAX_ACTIVE_JOBS cap with SSE notice, auto_crawl overrides, and /api/config."""
+    monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/q")
+    monkeypatch.setenv("CRAWL_MAX_ACTIVE_JOBS", "2")
+    monkeypatch.setenv("SEARCH_ENGINE_BACKEND", "opensearch")
+    monkeypatch.setenv("SEARCH_ENGINE_URL", "https://search-prod.eu-north-1.es.amazonaws.com")
+    monkeypatch.setenv("RERANKER_PROVIDER", "bedrock")
+    monkeypatch.setenv("RERANKER_MODEL_ID", "cohere.rerank-v3-5:0")
+    monkeypatch.setenv("RERANKER_FALLBACK_EMBED_MODEL", "google/gemini-embedding-2")
+    monkeypatch.setenv("BATCH_WORKER_LOG_GROUP_NAME", "/aws/lambda/paper-qa-prod-batch-ingestion-worker")
+
+    # Test count_active_jobs on LocalBatchJobStore & DynamoDBBatchJobStore
+    local_jobs = LocalBatchJobStore(tmp_path / "jobs")
+    j_done = local_jobs.create_job(
+        BatchIngestionJob(
+            job_id="done-1",
+            user_id="u-count",
+            job_type="reference_crawl",
+            status="completed",
+            crawled_paper_ids=["p0"],
+        )
+    )
+    assert j_done.status == "completed"
+    j_active = local_jobs.create_job(
+        BatchIngestionJob(job_id="act-1", user_id="u-count", job_type="reference_crawl", status="running")
+    )
+    assert local_jobs.count_active_jobs(user_id="u-count", job_type="reference_crawl") == 1
+    local_jobs.cancel_job(j_active.job_id)
+    assert local_jobs.count_active_jobs(user_id="u-count", job_type="reference_crawl") == 0
+
+    class _FakeDdbTable:
+        def __init__(self) -> None:
+            self.rows: list[dict[str, Any]] = []
+
+        def batch_writer(self) -> Any:
+            table = self
+
+            class _W:
+                def __enter__(self) -> Any:
+                    return self
+
+                def __exit__(self, *_a: Any) -> None:
+                    return None
+
+                def put_item(self, Item: dict[str, Any]) -> None:
+                    table.rows.append(dict(Item))
+
+            return _W()
+
+        def query(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("IndexName") == "GSI1":
+                return {"Items": [r for r in self.rows if r.get("GSI1PK") == "BATCHJOBS"]}
+            return {"Items": list(self.rows)}
+
+    fake_table = _FakeDdbTable()
+    ddb_jobs = DynamoDBBatchJobStore(
+        table_name="sessions",
+        dynamodb_resource=SimpleNamespace(Table=lambda _name: fake_table),
+    )
+    ddb_jobs.create_job(
+        BatchIngestionJob(job_id="ddb-run", user_id="u1", job_type="reference_crawl", status="running")
+    )
+    assert ddb_jobs.count_active_jobs(user_id="u1", job_type="reference_crawl") == 1
+    assert ddb_jobs.count_active_jobs(user_id="u2", job_type="reference_crawl") == 0
+
+    # Test BFF cap enforcement + auto_crawl override + /api/config
+    sent_sqs: list[dict[str, Any]] = []
+
+    class FakeSqs:
+        def send_message(self, *, QueueUrl: str, MessageBody: str) -> dict[str, str]:
+            sent_sqs.append(json.loads(MessageBody))
+            return {"MessageId": f"m-{len(sent_sqs)}"}
+
+    counter = {"n": 0}
+
+    class FakeLinkRuntime:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            counter["n"] += 1
+            pid = f"p-cap-{counter['n']}"
+            payload = json.loads(kwargs["payload"].decode("utf-8"))
+            paper_obj = {
+                "paper_id": pid,
+                "title": f"Paper {counter['n']}",
+                "source_type": "link",
+                "source_ref": payload.get("url", "https://arxiv.org/abs/2401.00001"),
+                "content_type": "application/pdf",
+                "page_count": 6,
+                "char_count": 3000,
+            }
+            if payload.get("stream"):
+                done_ev = {"type": "done", "status": "ingested", "paper": paper_obj, "papers": [paper_obj]}
+                return {
+                    "contentType": "text/event-stream",
+                    "response": f"event: done\ndata: {json.dumps(done_ev)}\n\n".encode(),
+                }
+            return {
+                "contentType": "application/json",
+                "response": json.dumps(
+                    {"response": "ok", "ingestion": {"status": "ingested", "message": "Saved."}, "paper": paper_obj}
+                ).encode(),
+            }
+
+    paper_store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    doc_seed = parse_paper_bytes(b"Manual crawl seed.", filename="seed.txt")
+    doc_seed.metadata.paper_id = "manual-seed"
+    paper_store.save(doc_seed)
+
+    bff_jobs = LocalBatchJobStore(tmp_path / "bff_jobs")
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
+        require_auth=False,
+        agentcore_client=FakeLinkRuntime(),
+        paper_store=paper_store,
+        batch_job_store=bff_jobs,
+        sqs_client=FakeSqs(),
+        auto_crawl_references=True,
+    )
+    client = TestClient(app)
+
+    # Check /api/config & /api/observability/config expose updated defaults & contracts
+    for path in ("/api/config", "/api/observability/config"):
+        cfg = client.get(path).json()
+        assert cfg["aws_infrastructure"]["bff_read_timeout_s"] == 300
+        assert cfg["aws_infrastructure"]["sse_keepalive_interval_s"] == 20.0
+        assert cfg["aws_infrastructure"]["batch_worker_log_group_name"] == "/aws/lambda/paper-qa-prod-batch-ingestion-worker"
+        assert cfg["aws_infrastructure"]["auto_crawl_defaults"] == {
+            "enabled": True,
+            "max_depth": 1,
+            "max_papers": 15,
+            "max_refs_per_paper": 10,
+            "max_active_jobs_per_user": 2,
+            "max_active_jobs_global": 3,
+        }
+        assert cfg["storage_and_sessions"]["search_engine_backend"] == "opensearch"
+        assert cfg["storage_and_sessions"]["reranker_provider"] == "bedrock"
+        assert cfg["storage_and_sessions"]["reranker_model_id"] == "cohere.rerank-v3-5:0"
+        assert cfg["storage_and_sessions"]["reranker_fallback_embed_model"] == "google/gemini-embedding-2"
+        assert cfg["storage_and_sessions"]["reranker_budget_ms"] == 2000.0
+
+    # 1. Link with auto_crawl=false (body override) skips spawning crawl
+    r_disabled = client.post(
+        "/api/papers/link",
+        json={"url": "https://arxiv.org/abs/2401.10000", "auto_crawl": False},
+    )
+    assert r_disabled.status_code == 200
+    assert len(sent_sqs) == 0
+
+    # 2. First two active crawls succeed with lowered defaults (depth=1, max_papers=15, max_refs=10)
+    r1 = client.post("/api/papers/link", json={"url": "https://arxiv.org/abs/2401.10001"})
+    assert r1.status_code == 200
+    assert len(sent_sqs) == 1
+    assert sent_sqs[0]["max_depth"] == 1
+    assert sent_sqs[0]["max_papers"] == 15
+    assert sent_sqs[0]["max_refs_per_paper"] == 10
+
+    r2 = client.post("/api/papers/link", json={"url": "https://arxiv.org/abs/2401.10002"})
+    assert r2.status_code == 200
+    assert len(sent_sqs) == 2
+
+    # 3. Third link stream hits CRAWL_MAX_ACTIVE_JOBS=2 -> skipped with SSE crawl_skipped notice
+    with client.stream(
+        "POST", "/api/papers/link/stream", json={"url": "https://arxiv.org/abs/2401.10003"}
+    ) as r3:
+        assert r3.status_code == 200
+        events = parse_sse_events("".join(r3.iter_text()))
+    assert len(sent_sqs) == 2
+    assert any(ev.get("type") == "crawl_skipped" and ev.get("reason") == "max_active_jobs_reached" for ev in events)
+    done_ev = next(ev for ev in events if ev.get("type") == "done")
+    assert any("maximum active crawl limit" in w for w in done_ev.get("warnings", []))
+
+    # 4. Manual crawl trigger while at cap returns 429; cancelling one job unblocks it
+    assert client.post("/api/papers/manual-seed/crawl-references").status_code == 429
+    active_job_id = bff_jobs.list_jobs()[0].job_id
+    bff_jobs.cancel_job(active_job_id)
+    unblocked = client.post("/api/papers/manual-seed/crawl-references")
+    assert unblocked.status_code == 200 and len(sent_sqs) == 3
+
+
+def test_bff_sse_keepalive_and_presigned_file_redirect(tmp_path: Path) -> None:
+    """Verify SSE emits `: keepalive` during slow streams and /file redirects to presigned S3 URL without RAM buffering."""
+
+    class SlowStreamingRuntime:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            class _SlowBody:
+                def iter_chunks(self, chunk_size: int = 64):
+                    time.sleep(0.14)
+                    yield b'event: done\ndata: {"type":"done","response":"Finished slowly","session_id":"s1"}\n\n'
+
+            return {"contentType": "text/event-stream", "response": _SlowBody()}
+
+    store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    doc = parse_paper_bytes(b"%PDF-1.4 large body", filename="big.pdf")
+    doc.metadata.paper_id = "paper-s3-1"
+    doc.metadata.raw_storage_key = "papers/raw/paper-s3-1_big.pdf"
+    doc.metadata.has_raw_pdf = True
+    doc.metadata.content_type = "application/pdf"
+    store.save(doc)
+
+    # Simulate S3-backed presigned download support without loading raw bytes into RAM
+    class PresignedS3StoreWrapper:
+        supports_presigned_download = True
+
+        def __init__(self, inner: DynamoDBPaperStore) -> None:
+            self._inner = inner
+            self.raw_bytes_called = False
+
+        def get(self, paper_id: str) -> Any:
+            return self._inner.get(paper_id)
+
+        def get_raw_bytes(self, paper_id: str) -> bytes | None:
+            self.raw_bytes_called = True
+            return self._inner.get_raw_bytes(paper_id)
+
+        def create_presigned_download_url(
+            self, *, s3_key: str, content_type: str = "application/pdf", filename: str = "paper.pdf", expires_in: int = 300
+        ) -> str:
+            return f"https://s3.eu-north-1.amazonaws.com/bucket/{s3_key}?X-Amz-Expires={expires_in}"
+
+        def list_papers(self) -> list[Any]:
+            return self._inner.list_papers()
+
+    wrapped_store = PresignedS3StoreWrapper(store)
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
+        require_auth=False,
+        agentcore_client=SlowStreamingRuntime(),
+        paper_store=wrapped_store,  # type: ignore[arg-type]
+        sse_keepalive_interval_seconds=0.05,
+    )
+    client = TestClient(app)
+
+    # 1. Slow SSE stream emits `: keepalive\n\n` comments before `done`
+    with client.stream("POST", "/api/invocations/stream", json={"prompt": "Take a while"}) as res:
+        assert res.status_code == 200
+        raw_text = "".join(res.iter_text())
+    assert ": keepalive\n\n" in raw_text
+    assert '"response":"Finished slowly"' in raw_text
+
+    # 2. /api/papers/{id}/file redirects via 307 to presigned S3 URL without reading raw PDF bytes into BFF RAM
+    file_resp = client.get("/api/papers/paper-s3-1/file", follow_redirects=False)
+    assert file_resp.status_code == 307
+    assert file_resp.headers["location"].startswith(
+        "https://s3.eu-north-1.amazonaws.com/bucket/papers/raw/paper-s3-1_big.pdf"
+    )
+    assert wrapped_store.raw_bytes_called is False
+

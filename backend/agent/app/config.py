@@ -84,7 +84,7 @@ class Settings(BaseSettings):
     # Production 100k+ docs / sub-100ms in-VPC hybrid search engine ("dynamodb" | "qdrant" | "opensearch")
     search_engine_backend: Literal["dynamodb", "qdrant", "opensearch"] = "dynamodb"
     search_engine_url: str = ""
-    search_engine_collection: str = "research_papers"
+    search_engine_collection: str = "paper_chunks"
     search_engine_api_key: str = ""
 
     # Structure-aware overlapping chunking (applied to PyMuPDF-extracted PDFs, HTML, and text)
@@ -104,18 +104,30 @@ class Settings(BaseSettings):
     nemotron_sagemaker_endpoint: str = ""
     memory_top_k: int = Field(default=5, ge=1, le=20)
 
-    # Second-stage post-retrieval reranker with optional sub-100ms budget & margin skip
-    reranker_provider: Literal["openrouter", "bedrock", "none"] = "openrouter"
+    # Second-stage post-retrieval reranker (Cohere Rerank v3.5 on Bedrock -> Gemini/Gemma embedding fallback)
+    reranker_provider: Literal["openrouter", "bedrock", "embedding", "none"] = "bedrock"
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
-    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b:free"
+    reranker_model_id: str = "cohere.rerank-v3-5:0"
+    reranker_aws_region: str = ""
+    reranker_fallback_embed_model: str = "google/gemini-embedding-2"
     reranker_candidates: int = Field(default=20, ge=2, le=100)
-    reranker_budget_ms: float = Field(default=800.0, ge=0.0)
+    reranker_budget_ms: float = Field(default=2000.0, ge=0.0)
     reranker_skip_margin: float = Field(default=0.12, ge=0.0, le=1.0)
 
     # Hybrid retrieval: inverted-index BM25 + vector search, merged by RRF and budgeted reranker
     retrieval_mode: Literal["hybrid", "vector"] = "hybrid"
     bm25_candidates: int = Field(default=20, ge=1, le=100)
     max_paper_searches_per_turn: int = Field(default=6, ge=1, le=20)
+
+    # Post-answer claim verification via Gemini Decision 1 (fail-open, bounded timeout)
+    enable_claim_verification: bool = True
+    claim_verification_timeout_seconds: float = Field(default=15.0, gt=0.5)
+
+    # Async post-ingest fact extraction & batch worker observability correlation
+    async_fact_extraction: bool = True
+    ingestion_queue_url: str = ""
+    batch_worker_log_group_name: str = ""
+    crawl_max_active_jobs: int = Field(default=2, ge=1, le=50)
 
     # Strands session storage backend (shares AgentStorageTable when "dynamodb")
     session_storage_backend: Literal["memory", "dynamodb", "s3"] = "dynamodb"
@@ -136,11 +148,10 @@ class Settings(BaseSettings):
     ingestion_max_total_tokens: int = Field(default=256000, ge=256)
     ingestion_request_timeout_seconds: float = Field(default=300.0, gt=1.0)
 
-    # Strands Stash stateful context workspace (single-tenant per AgentCore Runtime session)
-    enable_stash: bool = True
+    # Ephemeral local staging workspace (replaces Strands Stash; auto-cleaned after each request)
+    enable_stash: bool = False
     stash_mount_name: str = "papers"
-    stash_storage_prefix: str = "/tmp/paper-stash"
-    stash_prepare_timeout_seconds: float = Field(default=25.0, gt=1.0, le=180.0)
+    stash_storage_prefix: str = ""
     enable_todos: bool = True
 
     # Dedicated Paper Download Specialist Agent (OpenRouter primary + fallback)
@@ -154,7 +165,7 @@ class Settings(BaseSettings):
     download_agent_max_total_tokens: int = Field(default=64000, ge=256)
     download_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
 
-    # Dedicated Reference Crawler Agent (OpenRouter meta/muse-ember-1.1:free + Stash + Todos)
+    # Dedicated Reference Crawler Agent (OpenRouter meta/muse-ember-1.1:free + local staging + Todos)
     enable_reference_crawler: bool = True
     reference_crawler_provider: Literal["openrouter", "default"] = "openrouter"
     reference_crawler_base_url: str = "https://openrouter.ai/api/v1"
@@ -180,7 +191,7 @@ class Settings(BaseSettings):
     image_agent_max_turns: int = Field(default=10, ge=1, le=20)
     image_agent_max_tool_calls: int = Field(default=12, ge=1, le=30)
     image_agent_max_total_tokens: int = Field(default=96000, ge=256)
-    image_agent_timeout_seconds: float = Field(default=180.0, gt=1.0)
+    image_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
 
     # Bundled + custom skill directories for Strands AgentSkills
     enable_default_skills: bool = True
@@ -270,10 +281,16 @@ class Settings(BaseSettings):
                     if self.enable_todos
                     else "disabled"
                 ),
-                "stash": (
-                    f"Strands Stash workspace (mount={self.stash_mount_name}, prefix={self.stash_storage_prefix})"
-                    if self.enable_stash
+                "staging_workspace": "ephemeral local TemporaryDirectory (auto-cleaned per request)",
+                "claim_verification": (
+                    f"enabled (timeout={self.claim_verification_timeout_seconds}s)"
+                    if self.enable_claim_verification and self.enable_decision_model
                     else "disabled"
+                ),
+                "async_fact_extraction": (
+                    "enabled (SQS async worker)"
+                    if self.async_fact_extraction and bool(self.ingestion_queue_url.strip())
+                    else "synchronous fallback"
                 ),
                 "download_agent": (
                     f"dedicated paper_download_agent ({self.download_agent_provider}: "
@@ -285,7 +302,7 @@ class Settings(BaseSettings):
                     f"dedicated reference_crawler_agent ({self.reference_crawler_provider}: "
                     f"{self.reference_crawler_model_id}, fallback={self.reference_crawler_fallback_model_id}, "
                     f"depth<={self.reference_crawler_max_depth}, max_papers={self.reference_crawler_max_papers}, "
-                    f"max_refs={self.reference_crawler_max_refs_per_paper})"
+                    f"max_refs={self.reference_crawler_max_refs_per_paper}, max_active_jobs={self.crawl_max_active_jobs})"
                     if self.enable_reference_crawler
                     else "disabled"
                 ),
@@ -345,6 +362,7 @@ class Settings(BaseSettings):
                 "paper_store_backend": self.paper_store_backend,
                 "search_engine_backend": self.search_engine_backend,
                 "search_engine_url": self.search_engine_url or "(dynamodb-native)",
+                "search_engine_collection": self.search_engine_collection,
                 "agent_storage_table_name": self.agent_storage_table_name,
                 "vector_index_name": self.vector_index_name,
                 "embedding_provider": self.embedding_provider,
@@ -355,10 +373,13 @@ class Settings(BaseSettings):
                 "nemotron_endpoint": self.nemotron_sagemaker_endpoint or self.nemotron_embed_url,
                 "reranker_provider": self.reranker_provider,
                 "reranker_model": self.reranker_model_id if self.reranker_provider != "none" else "disabled",
+                "reranker_aws_region": self.reranker_aws_region or "(auto)",
+                "reranker_fallback_embed_model": self.reranker_fallback_embed_model or "(none)",
                 "reranker_budget_ms": self.reranker_budget_ms,
                 "reranker_skip_margin": self.reranker_skip_margin,
                 "papers_s3_bucket": self.papers_s3_bucket or "(local)",
                 "traces_dynamodb_table_name": self.dynamodb_table_name,
                 "session_storage_backend": self.session_storage_backend,
+                "batch_worker_log_group_name": self.batch_worker_log_group_name or "(not configured)",
             },
         }

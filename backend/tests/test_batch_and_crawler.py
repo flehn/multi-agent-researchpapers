@@ -263,7 +263,9 @@ async def test_reference_crawler_agent_wiring_and_deterministic_fallback(
     )
     assert result.status == "completed" and result.model_used == "deterministic-fallback"
     assert len(result.discovered_references) == 3
-    assert Path(result.stash_paths["candidates_json_path"]).exists()
+    assert result.stash_paths["candidates_json_path"].endswith("references_candidates.json")
+    # Ephemeral staging directory is automatically cleaned up after the run (zero /tmp leaks).
+    assert not Path(result.stash_paths["candidates_json_path"]).exists()
 
 
 def test_lambda_worker_batch_failures_and_multi_hop_reference_crawl() -> None:
@@ -383,6 +385,7 @@ def test_bff_link_and_multi_paper_auto_crawl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/q")
+    monkeypatch.setenv("CRAWL_MAX_ACTIVE_JOBS", "3")
     paper_store = create_local_dynamodb_paper_store(tmp_path / "papers")
 
     sent_single: list[dict[str, Any]] = []
@@ -501,13 +504,13 @@ def test_bff_link_and_multi_paper_auto_crawl(
     )
     client = TestClient(app)
 
-    # 1. Sync POST /api/papers/link auto-triggers crawl with default max_papers=150
+    # 1. Sync POST /api/papers/link auto-triggers crawl with lowered defaults (depth=1, max_papers=15, max_refs=10)
     r_sync = client.post("/api/papers/link", json={"url": "https://arxiv.org/pdf/2609.09233"})
     assert r_sync.status_code == 200 and r_sync.json()["paper_id"] == "p-link-sync-1"
     assert len(sent_single) == 1
     assert sent_single[0]["task_type"] == "crawl_references"
     assert sent_single[0]["paper_id"] == "p-link-sync-1"
-    assert sent_single[0]["max_papers"] == 150 and sent_single[0]["max_refs_per_paper"] == 25
+    assert sent_single[0]["max_depth"] == 1 and sent_single[0]["max_papers"] == 15 and sent_single[0]["max_refs_per_paper"] == 10
 
     # 2. Streaming POST /api/papers/link/stream emits batch_job_created and enqueues crawl_references
     r_stream = client.post("/api/papers/link/stream", json={"url": "https://www.alphaxiv.org/abs/2612.13801"})

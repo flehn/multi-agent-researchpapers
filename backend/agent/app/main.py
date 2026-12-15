@@ -90,6 +90,7 @@ class InvocationRequest(BaseModel):
         "ingest_upload",
         "ingest_s3",
         "acquire_paper",
+        "extract_facts",
         "backfill_facts",
         "crawl_references",
         "generate_image",
@@ -103,6 +104,7 @@ class InvocationRequest(BaseModel):
     authors: str | None = None
     doi: str | None = None
     paper_id: str | None = None
+    job_id: str | None = None
     depth: int = Field(default=0, ge=0, le=10)
     max_refs_per_paper: int | None = Field(default=None, ge=1, le=100)
     filename: str | None = None
@@ -190,6 +192,16 @@ class PingResponse(BaseModel):
     time_of_last_update: int
 
 
+def _filter_supported_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Pass only kwargs accepted by ``fn`` (safe across parallel contract updates)."""
+    import inspect
+
+    sig = inspect.signature(fn)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
 def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
     is_aws = cfg.paper_store_backend == "aws"
     api_key = cfg.openrouter_api_key or cfg.nemotron_api_key
@@ -204,22 +216,34 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
         nemotron_sagemaker_endpoint=cfg.nemotron_sagemaker_endpoint,
         allow_local_fallback=not is_aws,
     )
-    reranker = build_reranker(
-        provider=cfg.reranker_provider,
-        endpoint_url=cfg.reranker_url,
-        model_id=cfg.reranker_model_id,
-        api_key=api_key,
-        api_key_secret_arn=cfg.nemotron_api_key_secret_arn,
-        aws_region=cfg.aws_region,
-        allow_disabled_without_credentials=not is_aws,
+    reranker_kwargs = _filter_supported_kwargs(
+        build_reranker,
+        {
+            "provider": cfg.reranker_provider,
+            "endpoint_url": cfg.reranker_url,
+            "model_id": cfg.reranker_model_id,
+            "api_key": api_key,
+            "api_key_secret_arn": cfg.nemotron_api_key_secret_arn,
+            "aws_region": cfg.aws_region,
+            "reranker_aws_region": cfg.reranker_aws_region,
+            "fallback_embed_model": cfg.reranker_fallback_embed_model,
+            "fallback_embed_url": cfg.nemotron_embed_url,
+            "allow_disabled_without_credentials": not is_aws,
+        },
     )
-    search_engine = build_search_engine(
-        backend=cfg.search_engine_backend,
-        url=cfg.search_engine_url,
-        collection_name=cfg.search_engine_collection,
-        api_key=cfg.search_engine_api_key,
-        dimensions=cfg.embedding_dimensions,
+    reranker = build_reranker(**reranker_kwargs)
+    search_engine_kwargs = _filter_supported_kwargs(
+        build_search_engine,
+        {
+            "backend": cfg.search_engine_backend,
+            "url": cfg.search_engine_url,
+            "collection_name": cfg.search_engine_collection,
+            "api_key": cfg.search_engine_api_key,
+            "dimensions": cfg.embedding_dimensions,
+            "aws_region": cfg.aws_region,
+        },
     )
+    search_engine = build_search_engine(**search_engine_kwargs)
     if is_aws:
         return create_aws_dynamodb_paper_store(
             table_name=cfg.agent_storage_table_name,
@@ -549,6 +573,29 @@ def create_app(
                 timestamp_ms=int(time.time() * 1000),
             )
 
+        job_id = (payload.job_id or str(payload.metadata.get("job_id") or "")).strip()
+
+        if payload.action == "extract_facts":
+            if not payload.paper_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="paper_id is required for extract_facts.",
+                )
+            extract_res = await system.extract_facts_action(
+                paper_id=payload.paper_id,
+                user_id=user_id,
+                force=bool(payload.metadata.get("force", False)),
+                job_id=job_id,
+                http_client=http_client,
+            )
+            return InvocationResponse(
+                response=str(extract_res.get("message") or ""),
+                session_id=session_id,
+                model_id=cfg.active_model_id,
+                metrics=dict(extract_res.get("metrics") or {}),
+                timestamp_ms=int(time.time() * 1000),
+            )
+
         if payload.action == "acquire_paper":
             if not (payload.url or payload.title or payload.doi):
                 raise HTTPException(
@@ -562,6 +609,7 @@ def create_app(
                 doi=payload.doi or "",
                 notes=payload.prompt or "",
                 user_id=user_id,
+                job_id=job_id,
                 http_client=http_client,
             )
             return InvocationResponse(
@@ -588,6 +636,7 @@ def create_app(
                 depth=payload.depth,
                 max_refs_per_paper=payload.max_refs_per_paper,
                 user_id=user_id,
+                job_id=job_id,
                 http_client=http_client,
             )
             crawl_payload = {
@@ -839,6 +888,7 @@ def create_app(
             model_id=output.model_id or resolved_model_id,
             structured_answer=output.structured_answer,
             visuals=output.visuals,
+            sources=output.sources,
             loop_trace=[entry.to_dict() for entry in output.loop_trace],
             metrics=output.metrics,
             decisions=output.decisions,
@@ -1148,16 +1198,38 @@ def create_app(
             facts.delete_facts_for_paper(paper_id)
         return {"deleted": True, "paper_id": paper_id}
 
+    def _encode_feed_cursor(offset: int) -> str:
+        payload = json.dumps({"offset": max(0, int(offset))}, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(payload).decode("ascii")
+
+    def _decode_feed_cursor(cursor: str | None) -> int:
+        raw = (cursor or "").strip()
+        if not raw:
+            return 0
+        if raw.isdigit():
+            return int(raw)
+        try:
+            padded = raw + "=" * (-len(raw) % 4)
+            decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            if isinstance(decoded, dict) and isinstance(decoded.get("offset"), int) and decoded["offset"] >= 0:
+                return int(decoded["offset"])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid feed cursor.") from exc
+        raise HTTPException(status_code=400, detail="Invalid feed cursor.")
+
     @app.get("/feed", response_model=FeedResponse)
     async def get_feed(
         topic: str | None = None,
+        theme: str | None = None,
         q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
+        include_superseded: bool = False,
         limit: int = 40,
+        cursor: str | None = None,
         user_id: str = "anonymous",
     ) -> FeedResponse:
-        """Return personalized Qualia-style paper-backed knowledge feed."""
+        """Return personalized Qualia-style paper-backed knowledge feed with cursor pagination."""
         profile = interests.get_profile(user_id)
         all_papers = await store.alist_papers()
         if not profile.interests and all_papers:
@@ -1171,30 +1243,50 @@ def create_app(
                     list(dict.fromkeys(seed_topics))[:10],
                     source="paper",
                 )
-        fetch_limit = 1000 if (q and q.strip()) else 400
-        all_facts = facts.list_facts(limit=fetch_limit)
-        verified_count = sum(1 for f in all_facts if f.verification_status == "verified")
+        all_facts = facts.list_all_facts()
+        verified_count = sum(
+            1
+            for f in all_facts
+            if f.verification_status == "verified"
+            and (include_superseded or getattr(f, "fact_status", "active") != "superseded")
+        )
         papers_with_facts_ids = {f.paper_id for f in all_facts}
         papers_with_facts = sum(1 for p in all_papers if p.paper_id in papers_with_facts_ids)
         effective_include_unverified = (
             include_unverified if include_unverified is not None else (verified_count == 0)
         )
+
+        candidate_facts = all_facts
+        cleaned_theme = (theme or "").strip().lower()
+        if cleaned_theme and cleaned_theme != "all":
+            candidate_facts = [
+                f for f in all_facts if f.ensure_defaults().visual_theme.lower() == cleaned_theme
+            ]
+
+        page_size = max(1, min(limit, 100))
+        offset = _decode_feed_cursor(cursor)
         ranked = rank_feed_facts(
-            all_facts,
+            candidate_facts,
             profile,
             topic_filter=topic,
             query=q,
             saved_only=saved_only,
             include_unverified=effective_include_unverified,
-            limit=max(1, min(limit, 100)),
+            include_superseded=include_superseded,
+            limit=offset + page_size + 1,
         )
+        page_items = ranked[offset : offset + page_size]
+        has_more = len(ranked) > offset + page_size
+        next_cursor = _encode_feed_cursor(offset + page_size) if has_more else None
         return FeedResponse(
-            items=ranked,
+            items=page_items,
             profile=profile,
             total_verified_facts=verified_count,
             papers_total=len(all_papers),
             papers_with_facts=papers_with_facts,
             papers_needing_backfill=max(0, len(all_papers) - papers_with_facts),
+            next_cursor=next_cursor,
+            has_more=has_more,
         )
 
     @app.post("/feed/backfill", response_model=BackfillFactsResult)
@@ -1262,14 +1354,19 @@ def create_app(
     async def list_traces(
         limit: int = 50,
         agent: str | None = None,
+        action: str | None = None,
+        status: str | None = None,
+        job_id: str | None = None,
     ) -> list[ExecutionTraceRecord]:
-        """List recent agent execution traces, optionally filtered by participating agent name."""
+        """List recent agent execution traces with server-side agent/action/status/job filtering."""
         capped = max(1, min(limit, 100))
-        cleaned_agent = (agent or "").strip()
-        if cleaned_agent and cleaned_agent.lower() != "all":
-            items = traces.list_traces(limit=max(capped, 100))
-            return [t for t in items if t.matches_agent(cleaned_agent)][:capped]
-        return traces.list_traces(limit=capped)
+        return traces.list_traces(
+            limit=capped,
+            agent=agent,
+            action=action,
+            status=status,
+            job_id=job_id,
+        )
 
     @app.get("/traces/{trace_id}", response_model=ExecutionTraceRecord)
     async def get_trace(trace_id: str) -> ExecutionTraceRecord:
@@ -1297,6 +1394,9 @@ def create_app(
             region_name=os.getenv("AWS_REGION", "us-east-1"),
             bff_log_group=os.getenv("BFF_LOG_GROUP_NAME", ""),
             agentcore_log_group_prefix=os.getenv("AGENTCORE_LOG_GROUP_PREFIX", ""),
+            batch_worker_log_group=(
+                os.getenv("BATCH_WORKER_LOG_GROUP_NAME", "") or cfg.batch_worker_log_group_name
+            ),
             agent_runtime_arn=os.getenv("AGENT_RUNTIME_ARN", ""),
             include_cloudwatch=include_cloudwatch,
         )

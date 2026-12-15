@@ -442,7 +442,6 @@
   border-radius: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
-  outline: none !important;
   padding: 0.56rem 0.15rem 0.52rem 0;
   font-size: 0.94rem;
   font-weight: 400;
@@ -456,16 +455,19 @@
 }
 
 .auth-line-input::placeholder {
-  color: #8c887f;
+  color: #5f5c55;
   font-weight: 300;
 }
 
-.auth-line-input:focus,
-.auth-line-input:focus-visible {
+.auth-line-input:focus {
   border-bottom: 1.5px solid #000000 !important;
   background: transparent !important;
   box-shadow: none !important;
-  outline: none !important;
+}
+
+.auth-line-input:focus-visible {
+  outline: 2px solid var(--ink, #141413);
+  outline-offset: 2px;
 }
 
 .auth-code-input {

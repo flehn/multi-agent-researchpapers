@@ -108,6 +108,39 @@ _DOWNLOAD_INFRA_ERROR_MARKERS: tuple[str, ...] = (
 )
 
 
+_LIMIT_STOP_REASONS = frozenset(
+    {
+        "limit_turns",
+        "limit_max_turns",
+        "limit_total_tokens",
+        "max_tokens",
+        "tool_quota_exceeded",
+    }
+)
+
+
+def _extract_download_metrics(result: Any) -> dict[str, Any]:
+    metrics = getattr(result, "metrics", None)
+    if metrics is None or not hasattr(metrics, "get_summary"):
+        return {}
+    raw = metrics.get_summary()
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if k != "traces"}
+
+
+def _last_tool_error_detail(wm: SharedWorkingMemory) -> str:
+    for ev in reversed(wm.get_trace()):
+        ev_dict = ev.to_dict() if hasattr(ev, "to_dict") else {}
+        details = ev_dict.get("details") or {}
+        if details.get("status") == "error" or details.get("has_exception") or details.get("error"):
+            tool_name = str(details.get("tool_name") or ev_dict.get("event_name") or "tool")
+            err = str(details.get("error") or details.get("exception") or "").strip()
+            if err:
+                return f"{tool_name}: {err[:300]}"
+    return ""
+
+
 def _classify_download_status(
     message: str,
     saved_ids: list[str],
@@ -333,6 +366,7 @@ async def run_paper_download_agent(
     for idx, model_override in enumerate(candidate_overrides):
         local_wm = SharedWorkingMemory()
         agent: Agent | None = None
+        merged_wm = False
         try:
             agent, model_used = build_paper_download_agent(
                 settings=settings,
@@ -361,6 +395,9 @@ async def run_paper_download_agent(
             )
             message = str(result).strip()
             stop_reason = str(getattr(result, "stop_reason", "") or "") or None
+            run_metrics = _extract_download_metrics(result)
+            if stop_reason:
+                run_metrics["stop_reason"] = stop_reason
             saved_ids = list(local_wm.get("saved_paper_ids") or [])
             last_saved = local_wm.get("saved_paper_id")
             if last_saved and str(last_saved) not in saved_ids:
@@ -383,6 +420,29 @@ async def run_paper_download_agent(
                 save_tool_failed=save_tool_failed,
             )
 
+            # Never return a blank error/message when the download agent failed or hit a limit.
+            is_limit_stop = bool(
+                stop_reason and (stop_reason in _LIMIT_STOP_REASONS or stop_reason.startswith("limit_"))
+            )
+            if not saved_ids and (is_limit_stop or not message):
+                last_err = _last_tool_error_detail(local_wm)
+                if is_limit_stop:
+                    reason_detail = f"Download agent reached budget limit ({stop_reason}) before saving the paper."
+                elif save_tool_failed:
+                    reason_detail = "Download agent encountered an error in save_paper."
+                else:
+                    reason_detail = (
+                        f"Download agent finished ({stop_reason or 'no_output'}) without saving the paper."
+                    )
+                if last_err:
+                    reason_detail = f"{reason_detail} Last error: {last_err}"
+                if message and message not in reason_detail:
+                    message = f"{reason_detail} ({message[:300]})"
+                else:
+                    message = reason_detail
+                if is_limit_stop and classified_status != "saved":
+                    classified_status = "failed"
+
             if parent_wm is not None:
                 parent_saved = list(parent_wm.get("saved_paper_ids") or [])
                 for sid in saved_ids:
@@ -398,6 +458,7 @@ async def run_paper_download_agent(
                             parent_warnings.append(w)
                     parent_wm.put("indexing_warnings", parent_warnings, author=PAPER_DOWNLOAD_AGENT_NAME)
                 parent_wm.merge_child_trace(local_wm)
+                merged_wm = True
                 parent_wm.record_trace(
                     PAPER_DOWNLOAD_AGENT_NAME,
                     "subagent",
@@ -408,6 +469,7 @@ async def run_paper_download_agent(
                     status=classified_status,
                     saved_count=len(saved_ids),
                     stop_reason=stop_reason,
+                    error=None if classified_status == "saved" else message[:300],
                 )
 
             return DownloadAgentResult(
@@ -419,6 +481,7 @@ async def run_paper_download_agent(
                 model_used=model_used,
                 warnings=warnings,
                 stop_reason=stop_reason,
+                metrics=run_metrics,
             )
         except Exception as exc:
             last_error = exc
@@ -431,13 +494,20 @@ async def run_paper_download_agent(
                 )
                 continue
         finally:
+            if parent_wm is not None and not merged_wm:
+                parent_wm.merge_child_trace(local_wm)
             if owns_workspace:
                 await workspace.flush_and_cleanup(agent)
             elif agent is not None and hasattr(agent, "cleanup"):
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(agent.cleanup)
 
-    err_msg = f"Paper download agent failed ({type(last_error).__name__}): {last_error}"
+    err_msg = (
+        f"Paper download agent timed out after {settings.download_agent_timeout_seconds:.0f}s."
+        if isinstance(last_error, TimeoutError)
+        else f"Paper download agent failed ({type(last_error).__name__}): {last_error}"
+    )
+    stop_reason_err = "timeout" if isinstance(last_error, TimeoutError) else type(last_error).__name__
     if parent_wm is not None:
         parent_wm.record_trace(
             PAPER_DOWNLOAD_AGENT_NAME,
@@ -445,12 +515,15 @@ async def run_paper_download_agent(
             "acquire_paper_error",
             title=title[:120],
             url=url[:160],
+            stop_reason=stop_reason_err,
             error=err_msg,
         )
     return DownloadAgentResult(
         status="failed",
         message=err_msg,
         model_used=fallback_model or primary_model,
+        stop_reason=stop_reason_err,
+        metrics={"stop_reason": stop_reason_err},
     )
 
 

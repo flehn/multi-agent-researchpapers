@@ -7,6 +7,7 @@ import {
   addInterest,
   backfillFeedFacts,
   deleteInterest,
+  fetchVisualAssetBlobUrl,
   getFeed,
   sendFactFeedback,
   updateInterest,
@@ -15,9 +16,77 @@ import {
 interface FeedPageProps {
   accessToken: string | null;
   cognitoReady: boolean;
-  onOpenPaper: (paperId: string) => void;
+  onOpenPaper: (paperId: string, initialPage?: number) => void;
   onAskAgentAboutFact: (fact: FeedFactCard) => void;
   onRequireAuth?: () => void;
+}
+
+function FeedFigureThumb({
+  imageUrl,
+  alt,
+  accessToken,
+  onClick,
+}: {
+  imageUrl: string;
+  alt: string;
+  accessToken: string | null;
+  onClick?: () => void;
+}) {
+  const isApiRelative = imageUrl.startsWith("/api/") || imageUrl.startsWith("/papers/");
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(
+    isApiRelative && accessToken ? null : imageUrl
+  );
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    if (!imageUrl) {
+      setResolvedSrc(null);
+      return;
+    }
+    if (!isApiRelative || !accessToken) {
+      setResolvedSrc(imageUrl);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    fetchVisualAssetBlobUrl(imageUrl, accessToken)
+      .then((url) => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setResolvedSrc(url);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [imageUrl, accessToken, isApiRelative]);
+
+  if (failed || !resolvedSrc) return null;
+
+  return (
+    <button
+      type="button"
+      className="qualia-stage-thumb-btn"
+      onClick={onClick}
+      title="Open paper figure"
+      aria-label={`Open figure from ${alt}`}
+    >
+      <img
+        src={resolvedSrc}
+        alt={alt}
+        className="qualia-stage-thumb-img"
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  );
 }
 
 const STARTER_TOPICS = [
@@ -211,6 +280,7 @@ export function FeedPage({
 
   const [feed, setFeed] = useState<FeedResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [activeTopic, setActiveTopic] = useState<string | null>(null);
@@ -279,6 +349,7 @@ export function FeedPage({
   const loadFeed = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
     try {
       const data = await getFeed(accessToken, {
@@ -315,6 +386,40 @@ export function FeedPage({
       }
     }
   }, [accessToken, isGuest, activeTopic, debouncedFactQuery, savedOnly]);
+
+  const loadMoreFacts = useCallback(async () => {
+    const cursor = feed?.next_cursor;
+    if (!cursor || loadingMore || loading) return;
+    const seq = loadSeqRef.current;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const page = await getFeed(accessToken, {
+        topic: activeTopic,
+        query: debouncedFactQuery || null,
+        savedOnly: isGuest ? false : savedOnly,
+        limit: 48,
+        cursor,
+      });
+      if (seq !== loadSeqRef.current) return;
+      setFeed((prev) => {
+        if (!prev) return page;
+        const existingIds = new Set(prev.items.map((item) => item.fact_id));
+        const appended = page.items.filter((item) => !existingIds.has(item.fact_id));
+        return {
+          ...page,
+          items: [...prev.items, ...appended],
+        };
+      });
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setError(err instanceof Error ? err.message : "Could not load more facts.");
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoadingMore(false);
+      }
+    }
+  }, [feed?.next_cursor, loadingMore, loading, accessToken, activeTopic, debouncedFactQuery, isGuest, savedOnly]);
 
   useEffect(() => {
     void loadFeed();
@@ -569,18 +674,9 @@ export function FeedPage({
             <span className="feed-glass-kicker">Paper-Backed Knowledge Timeline</span>
             <h2>Research Briefings</h2>
             <p>
-              {isGuest ? (
-                <>
-                  Atomic, evidence-rated findings distilled from peer-reviewed papers and verified
-                  against primary sources by <code>gemini-decision-1</code>.
-                </>
-              ) : (
-                <>
-                  Atomic, evidence-rated findings distilled from your research archive, verified
-                  against primary sources by <code>gemini-decision-1</code>, and ranked for your
-                  evolving interests.
-                </>
-              )}
+              {isGuest
+                ? "Atomic, evidence-rated findings distilled from peer-reviewed papers and verified against source PDFs."
+                : "Atomic, evidence-rated findings distilled from your research archive, verified against source PDFs, and ranked for your evolving interests."}
             </p>
           </div>
 
@@ -728,8 +824,7 @@ export function FeedPage({
                 <span>
                   Processed <strong>{backfillResult.papers_processed}</strong> paper(s) · created{" "}
                   <strong>{backfillResult.facts_created}</strong> fact card(s) (
-                  <strong>{backfillResult.facts_verified}</strong> verified by{" "}
-                  <code>gemini-decision-1</code>
+                  <strong>{backfillResult.facts_verified}</strong> verified against source PDFs
                   {backfillResult.facts_rejected > 0
                     ? `, ${backfillResult.facts_rejected} filtered out`
                     : ""}
@@ -1343,8 +1438,22 @@ export function FeedPage({
                                     : "Key Finding"}
                               </span>
                               {fact.citation_pages.length > 0 && (
-                                <span className="ig-fact-page">
-                                  p. {fact.citation_pages.join(", ")}
+                                <span className="ig-fact-page-group">
+                                  {fact.citation_pages.map((pageNum) => (
+                                    <button
+                                      key={pageNum}
+                                      type="button"
+                                      className="ig-fact-page-btn"
+                                      title={
+                                        isGuest
+                                          ? `Sign in to open page ${pageNum} of "${fact.paper_title}"`
+                                          : `Open "${fact.paper_title}" at page ${pageNum}`
+                                      }
+                                      onClick={() => onOpenPaper(fact.paper_id, pageNum)}
+                                    >
+                                      p. {pageNum}
+                                    </button>
+                                  ))}
                                 </span>
                               )}
                             </div>
@@ -1353,8 +1462,8 @@ export function FeedPage({
                                 className={`ig-verify-chip ${isVerified ? "verified" : "unverified"}`}
                                 title={
                                   isVerified
-                                    ? `Verified against source paper${isCombined ? "s" : ""} by ${fact.verification_model_id || "gemini-decision-1"} (${verifyPct}% support)`
-                                    : "Extracted from paper; Decision 1 verification pending"
+                                    ? `Verified against source PDF${isCombined ? "s" : ""} (${verifyPct}% support)`
+                                    : "Extracted from source paper; verification pending"
                                 }
                               >
                                 {isVerified ? `Verified · ${verifyPct}%` : "Pending Check"}
@@ -1364,7 +1473,11 @@ export function FeedPage({
                           </div>
 
                           {/* Main Plain-English Finding Stage */}
-                          <div className={`qualia-stage ig-stage theme-${fact.visual_theme}`}>
+                          <div
+                            className={`qualia-stage ig-stage theme-${fact.visual_theme}${
+                              fact.visual_image_url ? " has-visual-thumb" : ""
+                            }`}
+                          >
                             <div className="qualia-stage-glow" aria-hidden="true" />
                             <div className="qualia-stage-grain" aria-hidden="true" />
 
@@ -1378,19 +1491,32 @@ export function FeedPage({
                               </div>
                             </div>
 
-                            <div className="qualia-stage-body">
-                              <p className="qualia-claim">
-                                {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
-                              </p>
-                              <div className="qualia-rule" />
-                              <div className="qualia-citation-row">
-                                <span className="qualia-citation">
-                                  {fact.citation_short || fact.paper_title.toUpperCase()}
-                                </span>
-                                {fact.proves_causation && (
-                                  <span className="ig-stage-causal-tag">Causal Evidence</span>
-                                )}
+                            <div className="qualia-stage-main">
+                              <div className="qualia-stage-body">
+                                <p className="qualia-claim">
+                                  {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+                                </p>
+                                <div className="qualia-rule" />
+                                <div className="qualia-citation-row">
+                                  <span className="qualia-citation">
+                                    {fact.citation_short || fact.paper_title.toUpperCase()}
+                                  </span>
+                                  {fact.proves_causation && (
+                                    <span className="ig-stage-causal-tag">Causal Evidence</span>
+                                  )}
+                                </div>
                               </div>
+
+                              {fact.visual_image_url && (
+                                <FeedFigureThumb
+                                  imageUrl={fact.visual_image_url}
+                                  alt={fact.paper_title}
+                                  accessToken={accessToken}
+                                  onClick={() =>
+                                    onOpenPaper(fact.paper_id, fact.citation_pages[0])
+                                  }
+                                />
+                              )}
                             </div>
                           </div>
 
@@ -1479,64 +1605,91 @@ export function FeedPage({
                             </div>
                           </div>
 
-                          {/* 4 Structured Plain-English Subsections + Details Drawer */}
+                          {/* Compact Reordered Subsections: 1. What this means -> 2. Caveats -> Collapsible Methods & Key Terms */}
                           <div className="ig-caption-body">
                             <div className="fact-subsections">
-                              {fact.key_caveat && (
-                                <div className="fact-subsection caveat">
-                                  <span className="fact-subsection-label">
-                                    1. Caveats &amp; limitations
-                                  </span>
-                                  <p className="fact-subsection-text">{fact.key_caveat}</p>
-                                </div>
-                              )}
-
                               {fact.plain_description && (
                                 <div className="fact-subsection implications">
                                   <span className="fact-subsection-label">
-                                    2. What this means in general
+                                    1. What this means
                                   </span>
                                   <p className="fact-subsection-text">{fact.plain_description}</p>
                                 </div>
                               )}
 
-                              {fact.methodology_summary && (
-                                <div className="fact-subsection methodology">
+                              {fact.key_caveat && (
+                                <div className="fact-subsection caveat">
                                   <span className="fact-subsection-label">
-                                    3. How the research was done
+                                    2. Caveats &amp; limitations
                                   </span>
-                                  <p className="fact-subsection-text">
-                                    {fact.methodology_summary}
-                                  </p>
+                                  <p className="fact-subsection-text">{fact.key_caveat}</p>
                                 </div>
                               )}
                             </div>
 
-                            {fact.glossary && fact.glossary.length > 0 && (
-                              <div
-                                className="qualia-glossary-bar"
-                                aria-label="Specific terms explained"
-                              >
-                                <span className="qualia-glossary-kicker">
-                                  4. Specific terms explained:
-                                </span>
-                                <div className="qualia-term-dropdowns">
-                                  {fact.glossary.map((entry, gIdx) => (
-                                    <details
-                                      key={`${entry.term}-${gIdx}`}
-                                      className="qualia-term-dropdown"
+                            {(fact.methodology_summary ||
+                              (fact.glossary && fact.glossary.length > 0)) && (
+                              <details className="fact-methods-accordion">
+                                <summary className="fact-methods-summary">
+                                  <span>
+                                    Methods &amp; Key Terms
+                                    {fact.glossary && fact.glossary.length > 0
+                                      ? ` (${fact.glossary.length} ${
+                                          fact.glossary.length === 1 ? "term" : "terms"
+                                        })`
+                                      : ""}
+                                  </span>
+                                  <span className="fact-methods-chevron" aria-hidden="true">
+                                    ▾
+                                  </span>
+                                </summary>
+                                <div className="fact-methods-body">
+                                  {fact.methodology_summary && (
+                                    <div className="fact-subsection methodology">
+                                      <span className="fact-subsection-label">
+                                        How the research was done
+                                      </span>
+                                      <p className="fact-subsection-text">
+                                        {fact.methodology_summary}
+                                      </p>
+                                    </div>
+                                  )}
+
+                                  {fact.glossary && fact.glossary.length > 0 && (
+                                    <div
+                                      className="qualia-glossary-bar"
+                                      aria-label="Key terms explained"
                                     >
-                                      <summary className="qualia-term-summary">
-                                        <span className="qualia-term-label">{entry.term}</span>
-                                        <span className="qualia-term-chevron" aria-hidden="true">
-                                          ▾
-                                        </span>
-                                      </summary>
-                                      <p className="qualia-term-meaning">{entry.plain_meaning}</p>
-                                    </details>
-                                  ))}
+                                      <span className="qualia-glossary-kicker">
+                                        Key terms explained:
+                                      </span>
+                                      <div className="qualia-term-dropdowns">
+                                        {fact.glossary.map((entry, gIdx) => (
+                                          <details
+                                            key={`${entry.term}-${gIdx}`}
+                                            className="qualia-term-dropdown"
+                                          >
+                                            <summary className="qualia-term-summary">
+                                              <span className="qualia-term-label">
+                                                {entry.term}
+                                              </span>
+                                              <span
+                                                className="qualia-term-chevron"
+                                                aria-hidden="true"
+                                              >
+                                                ▾
+                                              </span>
+                                            </summary>
+                                            <p className="qualia-term-meaning">
+                                              {entry.plain_meaning}
+                                            </p>
+                                          </details>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
-                              </div>
+                              </details>
                             )}
 
                             {(fact.matched_interests.length > 0 ||
@@ -1637,6 +1790,24 @@ export function FeedPage({
               );
             })}
           </div>
+
+          {feed?.has_more && feed.next_cursor && (
+            <div className="load-more-bar feed-load-more-bar">
+              <span className="muted-sm">
+                Showing <strong>{feed.items.length}</strong> of{" "}
+                <strong>{feed.total_verified_facts}</strong> verified facts
+              </span>
+              <button
+                id="btn-load-more-facts"
+                type="button"
+                className="btn secondary"
+                disabled={loadingMore}
+                onClick={() => void loadMoreFacts()}
+              >
+                {loadingMore ? "Loading more facts..." : "Load more facts"}
+              </button>
+            </div>
+          )}
         </div>
       )}
           </div>

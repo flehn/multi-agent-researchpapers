@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useMemo, useState } from "react";
+import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   PaperDocumentView,
   PaperMetadata,
@@ -11,6 +11,7 @@ interface PaperViewerProps {
   initialPaper?: PaperMetadata | null;
   accessToken: string | null;
   initialSearchQuery?: string;
+  initialPage?: number;
   onClose: () => void;
   onAskAboutPaper?: (paperId: string) => void;
 }
@@ -39,11 +40,73 @@ function highlightText(text: string, query: string): { nodes: ReactNode; matchCo
   return { nodes, matchCount: count };
 }
 
+/**
+ * Converts raw PDF-extracted page text into clean paragraphs:
+ * - Preserves intentional paragraph breaks (blank lines, bullet/numbered lines, short headings)
+ * - Rejoins hyphenated line wraps (e.g., "trans-\nformer" -> "transformer")
+ * - Joins soft single-line PDF wraps with spaces for comfortable reading.
+ */
+function formatPageParagraphs(rawText: string): string[] {
+  const normalized = (rawText || "").replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return [];
+
+  const blocks = normalized.split(/\n[ \t]*\n+/);
+  const paragraphs: string[] = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+
+    let current = "";
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const isBulletOrNumbered = /^(?:[-•*▪‣]|\d+[.)]|\([a-z0-9]+\))\s+/i.test(line);
+      const isHeadingLike =
+        lines.length > 1 &&
+        line.length <= 68 &&
+        !/[.?!,;]$/.test(line) &&
+        (/^\d+(?:\.\d+)*\s+[A-Z]/.test(line) || /^[A-Z][A-Z0-9\s:-]{2,}$/.test(line));
+
+      if (!current) {
+        current = line;
+        continue;
+      }
+
+      if (isBulletOrNumbered || isHeadingLike) {
+        paragraphs.push(current);
+        current = line;
+        continue;
+      }
+
+      if (/[a-zA-Z]-$/.test(current) && /^[a-z]/.test(line)) {
+        current = current.slice(0, -1) + line;
+      } else {
+        current = `${current} ${line}`;
+      }
+    }
+    if (current) {
+      paragraphs.push(current);
+    }
+  }
+
+  return paragraphs;
+}
+
+function appendPdfPageHash(url: string, page?: number): string {
+  if (!page || page < 1) return url;
+  const base = url.split("#")[0];
+  return `${base}#page=${Math.floor(page)}`;
+}
+
 export function PaperViewer({
   paperId,
   initialPaper,
   accessToken,
   initialSearchQuery = "",
+  initialPage,
   onClose,
   onAskAboutPaper,
 }: PaperViewerProps) {
@@ -54,9 +117,17 @@ export function PaperViewer({
   const [error, setError] = useState<string | null>(null);
   const [showInfo, setShowInfo] = useState(false);
   const [findQuery, setFindQuery] = useState(initialSearchQuery);
+  const [activeTargetPage, setActiveTargetPage] = useState<number | undefined>(
+    initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined
+  );
   const [preferTextMode, setPreferTextMode] = useState<boolean>(
     () => typeof window !== "undefined" && window.innerWidth <= 768
   );
+  const pageRefs = useRef<Map<number, HTMLElement>>(new Map());
+
+  useEffect(() => {
+    setActiveTargetPage(initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined);
+  }, [initialPage, paperId]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -141,6 +212,21 @@ export function PaperViewer({
 
   const canToggleTextPdf = isPdf && Boolean(fileUrl) && pagesToRender.length > 0;
   const showingPdfFrame = isPdf && Boolean(fileUrl) && !(canToggleTextPdf && preferTextMode);
+  const pdfFrameSrc = useMemo(
+    () => (fileUrl ? appendPdfPageHash(fileUrl, activeTargetPage) : null),
+    [fileUrl, activeTargetPage]
+  );
+
+  // Scroll to target page in parsed-text reader once loaded or when switching modes
+  useEffect(() => {
+    if (loading || showingPdfFrame || !activeTargetPage || pagesToRender.length === 0) return;
+    const el = pageRefs.current.get(activeTargetPage);
+    if (!el) return;
+    const timer = window.setTimeout(() => {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [loading, showingPdfFrame, activeTargetPage, pagesToRender.length]);
 
   const totalTextMatches = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
@@ -197,8 +283,13 @@ export function PaperViewer({
             <div className="viewer-kicker">
               <span>Paper Document</span>
               {meta?.page_count ? <span>· {meta.page_count} pages</span> : null}
+              {activeTargetPage ? (
+                <span className="viewer-page-jump-badge">p. {activeTargetPage}</span>
+              ) : null}
               {meta?.analysis?.study_type && (
-                <span className="study-type-chip">{meta.analysis.study_type}</span>
+                <span className="study-type-chip" title={meta.analysis.study_type}>
+                  {meta.analysis.study_type}
+                </span>
               )}
             </div>
             <h2 className="viewer-title">{meta?.title || "Loading paper..."}</h2>
@@ -241,9 +332,9 @@ export function PaperViewer({
             >
               {showInfo ? "Hide Info" : "Study Info"}
             </button>
-            {fileUrl && (
+            {pdfFrameSrc && (
               <a
-                href={fileUrl}
+                href={pdfFrameSrc}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn secondary viewer-link-btn"
@@ -280,6 +371,29 @@ export function PaperViewer({
                 {totalTextMatches} {totalTextMatches === 1 ? "match" : "matches"}
               </span>
             )}
+            {pagesToRender.length > 1 && (
+              <label className="viewer-page-select-wrap">
+                <span className="muted-sm">Jump:</span>
+                <select
+                  aria-label="Jump to page"
+                  value={activeTargetPage ?? pagesToRender[0]?.page_number ?? 1}
+                  onChange={(e) => {
+                    const pNum = Number(e.target.value);
+                    setActiveTargetPage(pNum);
+                    pageRefs.current.get(pNum)?.scrollIntoView({
+                      behavior: "smooth",
+                      block: "start",
+                    });
+                  }}
+                >
+                  {pagesToRender.map((p) => (
+                    <option key={p.page_number} value={p.page_number}>
+                      Page {p.page_number}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
         )}
 
@@ -295,20 +409,42 @@ export function PaperViewer({
                 <strong>Could not display paper document</strong>
                 <p>{error}</p>
               </div>
-            ) : showingPdfFrame && fileUrl ? (
+            ) : showingPdfFrame && pdfFrameSrc ? (
               <iframe
+                key={pdfFrameSrc}
                 className="pdf-frame"
-                src={fileUrl}
+                src={pdfFrameSrc}
                 title={meta?.title || "Paper PDF"}
               />
             ) : pagesToRender.length > 0 ? (
               <div className="doc-text-reader">
                 {pagesToRender.map((page) => {
-                  const highlighted = highlightText(page.text, findQuery);
+                  const paragraphs = formatPageParagraphs(page.text);
+                  const isTarget = activeTargetPage === page.page_number;
                   return (
-                    <section key={page.page_number} className="doc-page">
-                      <div className="doc-page-label">Page {page.page_number}</div>
-                      <pre className="doc-page-body">{highlighted.nodes}</pre>
+                    <section
+                      key={page.page_number}
+                      ref={(el) => {
+                        if (el) pageRefs.current.set(page.page_number, el);
+                        else pageRefs.current.delete(page.page_number);
+                      }}
+                      className={`doc-page${isTarget ? " is-target-page" : ""}`}
+                    >
+                      <div className="doc-page-label">
+                        <span>Page {page.page_number}</span>
+                        {isTarget && <span className="doc-page-cited-tag">Cited page</span>}
+                      </div>
+                      <div className="doc-page-body doc-page-paragraphs">
+                        {paragraphs.length > 0 ? (
+                          paragraphs.map((para, pIdx) => (
+                            <p key={pIdx} className="doc-page-paragraph">
+                              {highlightText(para, findQuery).nodes}
+                            </p>
+                          ))
+                        ) : (
+                          <p className="muted-sm">(No selectable text extracted on this page)</p>
+                        )}
+                      </div>
                     </section>
                   );
                 })}

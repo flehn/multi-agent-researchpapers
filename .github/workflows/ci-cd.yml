@@ -317,6 +317,9 @@ jobs:
             echo "CDKToolkit stack already bootstrapped; skipping cdk bootstrap."
           fi
 
+          # Ensure Amazon OpenSearch Service VPC service-linked role exists before first domain deploy.
+          aws iam create-service-linked-role --aws-service-name opensearchservice.amazonaws.com >/dev/null 2>&1 || true
+
           STACK_ARGS=()
           if [ "${DEPLOY_INFRA}" = "true" ]; then
             STACK_ARGS=(--all --concurrency 2)
@@ -347,10 +350,19 @@ jobs:
             -c nemotron_embed_url=https://openrouter.ai/api/v1/embeddings \
             -c nemotron_embed_model=nvidia/nemotron-3.5-embed-1b \
             -c nemotron_secret_name=prod_openrouter_api_key_research_papers \
-            -c reranker_provider=openrouter \
-            -c reranker_url=https://openrouter.ai/api/v1/rerank \
-            -c reranker_model_id=nvidia/nemotron-3.5-rerank-8b:free \
+            -c search_engine_backend=opensearch \
+            -c reranker_provider=bedrock \
+            -c reranker_model_id=cohere.rerank-v3-5:0 \
+            -c reranker_fallback_embed_model=google/gemini-embedding-2 \
+            -c reranker_budget_ms=2000 \
             -c retrieval_mode=hybrid \
+            -c bff_cpu=512 \
+            -c bff_memory_mib=2048 \
+            -c bff_min_capacity=2 \
+            -c crawl_max_depth=1 \
+            -c crawl_max_papers=15 \
+            -c crawl_max_refs_per_paper=10 \
+            -c crawl_max_active_jobs=2 \
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \
             -c enable_alb="${ENABLE_ALB}" \

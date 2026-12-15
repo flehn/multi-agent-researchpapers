@@ -42,6 +42,37 @@ _ARXIV_RE = re.compile(r"\barxiv[:\s]+(\d{4}\.\d{4,5})(?:v\d+)?\b", re.IGNORECAS
 _YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
 _QUOTED_TITLE_RE = re.compile(r'["“]([^"”]{12,240})["”]')
 
+# PDF line-wrap hyphenation repair (e.g. "Com- monsense" -> "Commonsense", "ques- tion" -> "question").
+_PDF_HYPHEN_WRAP_RE = re.compile(r"([A-Za-z]{2,})-\s+([a-z]{2,})")
+
+# Bullet points or procedural/imperative sentences that are NOT bibliographic citations.
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•◦▪‣–—]+)\s+")
+_PROCEDURAL_START_RE = re.compile(
+    r"^(?:removing|adding|using|running|installing|configuring|setting|training|evaluating|"
+    r"computing|applying|filtering|note\s+that|see\s+(?:also|figure|table|section|appendix)|"
+    r"figure\s+\d+|table\s+\d+|algorithm\s+\d+|step\s+\d+|section\s+\d+|appendix\s+[a-z0-9]|"
+    r"we\s+(?:use|train|evaluate|report|show|observe|find|also|first|next|then|note|propose)|"
+    r"this\s+(?:section|table|figure|paper|method|approach|step|model)|"
+    r"the\s+(?:following|above|below|same|table|figure|model|dataset|results?)\s+(?:shows?|lists?|presents?|is|are|was|were)|"
+    r"in\s+(?:this|our|the)\s+(?:section|work|paper|experiment|table|figure)|"
+    r"to\s+(?:train|evaluate|avoid|ensure|prevent|reduce|improve|compute|obtain))\b",
+    re.IGNORECASE,
+)
+_CITATION_VENUE_RE = re.compile(
+    r"\b(?:et\s+al\.?|proceedings|conference|journal|transactions|symposium|workshop|"
+    r"preprint|arxiv|neurips|nips|icml|iclr|cvpr|iccv|eccv|acl|emnlp|naacl|aaai|ijcai|"
+    r"ieee|acm|nature|science|lancet|jama|springer|elsevier|vol\.|pp\.|pages?)\b",
+    re.IGNORECASE,
+)
+_AUTHOR_PATTERN_RE = re.compile(
+    r"(?:^[A-Z][a-zA-Z'\-]{1,24},\s+[A-Z]\.?|[A-Z]\.\s*[A-Z][a-zA-Z'\-]{1,24},|"
+    r"\b[A-Z][a-zA-Z'\-]{1,24}\s+[A-Z][a-zA-Z'\-]{1,24},\s+(?:and\s+)?[A-Z][a-zA-Z'\-]{1,24})",
+)
+_DANGLING_TAIL_WORDS = frozenset(
+    {"and", "or", "of", "in", "on", "to", "for", "with", "by", "from", "the", "a", "an", "et"}
+)
+_NAME_PARTICLES = frozenset({"and", "de", "del", "da", "di", "van", "von", "la", "le", "al", "et"})
+
 
 class ReferenceCandidate(BaseModel):
     """Single bibliographic reference extracted from a paper's reference list."""
@@ -68,14 +99,108 @@ def _clean_url(raw: str) -> str:
     return raw.strip().rstrip(".,;:!?)]}>\"'")
 
 
+def _repair_pdf_hyphenation(text: str) -> str:
+    """Repair PDF line-break hyphenation artifacts like 'Com- monsense' -> 'Commonsense'."""
+    if not text:
+        return ""
+    cleaned = text.replace("\u00ad ", "").replace("\u00ad", "")
+    # Repeatedly repair hyphen-space-lowercase joins without touching URLs.
+    parts = _URL_RE.split(cleaned)
+    urls = _URL_RE.findall(cleaned)
+    repaired_parts = [_PDF_HYPHEN_WRAP_RE.sub(r"\1\2", p) for p in parts]
+    out: list[str] = []
+    for idx, part in enumerate(repaired_parts):
+        out.append(part)
+        if idx < len(urls):
+            out.append(urls[idx])
+    return "".join(out)
+
+
+def _looks_like_author_only_fragment(text: str) -> bool:
+    """Return True if ``text`` looks like a bare/truncated author list rather than a paper title."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip(" .,;:"))
+    if not cleaned:
+        return True
+    words = cleaned.split()
+    if len(words) < 2:
+        return True
+
+    # Trailing dangling connector like "... and" or truncated name after "and"
+    if words[-1].lower().rstrip(".,;:") in _DANGLING_TAIL_WORDS:
+        return True
+
+    # Count commas and check capitalization ratio: author lists have commas + "and" + almost all
+    # tokens capitalized or single-letter initials (e.g., "Fu, Stefano Ermon, Atri Rudra, and Christo").
+    comma_count = cleaned.count(",")
+    has_and = bool(re.search(r"\band\b", cleaned))
+    if comma_count >= 2 or (comma_count >= 1 and has_and):
+        non_particle = [
+            w.strip(".,;:()")
+            for w in words
+            if w.strip(".,;:()").lower() not in _NAME_PARTICLES and w.strip(".,;:()")
+        ]
+        if non_particle:
+            cap_or_initial = sum(
+                1
+                for tok in non_particle
+                if tok[0].isupper() and (len(tok) <= 2 or tok[1:].islower() or "-" in tok or "'" in tok)
+            )
+            if (cap_or_initial / len(non_particle)) >= 0.85:
+                return True
+    return False
+
+
+def _is_plausible_citation_entry(
+    entry: str,
+    *,
+    title: str,
+    authors: str,
+    year: str,
+    doi: str,
+    arxiv_id: str,
+    paper_url: str,
+) -> bool:
+    """Reject non-citation bullets, imperative/procedural text, and truncated author-only fragments."""
+    stripped = entry.strip()
+    has_direct_id = bool(doi or arxiv_id or paper_url)
+
+    # Reject bullet points unless they explicitly carry a resolvable academic ID/URL.
+    if _BULLET_PREFIX_RE.match(stripped) and not has_direct_id:
+        return False
+
+    body = _NUMBERED_REF_START_RE.sub("", stripped).strip()
+    if not has_direct_id and _PROCEDURAL_START_RE.match(body):
+        return False
+
+    # Require at least one genuine bibliographic signal if there is no DOI / arXiv ID / paper URL.
+    if not has_direct_id:
+        has_year = bool(year)
+        has_venue = bool(_CITATION_VENUE_RE.search(entry))
+        has_author_sig = bool(authors) or bool(_AUTHOR_PATTERN_RE.search(body))
+        if not (has_year or has_venue or (has_author_sig and "." in body)):
+            return False
+        # Without a direct ID, we must have a real, non-author-only title.
+        if len(title) < 16 or _looks_like_author_only_fragment(title):
+            return False
+        # If the extracted title is identical to the extracted author list, reject it.
+        if authors and normalize_title(title) == normalize_title(authors):
+            return False
+    else:
+        # Even with a direct ID, clear out garbage author-only titles so downstream uses clean metadata.
+        pass
+
+    return True
+
+
 def _extract_title_from_citation(entry: str) -> str:
     """Heuristically extract a paper title from a raw bibliographic citation string."""
-    quoted = _QUOTED_TITLE_RE.search(entry)
+    repaired_entry = _repair_pdf_hyphenation(entry)
+    quoted = _QUOTED_TITLE_RE.search(repaired_entry)
     if quoted:
         return re.sub(r"\s+", " ", quoted.group(1)).strip(" .,:;")
 
     # Strip leading numbering like "[12] " or "12. "
-    body = _NUMBERED_REF_START_RE.sub("", entry).strip()
+    body = _NUMBERED_REF_START_RE.sub("", repaired_entry).strip()
     # Remove URLs and DOI suffixes to avoid picking them as title.
     body_no_urls = _URL_RE.sub("", body)
     body_no_urls = _DOI_RE.sub("", body_no_urls)
@@ -100,7 +225,7 @@ def _extract_title_from_citation(entry: str) -> str:
             continue
         # Strip leading "(2023) " if APA style attached year to title
         cleaned = re.sub(r"^\(?(?:19|20)\d{2}[a-z]?\)?[\s.:-]+", "", seg).strip()
-        if len(cleaned) >= 12:
+        if len(cleaned) >= 12 and not _looks_like_author_only_fragment(cleaned):
             best = cleaned
             break
 
@@ -108,14 +233,14 @@ def _extract_title_from_citation(entry: str) -> str:
         # Fallback: pick longest plausible non-author segment
         for seg in segments:
             cleaned = re.sub(r"^\(?(?:19|20)\d{2}[a-z]?\)?[\s.:-]+", "", seg).strip()
-            if 15 <= len(cleaned) <= 240:
+            if 15 <= len(cleaned) <= 240 and not _looks_like_author_only_fragment(cleaned):
                 best = cleaned
                 break
     return re.sub(r"\s+", " ", best).strip(" .,:;")[:240]
 
 
 def _extract_authors_from_citation(entry: str) -> str:
-    body = _NUMBERED_REF_START_RE.sub("", entry).strip()
+    body = _NUMBERED_REF_START_RE.sub("", _repair_pdf_hyphenation(entry)).strip()
     # Often authors precede "(2023)" or first ". "
     m = re.match(r"^([^.(\n]{3,160})(?:\s*\((?:19|20)\d{2}[a-z]?\)|\.\s+)", body)
     if m:
@@ -182,7 +307,7 @@ def _split_reference_entries(section_text: str) -> list[str]:
 
     def _flush() -> None:
         if current:
-            joined = re.sub(r"\s+", " ", " ".join(current)).strip()
+            joined = _repair_pdf_hyphenation(re.sub(r"\s+", " ", " ".join(current)).strip())
             if len(joined) >= 20:
                 entries.append(joined)
             current.clear()
@@ -199,7 +324,9 @@ def _split_reference_entries(section_text: str) -> list[str]:
         # Skip page markers inserted by our PDF parser (e.g. "## Page 12" or "--- Page 12 ---")
         if re.match(r"^(?:##\s*Page\s+\d+|---\s*Page\s+\d+\s*---|Page\s+\d+)$", stripped, re.IGNORECASE):
             continue
-        if use_numbered and _NUMBERED_REF_START_RE.match(stripped):
+        if _BULLET_PREFIX_RE.match(stripped) or (
+            use_numbered and _NUMBERED_REF_START_RE.match(stripped)
+        ):
             _flush()
             current.append(stripped)
         elif not use_numbered and current and re.match(r"^[A-Z][a-zA-Z'-]+,\s+[A-Z]", stripped):
@@ -263,6 +390,17 @@ def extract_reference_candidates(
         authors = _extract_authors_from_citation(entry)
         year_m = _YEAR_RE.search(entry)
         year = year_m.group(1) if year_m else ""
+
+        if not _is_plausible_citation_entry(
+            entry,
+            title=title,
+            authors=authors,
+            year=year,
+            doi=doi,
+            arxiv_id=arxiv_id,
+            paper_url=paper_url,
+        ):
+            continue
 
         if not (doi or arxiv_id or paper_url or len(title) >= 16):
             continue

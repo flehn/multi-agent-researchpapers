@@ -94,6 +94,7 @@ export interface PaperMetadata {
   char_count: number;
   has_raw_pdf: boolean;
   visual_asset_count?: number;
+  fact_count?: number;
   added_by_me?: boolean;
   status: "parsed" | "processed" | "failed";
   analysis?: PaperAnalysis | null;
@@ -225,6 +226,8 @@ export interface FeedResponse {
   papers_total: number;
   papers_with_facts: number;
   papers_needing_backfill: number;
+  next_cursor?: string | null;
+  has_more?: boolean;
 }
 
 export interface BackfillFactsResult {
@@ -382,18 +385,22 @@ export interface ExecutionTraceRecord {
     | "ingest_link"
     | "ingest_upload"
     | "backfill_facts"
+    | "extract_facts"
     | "crawl_references"
-    | "generate_image";
+    | "generate_image"
+    | string;
   status: "ok" | "rejected" | "paywalled" | "error";
   started_at_ms: number;
   duration_ms: number;
   session_id: string;
   user_id: string;
+  job_id?: string | null;
   primary_agent?: string;
   agents?: string[];
   input_summary: string;
   output_summary: string;
   error?: string | null;
+  stop_reason?: string | null;
   system_prompt?: string;
   loaded_skills?: TraceSkillRecord[];
   thinking_steps?: TraceThinkingStep[];
@@ -754,9 +761,10 @@ export interface BatchIngestionJob {
   job_id: string;
   user_id: string;
   filename: string;
-  job_type?: "reading_list" | "reference_crawl";
+  job_type?: "reading_list" | "reference_crawl" | string;
   seed_paper_id?: string | null;
   seed_paper_title?: string;
+  seed_title?: string;
   max_depth?: number;
   max_papers?: number;
   max_refs_per_paper?: number;
@@ -772,8 +780,11 @@ export interface BatchIngestionJob {
     | "cancelled";
   created_at_ms: number;
   updated_at_ms: number;
+  created_at?: number | string;
+  updated_at?: number | string;
   max_concurrency: number;
   total_items: number;
+  total_dispatched?: number;
   queued_count: number;
   processing_count: number;
   saved_count: number;
@@ -1925,14 +1936,33 @@ export async function askPapersStream(params: {
 
 export type RuntimeConfigMap = Record<string, Record<string, unknown>>;
 
+export interface ListTracesOptions {
+  limit?: number;
+  agent?: string;
+  action?: string;
+  status?: string;
+  jobId?: string;
+}
+
 export async function listTraces(
   token: string | null,
-  limit = 50,
+  limitOrOpts: number | ListTracesOptions = 50,
   agent?: string
 ): Promise<ExecutionTraceRecord[]> {
-  const params = new URLSearchParams({ limit: String(limit) });
-  if (agent && agent !== "all") {
-    params.set("agent", agent);
+  const opts: ListTracesOptions =
+    typeof limitOrOpts === "number" ? { limit: limitOrOpts, agent } : limitOrOpts;
+  const params = new URLSearchParams({ limit: String(opts.limit ?? 50) });
+  if (opts.agent && opts.agent !== "all") {
+    params.set("agent", opts.agent);
+  }
+  if (opts.action && opts.action !== "all") {
+    params.set("action", opts.action);
+  }
+  if (opts.status && opts.status !== "all") {
+    params.set("status", opts.status);
+  }
+  if (opts.jobId && opts.jobId.trim()) {
+    params.set("job_id", opts.jobId.trim());
   }
   return tracedFetch<ExecutionTraceRecord[]>(`/traces?${params.toString()}`, {
     headers: authHeaders(token),
@@ -1943,7 +1973,7 @@ export interface TimelineEntry {
   timestamp_ms: number;
   time_utc: string;
   offset_ms: number;
-  source: "BFF ECS" | "AgentCore" | "Decision 1" | "Tool" | "Trace";
+  source: "BFF ECS" | "AgentCore" | "Batch Worker" | "Decision 1" | "Tool" | "Trace" | string;
   level: "info" | "warn" | "error";
   event: string;
   details?: string | null;
@@ -2344,20 +2374,24 @@ export async function getFeed(
   token: string | null,
   opts?: {
     topic?: string | null;
+    theme?: string | null;
     query?: string | null;
     savedOnly?: boolean;
     includeUnverified?: boolean;
     limit?: number;
+    cursor?: string | null;
   }
 ): Promise<FeedResponse> {
   const params = new URLSearchParams();
   if (opts?.topic) params.set("topic", opts.topic);
+  if (opts?.theme) params.set("theme", opts.theme);
   if (opts?.query && opts.query.trim()) params.set("q", opts.query.trim());
   if (opts?.savedOnly) params.set("saved_only", "true");
   if (typeof opts?.includeUnverified === "boolean") {
     params.set("include_unverified", opts.includeUnverified ? "true" : "false");
   }
   if (opts?.limit) params.set("limit", String(opts.limit));
+  if (opts?.cursor) params.set("cursor", opts.cursor);
   const qs = params.toString() ? `?${params.toString()}` : "";
   return tracedFetch<FeedResponse>(`/feed${qs}`, {
     headers: authHeaders(token),

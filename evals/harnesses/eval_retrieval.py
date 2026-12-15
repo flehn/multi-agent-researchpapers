@@ -233,12 +233,46 @@ def _dcg(rels: list[int]) -> float:
     return sum((2**r - 1) / math.log2(idx + 2) for idx, r in enumerate(rels))
 
 
+SCOPED_FILTER_EVAL_CASES: list[dict[str, Any]] = [
+    {
+        "query_id": "scope-single-01",
+        "slice": "filtered_scope",
+        "query": "slow-wave deep sleep duration and placebo crossover protocol",
+        "relevant_paper_ids": ["p-rct-sleep"],
+        "allowed_paper_ids": ["p-rct-sleep"],
+        "mode": "hybrid",
+    },
+    {
+        "query_id": "scope-single-02",
+        "slice": "filtered_scope",
+        "query": "observational confounding and mortality association",
+        "relevant_paper_ids": ["p-coffee-obs"],
+        "allowed_paper_ids": ["p-coffee-obs"],
+        "mode": "hybrid",
+    },
+    {
+        "query_id": "scope-multi-exclude-01",
+        "slice": "filtered_scope",
+        "query": "GPU throughput scaling benchmarks and multimodal indexing",
+        "relevant_paper_ids": ["p-pdf-multimodal"],
+        "allowed_paper_ids": ["p-pdf-multimodal", "p-rct-sleep"],
+        "excluded_paper_ids": ["p-flash3"],
+        "mode": "hybrid",
+    },
+]
+
+
 async def run_retrieval_eval(dataset_path: Path = DATASET_PATH) -> dict[str, Any]:
     qrels = [
         json.loads(line)
         for line in dataset_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    existing_ids = {row.get("query_id") for row in qrels}
+    for extra_case in SCOPED_FILTER_EVAL_CASES:
+        if extra_case["query_id"] not in existing_ids:
+            qrels.append(extra_case)
+
     with tempfile.TemporaryDirectory(prefix="eval_retrieval_") as tmpdir:
         store = create_local_dynamodb_paper_store(tmpdir, retrieval_mode="hybrid")
         corpus_stats = await _populate_corpus(store)
@@ -255,6 +289,8 @@ async def run_retrieval_eval(dataset_path: Path = DATASET_PATH) -> dict[str, Any
 
             for row in qrels:
                 relevant = set(row["relevant_paper_ids"])
+                allowed = set(row.get("allowed_paper_ids") or [])
+                excluded = set(row.get("excluded_paper_ids") or [])
                 entries = await store.asearch_memory(
                     row["query"],
                     max_search_results=10,
@@ -294,9 +330,13 @@ async def run_retrieval_eval(dataset_path: Path = DATASET_PATH) -> dict[str, Any
                     )
                     visual_recalls.append(1.0 if has_visual_hit else 0.0)
                 if row["slice"] == "filtered_scope":
-                    excluded = set(row.get("excluded_paper_ids") or [])
-                    leaked = any(pid in excluded for pid in ranked_pids)
-                    filtered_recalls.append(0.0 if leaked else r5)
+                    leaked_excluded = any(pid in excluded for pid in ranked_pids)
+                    leaked_outside_allowed = bool(allowed) and any(
+                        pid not in allowed for pid in ranked_pids
+                    )
+                    filtered_recalls.append(
+                        0.0 if (leaked_excluded or leaked_outside_allowed) else r5
+                    )
 
             ablation_results[mode] = {
                 "recall_at_5": round(sum(recall5_scores) / len(recall5_scores), 4),
