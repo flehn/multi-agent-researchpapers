@@ -15,6 +15,7 @@ import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from paper_core.agents_catalog import AgentsOverviewResponse
 from paper_core.chats import (
     ChatDetail,
     ChatStore,
@@ -92,6 +93,7 @@ class InvocationRequest(BaseModel):
         "backfill_facts",
         "crawl_references",
         "generate_image",
+        "list_agents",
     ] = "ask"
     prompt: str | None = Field(default=None, max_length=32000)
     stream: bool = False
@@ -140,6 +142,7 @@ class InvocationResponse(BaseModel):
     backfill: BackfillFactsResult | None = None
     crawl_result: dict[str, Any] | None = None
     generated_image: ImageGenerationResponse | None = None
+    agents_overview: AgentsOverviewResponse | None = None
     error: str | None = None
     timestamp_ms: int
 
@@ -468,6 +471,16 @@ def create_app(
             len(payload.paper_ids or []),
             len(payload.images),
         )
+
+        if payload.action == "list_agents":
+            overview = system.get_agents_overview()
+            return InvocationResponse(
+                response=f"Returned {len(overview.agents)} registered agent(s).",
+                session_id=session_id,
+                model_id=cfg.active_model_id,
+                agents_overview=overview,
+                timestamp_ms=int(time.time() * 1000),
+            )
 
         if payload.action == "backfill_facts":
             limit = int(payload.metadata.get("limit") or 25)
@@ -1236,10 +1249,24 @@ def create_app(
         """Remove a topic from the user's interest profile."""
         return interests.remove_interest(user_id, slug)
 
+    @app.get("/agents", response_model=AgentsOverviewResponse)
+    @app.get("/api/agents", response_model=AgentsOverviewResponse)
+    async def get_agents_overview() -> AgentsOverviewResponse:
+        """Return live overview of all registered agents, their tools, system prompts, and skills."""
+        return system.get_agents_overview()
+
     @app.get("/traces", response_model=list[ExecutionTraceRecord])
-    async def list_traces(limit: int = 50) -> list[ExecutionTraceRecord]:
-        """List recent agent execution traces, loop events, and errors."""
-        return traces.list_traces(limit=max(1, min(limit, 100)))
+    async def list_traces(
+        limit: int = 50,
+        agent: str | None = None,
+    ) -> list[ExecutionTraceRecord]:
+        """List recent agent execution traces, optionally filtered by participating agent name."""
+        capped = max(1, min(limit, 100))
+        cleaned_agent = (agent or "").strip()
+        if cleaned_agent and cleaned_agent.lower() != "all":
+            items = traces.list_traces(limit=max(capped, 100))
+            return [t for t in items if t.matches_agent(cleaned_agent)][:capped]
+        return traces.list_traces(limit=capped)
 
     @app.get("/traces/{trace_id}", response_model=ExecutionTraceRecord)
     async def get_trace(trace_id: str) -> ExecutionTraceRecord:

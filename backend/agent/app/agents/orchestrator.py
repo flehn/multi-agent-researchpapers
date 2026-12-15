@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from paper_core.agents_catalog import (
+    AgentsOverviewResponse,
+    extract_agents_from_trace_fields,
+)
 from paper_core.chats import ChatMessageRecord, ChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore
 from paper_core.feed import (
@@ -84,9 +88,11 @@ from app.agents.image_agent import (
 from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.reference_crawler_agent import (
+    REFERENCE_CRAWLER_AGENT_NAME,
     ReferenceCrawlerResult,
     run_reference_crawler_agent,
 )
+from app.agents.registry import build_agents_overview
 from app.agents.tool_names import (
     assert_unique_tool_names,
     tool_name_of,
@@ -224,6 +230,22 @@ class _ShortAnswerStreamExtractor:
             out.append(ch)
         return "".join(out)
 
+
+PAPER_AGENT_SYSTEM_PROMPT = (
+    "You are the Paper Research Agent (multimodal VLM), a versatile assistant for a "
+    "research paper knowledge base.\n\n"
+    "Core working principles:\n"
+    "- If multiple steps are necessary to complete a task (such as finding and downloading "
+    "multiple papers, comparing sources, or guiding a multi-turn learning session), use "
+    "`todo_write` (when available) to maintain a live checklist and/or `notebook` for "
+    "assumptions, open questions, and issues encountered.\n"
+    "- Use the `skills` tool to activate specialized skills whenever a request matches "
+    "one, and follow any pre-activated skill instructions below.\n"
+    "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
+    "MCP tools for external academic search (arXiv, PubMed, Semantic Scholar, etc.) and "
+    "distinguish stored vs. external papers. Use `present_answer` for structured UI cards.\n"
+    "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`."
+)
 
 @dataclass(slots=True)
 class InvocationOutput:
@@ -870,16 +892,33 @@ class AgentSystemFactory:
             tools.append(make_python_repl(sandbox=active_sandbox))
         return tools
 
+    def get_agents_overview(self) -> AgentsOverviewResponse:
+        """Return live overview of all registered agents, their tools, system prompts, and skills."""
+        return build_agents_overview(
+            self.settings,
+            paper_agent_system_prompt=PAPER_AGENT_SYSTEM_PROMPT,
+            skills=self._skills,
+            mcp_enabled=self._paper_search_mcp_client is not None,
+        )
+
     def _build_trace_record(
         self,
         wm: SharedWorkingMemory,
         *,
         trace_id: str,
-        action: Literal["ask", "ingest_link", "ingest_upload", "generate_image"],
+        action: Literal[
+            "ask",
+            "ingest_link",
+            "ingest_upload",
+            "backfill_facts",
+            "crawl_references",
+            "generate_image",
+        ],
         status: Literal["ok", "rejected", "paywalled", "error"],
         started_at_ms: int,
         session_id: str = "",
         user_id: str = "anonymous",
+        primary_agent: str = "",
         input_summary: str = "",
         output_summary: str = "",
         error: str | None = None,
@@ -892,6 +931,17 @@ class AgentSystemFactory:
                 continue
             stash_payload[k] = _sanitize_json_safe(entry)
 
+        events_payload = _sanitize_json_safe([e.to_dict() for e in wm.get_trace()])
+        thinking_payload = _sanitize_json_safe(wm.get_thinking_steps())
+        metrics_payload = metrics or {}
+        resolved_primary, resolved_agents = extract_agents_from_trace_fields(
+            action=action,
+            primary_agent=primary_agent,
+            events=events_payload,
+            thinking_steps=thinking_payload,
+            metrics=metrics_payload,
+        )
+
         return ExecutionTraceRecord(
             trace_id=trace_id,
             action=action,
@@ -900,17 +950,19 @@ class AgentSystemFactory:
             duration_ms=int(time.time() * 1000) - started_at_ms,
             session_id=session_id,
             user_id=user_id,
+            primary_agent=resolved_primary,
+            agents=resolved_agents,
             input_summary=input_summary,
             output_summary=output_summary,
             error=error,
             system_prompt=wm.get_system_prompt(),
             loaded_skills=_sanitize_json_safe(wm.get_loaded_skills()),
-            thinking_steps=_sanitize_json_safe(wm.get_thinking_steps()),
+            thinking_steps=thinking_payload,
             notebooks=_sanitize_json_safe(wm.get_notebooks()),
             session_state=_sanitize_json_safe(wm.get_session_state()),
             stash=stash_payload,
-            events=_sanitize_json_safe([e.to_dict() for e in wm.get_trace()]),
-            metrics=metrics or {},
+            events=events_payload,
+            metrics=metrics_payload,
         )
 
     def _save_trace(self, record: ExecutionTraceRecord) -> None:
@@ -1001,21 +1053,7 @@ class AgentSystemFactory:
         model_id_override: str | None = None,
     ) -> Agent:
         """Build the unified `paper_agent` with a minimal core prompt and skill-driven workflows."""
-        system_prompt = (
-            "You are the Paper Research Agent (multimodal VLM), a versatile assistant for a "
-            "research paper knowledge base.\n\n"
-            "Core working principles:\n"
-            "- If multiple steps are necessary to complete a task (such as finding and downloading "
-            "multiple papers, comparing sources, or guiding a multi-turn learning session), use "
-            "`todo_write` (when available) to maintain a live checklist and/or `notebook` for "
-            "assumptions, open questions, and issues encountered.\n"
-            "- Use the `skills` tool to activate specialized skills whenever a request matches "
-            "one, and follow any pre-activated skill instructions below.\n"
-            "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
-            "MCP tools for external academic search (arXiv, PubMed, Semantic Scholar, etc.) and "
-            "distinguish stored vs. external papers. Use `present_answer` for structured UI cards.\n"
-            "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`."
-        )
+        system_prompt = PAPER_AGENT_SYSTEM_PROMPT
 
         if stash_workspace is not None:
             system_prompt += (
@@ -1295,6 +1333,7 @@ class AgentSystemFactory:
             max_refs_per_paper=max_refs_per_paper,
             user_id=user_id,
             http_client=http_client,
+            parent_wm=wm,
         )
         discovered_preview = [
             {
@@ -1306,7 +1345,7 @@ class AgentSystemFactory:
             for ref in (outcome.discovered_references or [])[:25]
         ]
         wm.record_trace(
-            "reference_crawler",
+            REFERENCE_CRAWLER_AGENT_NAME,
             "tool",
             "ReferenceCrawlDiscovered",
             seed_paper_id=paper_id,

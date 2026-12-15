@@ -17,6 +17,7 @@ import boto3
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
+from paper_core.agents_catalog import AgentsOverviewResponse
 from paper_core.auth import AuthenticatedUser, CognitoJwtVerifier, verify_origin_secret
 from paper_core.batch_jobs import (
     BatchIngestionJob,
@@ -2191,15 +2192,60 @@ def create_app(
         user = _authenticate(authorization, x_origin_verify)
         return interests.remove_interest(user.user_id, slug)
 
+    agents_overview_cache: dict[str, Any] = {"expires_at": 0.0, "data": None}
+
+    @app.get("/api/agents", response_model=AgentsOverviewResponse)
+    @app.get("/agents", response_model=AgentsOverviewResponse)
+    def get_agents_overview(
+        refresh: bool = False,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> AgentsOverviewResponse:
+        """Return live catalog of registered agents, tools, system prompts, and skills from AgentCore Runtime."""
+        user = _authenticate(authorization, x_origin_verify)
+        now = time.monotonic()
+        cached = agents_overview_cache.get("data")
+        if not refresh and isinstance(cached, AgentsOverviewResponse) and now < float(
+            agents_overview_cache.get("expires_at") or 0.0
+        ):
+            return cached
+        session_id = _normalize_runtime_session_id(f"agents-catalog-{uuid.uuid4().hex[:12]}")
+        resp = _invoke_runtime(
+            {
+                "action": "list_agents",
+                "user_id": user.user_id,
+                "session_id": session_id,
+            },
+            session_id=session_id,
+        )
+        raw_overview = resp.get("agents_overview")
+        if raw_overview is None and isinstance(resp.get("agents"), list):
+            raw_overview = resp
+        if not isinstance(raw_overview, dict):
+            raise HTTPException(
+                status_code=502,
+                detail="AgentCore Runtime did not return an agents overview payload.",
+            )
+        overview = AgentsOverviewResponse.model_validate(raw_overview)
+        agents_overview_cache["data"] = overview
+        agents_overview_cache["expires_at"] = now + 60.0
+        return overview
+
     @app.get("/api/traces", response_model=list[ExecutionTraceRecord])
     @app.get("/traces", response_model=list[ExecutionTraceRecord])
     def list_traces(
         limit: int = 50,
+        agent: str | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[ExecutionTraceRecord]:
         _authenticate(authorization, x_origin_verify)
-        return traces.list_traces(limit=max(1, min(limit, 100)))
+        capped = max(1, min(limit, 100))
+        cleaned_agent = (agent or "").strip()
+        if cleaned_agent and cleaned_agent.lower() != "all":
+            items = traces.list_traces(limit=max(capped, 100))
+            return [t for t in items if t.matches_agent(cleaned_agent)][:capped]
+        return traces.list_traces(limit=capped)
 
     @app.get("/api/traces/{trace_id}", response_model=ExecutionTraceRecord)
     @app.get("/traces/{trace_id}", response_model=ExecutionTraceRecord)

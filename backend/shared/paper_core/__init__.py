@@ -1,5 +1,13 @@
 """Shared paper parsing and storage primitives."""
 
+from paper_core.agents_catalog import (
+    AgentDefinitionSpec,
+    AgentSkillSpec,
+    AgentsOverviewResponse,
+    AgentToolSpec,
+    canonicalize_agent_name,
+    extract_agents_from_trace_fields,
+)
 from paper_core.models import (
     IngestionResult,
     PaperAnalysis,
@@ -23,6 +31,10 @@ from paper_core.traces import (
 )
 
 __all__ = [
+    "AgentDefinitionSpec",
+    "AgentSkillSpec",
+    "AgentToolSpec",
+    "AgentsOverviewResponse",
     "AwsPaperStore",
     "DynamoDBTraceStore",
     "ExecutionTraceRecord",
@@ -35,6 +47,8 @@ __all__ = [
     "PaperPage",
     "PaperStore",
     "TraceStore",
+    "canonicalize_agent_name",
+    "extract_agents_from_trace_fields",
     "fetch_and_parse_url",
     "inspect_url_metadata",
     "parse_paper_bytes",

@@ -379,3 +379,171 @@ def test_bff_rag_evals_endpoints_and_auth(tmp_path: Path) -> None:
     ov = bff_client.get("/api/rag-evals/overview", headers=headers).json()
     assert len(ov["documents"]) == 1 and len(ov["chunks"]) >= 2
     assert len(bff_client.get("/api/rag-evals/searches", headers=headers).json()) == 1
+
+
+def test_agents_overview_catalog_and_trace_agent_filtering(tmp_path: Path) -> None:
+    import json
+
+    custom_skill = Skill(
+        name="custom-audit",
+        description="Audit paper reproducibility.",
+        instructions="# Reproducibility Audit\nCheck code links and seeds.",
+    )
+    cfg = Settings(
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+        enable_download_agent=False,
+        enable_paper_search_mcp=False,
+        sandbox_backend="none",
+    )
+    store = create_local_dynamodb_paper_store(tmp_path)
+    trace_store = LocalTraceStore(tmp_path)
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        model_factory=StubModelFactory(
+            cfg,
+            orchestrator_responder=lambda _m, _t, _p: {"text": "Done."},
+        ),
+        skills=[*cfg.agent_skills_dirs_list, custom_skill],
+        paper_search_mcp_client=None,
+    )
+    client = TestClient(
+        create_agent_app(settings=cfg, paper_store=store, trace_store=trace_store, agent_system=system)
+    )
+
+    # 1. GET /agents returns full catalog of all 7 agents, live prompts, tools, and loaded skills
+    resp = client.get("/agents")
+    assert resp.status_code == 200
+    overview = resp.json()
+    agents_by_id = {a["agent_id"]: a for a in overview["agents"]}
+    expected_ids = {
+        "paper_agent",
+        "paper_download_agent",
+        "reference_crawler_agent",
+        "image_generation_agent",
+        "fact_extractor",
+        "fact_synthesizer",
+        "decision_model",
+    }
+    assert expected_ids <= set(agents_by_id.keys())
+
+    # Reflects live feature flags and prompts
+    paper_agent = agents_by_id["paper_agent"]
+    assert "Paper Research Agent" in paper_agent["system_prompt"]
+    tools_by_name = {t["name"]: t for t in paper_agent["tools"]}
+    assert tools_by_name["search_papers"]["enabled"] is True
+    assert tools_by_name["acquire_paper"]["enabled"] is False
+    assert tools_by_name["acquire_paper"]["delegates_to_agent"] == "paper_download_agent"
+    assert tools_by_name["python_repl"]["enabled"] is False
+    assert agents_by_id["paper_download_agent"]["enabled"] is False
+    assert agents_by_id["decision_model"]["enabled"] is False
+
+    # Bundled + custom skills included with instructions
+    skills_by_name = {s["name"]: s for s in overview["skills"]}
+    assert "custom-audit" in skills_by_name
+    assert "Check code links and seeds." in skills_by_name["custom-audit"]["instructions"]
+    assert "custom-audit" in paper_agent["skill_names"]
+    assert "interactive-learning" in skills_by_name
+
+    # 2. POST /invocations action="list_agents" returns the same catalog for BFF/AgentCore proxy
+    inv_resp = client.post("/invocations", json={"action": "list_agents"})
+    assert inv_resp.status_code == 200
+    assert len(inv_resp.json()["agents_overview"]["agents"]) == len(overview["agents"])
+
+    # 3. Saved traces populate primary_agent + agents and support ?agent= filtering (including legacy aliases)
+    assert client.post("/invocations", json={"prompt": "Hello!", "session_id": "s-agent-filter"}).status_code == 200
+    trace_store.save(
+        ExecutionTraceRecord(
+            trace_id="legacy-crawl-1",
+            action="crawl_references",
+            status="ok",
+            input_summary="crawl_references:p1",
+            events=[
+                {
+                    "timestamp_ms": 120.0,
+                    "agent_name": "reference_crawler",
+                    "layer": "tool",
+                    "event_name": "ReferenceCrawlDiscovered",
+                    "details": {"discovered_count": 3},
+                }
+            ],
+        )
+    )
+    trace_store.save(
+        ExecutionTraceRecord(
+            trace_id="img-trace-1",
+            action="generate_image",
+            status="ok",
+            primary_agent="image_generation_agent",
+            agents=["image_generation_agent"],
+            input_summary="draw diagram",
+        )
+    )
+
+    all_traces = client.get("/traces").json()
+    assert len(all_traces) == 3
+    ask_trace = next(t for t in all_traces if t["action"] == "ask")
+    assert ask_trace["primary_agent"] == "paper_agent"
+    assert "paper_agent" in ask_trace["agents"]
+
+    crawler_traces = client.get("/traces?agent=reference_crawler_agent").json()
+    assert [t["trace_id"] for t in crawler_traces] == ["legacy-crawl-1"]
+
+    img_traces = client.get("/traces?agent=image_generation_agent").json()
+    assert [t["trace_id"] for t in img_traces] == ["img-trace-1"]
+
+    # 4. SharedWorkingMemory.merge_child_trace merges specialist prompt, events, and thinking steps
+    parent_wm = SharedWorkingMemory()
+    child_wm = SharedWorkingMemory()
+    child_wm.set_system_prompt("Specialist system prompt")
+    child_wm.record_trace("image_generation_agent", "tool", "generate_flux_image", attempt=1)
+    child_wm.record_thinking_step(agent_name="image_generation_agent", text="Checking lighting.")
+    parent_wm.merge_child_trace(child_wm)
+    assert parent_wm.get_system_prompt() == "Specialist system prompt"
+    assert any(e.agent_name == "image_generation_agent" for e in parent_wm.get_trace())
+    assert len(parent_wm.get_thinking_steps()) == 1
+
+    # 5. BFF /api/agents proxies action="list_agents", caches result, enforces auth, and filters /api/traces?agent=
+    runtime_calls: list[dict[str, Any]] = []
+
+    class _AgentsFakeRuntime:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            payload = json.loads(kwargs["payload"].decode("utf-8"))
+            runtime_calls.append(payload)
+            return {
+                "response": json.dumps(
+                    {"agents_overview": overview}
+                ).encode("utf-8")
+            }
+
+    bff_client = TestClient(
+        create_bff_app(
+            aws_region="eu-north-1",
+            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+            require_auth=True,
+            agentcore_client=_AgentsFakeRuntime(),
+            paper_store=store,
+            trace_store=trace_store,
+        )
+    )
+    assert bff_client.get("/api/agents").status_code == 401
+    headers = {"Authorization": "Bearer test-jwt"}
+
+    first = bff_client.get("/api/agents", headers=headers)
+    assert first.status_code == 200
+    assert len(first.json()["agents"]) == len(overview["agents"])
+    assert len(runtime_calls) == 1 and runtime_calls[0]["action"] == "list_agents"
+
+    # Second call uses BFF 60s cache; ?refresh=true bypasses cache
+    assert bff_client.get("/api/agents", headers=headers).status_code == 200
+    assert len(runtime_calls) == 1
+    assert bff_client.get("/api/agents?refresh=true", headers=headers).status_code == 200
+    assert len(runtime_calls) == 2
+
+    bff_filtered = bff_client.get("/api/traces?agent=reference_crawler_agent", headers=headers)
+    assert bff_filtered.status_code == 200
+    assert [t["trace_id"] for t in bff_filtered.json()] == ["legacy-crawl-1"]
+

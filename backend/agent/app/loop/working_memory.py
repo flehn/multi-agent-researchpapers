@@ -175,6 +175,33 @@ class SharedWorkingMemory:
         with self._lock:
             return list(self._trace)
 
+    def merge_child_trace(self, child: SharedWorkingMemory) -> None:
+        """Merge a specialist subagent's trace events, thinking steps, and system prompt into this memory."""
+        child_events = child.get_trace()
+        child_thinking = child.get_thinking_steps()
+        child_prompt = child.get_system_prompt()
+        offset_ms = max(0.0, (child._start_perf - self._start_perf) * 1000.0)
+        with self._lock:
+            if not self._system_prompt and child_prompt:
+                self._system_prompt = child_prompt
+            for ev in child_events:
+                self._trace.append(
+                    TraceEntry(
+                        timestamp_ms=round(offset_ms + ev.timestamp_ms, 3),
+                        agent_name=ev.agent_name,
+                        layer=ev.layer,
+                        event_name=ev.event_name,
+                        details=copy.deepcopy(ev.details),
+                    )
+                )
+            for step in child_thinking:
+                merged_step = copy.deepcopy(step)
+                merged_step["step"] = len(self._thinking_steps) + 1
+                merged_step["timestamp_ms"] = round(
+                    offset_ms + float(merged_step.get("timestamp_ms") or 0.0), 3
+                )
+                self._thinking_steps.append(merged_step)
+
 
 def get_or_create_working_memory(invocation_state: dict[str, Any] | None) -> SharedWorkingMemory:
     if invocation_state is None:

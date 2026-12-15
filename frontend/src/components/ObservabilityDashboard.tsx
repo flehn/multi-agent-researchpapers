@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AgentDefinitionSpec,
+  AgentRole,
+  AgentsOverviewResponse,
   ApiCallLog,
   ClaimVerificationSummary,
   ExecutionTraceRecord,
@@ -8,6 +11,7 @@ import {
   RuntimeConfigMap,
   TraceTimelineResponse,
   clearApiCallLogs,
+  getAgentsOverview,
   getApiCallLogs,
   getRuntimeConfig,
   getTraceTimeline,
@@ -15,7 +19,90 @@ import {
   subscribeApiCallLogs,
 } from "../lib/api";
 import { getAuthConfig, isCognitoConfigured } from "../lib/auth";
+import { AgentsOverviewView } from "./AgentsOverviewView";
 import { ExecutionStoryView } from "./ExecutionStoryView";
+
+const AGENT_NAME_ALIASES: Record<string, string> = {
+  reference_crawler: "reference_crawler_agent",
+  download_agent: "paper_download_agent",
+  image_agent: "image_generation_agent",
+};
+
+const ACTION_DEFAULT_AGENT: Record<string, string> = {
+  ask: "paper_agent",
+  ingest_upload: "paper_agent",
+  ingest_link: "paper_agent",
+  backfill_facts: "fact_extractor",
+  crawl_references: "reference_crawler_agent",
+  generate_image: "image_generation_agent",
+};
+
+function canonicalizeAgentName(name: string | null | undefined): string {
+  const cleaned = (name ?? "").trim();
+  if (!cleaned) return "";
+  return AGENT_NAME_ALIASES[cleaned] ?? cleaned;
+}
+
+function getTraceAgents(trace: ExecutionTraceRecord): { primary: string; all: string[] } {
+  const seen: string[] = [];
+  const add = (raw: string | null | undefined) => {
+    const canon = canonicalizeAgentName(raw);
+    if (canon && !seen.includes(canon)) {
+      seen.push(canon);
+    }
+  };
+
+  add(trace.primary_agent);
+  for (const name of trace.agents ?? []) add(name);
+  for (const ev of trace.events ?? []) add(ev.agent_name);
+  for (const step of trace.thinking_steps ?? []) add(step.agent_name);
+
+  if (seen.length === 0) {
+    const metrics = (trace.metrics ?? {}) as Record<string, unknown>;
+    if (trace.action === "ingest_link" && metrics.download_agent_model) {
+      add("paper_download_agent");
+    } else {
+      add(ACTION_DEFAULT_AGENT[trace.action] ?? "paper_agent");
+    }
+  }
+
+  let primary = canonicalizeAgentName(trace.primary_agent);
+  if (!primary) {
+    if (trace.action === "crawl_references" && seen.includes("reference_crawler_agent")) {
+      primary = "reference_crawler_agent";
+    } else if (trace.action === "generate_image" && seen.includes("image_generation_agent")) {
+      primary = "image_generation_agent";
+    } else if (trace.action === "backfill_facts" && seen.includes("fact_extractor")) {
+      primary = "fact_extractor";
+    } else if (
+      trace.action === "ingest_link" &&
+      seen.includes("paper_download_agent") &&
+      !seen.includes("paper_agent")
+    ) {
+      primary = "paper_download_agent";
+    } else {
+      const nonDecision = seen.filter((a) => a !== "decision_model");
+      primary = nonDecision[0] ?? seen[0] ?? "";
+    }
+  }
+  if (primary && !seen.includes(primary)) {
+    seen.unshift(primary);
+  }
+  return { primary, all: seen };
+}
+
+function formatAgentDisplayName(
+  agentId: string,
+  agentsById: Map<string, AgentDefinitionSpec>
+): string {
+  const spec = agentsById.get(agentId);
+  if (spec) return spec.display_name;
+  return agentId
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
 
 interface Props {
   accessToken: string | null;
@@ -364,9 +451,12 @@ function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
 }
 
 export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
-  const [subTab, setSubTab] = useState<"traces" | "decisions" | "api">("traces");
+  const [subTab, setSubTab] = useState<"traces" | "agents" | "decisions" | "api">("traces");
   const [traces, setTraces] = useState<ExecutionTraceRecord[]>([]);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap | null>(null);
+  const [agentsOverview, setAgentsOverview] = useState<AgentsOverviewResponse | null>(null);
+  const [agentsLoading, setAgentsLoading] = useState(false);
+  const [agentsError, setAgentsError] = useState<string | null>(null);
   const [apiLogs, setApiLogs] = useState<ApiCallLog[]>(() => getApiCallLogs());
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [traceDetailTab, setTraceDetailTab] = useState<
@@ -374,8 +464,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   >("story");
 
   const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "issues">("all");
+  const [agentFilter, setAgentFilter] = useState<string>("all");
   const [actionFilter, setActionFilter] = useState<string>("all");
+  const [roleFilter, setRoleFilter] = useState<"all" | AgentRole>("all");
   const [decisionStepFilter, setDecisionStepFilter] = useState<string>("all");
+  const [eventAgentFilter, setEventAgentFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -384,27 +477,48 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     return subscribeApiCallLogs(() => setApiLogs([...getApiCallLogs()]));
   }, []);
 
-  const refreshTraces = useCallback(async () => {
-    if (cognitoReady && !accessToken) return;
-    setLoading(true);
-    setFetchError(null);
-    try {
-      const [items, cfg] = await Promise.all([
-        listTraces(accessToken, 50),
-        getRuntimeConfig(accessToken).catch(() => null),
-      ]);
-      setTraces(items);
-      if (cfg) setRuntimeConfig(cfg);
-      setSelectedTraceId((prev) => prev ?? items[0]?.trace_id ?? null);
-    } catch (err) {
-      setFetchError(err instanceof Error ? err.message : "Failed to load traces");
-    } finally {
-      setLoading(false);
-    }
-  }, [accessToken, cognitoReady]);
+  const refreshAgentsOverview = useCallback(
+    async (forceRefresh = false) => {
+      if (cognitoReady && !accessToken) return;
+      setAgentsLoading(true);
+      setAgentsError(null);
+      try {
+        const catalog = await getAgentsOverview(accessToken, forceRefresh);
+        setAgentsOverview(catalog);
+      } catch (err) {
+        setAgentsError(err instanceof Error ? err.message : "Failed to load agents overview");
+      } finally {
+        setAgentsLoading(false);
+      }
+    },
+    [accessToken, cognitoReady]
+  );
+
+  const refreshTraces = useCallback(
+    async (forceAgentsRefresh = false) => {
+      if (cognitoReady && !accessToken) return;
+      setLoading(true);
+      setFetchError(null);
+      try {
+        const [items, cfg] = await Promise.all([
+          listTraces(accessToken, 50),
+          getRuntimeConfig(accessToken).catch(() => null),
+        ]);
+        setTraces(items);
+        if (cfg) setRuntimeConfig(cfg);
+        setSelectedTraceId((prev) => prev ?? items[0]?.trace_id ?? null);
+      } catch (err) {
+        setFetchError(err instanceof Error ? err.message : "Failed to load traces");
+      } finally {
+        setLoading(false);
+      }
+      void refreshAgentsOverview(forceAgentsRefresh);
+    },
+    [accessToken, cognitoReady, refreshAgentsOverview]
+  );
 
   useEffect(() => {
-    void refreshTraces();
+    void refreshTraces(false);
   }, [refreshTraces]);
 
   const combinedInfraConfig = useMemo<RuntimeConfigMap>(() => {
@@ -439,6 +553,53 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     0
   );
 
+  const agentsById = useMemo(() => {
+    const map = new Map<string, AgentDefinitionSpec>();
+    for (const a of agentsOverview?.agents ?? []) {
+      map.set(a.agent_id, a);
+    }
+    return map;
+  }, [agentsOverview]);
+
+  const traceAgentsMap = useMemo(() => {
+    const map = new Map<string, { primary: string; all: string[] }>();
+    for (const trace of traces) {
+      map.set(trace.trace_id, getTraceAgents(trace));
+    }
+    return map;
+  }, [traces]);
+
+  const traceCountByAgent = useMemo(() => {
+    const counts: Record<string, { total: number; issues: number }> = {};
+    for (const trace of traces) {
+      const info = traceAgentsMap.get(trace.trace_id) ?? getTraceAgents(trace);
+      const isIssue = trace.status !== "ok";
+      for (const agentId of info.all) {
+        if (!counts[agentId]) {
+          counts[agentId] = { total: 0, issues: 0 };
+        }
+        counts[agentId].total += 1;
+        if (isIssue) counts[agentId].issues += 1;
+      }
+    }
+    return counts;
+  }, [traces, traceAgentsMap]);
+
+  const availableAgentOptions = useMemo(() => {
+    const ordered: string[] = [];
+    for (const spec of agentsOverview?.agents ?? []) {
+      if (!ordered.includes(spec.agent_id)) ordered.push(spec.agent_id);
+    }
+    for (const agentId of Object.keys(traceCountByAgent)) {
+      if (!ordered.includes(agentId)) ordered.push(agentId);
+    }
+    return ordered.map((agentId) => ({
+      id: agentId,
+      label: formatAgentDisplayName(agentId, agentsById),
+      count: traceCountByAgent[agentId]?.total ?? 0,
+    }));
+  }, [agentsOverview, traceCountByAgent, agentsById]);
+
   const allDecisionSteps = useMemo(() => {
     const steps: DecisionStepRecord[] = [];
     for (const trace of traces) {
@@ -455,18 +616,23 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
       if (statusFilter === "ok" && t.status !== "ok") return false;
       if (statusFilter === "issues" && t.status === "ok") return false;
       if (actionFilter !== "all" && t.action !== actionFilter) return false;
+      const agentInfo = traceAgentsMap.get(t.trace_id) ?? getTraceAgents(t);
+      if (agentFilter !== "all" && !agentInfo.all.includes(agentFilter)) return false;
       if (q) {
         const skillsText = (t.loaded_skills ?? [])
           .map((s) => `${s.name} ${s.description} ${s.status}`)
           .join(" ");
         const thinkingText = (t.thinking_steps ?? []).map((s) => s.text).join(" ");
+        const agentsText = agentInfo.all
+          .map((id) => `${id} ${formatAgentDisplayName(id, agentsById)}`)
+          .join(" ");
         const hay =
-          `${t.trace_id} ${t.action} ${t.input_summary} ${t.output_summary} ${t.error ?? ""} ${t.system_prompt ?? ""} ${skillsText} ${thinkingText}`.toLowerCase();
+          `${t.trace_id} ${t.action} ${agentsText} ${t.input_summary} ${t.output_summary} ${t.error ?? ""} ${t.system_prompt ?? ""} ${skillsText} ${thinkingText}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [traces, statusFilter, actionFilter, search]);
+  }, [traces, statusFilter, actionFilter, agentFilter, search, traceAgentsMap, agentsById]);
 
   const filteredDecisionSteps = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -501,6 +667,32 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     () => filteredTraces.find((t) => t.trace_id === selectedTraceId) ?? filteredTraces[0] ?? null,
     [filteredTraces, selectedTraceId]
   );
+
+  useEffect(() => {
+    setEventAgentFilter("all");
+  }, [selectedTrace?.trace_id]);
+
+  const selectedTraceAgents = useMemo(
+    () => (selectedTrace ? traceAgentsMap.get(selectedTrace.trace_id) ?? getTraceAgents(selectedTrace) : { primary: "", all: [] }),
+    [selectedTrace, traceAgentsMap]
+  );
+
+  const selectedTraceEventAgents = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ev of selectedTrace?.events ?? []) {
+      const canon = canonicalizeAgentName(ev.agent_name) || "unknown";
+      counts.set(canon, (counts.get(canon) ?? 0) + 1);
+    }
+    return Array.from(counts.entries());
+  }, [selectedTrace]);
+
+  const filteredSelectedTraceEvents = useMemo(() => {
+    const events = selectedTrace?.events ?? [];
+    if (eventAgentFilter === "all") return events;
+    return events.filter(
+      (ev) => (canonicalizeAgentName(ev.agent_name) || "unknown") === eventAgentFilter
+    );
+  }, [selectedTrace, eventAgentFilter]);
 
   const [timeline, setTimeline] = useState<TraceTimelineResponse | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(false);
@@ -577,6 +769,20 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   return (
     <div className="obs-root">
       <div className="obs-kpis">
+        <button
+          type="button"
+          className="kpi-card kpi-card-interactive"
+          onClick={() => setSubTab("agents")}
+          title="Inspect all registered agents, tools, system prompts, and skills"
+        >
+          <span className="kpi-label">Registered Agents</span>
+          <strong className="kpi-value">
+            {agentsOverview ? agentsOverview.agents.length : "—"}
+            {agentsOverview && (
+              <span className="kpi-sub"> · {agentsOverview.skills.length} skills</span>
+            )}
+          </strong>
+        </button>
         <div className="kpi-card">
           <span className="kpi-label">Agent Traces</span>
           <strong className="kpi-value">{traces.length}</strong>
@@ -648,6 +854,13 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           </button>
           <button
             type="button"
+            className={subTab === "agents" ? "seg-btn active" : "seg-btn"}
+            onClick={() => setSubTab("agents")}
+          >
+            Agents, Tools &amp; Skills ({agentsOverview?.agents.length ?? 0})
+          </button>
+          <button
+            type="button"
             className={subTab === "decisions" ? "seg-btn active" : "seg-btn"}
             onClick={() => setSubTab("decisions")}
           >
@@ -663,29 +876,66 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         </div>
 
         <div className="obs-filters">
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as "all" | "ok" | "issues")}
-          >
-            <option value="all">All statuses</option>
-            <option value="ok">OK only</option>
-            <option value="issues">Errors / Rejected / Fallbacks</option>
-          </select>
+          {subTab !== "agents" && (
+            <select
+              aria-label="Filter by status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as "all" | "ok" | "issues")}
+            >
+              <option value="all">All statuses</option>
+              <option value="ok">OK only</option>
+              <option value="issues">Errors / Rejected / Fallbacks</option>
+            </select>
+          )}
 
           {subTab === "traces" && (
-            <select value={actionFilter} onChange={(e) => setActionFilter(e.target.value)}>
-              <option value="all">All actions</option>
-              <option value="ask">ask</option>
-              <option value="ingest_link">ingest_link</option>
-              <option value="ingest_upload">ingest_upload</option>
-              <option value="backfill_facts">backfill_facts</option>
-              <option value="crawl_references">crawl_references</option>
-              <option value="generate_image">generate_image</option>
+            <>
+              <select
+                aria-label="Filter traces by agent"
+                value={agentFilter}
+                onChange={(e) => setAgentFilter(e.target.value)}
+              >
+                <option value="all">All agents ({traces.length})</option>
+                {availableAgentOptions.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label} ({opt.id}) · {opt.count}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter traces by action"
+                value={actionFilter}
+                onChange={(e) => setActionFilter(e.target.value)}
+              >
+                <option value="all">All actions</option>
+                <option value="ask">ask</option>
+                <option value="ingest_link">ingest_link</option>
+                <option value="ingest_upload">ingest_upload</option>
+                <option value="backfill_facts">backfill_facts</option>
+                <option value="crawl_references">crawl_references</option>
+                <option value="generate_image">generate_image</option>
+              </select>
+            </>
+          )}
+
+          {subTab === "agents" && (
+            <select
+              aria-label="Filter agents by role"
+              value={roleFilter}
+              onChange={(e) => setRoleFilter(e.target.value as "all" | AgentRole)}
+            >
+              <option value="all">All roles</option>
+              <option value="orchestrator">Orchestrator</option>
+              <option value="specialist">Specialists</option>
+              <option value="pipeline">Pipeline</option>
+              <option value="control_plane">Control Plane</option>
             </select>
           )}
 
           {subTab === "decisions" && (
             <select
+              aria-label="Filter by decision step"
               value={decisionStepFilter}
               onChange={(e) => setDecisionStepFilter(e.target.value)}
             >
@@ -698,7 +948,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
 
           <input
             type="search"
-            placeholder="Search traces, prompts, skills, thoughts..."
+            placeholder={
+              subTab === "agents"
+                ? "Search agents, tools, prompts, skills..."
+                : "Search traces, agents, prompts, skills, thoughts..."
+            }
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -707,10 +961,10 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             <button
               type="button"
               className="btn secondary"
-              disabled={loading}
-              onClick={() => void refreshTraces()}
+              disabled={loading || (subTab === "agents" && agentsLoading)}
+              onClick={() => void refreshTraces(subTab === "agents")}
             >
-              {loading ? "Refreshing..." : "Refresh"}
+              {loading || (subTab === "agents" && agentsLoading) ? "Refreshing..." : "Refresh"}
             </button>
           ) : (
             <button type="button" className="btn secondary" onClick={clearApiCallLogs}>
@@ -720,17 +974,21 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         </div>
       </div>
 
-      {fetchError && <div className="banner-error">{fetchError}</div>}
+      {fetchError && subTab !== "agents" && <div className="banner-error">{fetchError}</div>}
 
       {subTab === "traces" ? (
         <div className="obs-split">
           <div className="trace-list">
             {filteredTraces.length === 0 ? (
               <p className="muted">
-                No traces recorded yet. Ingest a paper or ask a question, then click Refresh.
+                {agentFilter !== "all"
+                  ? `No traces found for agent "${agentFilter}". Select "All agents" or click Refresh.`
+                  : "No traces recorded yet. Ingest a paper or ask a question, then click Refresh."}
               </p>
             ) : (
               filteredTraces.map((trace) => {
+                const traceAgents = traceAgentsMap.get(trace.trace_id) ?? getTraceAgents(trace);
+                const otherAgentsCount = Math.max(0, traceAgents.all.length - 1);
                 const dCount = extractDecisionSteps(trace).length;
                 const thinkingCount = trace.thinking_steps?.length ?? 0;
                 const skillCount = trace.loaded_skills?.length ?? 0;
@@ -764,6 +1022,15 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                       <span className={`status-pill ${trace.status}`}>{trace.status}</span>
                       <span className="action-tag">{trace.action}</span>
                       <span className="trace-row-badges">
+                        {traceAgents.primary && (
+                          <span
+                            className="layer-pill agent-tag-pill"
+                            title={`Participating agents: ${traceAgents.all.join(", ")}`}
+                          >
+                            {traceAgents.primary}
+                            {otherAgentsCount > 0 ? ` +${otherAgentsCount}` : ""}
+                          </span>
+                        )}
                         {dCount > 0 && <span className="layer-pill decision">D1: {dCount}</span>}
                         {combinedFactsCount > 0 && (
                           <span className="layer-pill skill">
@@ -816,6 +1083,27 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                       {selectedTrace.duration_ms} ms · Session{" "}
                       <code>{selectedTrace.session_id || "—"}</code>
                     </p>
+                    {selectedTraceAgents.all.length > 0 && (
+                      <div className="trace-detail-agents-row">
+                        <span className="muted-sm">Agents:</span>
+                        {selectedTraceAgents.all.map((aid) => (
+                          <button
+                            key={aid}
+                            type="button"
+                            className={`layer-pill agent-tag-pill agent-tag-btn ${
+                              agentFilter === aid ? "is-filtered" : ""
+                            }`}
+                            title={`Filter traces by ${aid}`}
+                            onClick={() =>
+                              setAgentFilter((curr) => (curr === aid ? "all" : aid))
+                            }
+                          >
+                            {aid}
+                            {aid === selectedTraceAgents.primary ? " ★" : ""}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <span className={`status-pill ${selectedTrace.status}`}>
                     {selectedTrace.status}
@@ -1470,9 +1758,38 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 )}
 
                 <div className="detail-section">
-                  <strong>Agent Loop Events ({(selectedTrace.events ?? []).length})</strong>
+                  <div className="event-section-head">
+                    <strong>
+                      Agent Loop Events ({filteredSelectedTraceEvents.length}
+                      {eventAgentFilter !== "all"
+                        ? ` of ${(selectedTrace.events ?? []).length}`
+                        : ""}
+                      )
+                    </strong>
+                    {selectedTraceEventAgents.length > 1 && (
+                      <div className="agent-filter-chips">
+                        <button
+                          type="button"
+                          className={eventAgentFilter === "all" ? "chip-btn active" : "chip-btn"}
+                          onClick={() => setEventAgentFilter("all")}
+                        >
+                          All ({(selectedTrace.events ?? []).length})
+                        </button>
+                        {selectedTraceEventAgents.map(([aid, count]) => (
+                          <button
+                            key={aid}
+                            type="button"
+                            className={eventAgentFilter === aid ? "chip-btn active" : "chip-btn"}
+                            onClick={() => setEventAgentFilter(aid)}
+                          >
+                            {aid} ({count})
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                   <div className="event-timeline">
-                    {(selectedTrace.events ?? []).map((ev, idx) => {
+                    {filteredSelectedTraceEvents.map((ev, idx) => {
                       const decisionEv = isDecisionEvent(ev);
                       const thinkingEv = ev.layer === "thinking" || ev.event_name === "ThinkingStep";
                       return (
@@ -1514,6 +1831,21 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             )}
           </div>
         </div>
+      ) : subTab === "agents" ? (
+        <AgentsOverviewView
+          overview={agentsOverview}
+          loading={agentsLoading}
+          error={agentsError}
+          traces={traces}
+          traceCountByAgent={traceCountByAgent}
+          search={search}
+          roleFilter={roleFilter}
+          onSelectTracesForAgent={(agentId) => {
+            setAgentFilter(agentId);
+            setSubTab("traces");
+          }}
+          onRefresh={() => void refreshAgentsOverview(true)}
+        />
       ) : subTab === "decisions" ? (
         <div className="decision-feed">
           {filteredDecisionSteps.length === 0 ? (

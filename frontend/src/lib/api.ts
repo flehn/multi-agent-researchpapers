@@ -389,6 +389,8 @@ export interface ExecutionTraceRecord {
   duration_ms: number;
   session_id: string;
   user_id: string;
+  primary_agent?: string;
+  agents?: string[];
   input_summary: string;
   output_summary: string;
   error?: string | null;
@@ -401,6 +403,63 @@ export interface ExecutionTraceRecord {
   sources: SourceEvidence[];
   events: LoopEvent[];
   metrics: Record<string, unknown>;
+}
+
+export type AgentRole = "orchestrator" | "specialist" | "pipeline" | "control_plane";
+
+export type AgentToolCategory =
+  | "library"
+  | "ingestion"
+  | "subagent"
+  | "vended"
+  | "mcp"
+  | "control_plane"
+  | "pipeline";
+
+export interface AgentToolSpec {
+  name: string;
+  description: string;
+  category: AgentToolCategory;
+  enabled: boolean;
+  disabled_reason?: string;
+  delegates_to_agent?: string | null;
+  source?: string;
+}
+
+export interface AgentSkillSpec {
+  name: string;
+  description: string;
+  instructions: string;
+  allowed_tools: string[];
+  source: string;
+  attached_agents: string[];
+}
+
+export interface AgentDefinitionSpec {
+  agent_id: string;
+  display_name: string;
+  role: AgentRole;
+  summary: string;
+  enabled: boolean;
+  model_id: string;
+  provider: string;
+  fallback_model_id?: string;
+  secondary_model_id?: string;
+  actions: string[];
+  invoked_by: string[];
+  system_prompt: string;
+  dynamic_prompt_notes: string[];
+  tools: AgentToolSpec[];
+  skill_names: string[];
+  skill_notes: string;
+  plugins: string[];
+  limits: Record<string, unknown>;
+}
+
+export interface AgentsOverviewResponse {
+  generated_at_ms: number;
+  agents: AgentDefinitionSpec[];
+  skills: AgentSkillSpec[];
 }
 
 export interface ApiCallLog {
@@ -1868,9 +1927,14 @@ export type RuntimeConfigMap = Record<string, Record<string, unknown>>;
 
 export async function listTraces(
   token: string | null,
-  limit = 50
+  limit = 50,
+  agent?: string
 ): Promise<ExecutionTraceRecord[]> {
-  return tracedFetch<ExecutionTraceRecord[]>(`/traces?limit=${limit}`, {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (agent && agent !== "all") {
+    params.set("agent", agent);
+  }
+  return tracedFetch<ExecutionTraceRecord[]>(`/traces?${params.toString()}`, {
     headers: authHeaders(token),
   });
 }
@@ -1912,6 +1976,16 @@ export async function getTraceTimeline(
 
 export async function getRuntimeConfig(token: string | null): Promise<RuntimeConfigMap> {
   return tracedFetch<RuntimeConfigMap>("/config", {
+    headers: authHeaders(token),
+  });
+}
+
+export async function getAgentsOverview(
+  token: string | null,
+  refresh = false
+): Promise<AgentsOverviewResponse> {
+  const qs = refresh ? "?refresh=true" : "";
+  return tracedFetch<AgentsOverviewResponse>(`/agents${qs}`, {
     headers: authHeaders(token),
   });
 }

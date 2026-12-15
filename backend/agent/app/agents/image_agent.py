@@ -584,6 +584,7 @@ def build_image_generation_agent(
         or settings.active_model_id
     )
 
+    working_memory.set_system_prompt(IMAGE_GENERATION_SYSTEM_PROMPT)
     agent = Agent(
         name=IMAGE_GENERATION_AGENT_NAME,
         model=model,
@@ -844,6 +845,7 @@ async def run_image_generation_agent(
     )
 
     if parent_wm is not None:
+        parent_wm.merge_child_trace(local_wm)
         parent_wm.record_trace(
             IMAGE_GENERATION_AGENT_NAME,
             "subagent",

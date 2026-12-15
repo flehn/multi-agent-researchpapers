@@ -4103,4 +4103,32 @@ button.interest-chip {
   }
 }
 
+/* Observability: Agents Overview & Agent Trace Pills — Editorial Polish */
+.kpi-card-interactive:hover {
+  border-color: var(--obsidian);
+  background: var(--surface-tint);
+}
+
+.agent-tag-btn:hover,
+.agent-tag-btn.is-filtered,
+.chip-btn.active {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #faf9f7;
+}
+
+.agent-meta-card,
+.agent-tool-card,
+.agent-mcp-group,
+.skill-library-card,
+.agents-empty-panel {
+  border-radius: var(--radius-xs);
+}
+
+.skill-library-card,
+.agents-empty-panel {
+  background: var(--panel-pure);
+}
+
+
 

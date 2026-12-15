@@ -377,6 +377,7 @@ def build_reference_crawler_agent(
         f"- Maximum references to select for this paper: {ref_cap}.\n"
         f"- Your Stash workspace directory is `{stash_workspace.papers_dir}`."
     )
+    working_memory.set_system_prompt(system_prompt)
 
     build_kwargs: dict[str, Any] = {
         "role": "reference_crawler",
@@ -443,6 +444,7 @@ async def run_reference_crawler_agent(
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     stash_workspace: StashWorkspace | None = None,
     allow_acquire: bool = False,
+    parent_wm: SharedWorkingMemory | None = None,
 ) -> ReferenceCrawlerResult:
     """Run ``reference_crawler_agent`` for one paper with Stash memory, Todos, and fallback."""
     doc = await paper_store.aget(paper_id)
@@ -552,6 +554,8 @@ async def run_reference_crawler_agent(
                 max_refs=ref_cap,
             )
             saved_ids = list(local_wm.get("saved_paper_ids") or [])
+            if parent_wm is not None:
+                parent_wm.merge_child_trace(local_wm)
             return ReferenceCrawlerResult(
                 status="completed" if merged else "no_references",
                 paper_id=doc.metadata.paper_id,

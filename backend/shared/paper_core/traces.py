@@ -12,6 +12,8 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from pydantic import BaseModel, Field
 
+from paper_core.agents_catalog import canonicalize_agent_name, extract_agents_from_trace_fields
+
 
 class ExecutionTraceRecord(BaseModel):
     """Complete trace of a single agent action (ask, ingest_link, ingest_upload, backfill_facts, crawl_references, generate_image)."""
@@ -30,6 +32,8 @@ class ExecutionTraceRecord(BaseModel):
     duration_ms: int = 0
     session_id: str = ""
     user_id: str = "anonymous"
+    primary_agent: str = ""
+    agents: list[str] = Field(default_factory=list)
     input_summary: str = ""
     output_summary: str = ""
     error: str | None = None
@@ -42,6 +46,25 @@ class ExecutionTraceRecord(BaseModel):
     sources: list[dict[str, Any]] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
+
+    def resolved_agents(self) -> tuple[str, list[str]]:
+        """Return ``(primary_agent, participating_agents)`` including legacy traces."""
+        return extract_agents_from_trace_fields(
+            action=self.action,
+            primary_agent=self.primary_agent,
+            agents=self.agents,
+            events=self.events,
+            thinking_steps=self.thinking_steps,
+            metrics=self.metrics,
+        )
+
+    def matches_agent(self, agent_filter: str) -> bool:
+        """Return True if the canonicalized agent_filter participated in this trace."""
+        wanted = canonicalize_agent_name(agent_filter)
+        if not wanted:
+            return True
+        primary, participating = self.resolved_agents()
+        return wanted == primary or wanted in participating
 
 
 class TraceStore(ABC):

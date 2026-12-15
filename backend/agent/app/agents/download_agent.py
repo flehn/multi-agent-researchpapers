@@ -166,6 +166,7 @@ def build_paper_download_agent(
         f"{PAPER_DOWNLOAD_SYSTEM_PROMPT}\n\n"
         f"Your Stash paper workspace directory is `{stash_workspace.papers_dir}`."
     )
+    working_memory.set_system_prompt(system_prompt)
 
     build_kwargs: dict[str, Any] = {
         "role": "download_agent",
@@ -396,6 +397,7 @@ async def run_paper_download_agent(
                         if w not in parent_warnings:
                             parent_warnings.append(w)
                     parent_wm.put("indexing_warnings", parent_warnings, author=PAPER_DOWNLOAD_AGENT_NAME)
+                parent_wm.merge_child_trace(local_wm)
                 parent_wm.record_trace(
                     PAPER_DOWNLOAD_AGENT_NAME,
                     "subagent",
