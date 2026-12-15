@@ -199,6 +199,17 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     edge_tpl.resource_count_is("AWS::ElasticLoadBalancingV2::LoadBalancer", 1)
     edge_tpl.resource_count_is("AWS::ECS::Service", 1)
     edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 1)
+    edge_tpl.has_resource_properties(
+        "AWS::WAFv2::WebACL",
+        {
+            "Rules": Match.array_with(
+                [
+                    Match.object_like({"Name": "AWSManagedRulesAmazonIpReputationList"}),
+                    Match.object_like({"Name": "BlockScannerPaths"}),
+                ]
+            )
+        },
+    )
     edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
     edge_tpl.has_resource_properties(
         "AWS::ECS::TaskDefinition",
@@ -210,6 +221,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                             "Environment": Match.array_with(
                                 [
                                     Match.object_like({"Name": "COGNITO_USER_POOL_ID"}),
+                                    {"Name": "RERANKER_BUDGET_MS", "Value": "2000"},
                                     {"Name": "AUTO_CRAWL_REFERENCES", "Value": "true"},
                                     {"Name": "CRAWL_MAX_DEPTH", "Value": "3"},
                                     {"Name": "CRAWL_MAX_PAPERS", "Value": "150"},

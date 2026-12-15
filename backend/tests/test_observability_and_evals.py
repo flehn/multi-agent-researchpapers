@@ -62,10 +62,51 @@ class _FakeLogsClient:
 
 
 def test_traces_capture_skills_thinking_compact_session_state_and_ddb_roundtrip(tmp_path: Path) -> None:
-    # 1. GeminiModel enables include_thoughts=True
-    gemini_cfg = Settings(data_dir=str(tmp_path), model_provider="gemini", gemini_api_key="test-key", gemini_thinking_level="low")
-    thinking_cfg = ModelProviderFactory(gemini_cfg).build(role="orchestrator").get_config()["params"]["thinking_config"]
-    assert thinking_cfg == {"thinking_level": "low", "include_thoughts": True}
+    import logging
+
+    from paper_core.logging_config import PingAccessLogFilter, configure_service_logging
+
+    # 1. ModelProviderFactory configures explicit context_window_limit (prevents proactive compression fallback warning)
+    #    and GeminiModel enables include_thoughts=True
+    gemini_cfg = Settings(
+        data_dir=str(tmp_path),
+        model_provider="gemini",
+        gemini_api_key="test-key",
+        gemini_thinking_level="low",
+        model_context_window_limit=128_000,
+    )
+    gemini_model_cfg = ModelProviderFactory(gemini_cfg).build(role="orchestrator").get_config()
+    assert gemini_model_cfg["params"]["thinking_config"] == {"thinking_level": "low", "include_thoughts": True}
+    assert gemini_model_cfg["context_window_limit"] == 128_000
+
+    or_cfg = Settings(
+        data_dir=str(tmp_path),
+        model_provider="openrouter",
+        openrouter_api_key="or-test-key",
+        model_context_window_limit=96_000,
+    )
+    or_model_cfg = ModelProviderFactory(or_cfg).build(role="orchestrator").get_config()
+    assert or_model_cfg["context_window_limit"] == 96_000
+
+    # 1b. PingAccessLogFilter drops healthy GET/HEAD /ping 200 and keeps non-200 or app routes
+    ping_filter = PingAccessLogFilter()
+    for noisy_msg in (
+        '10.0.0.90:54646 - "GET /ping HTTP/1.1" 200 OK',
+        '10.0.0.90:54646 - "HEAD /ping HTTP/1.1" 200 OK',
+        '10.0.0.90:54646 - "GET /ping?check=1 HTTP/1.1" 200 OK',
+    ):
+        rec = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, noisy_msg, (), None)
+        assert not ping_filter.filter(rec)
+    for kept_msg in (
+        '10.0.0.90:54646 - "GET /ping HTTP/1.1" 503',
+        '10.0.0.90:54646 - "GET /ping-status HTTP/1.1" 200 OK',
+        '10.0.1.247:35358 - "POST /api/invocations/stream HTTP/1.1" 200 OK',
+    ):
+        rec = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1, kept_msg, (), None)
+        assert ping_filter.filter(rec)
+    configure_service_logging("agent", level="INFO")
+    assert logging.getLogger("httpx2").level == logging.WARNING
+    assert logging.getLogger("openai").level == logging.WARNING
 
     # 2. Compact session state strips huge messages/tool_config/system_prompt blobs (prevents DynamoDB 400KB overflow)
     class _DummyAgent:

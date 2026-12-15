@@ -385,12 +385,27 @@ async def test_openrouter_reranker_reorders_union_and_fails_open_on_429_or_budge
         assert "BRCA1" in hits[0].content
         assert (hits[0].metadata or {})["_rerank_score"] == pytest.approx(0.97)
 
-    # 429 fail-open preserves original RRF order
+    # 429 fail-open preserves original RRF order and surfaces skip telemetry
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _r: httpx.Response(429, text="rate limited"))
     ) as err_client:
         failing = OpenRouterReranker(api_key="sk-or-v1-test", fail_open=True, http_client=err_client)
         assert [idx for idx, _ in await failing.rerank("q", ["d0", "d1", "d2"], top_n=2)] == [0, 1]
+        assert failing.last_fallback_reason == "error"
+
+        err_store = create_local_dynamodb_paper_store(
+            tmp_path / "err_429",
+            dimensions=FAST_DIMS,
+            reranker=failing,
+            retrieval_mode="hybrid",
+        )
+        await _save_text(err_store, "Magnesium L-threonate improves deep sleep duration.", "Magnesium")
+        await _save_text(err_store, "Sleep hygiene and circadian rhythms.", "Hygiene")
+        fb_entries = await err_store.asearch_memory("deep sleep magnesium", max_search_results=2)
+        assert fb_entries and err_store.last_telemetry is not None
+        assert err_store.last_telemetry.rerank_skipped is True
+        assert err_store.last_telemetry.rerank_skip_reason == "error"
+        assert "_rerank_score" not in (fb_entries[0].metadata or {})
 
     # Latency budget timeout fails open and records telemetry
     class SlowReranker:

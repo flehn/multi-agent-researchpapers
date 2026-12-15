@@ -60,6 +60,7 @@ class OpenRouterReranker:
         self._http_client = http_client
         self._secrets_client = secrets_client
         self._cached_api_key: str | None = None
+        self.last_fallback_reason: str = ""
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
@@ -96,6 +97,7 @@ class OpenRouterReranker:
         *,
         top_n: int,
     ) -> list[tuple[int, float]]:
+        self.last_fallback_reason = ""
         if not documents:
             return []
         limit = max(1, min(int(top_n), len(documents)))
@@ -109,6 +111,7 @@ class OpenRouterReranker:
             )
             if not api_key and is_external_hosted:
                 if self._fail_open:
+                    self.last_fallback_reason = "missing_api_key"
                     logger.warning("OpenRouterReranker has no API key; skipping rerank.")
                     return fallback
                 raise RuntimeError("OPENROUTER_API_KEY is required for OpenRouterReranker.")
@@ -149,9 +152,13 @@ class OpenRouterReranker:
                     seen.add(idx)
                     scored.append((idx, float(score)))
             scored.sort(key=lambda pair: pair[1], reverse=True)
-            return scored[:limit] if scored else fallback
+            if not scored:
+                self.last_fallback_reason = "empty_results"
+                return fallback
+            return scored[:limit]
         except Exception as exc:
             if self._fail_open:
+                self.last_fallback_reason = "error"
                 logger.warning("OpenRouterReranker failed (%s); falling back to RRF order.", exc)
                 return fallback
             raise
@@ -172,6 +179,7 @@ class BedrockReranker:
         self._aws_region = aws_region
         self._fail_open = fail_open
         self._client = bedrock_agent_client
+        self.last_fallback_reason: str = ""
 
     async def rerank(
         self,
@@ -180,6 +188,7 @@ class BedrockReranker:
         *,
         top_n: int,
     ) -> list[tuple[int, float]]:
+        self.last_fallback_reason = ""
         if not documents:
             return []
         limit = max(1, min(int(top_n), len(documents)))
@@ -218,6 +227,7 @@ class BedrockReranker:
             data = await asyncio.to_thread(_call)
             raw_results = data.get("results") if isinstance(data, dict) else None
             if not isinstance(raw_results, list) or not raw_results:
+                self.last_fallback_reason = "empty_results"
                 return fallback
             scored: list[tuple[int, float]] = []
             seen: set[int] = set()
@@ -230,9 +240,13 @@ class BedrockReranker:
                     seen.add(idx)
                     scored.append((idx, float(score)))
             scored.sort(key=lambda pair: pair[1], reverse=True)
-            return scored[:limit] if scored else fallback
+            if not scored:
+                self.last_fallback_reason = "empty_results"
+                return fallback
+            return scored[:limit]
         except Exception as exc:
             if self._fail_open:
+                self.last_fallback_reason = "error"
                 logger.warning("BedrockReranker failed (%s); falling back to RRF order.", exc)
                 return fallback
             raise
