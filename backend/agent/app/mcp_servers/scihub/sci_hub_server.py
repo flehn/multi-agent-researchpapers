@@ -140,9 +140,14 @@ async def get_paper_metadata(doi: str) -> dict[str, Any]:
                 "author": paper_info.get("author", ""),
                 "year": paper_info.get("year", ""),
                 "pdf_url": paper_info.get("pdf_url", ""),
+                "mirror": paper_info.get("mirror", ""),
                 "status": "success",
             }
-        return {"error": f"Could not find metadata for paper with DOI {doi}"}
+        return {
+            "doi": doi,
+            "status": "not_found",
+            "error": paper_info.get("error") or f"Could not find metadata for paper with DOI {doi}",
+        }
     except Exception as exc:
         return {"error": f"An error occurred while getting metadata: {exc}"}
 

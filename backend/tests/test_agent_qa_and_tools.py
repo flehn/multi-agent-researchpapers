@@ -583,3 +583,124 @@ async def test_scihub_mcp_attaches_to_download_agent_with_paywall_fallback_descr
         if callable(getattr(scihub_mcp, "stop", None)):
             scihub_mcp.stop(None, None, None)
 
+
+def test_scihub_search_mirror_failover_html_extraction_and_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify active mirror failover, modern HTML PDF extraction, live not-found handling, and PDF download."""
+    from types import SimpleNamespace
+
+    from app.mcp_servers.scihub import sci_hub_search as sh
+
+    monkeypatch.setattr(sh, "_LAST_WORKING_MIRROR", None)
+    monkeypatch.setenv("SCIHUB_MIRRORS", "sci-hub.se, https://sci-hub.st/")
+    assert sh.get_scihub_mirrors() == ["https://sci-hub.se", "https://sci-hub.st"]
+
+    # 1. HTML extraction across <embed>, <iframe>, <object>, <button onclick>, and <a href>
+    assert (
+        sh.extract_pdf_url_from_html(
+            '<embed type="application/pdf" src="//moscow.sci-hub.se/1234/paper.pdf#view=FitH">',
+            "https://sci-hub.se/10.1038/nature09492",
+        )
+        == "https://moscow.sci-hub.se/1234/paper.pdf"
+    )
+    assert (
+        sh.extract_pdf_url_from_html(
+            '<iframe id="pdf" src="/downloads/2020/study.pdf#navpanes=0"></iframe>',
+            "https://sci-hub.st/10.1000/xyz",
+        )
+        == "https://sci-hub.st/downloads/2020/study.pdf"
+    )
+    assert (
+        sh.extract_pdf_url_from_html(
+            '<button onclick="location.href=\'/downloads/btn_paper.pdf?download=true\'">save</button>',
+            "https://sci-hub.ru/10.1000/abc",
+        )
+        == "https://sci-hub.ru/downloads/btn_paper.pdf?download=true"
+    )
+
+    # 2. Mirror failover: first mirror times out, second returns CAPTCHA, third returns <embed> PDF
+    pdf_bytes = build_minimal_pdf("Sci-Hub Modern Mirror PDF")
+    calls: list[str] = []
+
+    class _FakeSession:
+        def get(self, url: str, **_kwargs: Any) -> Any:
+            calls.append(url)
+            if "dead.example" in url:
+                raise ConnectionError("connect timeout")
+            if "captcha.example" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    url=url,
+                    headers={"Content-Type": "text/html"},
+                    content=b"<form id='captcha'>Please solve captcha</form>",
+                    text="<form id='captcha'>Please solve captcha</form>",
+                    raise_for_status=lambda: None,
+                )
+            if "live.example/10.1038/nature09492" in url:
+                html = (
+                    "<html><head><title>Sci-Hub | Breakthrough Paper</title></head>"
+                    "<body><div id='citation'>Doe, J. (2010). Breakthrough Paper.</div>"
+                    "<embed type='application/pdf' src='/downloads/nature09492.pdf#view=FitH'></body></html>"
+                )
+                return SimpleNamespace(
+                    status_code=200,
+                    url=url,
+                    headers={"Content-Type": "text/html"},
+                    content=html.encode(),
+                    text=html,
+                    raise_for_status=lambda: None,
+                )
+            if "live.example/downloads/nature09492.pdf" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    url=url,
+                    headers={"Content-Type": "application/pdf"},
+                    content=pdf_bytes,
+                    text="",
+                    raise_for_status=lambda: None,
+                )
+            if "live.example/10.1037/emo0001769" in url:
+                html = "<html><body>Unfortunately, Sci-Hub doesn't have the requested document</body></html>"
+                return SimpleNamespace(
+                    status_code=200,
+                    url=url,
+                    headers={"Content-Type": "text/html"},
+                    content=html.encode(),
+                    text=html,
+                    raise_for_status=lambda: None,
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        def close(self) -> None:
+            return None
+
+    fake_sess = _FakeSession()
+    res = sh.search_paper_by_doi(
+        "https://doi.org/10.1038/nature09492",
+        session=fake_sess,  # type: ignore[arg-type]
+        mirrors=["https://dead.example", "https://captcha.example", "https://live.example"],
+    )
+    assert res["status"] == "success"
+    assert res["pdf_url"] == "https://live.example/downloads/nature09492.pdf"
+    assert res["title"] == "Breakthrough Paper"
+    assert res["author"] == "Doe, J."
+    assert res["year"] == "2010"
+
+    # 3. Direct PDF download verifies PDF bytes and writes file
+    out_pdf = tmp_path / "downloaded.pdf"
+    assert sh.download_paper(res["pdf_url"], str(out_pdf), session=fake_sess) is True  # type: ignore[arg-type]
+    assert out_pdf.read_bytes().startswith(b"%PDF")
+
+    # 4. Live mirror not-found returns clear archive message and stops immediately
+    nf = sh.search_paper_by_doi(
+        "10.1037/emo0001769",
+        session=fake_sess,  # type: ignore[arg-type]
+        mirrors=["https://live.example", "https://dead.example"],
+    )
+    assert nf["status"] == "not_found"
+    assert "not indexed in sci-hub's archive" in nf["error"].lower()
+    assert nf["checked_mirrors"] == ["https://live.example"]
+
+

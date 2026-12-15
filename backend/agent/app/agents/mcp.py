@@ -105,6 +105,8 @@ _PASSTHROUGH_ENV_VARS: tuple[str, ...] = (
     "EUROPEPMC_EMAIL",
     "WOS_API_KEY",
     "SCOPUS_API_KEY",
+    "SCIHUB_MIRRORS",
+    "SCIHUB_TIMEOUT",
 )
 
 
