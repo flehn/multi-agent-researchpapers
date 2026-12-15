@@ -94,15 +94,9 @@ What to check:
 
 ### 4.1 Testing as a logged-in user
 
-A dedicated test account is provided through environment variables:
+The login credentials for a dedicated test account, and the production URL, are provided as environment variables in your environment.
 
-| Variable | Meaning |
-|---|---|
-| `APP_URL` | Production CloudFront URL |
-| `APP_TEST_USER_EMAIL` | Test user's email (Cognito username) |
-| `APP_TEST_USER_PASSWORD` | Test user's password |
-
-- **Log in through the real UI with Playwright (Chromium is preinstalled).** Cognito only allows SRP and the OAuth code flow, so a plain `curl` login doesn't work. Open `$APP_URL`, sign in with the test credentials, and drive the feature you changed: ask a question, upload a paper, open the feed, cancel a crawl, and so on.
+- **Log in through the real UI with Playwright (Chromium is preinstalled).** Cognito only allows SRP and the OAuth code flow, so a plain `curl` login doesn't work. Open the production URL, sign in with the test credentials, and drive the feature you changed: ask a question, upload a paper, open the feed, cancel a crawl, and so on.
 - **Calling `/api/*` directly:** after the browser login, take the Bearer token from the page's storage and call the API with `curl -H "Authorization: Bearer …"`.
 - Take a screenshot of the changed screen and check it at desktop and mobile widths.
 - **Use only the test account.** Never use or create other real users' accounts. Delete test data you created (uploaded papers, chats) when it would pollute the shared library or feed.
