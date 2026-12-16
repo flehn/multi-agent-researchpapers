@@ -722,7 +722,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     runtimeConfig?.model_and_agent?.active_model_id ?? "loading..."
   );
   const summaryDecisionModel = String(
-    runtimeConfig?.model_and_agent?.gemini_decision_model_id ?? "gemini-decision-1"
+    runtimeConfig?.model_and_agent?.gemini_decision_model_id ?? "gemini-decision-2"
   );
   const summaryProvider = String(runtimeConfig?.model_and_agent?.model_provider ?? "—");
   const totalVarCount = Object.values(combinedInfraConfig).reduce(
@@ -1937,7 +1937,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 {selectedTraceDecisionSteps.length > 0 && (
                   <div className="detail-section">
                     <strong>
-                      Gemini Decision 1 Steps ({selectedTraceDecisionSteps.length})
+                      Gemini Decision Steps ({selectedTraceDecisionSteps.length})
                     </strong>
                     <div className="decision-steps-stack">
                       {selectedTraceDecisionSteps.map((step) => (
@@ -1947,7 +1947,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                         >
                           <div className="decision-step-head">
                             <span className="event-time">+{step.offsetMs} ms</span>
-                            <span className="layer-pill decision">gemini-decision-1</span>
+                            <span className="layer-pill decision">
+                              {String(step.details.model_id ?? summaryDecisionModel)}
+                            </span>
                             <code className="event-name">{step.stepName}</code>
                             {step.latencyMs !== null && (
                               <span className="muted-sm">{step.latencyMs} ms</span>
@@ -2353,7 +2355,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         <div className="decision-feed">
           {filteredDecisionSteps.length === 0 ? (
             <p className="muted">
-              No Gemini Decision 1 steps recorded yet. Ask a question or ingest a paper/link, then
+              No Gemini Decision steps recorded yet. Ask a question or ingest a paper/link, then
               click Refresh.
             </p>
           ) : (
@@ -2363,7 +2365,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 className={`decision-step-card ${step.isFallback ? "fallback" : ""}`}
               >
                 <div className="decision-step-head">
-                  <span className="layer-pill decision">gemini-decision-1</span>
+                  <span className="layer-pill decision">
+                    {String(step.details.model_id ?? summaryDecisionModel)}
+                  </span>
                   <code className="event-name">{step.stepName}</code>
                   <span className="action-tag">{step.traceAction}</span>
                   <span className={`status-pill ${step.traceStatus}`}>{step.traceStatus}</span>

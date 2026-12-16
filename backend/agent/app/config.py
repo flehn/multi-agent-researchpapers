@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     openrouter_model_id: str = DEFAULT_MAIN_MODEL_ID
     gemini_model_id: str = GEMINI_NEON_MODEL_ID
     gemini_thinking_level: str = "low"
-    gemini_decision_model_id: str = "gemini-decision-1"
+    gemini_decision_model_id: str = "gemini-decision-2"
     enable_decision_model: bool = True
     enable_web_search: bool = True
     enable_web_fetch: bool = True
@@ -369,7 +369,7 @@ class Settings(BaseSettings):
                     )
                 ),
                 "bedrock_model_id": self.bedrock_model_id,
-                "agent_architecture": "single-agent (paper_agent) + AgentSkills + multimodal hybrid RAG + gemini-decision-1",
+                "agent_architecture": "single-agent (paper_agent) + AgentSkills + multimodal hybrid RAG + gemini-decision-2",
                 "paper_retrieval": (
                     f"search_engine={self.search_engine_backend} "
                     f"(chunk={self.chunk_chars}c/{self.chunk_overlap_chars}c overlap, multimodal PDF figures)"

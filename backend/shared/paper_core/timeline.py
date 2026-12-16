@@ -88,7 +88,7 @@ def _trace_event_to_entry(
     d = ev.get("details") or {}
 
     if name in ("FactVerification", "FactVerificationFallback"):
-        model_id = d.get("model_id") or "gemini-decision-1"
+        model_id = d.get("model_id") or "gemini-decision-2"
         lat_ms = d.get("latency_ms")
         lat_str = f", {lat_ms / 1000:.2f}s" if isinstance(lat_ms, (int, float)) else ""
         ctx = str(d.get("context") or "").strip()
@@ -185,7 +185,7 @@ def _trace_event_to_entry(
 
     if agent_name == "decision_model" or name.startswith(("IngestionGate", "QueryRouter", "ClaimVerification")):
         verdict = d.get("verdict") or d.get("route") or d.get("action") or ""
-        model_id = d.get("model_id") or "gemini-decision-1"
+        model_id = d.get("model_id") or "gemini-decision-2"
         lat_ms = d.get("latency_ms")
         lat_str = f", {lat_ms / 1000:.2f}s" if isinstance(lat_ms, (int, float)) else ""
         parts: list[str] = []

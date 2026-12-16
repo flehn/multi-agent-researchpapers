@@ -38,7 +38,7 @@ from app.agents.reference_crawler_agent import (
 from app.config import Settings
 
 DECISION_MODEL_PROMPT_SUMMARY = (
-    "Zero-output-token Gemini Decision 1 (`gemini-decision-1`) calibrated probability control plane "
+    "Zero-output-token Gemini Decision 2 (`gemini-decision-2`) calibrated probability control plane "
     "(no generative system prompt; evaluates structured noul/choice questions in ~150-300 ms):\n\n"
     "1. Ingestion Gatekeeper (`gate_ingestion`):\n"
     "   - `is_research_paper`: Is this document, webpage, or image genuinely a research paper, "
@@ -753,7 +753,7 @@ def build_agents_overview(
     # 7. Control Plane: decision_model
     decision_agent = AgentDefinitionSpec(
         agent_id="decision_model",
-        display_name="Gemini Decision 1 Control Plane",
+        display_name="Gemini Decision 2 Control Plane",
         role="control_plane",
         summary=(
             "Zero-output-token calibrated probability control plane powering pre-ingestion screening, "

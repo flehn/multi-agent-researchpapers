@@ -3198,7 +3198,7 @@ def create_app(
                 "gemini_model_id": gemini_model,
                 "available_models": [opt.model_dump() for opt in AVAILABLE_MAIN_MODELS],
                 "gemini_thinking_level": os.getenv("GEMINI_THINKING_LEVEL", "low (dynamic: low/high)"),
-                "gemini_decision_model_id": os.getenv("GEMINI_DECISION_MODEL_ID", "gemini-decision-1"),
+                "gemini_decision_model_id": os.getenv("GEMINI_DECISION_MODEL_ID", "gemini-decision-2"),
                 "decision_model_enabled": os.getenv("ENABLE_DECISION_MODEL", "true"),
                 "decision_capabilities": "ingestion_gatekeeper, query_router, multimodal_claim_verifier",
                 "web_search": (
@@ -3226,7 +3226,7 @@ def create_app(
                 "agent_skills_dirs": os.getenv("AGENT_SKILLS_DIRS", "") or "(bundled default)",
                 "gemini_api_key_secret": os.getenv("GEMINI_API_KEY_SECRET_NAME", "(not set)"),
                 "bedrock_model_id": bedrock_model,
-                "agent_architecture": "single-agent (paper_agent) + bundled AgentSkills + hybrid retrieval + gemini-decision-1",
+                "agent_architecture": "single-agent (paper_agent) + bundled AgentSkills + hybrid retrieval + gemini-decision-2",
                 "paper_retrieval": f"search_engine={live_search_backend} + DynamoDBStorage S3 offload",
                 "pdf_ingestion_mode": "pymupdf-text-chunks + raw-bytes-direct-vlm",
                 "conversation_manager": "SummarizingConversationManager (proactive_threshold=0.15, preserve_recent=6)",

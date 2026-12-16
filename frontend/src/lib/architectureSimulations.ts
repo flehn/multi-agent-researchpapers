@@ -375,7 +375,7 @@ export const ARCH_NODES: ArchNode[] = [
   {
     id: "decision_model",
     zone: "models",
-    title: "gemini-decision-1",
+    title: "gemini-decision-2",
     subtitle: "Gatekeeper · Router · Verifier",
     badge: "Fast Decision",
     icon: "router",
@@ -385,7 +385,7 @@ export const ARCH_NODES: ArchNode[] = [
     height: 104,
     description:
       "Low-latency specialist decision model executing three critical control planes: Ingestion Gatekeeper, Query Complexity Router, and Post-Answer / Fact Multimodal Claim Verifier.",
-    techStack: ["gemini-decision-1", "Structured JSON Output", "Multimodal Audit"],
+    techStack: ["gemini-decision-2", "Structured JSON Output", "Multimodal Audit"],
     endpointsOrTools: ["gate_ingestion()", "route_query()", "verify_claims()", "verify_fact()"],
     securityNote: "Prevents off-topic spam ingestion and audits every answer & feed fact against source PDFs.",
   },
@@ -861,9 +861,9 @@ ETag: "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d"`,
       {
         id: "img-5",
         title: "Fetch Staged Image & Run Ingestion Gatekeeper",
-        summary: "Runtime reads the image from S3 and screens it with gemini-decision-1.",
+        summary: "Runtime reads the image from S3 and screens it with gemini-decision-2.",
         detail:
-          "AgentCore Runtime loads the raw PNG bytes from S3 and calls gemini-decision-1 (Ingestion Gatekeeper) to verify that the image is a legitimate scientific poster, paper page, or research figure.",
+          "AgentCore Runtime loads the raw PNG bytes from S3 and calls gemini-decision-2 (Ingestion Gatekeeper) to verify that the image is a legitimate scientific poster, paper page, or research figure.",
         protocol: "S3 GET + Decision",
         latencyMs: 290,
         activeNodes: ["s3", "runtime", "decision_model"],
@@ -885,7 +885,7 @@ ETag: "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d"`,
             delay: 0.35,
           },
         ],
-        payloadTitle: "gemini-decision-1 Gatekeeper Verdict",
+        payloadTitle: "gemini-decision-2 Gatekeeper Verdict",
         payload: `{
   "allow_ingestion": true,
   "document_kind": "scientific_poster_image",
@@ -1114,10 +1114,10 @@ data: {
       },
       {
         id: "ask-2",
-        title: "Query Complexity Routing (gemini-decision-1)",
-        summary: "gemini-decision-1 classifies the question and selects deep_multimodal_high_thinking.",
+        title: "Query Complexity Routing (gemini-decision-2)",
+        summary: "gemini-decision-2 classifies the question and selects deep_multimodal_high_thinking.",
         detail:
-          "Before running heavy VLM inference, gemini-decision-1 chooses one of four routes: metadata_only, single_paper_low_thinking, deep_multimodal_high_thinking, or web_research—saving cost on simple questions while unlocking full visual reasoning here.",
+          "Before running heavy VLM inference, gemini-decision-2 chooses one of four routes: metadata_only, single_paper_low_thinking, deep_multimodal_high_thinking, or web_research—saving cost on simple questions while unlocking full visual reasoning here.",
         protocol: "Decision Router",
         latencyMs: 118,
         activeNodes: ["runtime", "decision_model"],
@@ -1131,7 +1131,7 @@ data: {
             tone: "amber",
           },
         ],
-        payloadTitle: "gemini-decision-1 Route Decision",
+        payloadTitle: "gemini-decision-2 Route Decision",
         payload: `{
   "route": "deep_multimodal_high_thinking",
   "thinking_budget": "high",
@@ -1318,9 +1318,9 @@ data: {
       {
         id: "ask-7",
         title: "Post-Answer Multimodal Claim Verification",
-        summary: "gemini-decision-1 audits every factual claim against the retrieved passages and figures.",
+        summary: "gemini-decision-2 audits every factual claim against the retrieved passages and figures.",
         detail:
-          "Before finalizing the turn, gemini-decision-1 cross-checks numerical claims and causal statements against the source evidence, attaching a verification badge and flagging any unsupported extrapolations.",
+          "Before finalizing the turn, gemini-decision-2 cross-checks numerical claims and causal statements against the source evidence, attaching a verification badge and flagging any unsupported extrapolations.",
         protocol: "Claim Verifier",
         latencyMs: 240,
         activeNodes: ["runtime", "decision_model"],
@@ -1350,7 +1350,7 @@ data: {
   "visual_grounding_checked": true
 }`,
         uiStateLabel: "Verifying claims...",
-        uiStateDetail: "gemini-decision-1 confirmed 5/5 claims grounded in paper & Fig 3",
+        uiStateDetail: "gemini-decision-2 confirmed 5/5 claims grounded in paper & Fig 3",
         tone: "green",
       },
       {
@@ -1455,7 +1455,7 @@ data: {
       {
         id: "dl-2",
         title: "Route to External Research & Check Local Library",
-        summary: "gemini-decision-1 selects web_research while MemoryManager confirms no local match.",
+        summary: "gemini-decision-2 selects web_research while MemoryManager confirms no local match.",
         detail:
           "The query router identifies an external paper discovery intent (web_research). A quick hybrid check against AgentStorageTable confirms the paper is not already in the user's library, preventing duplicates.",
         protocol: "Router + Local Check",
@@ -1606,7 +1606,7 @@ data: {
       {
         id: "dl-6",
         title: "Gatekeeper Screening & VLM Deep Analysis",
-        summary: "gemini-decision-1 validates the downloaded paper while VLM extracts findings and study rigor.",
+        summary: "gemini-decision-2 validates the downloaded paper while VLM extracts findings and study rigor.",
         detail:
           "The downloaded PDF passes the ingestion gatekeeper and is evaluated by the Multimodal VLM, which extracts authors, methodology, sample size, key findings, limitations, and figure descriptions.",
         protocol: "Gatekeeper + VLM",

@@ -30,7 +30,7 @@ flowchart TB
 
     subgraph Models["Model, Embedding & Reranking APIs"]
         VLM["OpenRouter / Gemini 4 Neon\nor Amazon Bedrock Claude"]
-        Decision["gemini-decision-1\nIngestion Gatekeeper · Query Router\nClaim Verifier · Fact Verification"]
+        Decision["gemini-decision-2\nIngestion Gatekeeper · Query Router\nClaim Verifier · Fact Verification"]
         Embed["Embeddings (2048-d)\nnvidia/nemotron-3.5-embed-1b (OpenRouter)"]
         Rerank["Two-Stage Reranker Chain\nPrimary: Amazon Bedrock Cohere Rerank v3.5\nFallback: Gemma / Gemini Embedding (google/gemini-embedding-2)"]
     end
@@ -76,7 +76,7 @@ flowchart TB
    - The **Edge BFF** (ECS Fargate ARM64, 512 CPU / 2048 MiB, min 2 tasks in prod behind CloudFront + WAFv2 + ALB) cryptographically verifies Cognito RS256 JWTs via JWKS, enforces per-user ownership checks on jobs, traces, and deletions, issues presigned S3 upload URLs (`POST /api/papers/upload-url`), emits SSE keepalives, and invokes AgentCore Runtime over IAM SigV4.
 
 2. **Unified Multimodal Paper Ingestion, Async Fact Extraction & Bounded Discovery**:
-   - Every URL, direct upload, or S3 staged upload is screened by **`gemini-decision-1`** (ingestion gatekeeper) and evaluated by the multimodal VLM agent.
+   - Every URL, direct upload, or S3 staged upload is screened by **`gemini-decision-2`** (ingestion gatekeeper) and evaluated by the multimodal VLM agent.
    - `save_paper(...)` extracts overlapping text chunks and embedded PDF figures/pages via PyMuPDF, persists documents, visuals, and raw bytes via **`strands-dynamodb-storage` (`DynamoDBStorage` with automatic S3 offload >380 KB)**, indexes dense + lexical chunks into **Amazon OpenSearch Service** (reusing existing vectors or skipping reference-only dense embeddings), and stages temporary full-text files via a lightweight, self-cleaning `LocalStagingWorkspace` (no `StrandsStash` dependency).
    - Post-ingest **verified fact extraction** runs asynchronously via SQS (`task_type="extract_facts"` -> `BatchIngestionWorker` -> AgentCore `extract_facts`), keeping upload latency fast while populating the curated Feed with verbatim-grounded findings and cross-paper synthesis.
    - Optional post-upload **reference discovery** runs through the same SQS worker with strict per-user active job caps (`CRAWL_MAX_ACTIVE_JOBS=2`) and bounded fan-out (`depth=1`, `max_papers=15`, `max_refs=10`) plus cancellation support.
@@ -84,7 +84,7 @@ flowchart TB
 3. **Hybrid OpenSearch Retrieval, Cohere + Gemma/Gemini Reranking & Q&A**:
    - **Hybrid retrieval** (`SEARCH_ENGINE_BACKEND=opensearch`, `RETRIEVAL_MODE=hybrid`): queries run parallel BM25 keyword search and 2048-d HNSW cosine k-NN search over `paper_chunks` in Amazon OpenSearch Service (with SigV4 auth and metadata pre-filtering), or fall back cleanly to the slimmed DynamoDB-native hybrid engine for local development.
    - **Two-stage reranking chain**: fused candidates are re-scored by **Amazon Bedrock Cohere Rerank v3.5 (`cohere.rerank-v3-5:0`)** (auto-mapping unsupported regions like `eu-north-1` to `eu-central-1`, 2000 ms budget, pre-boost skip margin `0.12`). If Bedrock Rerank is unavailable or throttled, `ChainedReranker` transparently falls back to **`EmbeddingReranker`** using **`google/gemini-embedding-2`** (or `google/embeddinggemma-300m`).
-   - **Direct reading, routing & verification**: `gemini-decision-1` routes each query (`metadata_only`, `single_paper_low_thinking`, `deep_multimodal_high_thinking`, or `web_research`). The agent discovers papers via `search_papers`, reads full PDFs/images via `read_paper`, keeps notes (`notebook`), and returns structured plain-English answer cards (`present_answer`) backed by post-answer **`gemini-decision-1` claim verification**.
+   - **Direct reading, routing & verification**: `gemini-decision-2` routes each query (`metadata_only`, `single_paper_low_thinking`, `deep_multimodal_high_thinking`, or `web_research`). The agent discovers papers via `search_papers`, reads full PDFs/images via `read_paper`, keeps notes (`notebook`), and returns structured plain-English answer cards (`present_answer`) backed by post-answer **`gemini-decision-2` claim verification**.
 
 4. **Frontend Views**:
    - **Consumer Workspace**: Curated **Feed** with cursor pagination, figure thumbnails, and verbatim-verified findings; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
@@ -115,7 +115,7 @@ make run-frontend
 ```bash
 make eval-retrieval   # Hybrid BM25 + vector + reranker quality gate
 make bench-latency    # 10k-chunk p95 latency benchmark (<100 ms)
-make eval-decisions   # gemini-decision-1 gatekeeper & router evals
+make eval-decisions   # gemini-decision-2 gatekeeper & router evals
 make eval-agent       # End-to-end Strands paper_agent golden cases
 ```
 

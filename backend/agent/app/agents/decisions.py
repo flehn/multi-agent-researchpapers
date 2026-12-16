@@ -56,7 +56,7 @@ class IngestionGateDecision:
     image_kind: str | None = None
     reason: str = ""
     latency_ms: int = 0
-    model_id: str = "gemini-decision-1"
+    model_id: str = "gemini-decision-2"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -100,7 +100,7 @@ class QueryRoutingDecision:
     load_learning_skill: bool = False
     learning_skill_prob: float = 0.0
     latency_ms: int = 0
-    model_id: str = "gemini-decision-1"
+    model_id: str = "gemini-decision-2"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,7 +149,7 @@ class ClaimVerificationSummary:
     claims: list[ClaimVerificationItem] = field(default_factory=list)
     paper_ids: list[str] = field(default_factory=list)
     latency_ms: int = 0
-    model_id: str = "gemini-decision-1"
+    model_id: str = "gemini-decision-2"
 
     @property
     def total_claims(self) -> int:
