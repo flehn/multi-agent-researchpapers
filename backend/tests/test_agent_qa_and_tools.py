@@ -661,6 +661,15 @@ def test_scihub_search_mirror_failover_html_extraction_and_download(
                     text="",
                     raise_for_status=lambda: None,
                 )
+            if "loop.example/10.1037/emo0001769" in url:
+                return SimpleNamespace(
+                    status_code=302,
+                    url=url,
+                    headers={"Location": url, "Content-Type": "text/html"},
+                    content=b"",
+                    text="",
+                    raise_for_status=lambda: None,
+                )
             if "live.example/10.1037/emo0001769" in url:
                 html = "<html><body>Unfortunately, Sci-Hub doesn't have the requested document</body></html>"
                 return SimpleNamespace(
@@ -675,6 +684,9 @@ def test_scihub_search_mirror_failover_html_extraction_and_download(
 
         def close(self) -> None:
             return None
+
+    # Default mirror list puts verified PDF-serving mirrors first.
+    assert sh.DEFAULT_SCIHUB_MIRRORS[:2] == ("https://sci-hub.ren", "https://sci-hub.al")
 
     fake_sess = _FakeSession()
     res = sh.search_paper_by_doi(
@@ -702,5 +714,17 @@ def test_scihub_search_mirror_failover_html_extraction_and_download(
     assert nf["status"] == "not_found"
     assert "not indexed in sci-hub's archive" in nf["error"].lower()
     assert nf["checked_mirrors"] == ["https://live.example"]
+
+    # 5. 302 self-redirect loop fails fast on hop 1 without looping 30 times
+    calls_before = len(calls)
+    loop_nf = sh.search_paper_by_doi(
+        "10.1037/emo0001769",
+        session=fake_sess,  # type: ignore[arg-type]
+        mirrors=["https://loop.example", "https://dead.example"],
+    )
+    assert loop_nf["status"] == "not_found"
+    assert "redirect loop" in loop_nf["error"].lower()
+    assert len(calls) - calls_before == 1
+
 
 
