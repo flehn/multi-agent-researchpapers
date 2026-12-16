@@ -30,13 +30,12 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 DEFAULT_SCIHUB_MIRRORS: tuple[str, ...] = (
-    "https://sci-hub.se",
-    "https://sci-hub.st",
-    "https://sci-hub.ru",
-    "https://sci-hub.ee",
     "https://sci-hub.ren",
-    "https://sci-hub.box",
     "https://sci-hub.al",
+    "https://sci-hub.ru",
+    "https://sci-hub.st",
+    "https://sci-hub.su",
+    "https://sci-hub.box",
     "https://sci-hub.red",
 )
 
@@ -53,6 +52,7 @@ _NOT_FOUND_MARKERS: tuple[str, ...] = (
     "article not found",
     "unfortunately, sci-hub doesn't have",
     "sci-hub doesn't have",
+    "sci-hub - search proxy to download article",
     "paper not found",
     "document not found",
     "статья не найдена",
@@ -217,8 +217,10 @@ def _extract_html_metadata(html: str) -> dict[str, str]:
 
 def _looks_like_captcha(html: str) -> bool:
     lower = html.lower()
+    if "<title>verification - sci-hub</title>" in lower or "just a moment..." in lower:
+        return True
     return ("captcha" in lower or "ddos-guard" in lower) and (
-        "<form" in lower or "id=\"captcha\"" in lower or "name=\"answer\"" in lower
+        "<form" in lower or 'id="captcha"' in lower or 'name="answer"' in lower
     )
 
 
@@ -231,6 +233,41 @@ def _clean_identifier(identifier: str) -> str:
     cleaned = (identifier or "").strip()
     cleaned = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
+
+
+def _get_without_redirect_loop(
+    sess: requests.Session,
+    url: str,
+    *,
+    timeout: tuple[float, float],
+    max_hops: int = 5,
+) -> tuple[Any | None, bool]:
+    """Follow redirects manually and detect self-redirect loops on hop 1.
+
+    Sci-Hub mirrors such as ``sci-hub.ru`` / ``sci-hub.st`` / ``sci-hub.su`` return
+    ``HTTP 302 Location: <same URL>`` for unindexed DOIs, which causes default
+    ``requests`` redirect following to loop 30 times before failing.
+    Returns ``(response, is_redirect_loop)``.
+    """
+    current = url
+    visited: set[str] = {current.rstrip("/")}
+    resp: Any = None
+    for _ in range(max_hops + 1):
+        resp = sess.get(current, timeout=timeout, verify=False, allow_redirects=False)
+        status = int(getattr(resp, "status_code", 0) or 0)
+        if status not in (301, 302, 303, 307, 308):
+            return resp, False
+        headers = getattr(resp, "headers", None) or {}
+        location = str(headers.get("Location") or headers.get("location") or "").strip()
+        if not location:
+            return resp, False
+        next_url = urljoin(current, location)
+        normalized_next = next_url.rstrip("/")
+        if normalized_next in visited:
+            return resp, True
+        visited.add(normalized_next)
+        current = next_url
+    return resp, True
 
 
 def search_paper_by_doi(
@@ -261,15 +298,38 @@ def search_paper_by_doi(
             checked_mirrors.append(mirror)
             target_url = f"{mirror}/{encoded_id}"
             try:
-                resp = sess.get(target_url, timeout=timeout, verify=False, allow_redirects=True)
+                resp, is_redirect_loop = _get_without_redirect_loop(
+                    sess, target_url, timeout=timeout
+                )
             except Exception as exc:
                 err_text = f"{mirror}: {type(exc).__name__}: {exc}"
                 logger.info("Sci-Hub mirror failed: %s", err_text)
                 errors.append(err_text)
                 continue
 
-            if resp.status_code >= 500 or resp.status_code in (403, 429):
-                err_text = f"{mirror}: HTTP {resp.status_code}"
+            if is_redirect_loop:
+                live_not_found_mirrors.append(mirror)
+                logger.info(
+                    "Live Sci-Hub mirror %s returned self-redirect loop for DOI %s (not in archive).",
+                    mirror,
+                    cleaned_doi,
+                )
+                return {
+                    "doi": cleaned_doi,
+                    "status": "not_found",
+                    "mirror": mirror,
+                    "checked_mirrors": checked_mirrors,
+                    "live_not_found_mirrors": live_not_found_mirrors,
+                    "error": (
+                        f"Paper {cleaned_doi} is not indexed in Sci-Hub's archive "
+                        f"(confirmed by redirect loop on live mirror {mirror}). "
+                        "Do not retry this same DOI on Sci-Hub."
+                    ),
+                }
+
+            if resp is None or resp.status_code >= 500 or resp.status_code in (403, 429):
+                code = getattr(resp, "status_code", "unknown")
+                err_text = f"{mirror}: HTTP {code}"
                 logger.info("Sci-Hub mirror unavailable: %s", err_text)
                 errors.append(err_text)
                 continue
@@ -304,8 +364,8 @@ def search_paper_by_doi(
                 }
 
             if _looks_like_captcha(html):
-                err_text = f"{mirror}: CAPTCHA challenge encountered"
-                logger.info("Sci-Hub mirror returned CAPTCHA: %s", mirror)
+                err_text = f"{mirror}: CAPTCHA/verification challenge encountered"
+                logger.info("Sci-Hub mirror returned verification/CAPTCHA: %s", mirror)
                 errors.append(err_text)
                 continue
 
@@ -320,6 +380,7 @@ def search_paper_by_doi(
                     "status": "not_found",
                     "mirror": mirror,
                     "checked_mirrors": checked_mirrors,
+                    "live_not_found_mirrors": live_not_found_mirrors,
                     "error": (
                         f"Paper {cleaned_doi} is not indexed in Sci-Hub's archive "
                         f"(confirmed by live mirror {mirror}). Do not retry this same DOI on Sci-Hub."
