@@ -19,6 +19,19 @@ Every task ends with all of these steps. A task is **not done** until step 6 pas
 
 Never end a session with uncommitted work, unpushed commits, or a deployment you started and didn't watch.
 
+### 1.1 Transparency: assumptions, real data, hardcoded values
+
+These apply to every task, and their results go into your report to the user.
+
+- **List every assumption you made.** Your report ends with an **Assumptions** section: what you guessed instead of verified, defaults you picked, behavior you inferred from code instead of observing it, and anything you couldn't test. If you made none, say "No assumptions." Never present an assumption as a fact.
+- **Never generate mock, fake, placeholder or sample data in product code or in production.** That includes:
+  - fabricated papers, facts, citations, metrics, traces or users;
+  - `TODO`-stubbed responses that look real, and demo fallbacks that fake success when a real call fails;
+  - seeding the production library or feed.
+
+  If real data or a real integration isn't available, fail visibly with a clear error or empty state and tell the user what's missing. *Test fixtures and fakes inside `backend/tests/`, `infra/tests/` and `evals/` are the exception (see §9).* They must never be importable from, or reachable by, runtime code.
+- **Call out anything hardcoded.** If you hardcode a value instead of reading it from config, data or an API, list it in your report under **Hardcoded values**, with file and line and why. This covers URLs, IDs, model names, thresholds, limits, prices, credentials paths, user ids, feature flags and magic numbers. Prefer putting it in config (see §6 and §7). If a hardcoded value is truly justified, also leave a short code comment saying so.
+
 ---
 
 ## 2. Setup and verification
@@ -90,7 +103,7 @@ What to check:
    - **Log in as the test user and exercise the change end to end** (§4.1) while **tailing the CloudWatch logs** (§4.2). This is required for every change that reaches users, not optional.
    - Confirm new traces in **Lab → Observability** show `status=ok`.
    - If the change could affect AWS spend, do the cost check (§4.3).
-4. **Report** the run URL, CI/deploy result, what you tested as the logged-in user, what the logs showed, and any cost impact to the user.
+4. **Report** the run URL, CI/deploy result, what you tested as the logged-in user, what the logs showed, and any cost impact to the user. End with the **Assumptions** and **Hardcoded values** sections from §1.1.
 
 ### 4.1 Testing as a logged-in user
 
@@ -219,6 +232,7 @@ aws ce get-cost-and-usage --region us-east-1 \
 - **New agents, tools, skills or prompts must be registered in `agents/registry.py`** so the Agents overview and Observability stay truthful.
 - **Trace what you add.** Record meaningful steps with `wm.record_trace(...)` so they show up in Observability.
 - **Model IDs live in config,** never hardcoded at call sites.
+- **No mock or demo data paths in runtime code.** No fake fallbacks, no sample responses behind flags. See §1.1.
 
 ---
 
