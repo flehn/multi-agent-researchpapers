@@ -230,7 +230,7 @@ async def test_reference_crawler_agent_wiring_and_deterministic_fallback(
         working_memory=SharedWorkingMemory(),
         stash_workspace=prepare_stash_workspace(cfg, session_id="refcrawl"),
     )
-    assert model_used == "meta/muse-ember-1.1:free"
+    assert model_used == "meta/muse-ember-1.1"
     assert {"load_paper_references", "record_discovered_references", "lookup_open_access_pdf", "read", "todo_write"} <= set(agent.tool_names)
 
     # Graceful deterministic fallback + Stash offload when OpenRouter fails
@@ -256,7 +256,7 @@ async def test_reference_crawler_agent_wiring_and_deterministic_fallback(
 
     monkeypatch.setattr(
         "app.agents.reference_crawler_agent.build_reference_crawler_agent",
-        lambda **_kw: (_FailingAgent(), "meta/muse-ember-1.1:free"),
+        lambda **_kw: (_FailingAgent(), "meta/muse-ember-1.1"),
     )
     result = await run_reference_crawler_agent(
         settings=cfg, model_factory=factory, paper_store=paper_store, paper_id="paper-seed-1", depth=0, max_refs_per_paper=10

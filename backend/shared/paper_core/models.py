@@ -21,7 +21,7 @@ SampleAdequacy = Literal["large", "moderate", "small", "not_applicable"]
 ClaimStance = Literal["supports", "partially_supports", "contradicts", "contextual"]
 ModelProviderName = Literal["openrouter", "gemini", "bedrock"]
 
-DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1:free"
+DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1"
 NEMOTRON_ULTRA_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b:free"
 GEMINI_NEON_MODEL_ID = "gemini-4-neon"
 
@@ -42,7 +42,7 @@ AVAILABLE_MAIN_MODELS: tuple[SelectableModelOption, ...] = (
         id=DEFAULT_MAIN_MODEL_ID,
         label="Muse Ember 1.1",
         provider="openrouter",
-        badge="OpenRouter · Free",
+        badge="OpenRouter",
         description="Default fast OpenRouter model for paper Q&A and synthesis.",
         is_default=True,
     ),
@@ -67,12 +67,22 @@ AVAILABLE_MAIN_MODEL_MAP: dict[str, SelectableModelOption] = {
 }
 
 _MODEL_ID_ALIASES: dict[str, str] = {
+    "meta/muse-ember-1.1": DEFAULT_MAIN_MODEL_ID,
+    "https://openrouter.ai/meta/muse-ember-1.1": DEFAULT_MAIN_MODEL_ID,
     "meta/muse-ember-1.1:free": DEFAULT_MAIN_MODEL_ID,
     "https://openrouter.ai/meta/muse-ember-1.1:free": DEFAULT_MAIN_MODEL_ID,
     "nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_ULTRA_MODEL_ID,
     "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_ULTRA_MODEL_ID,
     "gemini-4-neon": GEMINI_NEON_MODEL_ID,
 }
+
+
+def canonicalize_model_id(raw: str | None) -> str:
+    """Map retired/URL model aliases (e.g. meta/muse-ember-1.1:free) to their active slug."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    return _MODEL_ID_ALIASES.get(cleaned.lower()) or _MODEL_ID_ALIASES.get(cleaned) or cleaned
 
 
 def normalize_selectable_model_id(raw: str | None) -> str | None:
@@ -97,7 +107,7 @@ def infer_provider_for_model_id(
     cleaned = (model_id or "").strip()
     if not cleaned:
         return default_provider
-    canonical = _MODEL_ID_ALIASES.get(cleaned.lower()) or cleaned
+    canonical = canonicalize_model_id(cleaned)
     option = AVAILABLE_MAIN_MODEL_MAP.get(canonical)
     if option is not None:
         return option.provider

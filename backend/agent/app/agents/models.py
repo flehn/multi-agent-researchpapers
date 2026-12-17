@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from paper_core.models import ModelProviderName, infer_provider_for_model_id
+from paper_core.models import (
+    ModelProviderName,
+    canonicalize_model_id,
+    infer_provider_for_model_id,
+)
 from paper_core.secrets import PLACEHOLDER_KEY, resolve_api_key
 from strands.models import BedrockModel, Model
 
@@ -80,12 +84,16 @@ class ModelProviderFactory:
         """Resolve (provider, model_id) for the given role and optional per-request override."""
         if role == "download_agent":
             if self.settings.download_agent_provider == "openrouter":
-                target = (model_id_override or self.settings.download_agent_model_id).strip()
+                target = canonicalize_model_id(
+                    model_id_override or self.settings.download_agent_model_id
+                )
                 return infer_provider_for_model_id(target, default_provider="openrouter"), target
             return self.settings.resolve_model(model_id_override)
         if role == "reference_crawler":
             if self.settings.reference_crawler_provider == "openrouter":
-                target = (model_id_override or self.settings.reference_crawler_model_id).strip()
+                target = canonicalize_model_id(
+                    model_id_override or self.settings.reference_crawler_model_id
+                )
                 return infer_provider_for_model_id(target, default_provider="openrouter"), target
             return self.settings.resolve_model(model_id_override)
         return self.settings.resolve_model(model_id_override)

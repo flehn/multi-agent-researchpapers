@@ -74,6 +74,7 @@ from paper_core.models import (
     ImageGenerationRequest,
     ImageGenerationResponse,
     PaperMetadata,
+    canonicalize_model_id,
     normalize_selectable_model_id,
     sanitize_paper_for_user,
 )
@@ -3154,7 +3155,9 @@ def create_app(
         """Return all non-secret infrastructure and runtime variables for observability."""
         _authenticate(authorization, x_origin_verify)
         provider = os.getenv("MODEL_PROVIDER", "openrouter").lower()
-        openrouter_model = os.getenv("OPENROUTER_MODEL_ID", DEFAULT_MAIN_MODEL_ID)
+        openrouter_model = canonicalize_model_id(
+            os.getenv("OPENROUTER_MODEL_ID", DEFAULT_MAIN_MODEL_ID)
+        ) or DEFAULT_MAIN_MODEL_ID
         gemini_model = os.getenv("GEMINI_MODEL_ID", "gemini-4-neon")
         bedrock_model = os.getenv("BEDROCK_MODEL_ID", "us.anthropic.claude-sonnet-4-6")
         if provider == "openrouter":

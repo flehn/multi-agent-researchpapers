@@ -112,14 +112,14 @@ export interface SelectableModelOption {
   is_default?: boolean;
 }
 
-export const DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1:free";
+export const DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1";
 
 export const AVAILABLE_MAIN_MODELS: SelectableModelOption[] = [
   {
-    id: "meta/muse-ember-1.1:free",
+    id: "meta/muse-ember-1.1",
     label: "Muse Ember 1.1",
     provider: "openrouter",
-    badge: "OpenRouter · Free · Default",
+    badge: "OpenRouter · Default",
     description: "Default fast OpenRouter model for paper Q&A and synthesis.",
     is_default: true,
   },

@@ -133,20 +133,36 @@ def _sample_nutrition_doc(paper_id: str = "nutr-001", user_id: str = "user-a") -
 def test_selectable_model_normalization_and_provider_routing() -> None:
     cfg = Settings()
     assert cfg.model_provider == "openrouter"
-    assert cfg.active_model_id == DEFAULT_MAIN_MODEL_ID == "meta/muse-ember-1.1:free"
+    assert cfg.active_model_id == DEFAULT_MAIN_MODEL_ID == "meta/muse-ember-1.1"
     assert [m.id for m in AVAILABLE_MAIN_MODELS] == [
         DEFAULT_MAIN_MODEL_ID,
         NEMOTRON_ULTRA_MODEL_ID,
         GEMINI_NEON_MODEL_ID,
     ]
     assert normalize_selectable_model_id(None) is None
+    assert normalize_selectable_model_id("meta/muse-ember-1.1:free") == "meta/muse-ember-1.1"
+    assert normalize_selectable_model_id("https://openrouter.ai/meta/muse-ember-1.1:free") == "meta/muse-ember-1.1"
     assert normalize_selectable_model_id("https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free") == NEMOTRON_ULTRA_MODEL_ID
     assert normalize_selectable_model_id("gemini-4-neon") == GEMINI_NEON_MODEL_ID
     with pytest.raises(ValueError, match="Unsupported model_id"):
         normalize_selectable_model_id("openai/gpt-99-unlisted")
 
+    # Retired :free env/config overrides automatically canonicalize to the paid slug
+    legacy_cfg = Settings(
+        openrouter_model_id="meta/muse-ember-1.1:free",
+        download_agent_model_id="meta/muse-ember-1.1:free",
+        reference_crawler_model_id="meta/muse-ember-1.1:free",
+    )
+    assert legacy_cfg.openrouter_model_id == "meta/muse-ember-1.1"
+    assert legacy_cfg.download_agent_model_id == "meta/muse-ember-1.1"
+    assert legacy_cfg.reference_crawler_model_id == "meta/muse-ember-1.1"
+
     factory = ModelProviderFactory(cfg)
     assert factory.resolve_effective_model() == ("openrouter", DEFAULT_MAIN_MODEL_ID)
+    assert factory.resolve_effective_model(model_id_override="meta/muse-ember-1.1:free") == (
+        "openrouter",
+        "meta/muse-ember-1.1",
+    )
     assert factory.supports_inline_pdf_blocks() is False
     assert factory.resolve_effective_model(model_id_override=GEMINI_NEON_MODEL_ID) == ("gemini", GEMINI_NEON_MODEL_ID)
     assert factory.supports_inline_pdf_blocks(GEMINI_NEON_MODEL_ID) is True

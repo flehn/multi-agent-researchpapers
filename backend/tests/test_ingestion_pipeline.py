@@ -115,7 +115,7 @@ async def test_download_agent_openrouter_fallback_and_concurrent_acquire(tmp_pat
         enable_stash=False,
         stash_storage_prefix=str(tmp_path / "stash"),
         download_agent_provider="openrouter",
-        download_agent_model_id="meta/muse-ember-1.1:free",
+        download_agent_model_id="meta/muse-ember-1.1",
         download_agent_fallback_model_id="thinkingmachines/inkling-2-mini",
     )
     real_factory = ModelProviderFactory(cfg)

@@ -55,7 +55,7 @@ class PlatformConfig:
     bff_min_capacity: int = 1
     agentcore_network_mode: str = "VPC"
     model_provider: str = "openrouter"
-    openrouter_model_id: str = "meta/muse-ember-1.1:free"
+    openrouter_model_id: str = "meta/muse-ember-1.1"
     gemini_model_id: str = "gemini-4-neon"
     gemini_thinking_level: str = "low"
     gemini_secret_name: str = "prod_gemini_api_key_research_papers"
@@ -194,7 +194,7 @@ class PlatformConfig:
                 scope.node.try_get_context("model_provider") or "openrouter"
             ).lower(),
             openrouter_model_id=str(
-                scope.node.try_get_context("openrouter_model_id") or "meta/muse-ember-1.1:free"
+                scope.node.try_get_context("openrouter_model_id") or "meta/muse-ember-1.1"
             ),
             gemini_model_id=str(
                 scope.node.try_get_context("gemini_model_id") or "gemini-4-neon"

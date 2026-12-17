@@ -17,7 +17,7 @@
     "bff_memory_mib": 2048,
     "agentcore_network_mode": "VPC",
     "model_provider": "openrouter",
-    "openrouter_model_id": "meta/muse-ember-1.1:free",
+    "openrouter_model_id": "meta/muse-ember-1.1",
     "gemini_model_id": "gemini-4-neon",
     "gemini_thinking_level": "low",
     "bedrock_model_id": "us.anthropic.claude-sonnet-4-6",

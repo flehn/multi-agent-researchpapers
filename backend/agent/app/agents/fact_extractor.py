@@ -665,7 +665,7 @@ async def _call_structured_json_llm(
     """Invoke OpenRouter (preferred) or Gemini and parse strict JSON output."""
     openrouter_key = model_factory.resolve_openrouter_api_key()
     if openrouter_key:
-        model_id = settings.openrouter_model_id or "meta/muse-ember-1.1:free"
+        model_id = settings.openrouter_model_id or "meta/muse-ember-1.1"
         endpoint = f"{settings.openrouter_base_url.rstrip('/')}/chat/completions"
         headers = {
             "Authorization": f"Bearer {openrouter_key}",

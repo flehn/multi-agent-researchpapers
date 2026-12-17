@@ -10,9 +10,10 @@ from paper_core.models import (
     DEFAULT_MAIN_MODEL_ID,
     GEMINI_NEON_MODEL_ID,
     ModelProviderName,
+    canonicalize_model_id,
     infer_provider_for_model_id,
 )
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_BUNDLED_SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
@@ -171,18 +172,18 @@ class Settings(BaseSettings):
     enable_download_agent: bool = True
     download_agent_provider: Literal["openrouter", "default"] = "openrouter"
     download_agent_base_url: str = "https://openrouter.ai/api/v1"
-    download_agent_model_id: str = "meta/muse-ember-1.1:free"
+    download_agent_model_id: str = DEFAULT_MAIN_MODEL_ID
     download_agent_fallback_model_id: str = "thinkingmachines/inkling-2-mini"
     download_agent_max_turns: int = Field(default=8, ge=1, le=20)
     download_agent_max_tool_calls: int = Field(default=16, ge=1, le=50)
     download_agent_max_total_tokens: int = Field(default=64000, ge=256)
     download_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
 
-    # Dedicated Reference Crawler Agent (OpenRouter meta/muse-ember-1.1:free + local staging + Todos)
+    # Dedicated Reference Crawler Agent (OpenRouter meta/muse-ember-1.1 + local staging + Todos)
     enable_reference_crawler: bool = True
     reference_crawler_provider: Literal["openrouter", "default"] = "openrouter"
     reference_crawler_base_url: str = "https://openrouter.ai/api/v1"
-    reference_crawler_model_id: str = "meta/muse-ember-1.1:free"
+    reference_crawler_model_id: str = DEFAULT_MAIN_MODEL_ID
     reference_crawler_fallback_model_id: str = "thinkingmachines/inkling-2-mini"
     reference_crawler_max_depth: int = Field(default=3, ge=1, le=6)
     reference_crawler_max_papers: int = Field(default=150, ge=1, le=500)
@@ -216,6 +217,18 @@ class Settings(BaseSettings):
     # CORS origins for local frontend development
     cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    @field_validator(
+        "openrouter_model_id",
+        "download_agent_model_id",
+        "reference_crawler_model_id",
+        mode="before",
+    )
+    @classmethod
+    def _canonicalize_openrouter_model(cls, value: object) -> object:
+        if isinstance(value, str):
+            return canonicalize_model_id(value)
+        return value
+
     @property
     def active_model_id(self) -> str:
         if self.model_provider == "openrouter":
@@ -226,7 +239,7 @@ class Settings(BaseSettings):
 
     def resolve_model(self, model_id_override: str | None = None) -> tuple[ModelProviderName, str]:
         """Resolve (provider, model_id) honoring an optional per-request model override."""
-        cleaned = (model_id_override or "").strip()
+        cleaned = canonicalize_model_id(model_id_override)
         if not cleaned:
             return self.model_provider, self.active_model_id
         provider = infer_provider_for_model_id(cleaned, default_provider=self.model_provider)

@@ -1,4 +1,4 @@
-"""Dedicated Reference Crawler Specialist Agent (OpenRouter: meta/muse-ember-1.1:free + Stash + Todos).
+"""Dedicated Reference Crawler Specialist Agent (OpenRouter: meta/muse-ember-1.1 + Stash + Todos).
 
 This specialist agent inspects an already-ingested paper's reference list, offloads
 the raw references section and frontier metadata into **Strands Stash** (outside the

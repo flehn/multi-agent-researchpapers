@@ -1,4 +1,4 @@
-"""Dedicated Paper Download Specialist Agent (OpenRouter: meta/muse-ember-1.1:free + thinkingmachines/inkling-2-mini fallback).
+"""Dedicated Paper Download Specialist Agent (OpenRouter: meta/muse-ember-1.1 + thinkingmachines/inkling-2-mini fallback).
 
 This specialist agent focuses exclusively on paper discovery, website inspection,
 open-access PDF acquisition into Strands Stash, Page-1 verification (reading deeper
@@ -197,7 +197,7 @@ def build_paper_download_agent(
     scihub_mcp_client: MCPClient | None = _UNSET,
 ) -> tuple[Agent, str]:
     """Build a lightweight, isolated ``paper_download_agent`` backed by OpenRouter + Stash."""
-    # OpenRouter chat-completions models (meta/muse-ember-1.1:free, thinkingmachines/inkling-2-mini)
+    # OpenRouter chat-completions models (meta/muse-ember-1.1, thinkingmachines/inkling-2-mini)
     # operate on clean JSON/text tool outputs rather than OpenAI binary `type: "file"` blocks.
     inline_pdf = settings.download_agent_provider != "openrouter"
     tools: list[Any] = build_ingestion_tools(
