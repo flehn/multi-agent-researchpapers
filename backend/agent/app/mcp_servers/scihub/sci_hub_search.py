@@ -403,6 +403,64 @@ def search_paper_by_doi(
     }
 
 
+_TITLE_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "as",
+        "at",
+        "by",
+        "for",
+        "from",
+        "in",
+        "into",
+        "of",
+        "on",
+        "or",
+        "the",
+        "to",
+        "via",
+        "with",
+    }
+)
+
+
+def _normalize_title_tokens(title: str) -> list[str]:
+    return [
+        tok
+        for tok in re.findall(r"[a-z0-9]+", (title or "").lower())
+        if tok not in _TITLE_STOPWORDS and (len(tok) > 1 or tok.isdigit())
+    ]
+
+
+def _titles_match(query_title: str, candidate_title: str) -> bool:
+    """Return True when CrossRef's candidate title genuinely matches the requested title.
+
+    Prevents fuzzy CrossRef title queries from resolving an unindexed preprint (e.g. arXiv)
+    to a completely unrelated published paper's DOI.
+    """
+    q_norm = " ".join(re.findall(r"[a-z0-9]+", (query_title or "").lower()))
+    c_norm = " ".join(re.findall(r"[a-z0-9]+", (candidate_title or "").lower()))
+    if not q_norm or not c_norm:
+        return False
+    if q_norm == c_norm:
+        return True
+    if len(q_norm) >= 12 and (q_norm in c_norm or c_norm in q_norm):
+        return True
+
+    q_tokens = set(_normalize_title_tokens(query_title))
+    c_tokens = set(_normalize_title_tokens(candidate_title))
+    if not q_tokens or not c_tokens:
+        return False
+    overlap = len(q_tokens & c_tokens)
+    min_ratio = overlap / min(len(q_tokens), len(c_tokens))
+    jaccard = overlap / len(q_tokens | c_tokens)
+    # Require strong bidirectional token agreement (at least 65% overlap with shorter title
+    # AND >= 0.55 Jaccard similarity) to reject superficially similar titles.
+    return min_ratio >= 0.65 and jaccard >= 0.55
+
+
 def search_paper_by_title(
     title: str,
     *,
@@ -412,34 +470,44 @@ def search_paper_by_title(
     """Search for a paper on Sci-Hub by resolving its DOI via CrossRef first."""
     owns_session = session is None
     sess = session or _create_session()
+    closest_title = ""
     try:
         response = sess.get(
             "https://api.crossref.org/works",
-            params={"query.title": title, "rows": 1},
+            params={"query.title": title, "rows": 5},
             timeout=(6.0, 20.0),
         )
         if response.status_code == 200:
             data = response.json()
             items = data.get("message", {}).get("items") or []
-            if items:
-                doi = items[0].get("DOI")
-                if doi:
-                    result = search_paper_by_doi(doi, session=sess, mirrors=mirrors)
-                    if result.get("status") == "success" and not result.get("title"):
-                        titles = items[0].get("title") or []
-                        if titles:
-                            result["title"] = str(titles[0])
-                    return result
+            for item in items:
+                doi = item.get("DOI")
+                titles = item.get("title") or []
+                candidate_title = str(titles[0]).strip() if titles else ""
+                if candidate_title and not closest_title:
+                    closest_title = candidate_title
+                if not doi or not _titles_match(title, candidate_title):
+                    continue
+                result = search_paper_by_doi(doi, session=sess, mirrors=mirrors)
+                if result.get("status") == "success" and not result.get("title") and candidate_title:
+                    result["title"] = candidate_title
+                return result
     except Exception as exc:
         logger.warning("CrossRef title lookup failed for %s: %s", title, exc)
     finally:
         if owns_session:
             sess.close()
 
+    detail = (
+        f"CrossRef returned no matching paper for title '{title}' "
+        f"(closest candidate was '{closest_title}')."
+        if closest_title
+        else f"Could not resolve a DOI on CrossRef for title '{title}'."
+    )
     return {
         "title": title,
         "status": "not_found",
-        "error": f"Could not resolve a DOI on CrossRef for title '{title}'.",
+        "error": detail,
     }
 
 

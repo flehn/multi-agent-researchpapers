@@ -724,7 +724,17 @@ def build_ingestion_tools(
             doi=doi,
             hits=len(results),
         )
-        return json.dumps({"candidates": results})
+        payload: dict[str, Any] = {"candidates": results}
+        if not wm.get("saved_paper_ids") and staging_state.get("latest_key"):
+            latest_key = str(staging_state["latest_key"])
+            staged = staged_papers.get(latest_key)
+            if staged and getattr(staged["doc"].metadata, "has_raw_pdf", False):
+                payload["reminder"] = (
+                    f"A valid PDF is already downloaded and staged as paper_key='{latest_key}' "
+                    f"('{staged['doc'].metadata.title}'). Stop searching and call "
+                    f"save_paper(paper_key='{latest_key}', ...) immediately."
+                )
+        return json.dumps(payload)
 
     @tool(context=True)
     async def download_and_preview_paper(
@@ -900,14 +910,17 @@ def build_ingestion_tools(
                     meta_info["stash_pdf_path"] = stash_paths["pdf_path"]
                 meta_info["inspection_hint"] = (
                     "Full paper is stored in Stash outside context. Only Page 1 is returned here. "
-                    "If Page 1 confirms this is a valid research paper, call save_paper(paper_key=...) directly. "
-                    "Only if Page 1 looks suspicious, incomplete, or not like a research paper PDF, "
-                    "use `read` on stash_full_text_path to inspect the rest."
+                    "If Page 1 confirms this is a valid research paper, call "
+                    "save_paper(paper_key=..., title=..., summary=..., authors=...) IMMEDIATELY on "
+                    "your next turn using Page 1/abstract — do NOT call `read` on stash_full_text_path "
+                    "or call lookup_open_access_pdf/scihub_* to collect optional fields (sections, "
+                    "limitations, sample_size). Only call `read` if Page 1 looks genuinely corrupted, "
+                    "empty, or not like a research paper PDF."
                 )
             else:
                 meta_info["inspection_hint"] = (
                     "Only Page 1 is returned here to save context tokens. "
-                    "Call save_paper(paper_key=...) once verified."
+                    "Call save_paper(paper_key=..., title=..., summary=...) immediately on your next turn."
                 )
 
             if doc.metadata.has_raw_pdf:
@@ -958,6 +971,8 @@ def build_ingestion_tools(
     ) -> str:
         """Persist a verified staged paper (full PDF + text chunks + multimodal figures) via DynamoDBStorage.
 
+        Only ``paper_key``, ``title``, and a concise ``summary`` (from Page 1 / abstract) are
+        required; all other metadata arguments are optional and should NOT delay saving.
         Pass ``paper_key`` (returned by ``download_and_preview_paper``) when saving from
         multiple concurrently downloaded papers. If omitted, saves the most recently staged paper.
         """

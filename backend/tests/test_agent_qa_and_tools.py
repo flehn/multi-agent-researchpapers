@@ -727,4 +727,54 @@ def test_scihub_search_mirror_failover_html_extraction_and_download(
     assert len(calls) - calls_before == 1
 
 
+def test_scihub_search_by_title_rejects_unrelated_crossref_match() -> None:
+    """CrossRef fuzzy title lookups must reject unrelated papers instead of querying Sci-Hub."""
+    from types import SimpleNamespace
 
+    from app.mcp_servers.scihub import sci_hub_search as sh
+
+    mirror_calls: list[str] = []
+
+    class _FakeCrossRefSession:
+        def get(self, url: str, **_kwargs: Any) -> Any:
+            if "api.crossref.org" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {
+                        "message": {
+                            "items": [
+                                {
+                                    "DOI": "10.18653/2026.findings-aacl.112",
+                                    "title": [
+                                        "NEXUS: Structured Runtime Safety for Tool-Using LLM Agent"
+                                    ],
+                                }
+                            ]
+                        }
+                    },
+                )
+            mirror_calls.append(url)
+            raise AssertionError(f"Should not query Sci-Hub mirror for mismatched title: {url}")
+
+        def close(self) -> None:
+            return None
+
+    res = sh.search_paper_by_title(
+        "AnchorOpt: Structured Runtime Optimization in Agent Harnesses",
+        session=_FakeCrossRefSession(),  # type: ignore[arg-type]
+        mirrors=["https://live.example"],
+    )
+    assert res["status"] == "not_found"
+    assert "no matching paper" in res["error"].lower()
+    assert "NEXUS" in res["error"]
+    assert mirror_calls == []
+
+    # Genuine title match passes _titles_match
+    assert sh._titles_match(
+        "AnchorOpt: Structured Runtime Optimization in Agent Harnesses",
+        "AnchorOpt: Structured Runtime Optimization in Agent Harness",
+    )
+    assert not sh._titles_match(
+        "AnchorOpt: Structured Runtime Optimization in Agent Harnesses",
+        "NEXUS: Structured Runtime Safety for Tool-Using LLM Agent",
+    )

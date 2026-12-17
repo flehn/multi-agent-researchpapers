@@ -55,7 +55,9 @@ PAPER_DOWNLOAD_SYSTEM_PROMPT = (
     "verify, and save genuine research/technical papers into the knowledge base.\n\n"
     "Workflow:\n"
     "1. **Find the actual full paper PDF (open-access first)**:\n"
-    "   - If given a webpage URL, call `inspect_webpage(url)` (or `web_fetch`) to see if it is "
+    "   - If the prompt already provides a direct PDF URL or open-access PDF candidate, call "
+    "`download_and_preview_paper(url=...)` directly — do NOT waste a turn re-calling `inspect_webpage`.\n"
+    "   - Otherwise, if given a webpage URL, call `inspect_webpage(url)` (or `web_fetch`) to see if it is "
     "already a PDF, links to an open-access PDF, is paywalled, or is not a research paper.\n"
     "   - If given a title, authors, DOI, or an abstract/conference page without a direct PDF, "
     "call `lookup_open_access_pdf(query=..., doi=...)` to find an open-access PDF (arXiv, OpenAlex, etc.).\n"
@@ -76,13 +78,19 @@ PAPER_DOWNLOAD_SYSTEM_PROMPT = (
     "The full PDF and full extracted text are stored in your Stash workspace outside context, and you "
     "receive **Page 1** plus `paper_key` and `stash_full_text_path`.\n"
     "   - Check Page 1 (`page_1_text`, `has_raw_pdf`, `estimated_pages`). If Page 1 clearly "
-    "confirms this is a complete research paper matching the target, proceed directly to Step 3.\n"
-    "   - **Only if Page 1 looks suspicious, incomplete, corrupted, or not like a real paper PDF**, "
-    "call `read` on `stash_full_text_path` to inspect further pages before deciding whether to save or reject.\n"
-    "3. **Save verified paper**:\n"
-    "   - Call `save_paper(paper_key=..., title=..., summary=..., authors=..., key_findings=..., "
-    "topics=..., sections=..., page_count=..., study_type=..., sample_size=..., main_approach=..., "
-    "limitations=...)`.\n"
+    "confirms this is a complete research paper matching the target, **proceed IMMEDIATELY to Step 3 "
+    "on your very next turn**.\n"
+    "   - **NEVER** call `read` on `stash_full_text_path` just to collect optional metadata fields "
+    "(such as `sections`, `limitations`, `sample_size`, or extra `key_findings`) — downstream fact "
+    "extraction analyzes the full paper after saving. **Only** call `read` if Page 1 looks genuinely "
+    "suspicious, empty, corrupted, or not like a real research paper.\n"
+    "   - **NEVER** call `lookup_open_access_pdf`, `inspect_webpage`, or `scihub_*` again once "
+    "`download_and_preview_paper` has already returned `downloaded: true` for a valid PDF.\n"
+    "3. **Save verified paper immediately**:\n"
+    "   - Call `save_paper(paper_key=..., title=..., summary=..., authors=...)` using Page 1 / the "
+    "abstract. Only `paper_key`, `title`, and a concise `summary` are required; include other "
+    "optional fields (`key_findings`, `topics`, `page_count`, `doi`, etc.) only if already visible "
+    "on Page 1.\n"
     "   - Keep your final response concise: state whether the paper was saved (with title/paper_id), "
     "paywalled, rejected, or not found."
 )
@@ -296,7 +304,10 @@ def build_download_prompt(
     if doi.strip():
         lines.append(f"- DOI / arXiv ID: {doi.strip()}")
     if oa_hint_url:
-        lines.append(f"- Open-access PDF candidate already discovered: {oa_hint_url}")
+        lines.append(
+            f"- Direct PDF candidate already discovered: {oa_hint_url} "
+            "(call `download_and_preview_paper(url=...)` directly; skip `inspect_webpage`)"
+        )
     if notes.strip():
         lines.append(f"- Additional context: {notes.strip()}")
     return "\n".join(lines)
@@ -450,6 +461,14 @@ async def run_paper_download_agent(
             is_limit_stop = bool(
                 stop_reason and (stop_reason in _LIMIT_STOP_REASONS or stop_reason.startswith("limit_"))
             )
+            if not saved_ids and is_limit_stop and idx + 1 < len(candidate_overrides):
+                logger.warning(
+                    "download_agent_primary_limit_stop model=%s stop_reason=%s retrying_fallback=%s",
+                    model_used,
+                    stop_reason,
+                    candidate_overrides[idx + 1],
+                )
+                continue
             if not saved_ids and (is_limit_stop or not message):
                 last_err = _last_tool_error_detail(local_wm)
                 if is_limit_stop:

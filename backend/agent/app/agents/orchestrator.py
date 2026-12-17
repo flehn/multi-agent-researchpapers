@@ -2083,6 +2083,14 @@ class AgentSystemFactory:
                             "try the Sci-Hub MCP fallback tools."
                         )
 
+            if not oa_hint_url and pre_info is not None:
+                if pre_info.get("is_pdf"):
+                    oa_hint_url = cleaned_url
+                else:
+                    pre_candidates = pre_info.get("pdf_candidates") or []
+                    if pre_candidates:
+                        oa_hint_url = str(pre_candidates[0]).strip() or None
+
             stash_workspace = await asyncio.to_thread(
                 prepare_stash_workspace,
                 self.settings,
@@ -2187,6 +2195,12 @@ class AgentSystemFactory:
                             metrics=metrics_summary,
                         )
                     )
+                    logger.info(
+                        "invocation_done action=ingest_link trace_id=%s status=ingested saved=1 stop_reason=%s duration_ms=%d",
+                        trace_id,
+                        metrics_summary.get("stop_reason") or "end_turn",
+                        int(time.time() * 1000) - started_ms,
+                    )
                     return IngestionResult(
                         status="ingested",
                         paper=doc.metadata,
@@ -2217,6 +2231,13 @@ class AgentSystemFactory:
                     error=message or "Paper was not saved.",
                     metrics=metrics_summary,
                 )
+            )
+            logger.info(
+                "invocation_done action=ingest_link trace_id=%s status=%s saved=0 stop_reason=%s duration_ms=%d",
+                trace_id,
+                outcome_status,
+                metrics_summary.get("stop_reason") or "unknown",
+                int(time.time() * 1000) - started_ms,
             )
             return IngestionResult(
                 status=outcome_status,
@@ -3489,6 +3510,14 @@ class AgentSystemFactory:
                             "try the Sci-Hub MCP fallback tools."
                         )
 
+            if not oa_hint_url and pre_info is not None:
+                if pre_info.get("is_pdf"):
+                    oa_hint_url = cleaned_url
+                else:
+                    pre_candidates = pre_info.get("pdf_candidates") or []
+                    if pre_candidates:
+                        oa_hint_url = str(pre_candidates[0]).strip() or None
+
             stash_workspace = await asyncio.to_thread(
                 prepare_stash_workspace,
                 self.settings,
@@ -3562,6 +3591,39 @@ class AgentSystemFactory:
                             ):
                                 yield ev
                             last_stream_err = None
+                            attempt_result = wm.get("_stream_final_result")
+                            attempt_stop = str(getattr(attempt_result, "stop_reason", "") or "")
+                            attempt_saved = bool(wm.get("saved_paper_ids") or wm.get("saved_paper_id"))
+                            is_limit_stop = bool(
+                                attempt_stop
+                                and (
+                                    attempt_stop in _LIMIT_STOP_REASONS
+                                    or attempt_stop.startswith("limit_")
+                                )
+                            )
+                            if (
+                                not attempt_saved
+                                and is_limit_stop
+                                and idx + 1 < len(candidate_overrides)
+                            ):
+                                logger.warning(
+                                    "ingest_link_stream_primary_limit_stop model=%s stop_reason=%s retrying_fallback=%s",
+                                    download_model_used,
+                                    attempt_stop,
+                                    candidate_overrides[idx + 1],
+                                )
+                                yield {
+                                    "type": "warning",
+                                    "message": (
+                                        f"Primary download model ({primary_model}) hit {attempt_stop} "
+                                        f"before saving; retrying with {candidate_overrides[idx + 1]}..."
+                                    ),
+                                    "timestamp_ms": int(time.time() * 1000),
+                                }
+                                effective_deadline = (
+                                    time.monotonic() + self.settings.download_agent_timeout_seconds
+                                )
+                                continue
                             break
                         except Exception as exc:
                             last_stream_err = exc
@@ -3715,6 +3777,13 @@ class AgentSystemFactory:
                         metrics=metrics_summary,
                     )
                 )
+                logger.info(
+                    "invocation_done action=ingest_link_stream trace_id=%s status=ingested saved=%d stop_reason=%s duration_ms=%d",
+                    trace_id,
+                    len(saved_papers),
+                    stop_reason or "end_turn",
+                    int(time.time() * 1000) - started_ms,
+                )
                 yield {
                     "type": "stage",
                     "stage": "complete",
@@ -3760,6 +3829,13 @@ class AgentSystemFactory:
                     error=message or "Paper was not saved.",
                     metrics=metrics_summary,
                 )
+            )
+            logger.info(
+                "invocation_done action=ingest_link_stream trace_id=%s status=%s saved=0 stop_reason=%s duration_ms=%d",
+                trace_id,
+                outcome_status,
+                stop_reason or "unknown",
+                int(time.time() * 1000) - started_ms,
             )
             yield {
                 "type": "done",

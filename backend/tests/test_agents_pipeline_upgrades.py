@@ -911,3 +911,173 @@ def test_retrieval_telemetry_reranker_fields_and_agent_feed_pagination(tmp_path:
     assert len(with_sup["items"]) == 3
     assert with_sup["total_verified_facts"] == 4
 
+
+@pytest.mark.asyncio
+async def test_download_agent_retries_fallback_on_limit_turns_and_ingest_link_passes_pdf_hint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Primary limit_turns retry + pre-discovered PDF candidate passthrough in ingest_link & stream."""
+    cfg = Settings(
+        data_dir=str(tmp_path),
+        openrouter_api_key="test-key",
+        download_agent_provider="openrouter",
+        download_agent_model_id="primary/free-model",
+        download_agent_fallback_model_id="fallback/mini-model",
+        enable_decision_model=False,
+        enable_scihub_mcp=False,
+        async_fact_extraction=False,
+        background_cross_paper_synthesis=False,
+    )
+    store = create_local_dynamodb_paper_store(tmp_path)
+    factory = StubModelFactory(cfg)
+
+    seen_models: list[str] = []
+
+    class _LimitResult:
+        stop_reason = "limit_turns"
+
+        def __str__(self) -> str:
+            return ""
+
+    class _SavedResult:
+        stop_reason = "end_turn"
+
+        def __str__(self) -> str:
+            return "Saved AnchorOpt."
+
+    class _PerModelAgent:
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+
+        async def invoke_async(self, *_args: Any, **kwargs: Any) -> Any:
+            wm = kwargs["invocation_state"][WORKING_MEMORY_STATE_KEY]
+            if self.model_name == "primary/free-model":
+                return _LimitResult()
+            wm.put("saved_paper_ids", ["p-anchor"], author="paper_download_agent")
+            wm.put("saved_paper_id", "p-anchor", author="paper_download_agent")
+            return _SavedResult()
+
+    def _fake_build(**kw: Any) -> tuple[Any, str]:
+        chosen = kw.get("model_id_override") or cfg.download_agent_model_id
+        seen_models.append(chosen)
+        return _PerModelAgent(chosen), chosen
+
+    monkeypatch.setattr("app.agents.download_agent.build_paper_download_agent", _fake_build)
+    dl_res = await run_paper_download_agent(
+        settings=cfg,
+        model_factory=factory,
+        paper_store=store,
+        url="https://arxiv.org/abs/2612.25069",
+        title="AnchorOpt",
+    )
+    assert seen_models == ["primary/free-model", "fallback/mini-model"]
+    assert dl_res.status == "saved"
+    assert dl_res.saved_paper_ids == ["p-anchor"]
+    assert dl_res.model_used == "fallback/mini-model"
+
+    # Verify both ingest_link and ingest_link_stream forward pre-discovered PDF candidates
+    # into build_download_prompt / run_paper_download_agent (oa_hint_url).
+    captured_hints: list[str | None] = []
+
+    async def _fake_inspect(_url: str, **_kw: Any) -> dict[str, Any]:
+        return {
+            "url": "https://arxiv.org/abs/2612.25069",
+            "status_code": 200,
+            "content_type": "text/html",
+            "is_pdf": False,
+            "title": "AnchorOpt: Structured Runtime Optimization in Agent Harnesses",
+            "doi": None,
+            "citation_pdf_url": "https://arxiv.org/pdf/2612.25069",
+            "pdf_candidates": ["https://arxiv.org/pdf/2612.25069"],
+            "paywall_detected": False,
+            "paywall_signals": [],
+            "text_preview": "Abstract...",
+        }
+
+    async def _fake_run_dl(**kw: Any) -> Any:
+        from app.agents.download_agent import DownloadAgentResult
+
+        captured_hints.append(kw.get("oa_hint_url"))
+        return DownloadAgentResult(status="failed", message="stub stop", model_used="stub")
+
+    monkeypatch.setattr("app.agents.orchestrator.inspect_url_metadata", _fake_inspect)
+    monkeypatch.setattr("app.agents.orchestrator.run_paper_download_agent", _fake_run_dl)
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=LocalTraceStore(tmp_path),
+        model_factory=factory,
+    )
+    await system.ingest_link("https://arxiv.org/abs/2612.25069")
+    assert captured_hints == ["https://arxiv.org/pdf/2612.25069"]
+
+    # Streaming parity check: prompt built for ingest_link_stream contains the discovered PDF candidate
+    captured_stream_prompts: list[str] = []
+
+    async def _fake_stream_agent(**kw: Any):
+        captured_stream_prompts.append(str(kw.get("prompt_input") or ""))
+        if False:
+            yield {}
+
+    monkeypatch.setattr(system, "_stream_ingestion_agent", _fake_stream_agent)
+    monkeypatch.setattr("app.agents.orchestrator.build_paper_download_agent", _fake_build)
+    stream_events = [
+        ev async for ev in system.ingest_link_stream("https://arxiv.org/abs/2612.25069")
+    ]
+    assert stream_events[-1]["type"] == "done"
+    assert captured_stream_prompts
+    assert "https://arxiv.org/pdf/2612.25069" in captured_stream_prompts[0]
+    assert "skip `inspect_webpage`" in captured_stream_prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_lookup_open_access_pdf_reminds_agent_when_pdf_already_staged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a valid PDF is already staged and unsaved, lookup_open_access_pdf nudges save_paper."""
+    from types import SimpleNamespace
+
+    from app.agents.tools import build_ingestion_tools
+    from paper_core.models import PaperDocument, PaperMetadata, PaperPage
+
+    store = create_local_dynamodb_paper_store(tmp_path)
+    staged_doc = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="staged123456",
+            title="AnchorOpt: Structured Runtime Optimization in Agent Harnesses",
+            source_type="link",
+            source_ref="https://arxiv.org/pdf/2612.25069",
+            content_type="application/pdf",
+            page_count=28,
+            char_count=1000,
+            has_raw_pdf=True,
+        ),
+        pages=[PaperPage(page_number=1, text="AnchorOpt abstract")],
+    )
+
+    async def _fake_search(**_kw: Any) -> list[dict[str, str]]:
+        return [{"source": "arxiv", "title": "AnchorOpt", "pdf_url": "https://arxiv.org/pdf/2612.25069"}]
+
+    monkeypatch.setattr("app.agents.tools.search_open_access_pdf", _fake_search)
+    tools = {
+        t.__name__ if callable(t) else getattr(t, "tool_name", ""): t
+        for t in build_ingestion_tools(
+            store,
+            original_url="https://arxiv.org/abs/2612.25069",
+            staged_doc=staged_doc,
+            staged_raw=b"%PDF-1.4 test",
+            staged_filename="2612.25069.pdf",
+            allow_url_tools=True,
+        )
+    }
+    lookup_tool = next(t for t in tools.values() if getattr(t, "tool_name", "") == "lookup_open_access_pdf")
+    ctx = SimpleNamespace(invocation_state={WORKING_MEMORY_STATE_KEY: SharedWorkingMemory()})
+    raw_out = await lookup_tool._tool_func(tool_context=ctx, query="AnchorOpt")
+    parsed = json.loads(raw_out)
+    assert "reminder" in parsed
+    assert "staged123456" in parsed["reminder"]
+    assert "save_paper" in parsed["reminder"]
+
