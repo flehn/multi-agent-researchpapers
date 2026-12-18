@@ -3314,4 +3314,21 @@ def create_app(
             },
         }
 
+    try:
+        from .account_routes import register_account_routes
+    except ImportError:
+        import sys as _sys
+
+        _bff_dir = str(Path(__file__).resolve().parent)
+        if _bff_dir not in _sys.path:
+            _sys.path.insert(0, _bff_dir)
+        from account_routes import register_account_routes  # type: ignore[no-redef]
+
+    register_account_routes(
+        app,
+        authenticate=_authenticate,
+        chats=chats,
+        interests=interests,
+    )
+
     return app

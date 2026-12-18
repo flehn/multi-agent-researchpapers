@@ -563,10 +563,19 @@ def test_cdk_json_preserves_prod_cloudfront_auth_and_cors_origins(
 ) -> None:
     """Ensure infra/cdk.json keeps the production CloudFront origin in Cognito & S3 CORS."""
     prod_templates["paper-qa-prod-auth"].has_resource_properties(
+        "AWS::Cognito::UserPool",
+        {
+            "UserAttributeUpdateSettings": {
+                "AttributesRequireVerificationBeforeUpdate": ["email"],
+            },
+        },
+    )
+    prod_templates["paper-qa-prod-auth"].has_resource_properties(
         "AWS::Cognito::UserPoolClient",
         {
             "CallbackURLs": Match.array_with(["https://d2ul6zs0y8ad0a.cloudfront.net"]),
             "LogoutURLs": Match.array_with(["https://d2ul6zs0y8ad0a.cloudfront.net"]),
+            "AllowedOAuthScopes": Match.array_with(["aws.cognito.signin.user.admin"]),
         },
     )
     prod_templates["paper-qa-prod-data"].has_resource_properties(

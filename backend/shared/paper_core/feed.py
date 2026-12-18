@@ -1653,6 +1653,10 @@ class InterestStore(ABC):
     def save_profile(self, user_id: str, profile: UserInterestProfile) -> UserInterestProfile:
         raise NotImplementedError
 
+    @abstractmethod
+    def delete_profile(self, user_id: str) -> bool:
+        raise NotImplementedError
+
     def add_explicit_interest(
         self,
         user_id: str,
@@ -1806,6 +1810,14 @@ class LocalInterestStore(InterestStore):
             path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
             return profile
 
+    def delete_profile(self, user_id: str) -> bool:
+        with self._lock:
+            path = self._profile_path(user_id)
+            if not path.exists():
+                return False
+            path.unlink()
+            return True
+
 
 class DynamoDBInterestStore(InterestStore):
     """Single-table DynamoDB InterestStore partitioned by ``PK = USER#<user_id>``."""
@@ -1839,3 +1851,10 @@ class DynamoDBInterestStore(InterestStore):
             }
         )
         return profile
+
+    def delete_profile(self, user_id: str) -> bool:
+        resp = self._table.delete_item(
+            Key={"PK": f"USER#{user_id}", "SK": "PROFILE#INTERESTS"},
+            ReturnValues="ALL_OLD",
+        )
+        return bool(resp.get("Attributes"))

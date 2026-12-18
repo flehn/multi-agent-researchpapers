@@ -1146,3 +1146,66 @@ def test_bff_sse_keepalive_and_presigned_file_redirect(tmp_path: Path) -> None:
     )
     assert wrapped_store.raw_bytes_called is False
 
+
+def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None:
+    """DELETE /api/account/data deletes only the caller's private chats and interests."""
+    store = create_local_dynamodb_paper_store(tmp_path)
+    chat_store = LocalChatStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+
+    # Seed private chats & interests for two separate users
+    for uid, sess_prefix in (("user-alice", "alice"), ("user-bob", "bob")):
+        chat_store.append_turn(
+            user_id=uid,
+            session_id=f"{sess_prefix}-s1",
+            user_message=ChatMessageRecord(role="user", content="Question 1"),
+            assistant_message=ChatMessageRecord(role="assistant", content="Answer 1"),
+        )
+        chat_store.append_turn(
+            user_id=uid,
+            session_id=f"{sess_prefix}-s2",
+            user_message=ChatMessageRecord(role="user", content="Question 2"),
+            assistant_message=ChatMessageRecord(role="assistant", content="Answer 2"),
+        )
+        interest_store.add_explicit_interest(uid, f"{sess_prefix} topic", pinned=True)
+
+    class TokenMapVerifier(CognitoJwtVerifier):
+        def __init__(self) -> None:
+            super().__init__(region="eu-north-1", user_pool_id="", client_id="", enforce_auth=True)
+
+        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
+            if authorization == "Bearer tok-alice":
+                return AuthenticatedUser(user_id="user-alice")
+            if authorization == "Bearer tok-bob":
+                return AuthenticatedUser(user_id="user-bob")
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
+        require_auth=True,
+        jwt_verifier=TokenMapVerifier(),
+        agentcore_client=FakeAgentCoreClient(store),
+        paper_store=store,
+        chat_store=chat_store,
+        interest_store=interest_store,
+    )
+    client = TestClient(app)
+
+    # Unauthenticated request must fail closed (401)
+    assert client.delete("/api/account/data").status_code == 401
+
+    # Alice deletes her own account data
+    res = client.delete("/api/account/data", headers={"Authorization": "Bearer tok-alice"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["deleted"] is True
+    assert body["deleted_chats"] == 2
+    assert body["deleted_interests"] is True
+
+    # Alice's chats & interests are gone; Bob's remain completely untouched
+    assert chat_store.list_chats("user-alice") == []
+    assert interest_store.get_profile("user-alice").interests == []
+    assert len(chat_store.list_chats("user-bob")) == 2
+    assert len(interest_store.get_profile("user-bob").interests) == 1
+
+

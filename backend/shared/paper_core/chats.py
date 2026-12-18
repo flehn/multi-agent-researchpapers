@@ -122,6 +122,10 @@ class ChatStore(ABC):
     def delete_chat(self, user_id: str, session_id: str) -> bool:
         raise NotImplementedError
 
+    @abstractmethod
+    def delete_all_chats(self, user_id: str) -> int:
+        raise NotImplementedError
+
 
 class LocalChatStore(ChatStore):
     """Filesystem-backed ChatStore partitioned by hashed user_id for local dev and tests."""
@@ -239,6 +243,15 @@ class LocalChatStore(ChatStore):
                 return False
             path.unlink()
             return True
+
+    def delete_all_chats(self, user_id: str) -> int:
+        with self._lock:
+            user_dir = self._user_dir(user_id)
+            deleted = 0
+            for path in user_dir.glob("*.json"):
+                path.unlink(missing_ok=True)
+                deleted += 1
+            return deleted
 
 
 class DynamoDBChatStore(ChatStore):
@@ -398,3 +411,24 @@ class DynamoDBChatStore(ChatStore):
             Key={"PK": self._pk(user_id), "SK": self._sk(session_id)}
         )
         return True
+
+    def delete_all_chats(self, user_id: str) -> int:
+        deleted = 0
+        exclusive_start_key: dict[str, Any] | None = None
+        pk = self._pk(user_id)
+        while True:
+            query_kwargs: dict[str, Any] = {
+                "KeyConditionExpression": Key("PK").eq(pk),
+                "ProjectionExpression": "PK, SK",
+            }
+            if exclusive_start_key:
+                query_kwargs["ExclusiveStartKey"] = exclusive_start_key
+            resp = self._table.query(**query_kwargs)
+            items = resp.get("Items", [])
+            for item in items:
+                self._table.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
+                deleted += 1
+            exclusive_start_key = resp.get("LastEvaluatedKey")
+            if not exclusive_start_key:
+                break
+        return deleted
