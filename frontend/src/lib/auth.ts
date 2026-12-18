@@ -180,7 +180,7 @@ async function startCognitoFlow(path: "oauth2/authorize" | "signup"): Promise<vo
   const params = new URLSearchParams({
     client_id: cfg.clientId,
     response_type: "code",
-    scope: "openid email profile",
+    scope: "openid email profile aws.cognito.signin.user.admin",
     redirect_uri: window.location.origin,
     code_challenge_method: "S256",
     code_challenge: challenge,

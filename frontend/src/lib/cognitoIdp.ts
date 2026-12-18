@@ -519,3 +519,106 @@ export async function cognitoGlobalSignOut(
     // Best-effort token revocation; local session is always cleared
   }
 }
+
+export interface CognitoUserProfile {
+  username: string;
+  sub: string;
+  email: string;
+  emailVerified: boolean;
+}
+
+export interface AttributeUpdateResult {
+  codeDeliveryDestination?: string;
+}
+
+export async function cognitoGetUser(
+  cfg: AuthConfig,
+  accessToken: string
+): Promise<CognitoUserProfile> {
+  const res = await cognitoRequest<{
+    Username?: string;
+    UserAttributes?: Array<{ Name?: string; Value?: string }>;
+  }>(cfg, "GetUser", {
+    AccessToken: accessToken,
+  });
+
+  const attrs = new Map<string, string>();
+  for (const attr of res.UserAttributes ?? []) {
+    if (attr.Name && typeof attr.Value === "string") {
+      attrs.set(attr.Name, attr.Value);
+    }
+  }
+
+  return {
+    username: res.Username ?? "",
+    sub: attrs.get("sub") ?? "",
+    email: attrs.get("email") ?? "",
+    emailVerified: attrs.get("email_verified") === "true",
+  };
+}
+
+export async function cognitoUpdateEmail(
+  cfg: AuthConfig,
+  accessToken: string,
+  newEmail: string
+): Promise<AttributeUpdateResult> {
+  const res = await cognitoRequest<{
+    CodeDeliveryDetailsList?: Array<{ Destination?: string; AttributeName?: string }>;
+  }>(cfg, "UpdateUserAttributes", {
+    AccessToken: accessToken,
+    UserAttributes: [{ Name: "email", Value: newEmail.trim() }],
+  });
+  return {
+    codeDeliveryDestination: res.CodeDeliveryDetailsList?.[0]?.Destination,
+  };
+}
+
+export async function cognitoVerifyEmailAttribute(
+  cfg: AuthConfig,
+  accessToken: string,
+  verificationCode: string
+): Promise<void> {
+  await cognitoRequest(cfg, "VerifyUserAttribute", {
+    AccessToken: accessToken,
+    AttributeName: "email",
+    Code: verificationCode.trim(),
+  });
+}
+
+export async function cognitoGetEmailVerificationCode(
+  cfg: AuthConfig,
+  accessToken: string
+): Promise<AttributeUpdateResult> {
+  const res = await cognitoRequest<{
+    CodeDeliveryDetails?: { Destination?: string };
+  }>(cfg, "GetUserAttributeVerificationCode", {
+    AccessToken: accessToken,
+    AttributeName: "email",
+  });
+  return {
+    codeDeliveryDestination: res.CodeDeliveryDetails?.Destination,
+  };
+}
+
+export async function cognitoChangePassword(
+  cfg: AuthConfig,
+  accessToken: string,
+  previousPassword: string,
+  proposedPassword: string
+): Promise<void> {
+  await cognitoRequest(cfg, "ChangePassword", {
+    AccessToken: accessToken,
+    PreviousPassword: previousPassword,
+    ProposedPassword: proposedPassword,
+  });
+}
+
+export async function cognitoDeleteUser(
+  cfg: AuthConfig,
+  accessToken: string
+): Promise<void> {
+  await cognitoRequest(cfg, "DeleteUser", {
+    AccessToken: accessToken,
+  });
+}
+

@@ -1685,6 +1685,18 @@ export async function deleteChat(
   });
 }
 
+export async function deleteAccountData(
+  token: string | null
+): Promise<{ deleted: boolean; deleted_chats: number; deleted_interests: boolean }> {
+  return tracedFetch<{ deleted: boolean; deleted_chats: number; deleted_interests: boolean }>(
+    "/account/data",
+    {
+      method: "DELETE",
+      headers: authHeaders(token),
+    }
+  );
+}
+
 export async function getPaperDocument(
   paperId: string,
   token: string | null

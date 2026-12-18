@@ -22,6 +22,7 @@ import { MarkdownText } from "./components/MarkdownText";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
 import { PapersPage } from "./components/PapersPage";
+import { ProfilePage } from "./components/ProfilePage";
 import { RagEvalsPage } from "./components/RagEvalsPage";
 import { SessionStateDrawer } from "./components/SessionStateDrawer";
 import { VisualGallery } from "./components/VisualGallery";
@@ -40,6 +41,7 @@ import {
   addPaperLinkStream,
   askPapersStream,
   cancelIngestionJob,
+  deleteAccountData,
   deleteChat,
   deletePaper,
   getApiCallLogs,
@@ -278,6 +280,7 @@ type AppView =
   | "rag_evals"
   | "observability"
   | "architecture"
+  | "profile"
   | "login"
   | "register"
   | "forgot_password";
@@ -320,6 +323,9 @@ function resolveViewFromLocation(): AppView {
     queryPage === "forgot_password"
   ) {
     return "forgot_password";
+  }
+  if (path === "/profile" || hash === "profile" || queryPage === "profile") {
+    return "profile";
   }
   if (
     path === "/chat" ||
@@ -364,7 +370,7 @@ function formatChatTime(ms: number): string {
 }
 
 const AUTH_GATE_COPY: Record<
-  "workspace" | "papers" | "observability" | "rag_evals",
+  "workspace" | "papers" | "observability" | "rag_evals" | "profile",
   { kicker: string; title: string; description: string; bullets: string[] }
 > = {
   workspace: {
@@ -411,6 +417,17 @@ const AUTH_GATE_COPY: Record<
       "Audit indexed documents and recent retrieval search traces",
     ],
   },
+  profile: {
+    kicker: "Account & Security",
+    title: "Sign in to manage your profile settings",
+    description:
+      "Update your email address, change your password, or permanently delete your account and private session data.",
+    bullets: [
+      "Change your email address with six-digit Cognito verification",
+      "Rotate your password with live security-policy checks",
+      "Permanently delete your account and private chat history",
+    ],
+  },
 };
 
 function AuthGateCard({
@@ -419,7 +436,7 @@ function AuthGateCard({
   onRegister,
   onExploreFeed,
 }: {
-  section: "workspace" | "papers" | "observability" | "rag_evals";
+  section: "workspace" | "papers" | "observability" | "rag_evals" | "profile";
   onSignIn: () => void;
   onRegister: () => void;
   onExploreFeed: () => void;
@@ -1246,8 +1263,7 @@ export function App() {
     void refreshChats(token);
   }
 
-  function handleSignOut() {
-    const tokenToRevoke = accessToken;
+  function resetLocalAuthState() {
     streamAbortRef.current?.abort();
     ingestionAbortRef.current?.abort();
     clearSession();
@@ -1261,7 +1277,17 @@ export function App() {
     setSelectedPaperIds([]);
     setViewingPaperId(null);
     setError(null);
+  }
+
+  function handleSignOut() {
+    const tokenToRevoke = accessToken;
+    resetLocalAuthState();
     void cognitoGlobalSignOut(getAuthConfig(), tokenToRevoke);
+    setView("feed");
+  }
+
+  function handleAccountDeleted() {
+    resetLocalAuthState();
     setView("feed");
   }
 
@@ -1440,9 +1466,23 @@ export function App() {
           </div>
 
           {accessToken ? (
-            <button type="button" className="btn secondary hide-mobile-xs" onClick={handleSignOut}>
-              Sign out
-            </button>
+            <>
+              <button
+                id="btn-open-profile"
+                type="button"
+                className={
+                  view === "profile"
+                    ? "btn primary hide-mobile-xs"
+                    : "btn secondary hide-mobile-xs"
+                }
+                onClick={() => setView("profile")}
+              >
+                Profile
+              </button>
+              <button type="button" className="btn secondary hide-mobile-xs" onClick={handleSignOut}>
+                Sign out
+              </button>
+            </>
           ) : (
             <>
               <button
@@ -1493,7 +1533,28 @@ export function App() {
         </div>
       )}
 
-      {view === "architecture" ? (
+      {view === "profile" ? (
+        isGuest ? (
+          <AuthGateCard
+            section="profile"
+            onSignIn={() => setView("login")}
+            onRegister={() => setView("register")}
+            onExploreFeed={() => setView("feed")}
+          />
+        ) : (
+          <ProfilePage
+            accessToken={accessToken}
+            onBack={() => setView("feed")}
+            onSignOut={handleSignOut}
+            onRequireSignIn={() => setView("login")}
+            onBeforeDeleteAccount={async () => {
+              await deleteAccountData(accessToken);
+            }}
+            onAccountDeleted={handleAccountDeleted}
+            deleteDataNotice="Permanently delete your Amazon Cognito account, revoke all active sessions, and erase your private chat history and feed interest preferences. Shared research library papers remain available. This action cannot be undone."
+          />
+        )
+      ) : view === "architecture" ? (
         <ArchitecturePage />
       ) : view === "observability" ? (
         isGuest ? (
@@ -2452,16 +2513,29 @@ export function App() {
 
         <div className="mobile-drawer-footer">
           {accessToken ? (
-            <button
-              type="button"
-              className="btn secondary"
-              onClick={() => {
-                setMobileDrawerOpen(false);
-                handleSignOut();
-              }}
-            >
-              Sign out
-            </button>
+            <div className="mobile-drawer-auth">
+              <button
+                id="btn-mobile-open-profile"
+                type="button"
+                className={view === "profile" ? "btn primary" : "btn secondary"}
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  setView("profile");
+                }}
+              >
+                Profile
+              </button>
+              <button
+                type="button"
+                className="btn secondary"
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  handleSignOut();
+                }}
+              >
+                Sign out
+              </button>
+            </div>
           ) : (
             <div className="mobile-drawer-auth">
               <button
