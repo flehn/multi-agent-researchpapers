@@ -88,12 +88,6 @@ interface ChatMessage {
   activity?: AgentActivityState;
 }
 
-const STARTER_PROMPTS = [
-  "Explain the main idea of my papers in simple everyday English",
-  "How strong is the evidence here — causal experiments or only correlations?",
-  "What are the biggest limitations and sample-size caveats across these studies?",
-];
-
 function readImageAsAttachment(file: File): Promise<PendingChatImage> {
   return new Promise((resolve, reject) => {
     const lower = file.name.toLowerCase();
@@ -804,13 +798,10 @@ export function App() {
       openPaperAtPage(paperId, cleanPage);
       return;
     }
-    const lowerTitle = paperTitle.trim().toLowerCase();
-    const matched = papers.find(
-      (p) =>
-        p.title.trim().toLowerCase() === lowerTitle ||
-        p.title.toLowerCase().includes(lowerTitle) ||
-        lowerTitle.includes(p.title.toLowerCase())
-    );
+    const normalizedTitle = paperTitle.trim().replace(/\s+/g, " ").toLowerCase();
+    const matched = normalizedTitle
+      ? papers.find((p) => p.title.trim().replace(/\s+/g, " ").toLowerCase() === normalizedTitle)
+      : undefined;
     if (matched) {
       openPaperAtPage(matched.paper_id, cleanPage);
     } else if (paperId) {
@@ -1884,17 +1875,10 @@ export function App() {
 
                     <div className="editorial-hero-top">
                       <div className="editorial-hero-copy">
-                        <span className="editorial-kicker">Plain-English Science Reader</span>
+                        <span className="editorial-kicker">Research Assistant</span>
                         <h2 className="editorial-hero-title">
-                          Ask any question.
-                          <br />
-                          <em>See how solid the science really is.</em>
+                          Ask a question about your papers.
                         </h2>
-                        <p className="editorial-hero-lead">
-                          Clear everyday explanations streamed live from your research library,
-                          paired with study-rigor appraisals distinguishing causation from
-                          correlation.
-                        </p>
                       </div>
 
                       <button
@@ -1920,34 +1904,6 @@ export function App() {
                       <button
                         type="button"
                         className="editorial-glass-tile"
-                        onClick={() => questionInputRef.current?.focus()}
-                      >
-                        <span className="editorial-glass-tile-left">
-                          <span className="editorial-glass-icon" aria-hidden="true">
-                            <svg viewBox="0 0 18 18" width="13" height="13" fill="none">
-                              <path
-                                d="M5.5 4L14 9L5.5 14V4Z"
-                                stroke="currentColor"
-                                strokeWidth="1.25"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                          </span>
-                          <span>
-                            <span className="editorial-glass-title">Start an Inquiry</span>
-                            <span className="editorial-glass-sub">
-                              Ask a question or paste a figure below
-                            </span>
-                          </span>
-                        </span>
-                        <span className="editorial-glass-arrow" aria-hidden="true">
-                          →
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="editorial-glass-tile"
                         onClick={() => setView("papers")}
                       >
                         <span className="editorial-glass-tile-left">
@@ -1964,8 +1920,7 @@ export function App() {
                           <span>
                             <span className="editorial-glass-title">Research Library</span>
                             <span className="editorial-glass-sub">
-                              {papers.length} {papers.length === 1 ? "paper" : "papers"} indexed ·
-                              Browse or add
+                              {papers.length} {papers.length === 1 ? "paper" : "papers"}
                             </span>
                           </span>
                         </span>
@@ -1973,68 +1928,6 @@ export function App() {
                           →
                         </span>
                       </button>
-                    </div>
-                  </div>
-
-                  <div className="editorial-inquiries">
-                    <div className="editorial-section-label">
-                      <span>Suggested Inquiries</span>
-                      <span>
-                        {papers.length > 0
-                          ? `Grounded in ${papers.length} ${papers.length === 1 ? "paper" : "papers"}`
-                          : "Add papers or ask directly"}
-                      </span>
-                    </div>
-                    <div className="editorial-prompt-grid">
-                      {STARTER_PROMPTS.map((starter, idx) => (
-                        <button
-                          key={starter}
-                          type="button"
-                          className="editorial-prompt-tile"
-                          disabled={loading}
-                          onClick={() => {
-                            if (papers.length > 0) {
-                              void submitQuestion(starter);
-                            } else {
-                              setPrompt(starter);
-                              questionInputRef.current?.focus();
-                            }
-                          }}
-                        >
-                          <span className="editorial-prompt-num">0{idx + 1}</span>
-                          <span className="editorial-prompt-text">{starter}</span>
-                          <span className="editorial-prompt-foot">
-                            <span>{papers.length > 0 ? "Ask now" : "Use prompt"}</span>
-                            <span aria-hidden="true">↗</span>
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="editorial-pillars">
-                    <div className="editorial-pillar">
-                      <span className="editorial-pillar-index">01</span>
-                      <strong>Simple English First</strong>
-                      <span>
-                        Step-by-step walkthroughs, everyday analogies, and a plain-English glossary.
-                      </span>
-                    </div>
-                    <div className="editorial-pillar">
-                      <span className="editorial-pillar-index">02</span>
-                      <strong>Causal vs. Correlational</strong>
-                      <span>
-                        Clear methodological rigor ratings showing whether studies test cause or
-                        only association.
-                      </span>
-                    </div>
-                    <div className="editorial-pillar">
-                      <span className="editorial-pillar-index">03</span>
-                      <strong>Primary Source Verification</strong>
-                      <span>
-                        Inspect original figures, full text, and claim-level verification against
-                        your documents.
-                      </span>
                     </div>
                   </div>
                 </div>
@@ -2063,7 +1956,6 @@ export function App() {
                     );
                   }
 
-                  const routing = msg.decisions?.routing;
                   const verify = msg.decisions?.claim_verification;
                   const verifyTone =
                     verify && verify.unsupported_count > 0
@@ -2071,38 +1963,24 @@ export function App() {
                       : verify && verify.uncertain_count > 0
                         ? "warn"
                         : "ok";
+                  const generatedFallbackVisuals = (msg.visuals ?? []).filter(
+                    (v) => v.kind === "generated_plot" || v.kind === "generated_image"
+                  );
 
                   return (
                     <div key={msg.id} className="msg-row assistant">
                       <div className="assistant-stack">
                         {msg.activity && <AgentActivityFeed activity={msg.activity} />}
 
-                        {(routing || (verify && verify.total_claims > 0)) && (
+                        {verify && verify.total_claims > 0 && (
                           <div className="decision-strip">
-                            {routing && (
-                              <span
-                                className="decision-pill"
-                                title={`Gemini Decision 1 (${Math.round((routing.route_confidence ?? 1) * 100)}% conf, ${routing.latency_ms} ms)`}
-                              >
-                                {typeof routing.needs_rag === "boolean"
-                                  ? `RAG: ${routing.needs_rag ? "on" : "off"}`
-                                  : (routing.route ?? "default").replace(/_/g, " ")}
-                                {routing.selected_skills && routing.selected_skills.length > 0
-                                  ? ` · skills: ${routing.selected_skills.join(", ")}`
-                                  : routing.thinking_level
-                                    ? ` · thinking: ${routing.thinking_level}`
-                                    : ""}
-                              </span>
-                            )}
-                            {verify && verify.total_claims > 0 && (
-                              <span
-                                className={`verify-pill ${verifyTone}`}
-                                title={`Verified against ${verify.paper_ids.length} raw paper(s) by ${verify.model_id} in ${verify.latency_ms} ms`}
-                              >
-                                {verify.supported_count}/{verify.total_claims} claims verified (
-                                {Math.round(verify.avg_support_probability * 100)}%)
-                              </span>
-                            )}
+                            <span
+                              className={`verify-pill ${verifyTone}`}
+                              title={`Verified against ${verify.paper_ids.length} raw paper(s) by ${verify.model_id} in ${verify.latency_ms} ms`}
+                            >
+                              {verify.supported_count}/{verify.total_claims} claims verified (
+                              {Math.round(verify.avg_support_probability * 100)}%)
+                            </span>
                           </div>
                         )}
 
@@ -2111,11 +1989,8 @@ export function App() {
                             answer={msg.structuredAnswer}
                             visuals={msg.visuals}
                             accessToken={accessToken}
-                            fallbackText={msg.content}
                             traceCount={msg.traceCount}
                             modelId={msg.modelId}
-                            disabled={loading}
-                            onFollowUp={(q) => void submitQuestion(q)}
                             onOpenPaper={openPaperByIdOrTitle}
                           />
                         ) : msg.content ? (
@@ -2126,13 +2001,13 @@ export function App() {
                                 <span className="live-tag">Streaming</span>
                               )}
                               {typeof msg.traceCount === "number" && (
-                                <span className="muted-sm">{msg.traceCount} agent steps</span>
+                                <span className="muted-sm">{msg.traceCount} steps</span>
                               )}
                             </div>
                             <MarkdownText content={msg.content} className="bubble-text" />
-                            {msg.visuals && msg.visuals.length > 0 && (
+                            {generatedFallbackVisuals.length > 0 && (
                               <VisualGallery
-                                visuals={msg.visuals}
+                                visuals={generatedFallbackVisuals}
                                 accessToken={accessToken}
                                 onOpenPaper={openPaperByIdOrTitle}
                               />
@@ -2143,8 +2018,8 @@ export function App() {
                         {verify && verify.claims.length > 0 && (
                           <details className="verification-panel">
                             <summary>
-                              Multimodal claim verification ({verify.supported_count}/
-                              {verify.total_claims} supported · {verify.latency_ms} ms)
+                              Claim verification ({verify.supported_count}/
+                              {verify.total_claims} supported)
                             </summary>
                             <ul className="verification-list">
                               {verify.claims.map((item, cIdx) => (
@@ -2219,7 +2094,7 @@ export function App() {
                   className={`btn secondary attach-btn${
                     loading || pendingImages.length >= MAX_CHAT_IMAGES ? " disabled" : ""
                   }`}
-                  title="Attach PNG/JPEG screenshot or photo (up to 4)"
+                  title="Attach PNG/JPEG image (up to 4)"
                 >
                   <span>Image</span>
                   <input
@@ -2241,13 +2116,13 @@ export function App() {
                   ref={questionInputRef}
                   rows={1}
                   className="composer-textarea"
-                  placeholder="Ask a knowledge question or paste a screenshot... (Shift+Enter for newline)"
+                  placeholder="Ask a question about your papers..."
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={handleComposerKeyDown}
                   onPaste={handleComposerPaste}
                   disabled={loading}
-                  aria-label="Ask a knowledge question"
+                  aria-label="Ask a question about your papers"
                 />
 
                 {loading ? (

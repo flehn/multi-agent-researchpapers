@@ -75,6 +75,7 @@ export interface StructuredAnswer {
   short_answer: string;
   confidence_level: EvidenceLevel;
   confidence_summary: string;
+  caveats?: string[];
   simple_explanation: ExplanationStep[];
   everyday_analogy: string;
   key_takeaways: string[];
