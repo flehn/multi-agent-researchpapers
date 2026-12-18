@@ -208,14 +208,18 @@ async def call_openrouter_flux_image(
     norm_res = _normalize_resolution(resolution)
     norm_fmt = _normalize_output_format(output_format)
 
+    resolved_model = model_id.strip() or DEFAULT_FLUX_MODEL_ID
     payload: dict[str, Any] = {
-        "model": model_id.strip() or DEFAULT_FLUX_MODEL_ID,
+        "model": resolved_model,
         "prompt": cleaned_prompt,
         "resolution": norm_res,
         "aspect_ratio": norm_ratio,
-        "output_format": norm_fmt,
         "response_format": "b64_json",
     }
+    # OpenRouter's black-forest-labs/flux-3-image rejects output_format with HTTP 400
+    # ("Black Forest Labs FLUX 3 Image does not support: output_format.") and returns PNG by default.
+    if output_format and "flux-3" not in resolved_model.lower():
+        payload["output_format"] = norm_fmt
     if reference_images:
         refs: list[dict[str, Any]] = []
         for ref_mime, ref_bytes in reference_images[:4]:
@@ -332,18 +336,25 @@ def build_image_generation_tools(
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
         attempts: list[dict[str, Any]] = list(wm.get("generated_image_attempts") or [])
-        if len(attempts) >= max_iterations:
+        failed_attempts = int(wm.get("generated_image_failed_attempts") or 0)
+        total_calls = len(attempts) + failed_attempts
+        if total_calls >= max_iterations:
+            err_detail = (
+                f"Iteration limit reached ({max_iterations}/{max_iterations}). "
+                + (
+                    "Review your existing attempts and call `select_final_image` "
+                    "with the best `image_id`."
+                    if attempts
+                    else "Image generation repeatedly failed; stop retrying and report the error concisely."
+                )
+            )
             return {
                 "status": "error",
                 "content": [
                     {
                         "text": json.dumps(
                             {
-                                "error": (
-                                    f"Iteration limit reached ({max_iterations}/{max_iterations}). "
-                                    "Review your existing attempts and call `select_final_image` "
-                                    "with the best `image_id`."
-                                ),
+                                "error": err_detail,
                                 "available_image_ids": [a["image_id"] for a in attempts],
                             }
                         )
@@ -375,11 +386,25 @@ def build_image_generation_tools(
                 timeout_seconds=min(settings.image_agent_timeout_seconds, 120.0),
             )
         except Exception as exc:
+            failed_attempts += 1
+            wm.put(
+                "generated_image_failed_attempts",
+                failed_attempts,
+                author=IMAGE_GENERATION_AGENT_NAME,
+            )
+            remaining = max(0, max_iterations - (len(attempts) + failed_attempts))
+            logger.warning(
+                "generate_flux_image_failed attempt=%d model=%s remaining=%d err=%s",
+                len(attempts) + failed_attempts,
+                settings.image_agent_flux_model_id,
+                remaining,
+                exc,
+            )
             wm.record_trace(
                 IMAGE_GENERATION_AGENT_NAME,
                 "tool",
                 "generate_flux_image_error",
-                attempt=len(attempts) + 1,
+                attempt=len(attempts) + failed_attempts,
                 error=str(exc),
             )
             return {
@@ -389,8 +414,18 @@ def build_image_generation_tools(
                         "text": json.dumps(
                             {
                                 "error": f"FLUX image generation failed: {exc}",
-                                "attempt": len(attempts) + 1,
-                                "remaining_attempts": max(0, max_iterations - len(attempts)),
+                                "attempt": len(attempts) + failed_attempts,
+                                "remaining_attempts": remaining,
+                                **(
+                                    {
+                                        "instruction": (
+                                            "No attempts remain. Stop calling generate_flux_image "
+                                            "and report the failure concisely."
+                                        )
+                                    }
+                                    if remaining == 0
+                                    else {}
+                                ),
                             }
                         )
                     }

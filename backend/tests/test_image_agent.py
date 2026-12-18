@@ -105,18 +105,20 @@ async def test_flux_client_critique_iteration_and_max_iterations_cap() -> None:
         return httpx.Response(404)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        # 1. Direct FLUX client: b64_json + signed URL fallback + input_references
+        # 1. Direct FLUX client: b64_json + signed URL fallback + input_references (and no output_format on FLUX 3)
         raw1, mime1, cost1 = await call_openrouter_flux_image(
-            prompt="Minimalist waves", api_key="or-test-key", aspect_ratio="16:9", resolution="1K", output_format="png", http_client=client
+            prompt="Minimalist waves", api_key="or-test-key", aspect_ratio="16:9", resolution="1K", output_format="webp", http_client=client
         )
         assert raw1 == TINY_PNG_BYTES and mime1 == "image/png" and cost1 == pytest.approx(0.041)
         assert captured[0]["model"] == DEFAULT_FLUX_MODEL_ID and "input_references" not in captured[0]
+        assert "output_format" not in captured[0]
 
         raw2, _, cost2 = await call_openrouter_flux_image(
             prompt="Refined contrast", api_key="or-test-key", reference_images=[("image/png", TINY_PNG_BYTES)], http_client=client
         )
         assert raw2 == TINY_PNG_BYTES and cost2 == pytest.approx(0.042)
         assert captured[1]["input_references"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert "output_format" not in captured[1]
 
         # 2. VLM critic loop inspects rendered image bytes, iterates with reference_image_id, and selects best
         seen_image_blocks = 0
@@ -297,3 +299,38 @@ def test_bff_image_store_path_safety_and_serve_endpoints(tmp_path: Path) -> None
         assert data["image_url"] == image_url and captured_calls[0]["action"] == "generate_image" and captured_calls[0]["include_b64"] is False
         served = client.get(data["image_url"])
         assert served.status_code == 200 and served.content == TINY_PNG_BYTES and "immutable" in served.headers["cache-control"]
+
+
+@pytest.mark.asyncio
+async def test_flux_api_errors_capped_by_max_iterations() -> None:
+    """Repeated OpenRouter HTTP errors count toward max_iterations so the critic cannot retry endlessly."""
+    http_calls = 0
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        nonlocal http_calls
+        http_calls += 1
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Upstream error", "code": 400}},
+        )
+
+    stub = SequenceStubModel(
+        steps=[
+            {"tool_calls": [{"name": "generate_flux_image", "input": {"prompt": "attempt 1"}}]},
+            {"tool_calls": [{"name": "generate_flux_image", "input": {"prompt": "attempt 2"}}]},
+            {"tool_calls": [{"name": "generate_flux_image", "input": {"prompt": "attempt 3 (capped)"}}]},
+            {"text": "Image generation failed."},
+        ]
+    )
+    cfg = Settings(openrouter_api_key="or-test-key", image_agent_max_iterations=2)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing_handler)) as client:
+        res = await run_image_generation_agent(
+            settings=cfg,
+            model_factory=_RoleRoutingModelFactory(cfg, image_agent_model=stub),
+            prompt="Diagram",
+            max_iterations=2,
+            http_client=client,
+        )
+    assert res.status == "failed"
+    assert http_calls == 2
+
