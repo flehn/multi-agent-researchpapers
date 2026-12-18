@@ -127,15 +127,15 @@ class Settings(BaseSettings):
     nemotron_sagemaker_endpoint: str = ""
     memory_top_k: int = Field(default=5, ge=1, le=20)
 
-    # Second-stage post-retrieval reranker (Cohere Rerank v3.5 on Bedrock -> Gemini/Gemma embedding fallback)
-    reranker_provider: Literal["openrouter", "bedrock", "embedding", "none"] = "bedrock"
+    # Second-stage post-retrieval reranker (NVIDIA Nemotron 3.5 Rerank 8B via OpenRouter)
+    reranker_provider: Literal["openrouter", "bedrock", "embedding", "none"] = "openrouter"
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
-    reranker_model_id: str = "cohere.rerank-v3-5:0"
+    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b"
     reranker_aws_region: str = ""
-    reranker_fallback_embed_model: str = "google/gemini-embedding-2"
+    reranker_fallback_embed_model: str = ""
     reranker_candidates: int = Field(default=20, ge=2, le=100)
     reranker_budget_ms: float = Field(default=2000.0, ge=0.0)
-    reranker_skip_margin: float = Field(default=0.12, ge=0.0, le=1.0)
+    reranker_skip_margin: float = Field(default=0.0, ge=0.0, le=1.0)
 
     # Hybrid retrieval: inverted-index BM25 + vector search, merged by RRF and budgeted reranker
     retrieval_mode: Literal["hybrid", "vector"] = "hybrid"

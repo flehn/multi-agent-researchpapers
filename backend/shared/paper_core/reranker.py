@@ -17,7 +17,7 @@ from paper_core.secrets import resolve_api_key
 logger = logging.getLogger(__name__)
 
 DEFAULT_OPENROUTER_RERANK_URL = "https://openrouter.ai/api/v1/rerank"
-DEFAULT_OPENROUTER_RERANK_MODEL = "nvidia/nemotron-3.5-rerank-8b:free"
+DEFAULT_OPENROUTER_RERANK_MODEL = "nvidia/nemotron-3.5-rerank-8b"
 DEFAULT_BEDROCK_RERANK_MODEL = "cohere.rerank-v3-5:0"
 DEFAULT_FALLBACK_EMBED_MODEL = "google/gemini-embedding-2"
 DEFAULT_FALLBACK_EMBED_DIMENSIONS = 768

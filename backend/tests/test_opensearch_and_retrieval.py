@@ -790,3 +790,108 @@ async def test_backfill_opensearch_script_dry_run_and_bulk_upsert() -> None:
     assert live_stats.final_doc_count == 1
     assert upserted_chunks[0].key == "memory/papers/k1"
     assert upserted_chunks[0].vector == [0.25, 0.5, 0.5, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_openrouter_nemotron_reranker_and_opensearch_trace_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify OpenRouter defaults to nvidia/nemotron-3.5-rerank-8b and OpenSearch traces do not invert scores or drop embed_ms."""
+    from paper_core import dynamodb_store as ddb_mod
+    from paper_core.reranker import OpenRouterReranker
+    from paper_core.search_engine import SearchHit
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _or_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "model": body["model"],
+                "results": [
+                    {"index": 1, "relevance_score": 0.91},
+                    {"index": 0, "relevance_score": 0.14},
+                ],
+            },
+        )
+
+    rr = build_reranker(
+        provider="openrouter",
+        api_key="test-or-key",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_or_handler)),
+    )
+    assert isinstance(rr, OpenRouterReranker)
+    assert rr.model_id == "nvidia/nemotron-3.5-rerank-8b"
+
+    class _StubOpenSearch:
+        backend_name = "opensearch"
+
+        async def upsert_chunks(self, chunks: list[SearchChunk]) -> None:  # noqa: ARG002
+            return None
+
+        async def delete_paper(self, paper_id: str) -> None:  # noqa: ARG002
+            return None
+
+        async def search(self, **_kwargs: Any) -> tuple[list[SearchHit], float]:
+            return (
+                [
+                    SearchHit(
+                        key="k_online",
+                        content="Online conformal prediction under distribution shift.",
+                        score=0.8123,
+                        metadata={"paper_id": "p_online", "title": "Online Conformal Prediction"},
+                        retrieval_sources=["vector", "bm25"],
+                    ),
+                    SearchHit(
+                        key="k_muscle",
+                        content="Protein intake of 1.6-2.2 g/kg/day maximizes muscle hypertrophy.",
+                        score=0.4210,
+                        metadata={"paper_id": "p_muscle", "title": "Protein & Muscle Hypertrophy"},
+                        retrieval_sources=["vector", "bm25"],
+                    ),
+                ],
+                12.5,
+            )
+
+    now = [100.0]
+
+    def _fake_perf_counter() -> float:
+        return now[0]
+
+    monkeypatch.setattr(ddb_mod.time, "perf_counter", _fake_perf_counter)
+
+    class _TimedEmbedder:
+        model_id = "nvidia/nemotron-3.5-embed-1b"
+        dimensions = 4
+        last_cache_hit = False
+
+        async def embed(self, text: str, purpose: str = "query") -> list[float]:  # noqa: ARG002
+            now[0] += 0.250  # Simulate 250 ms OpenRouter embedding latency without sleeping
+            return [0.5, 0.5, 0.5, 0.5]
+
+    store = create_local_dynamodb_paper_store(
+        tmp_path,
+        embedder=_TimedEmbedder(),
+        search_engine=_StubOpenSearch(),  # type: ignore[arg-type]
+        reranker=rr,
+        rerank_skip_margin=0.0,
+    )
+    entries, trace = await store.asearch_memory_with_trace(
+        "sports nutrition muscle hypertrophy protein",
+        max_search_results=2,
+        trace_source="search_papers_tool",
+    )
+
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["model"] == "nvidia/nemotron-3.5-rerank-8b"
+    assert trace.reranker_used is True
+    assert trace.reranker_model == "nvidia/nemotron-3.5-rerank-8b"
+    assert entries[0].metadata["paper_id"] == "p_muscle"
+    # OpenSearch score (0.8123) must be preserved as similarity, NOT inverted to 1 - 0.8123
+    assert trace.vector_results[0].vector_similarity == pytest.approx(0.8123, abs=1e-4)
+    assert trace.vector_results[0].vector_distance is None
+    # vector_ms must include embed_ms (250ms) + dense_ms (12.5ms) = 262.5ms
+    assert trace.latency.vector_ms == pytest.approx(262.5, abs=0.1)
+

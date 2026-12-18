@@ -73,14 +73,14 @@ class PlatformConfig:
     nemotron_secret_name: str = "prod_openrouter_api_key_research_papers"
     nemotron_sagemaker_endpoint: str = ""
 
-    reranker_provider: str = "bedrock"
+    reranker_provider: str = "openrouter"
     reranker_url: str = "https://openrouter.ai/api/v1/rerank"
-    reranker_model_id: str = "cohere.rerank-v3-5:0"
+    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b"
     reranker_aws_region: str = ""
-    reranker_fallback_embed_model: str = "google/gemini-embedding-2"
+    reranker_fallback_embed_model: str = ""
     reranker_candidates: int = 20
     reranker_budget_ms: int = 2000
-    reranker_skip_margin: float = 0.12
+    reranker_skip_margin: float = 0.0
 
     retrieval_mode: str = "hybrid"
     bm25_candidates: int = 20
@@ -132,7 +132,7 @@ class PlatformConfig:
         reranker_fallback_embed_model = (
             str(raw_fallback_embed).strip()
             if raw_fallback_embed is not None
-            else "google/gemini-embedding-2"
+            else ""
         )
 
         valid_waf_windows = {60, 120, 300, 600}
@@ -260,7 +260,7 @@ class PlatformConfig:
                 scope.node.try_get_context("nemotron_sagemaker_endpoint") or ""
             ),
             reranker_provider=str(
-                scope.node.try_get_context("reranker_provider") or "bedrock"
+                scope.node.try_get_context("reranker_provider") or "openrouter"
             ).lower(),
             reranker_url=str(
                 scope.node.try_get_context("reranker_url")
@@ -268,7 +268,7 @@ class PlatformConfig:
             ),
             reranker_model_id=str(
                 scope.node.try_get_context("reranker_model_id")
-                or "cohere.rerank-v3-5:0"
+                or "nvidia/nemotron-3.5-rerank-8b"
             ),
             reranker_aws_region=str(
                 scope.node.try_get_context("reranker_aws_region") or ""
@@ -285,7 +285,7 @@ class PlatformConfig:
             reranker_skip_margin=float(
                 scope.node.try_get_context("reranker_skip_margin")
                 if scope.node.try_get_context("reranker_skip_margin") is not None
-                else 0.12
+                else 0.0
             ),
             retrieval_mode=str(
                 scope.node.try_get_context("retrieval_mode") or "hybrid"

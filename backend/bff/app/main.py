@@ -464,7 +464,7 @@ def create_app(
     feed_cache_ttl_s = max(0.0, feed_cache_ttl_s)
     feed_cache_stale_ttl_s = max(feed_cache_ttl_s * 5.0, 300.0) if feed_cache_ttl_s > 0.0 else 0.0
 
-    reranker_provider = (os.getenv("RERANKER_PROVIDER", "bedrock") or "bedrock").strip()
+    reranker_provider = (os.getenv("RERANKER_PROVIDER", "openrouter") or "openrouter").strip()
     default_reranker_model = (
         DEFAULT_BEDROCK_RERANK_MODEL
         if reranker_provider.lower() == "bedrock"
@@ -474,11 +474,9 @@ def create_app(
         os.getenv("RERANKER_MODEL_ID", default_reranker_model).strip() or default_reranker_model
     )
     reranker_aws_region = os.getenv("RERANKER_AWS_REGION", "").strip()
-    reranker_fallback_embed_model = os.getenv(
-        "RERANKER_FALLBACK_EMBED_MODEL", "google/gemini-embedding-2"
-    ).strip()
+    reranker_fallback_embed_model = os.getenv("RERANKER_FALLBACK_EMBED_MODEL", "").strip()
     reranker_budget_ms = float(os.getenv("RERANKER_BUDGET_MS", "2000"))
-    reranker_skip_margin = float(os.getenv("RERANKER_SKIP_MARGIN", "0.12"))
+    reranker_skip_margin = float(os.getenv("RERANKER_SKIP_MARGIN", "0.0"))
     search_engine_backend = (os.getenv("SEARCH_ENGINE_BACKEND", "dynamodb") or "dynamodb").strip()
     search_engine_url = os.getenv("SEARCH_ENGINE_URL", "").strip()
     search_engine_collection = (
@@ -3239,7 +3237,7 @@ def create_app(
             os.getenv("SEARCH_ENGINE_COLLECTION", search_engine_collection).strip() or "paper_chunks"
         )
         live_rerank_provider = (
-            os.getenv("RERANKER_PROVIDER", reranker_provider) or "bedrock"
+            os.getenv("RERANKER_PROVIDER", reranker_provider) or "openrouter"
         ).strip()
         live_default_rr_model = (
             DEFAULT_BEDROCK_RERANK_MODEL

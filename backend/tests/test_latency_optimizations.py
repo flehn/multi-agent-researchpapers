@@ -28,7 +28,7 @@ def test_latency_config_defaults() -> None:
     cfg = Settings(paper_store_backend="local")
     assert cfg.context_compression_threshold == 0.65
     assert cfg.reranker_budget_ms == 2000.0
-    assert cfg.reranker_skip_margin == 0.12
+    assert cfg.reranker_skip_margin == 0.0
 
 
 def test_mcp_gating_and_trivial_prompt_heuristics() -> None:

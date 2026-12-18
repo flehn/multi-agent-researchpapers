@@ -110,11 +110,11 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     "VECTOR_INDEX_NAME": "vector_index",
                     "NEMOTRON_EMBED_URL": "https://openrouter.ai/api/v1/embeddings",
                     "NEMOTRON_EMBED_MODEL": "nvidia/nemotron-3.5-embed-1b",
-                    "RERANKER_PROVIDER": "bedrock",
-                    "RERANKER_MODEL_ID": "cohere.rerank-v3-5:0",
-                    "RERANKER_FALLBACK_EMBED_MODEL": "google/gemini-embedding-2",
+                    "RERANKER_PROVIDER": "openrouter",
+                    "RERANKER_URL": "https://openrouter.ai/api/v1/rerank",
+                    "RERANKER_MODEL_ID": "nvidia/nemotron-3.5-rerank-8b",
                     "RERANKER_BUDGET_MS": "2000",
-                    "RERANKER_SKIP_MARGIN": "0.12",
+                    "RERANKER_SKIP_MARGIN": "0.0",
                     "RETRIEVAL_MODE": "hybrid",
                     "SEARCH_ENGINE_BACKEND": "opensearch",
                     "SEARCH_ENGINE_COLLECTION": "paper_chunks",
@@ -160,34 +160,6 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                                     "es:ESHttpPut",
                                     "es:ESHttpDelete",
                                     "es:ESHttpHead",
-                                ],
-                            }
-                        ),
-                        Match.object_like(
-                            {
-                                "Sid": "BedrockRerankAccess",
-                                "Action": ["bedrock:Rerank", "bedrock:InvokeModel"],
-                                "Resource": [
-                                    {
-                                        "Fn::Join": [
-                                            "",
-                                            [
-                                                "arn:",
-                                                {"Ref": "AWS::Partition"},
-                                                ":bedrock:*::foundation-model/cohere.rerank-*",
-                                            ],
-                                        ]
-                                    },
-                                    {
-                                        "Fn::Join": [
-                                            "",
-                                            [
-                                                "arn:",
-                                                {"Ref": "AWS::Partition"},
-                                                ":bedrock:*::foundation-model/amazon.rerank-*",
-                                            ],
-                                        ]
-                                    },
                                 ],
                             }
                         ),
@@ -351,10 +323,11 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert bff_env["UNAUTH_RATE_LIMIT_PER_MIN"] == "100"
     assert bff_env["WAF_AUTHENTICATED_RATE_LIMIT"] == "2000"
     assert bff_env["TRUSTED_PROXY_HOPS"] == "2"
-    assert bff_env["RERANKER_PROVIDER"] == "bedrock"
-    assert bff_env["RERANKER_MODEL_ID"] == "cohere.rerank-v3-5:0"
-    assert bff_env["RERANKER_FALLBACK_EMBED_MODEL"] == "google/gemini-embedding-2"
+    assert bff_env["RERANKER_PROVIDER"] == "openrouter"
+    assert bff_env["RERANKER_MODEL_ID"] == "nvidia/nemotron-3.5-rerank-8b"
+    assert "RERANKER_FALLBACK_EMBED_MODEL" not in bff_env
     assert bff_env["RERANKER_BUDGET_MS"] == "2000"
+    assert bff_env["RERANKER_SKIP_MARGIN"] == "0.0"
     assert bff_env["SEARCH_ENGINE_BACKEND"] == "opensearch"
     assert "SEARCH_ENGINE_URL" in bff_env
     assert bff_env["BATCH_WORKER_LOG_GROUP_NAME"] == "/aws/lambda/paper-qa-prod-batch-ingestion-worker"
@@ -414,34 +387,6 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                                     "es:ESHttpPut",
                                     "es:ESHttpDelete",
                                     "es:ESHttpHead",
-                                ],
-                            }
-                        ),
-                        Match.object_like(
-                            {
-                                "Sid": "BffBedrockRerankAccess",
-                                "Action": ["bedrock:Rerank", "bedrock:InvokeModel"],
-                                "Resource": [
-                                    {
-                                        "Fn::Join": [
-                                            "",
-                                            [
-                                                "arn:",
-                                                {"Ref": "AWS::Partition"},
-                                                ":bedrock:*::foundation-model/cohere.rerank-*",
-                                            ],
-                                        ]
-                                    },
-                                    {
-                                        "Fn::Join": [
-                                            "",
-                                            [
-                                                "arn:",
-                                                {"Ref": "AWS::Partition"},
-                                                ":bedrock:*::foundation-model/amazon.rerank-*",
-                                            ],
-                                        ]
-                                    },
                                 ],
                             }
                         ),

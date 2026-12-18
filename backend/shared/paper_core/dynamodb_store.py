@@ -823,6 +823,9 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     self._visual_hit_sink(dict(meta))
 
         # Build RagSearchTrace with per-stage hits and cross-stage rank attribution
+        # DynamoDB SearchVectors returns cosine distance (smaller = closer); external search
+        # engines (OpenSearch / Qdrant) return higher-is-better similarity/hybrid scores.
+        is_engine_score = self._search_engine is not None
         vector_rank_by_key: dict[str, int] = {}
         vector_dist_by_key: dict[str, float | None] = {}
         vector_hits_out: list[RagSearchHit] = []
@@ -832,8 +835,10 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 continue
             vector_rank_by_key[key] = rank_idx
             meta = entry.metadata or {}
-            dist = _opt_float(meta.get("_score"))
-            vector_dist_by_key[key] = dist
+            raw_vec_score = _opt_float(meta.get("_score"))
+            vector_dist_by_key[key] = raw_vec_score
+            vec_dist = None if is_engine_score else raw_vec_score
+            vec_sim = raw_vec_score if is_engine_score else _cosine_similarity_from_distance(raw_vec_score)
             vector_hits_out.append(
                 RagSearchHit(
                     rank=rank_idx,
@@ -846,8 +851,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     content=entry.content,
                     char_count=len(entry.content),
                     metadata=_public_metadata(meta),
-                    vector_distance=dist,
-                    vector_similarity=_cosine_similarity_from_distance(dist),
+                    vector_distance=vec_dist,
+                    vector_similarity=vec_sim,
                     retrieval_sources=["vector"],
                     vector_rank=rank_idx,
                 )
@@ -890,9 +895,11 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             key = _entry_key(entry)
             rrf_rank_by_key[key] = rank_idx
             meta = entry.metadata or {}
-            dist = _opt_float(meta.get("_vector_score", meta.get("_score")))
-            if dist is None:
-                dist = vector_dist_by_key.get(key)
+            raw_vec_score = _opt_float(meta.get("_vector_score", meta.get("_score")))
+            if raw_vec_score is None:
+                raw_vec_score = vector_dist_by_key.get(key)
+            vec_dist = None if is_engine_score else raw_vec_score
+            vec_sim = raw_vec_score if is_engine_score else _cosine_similarity_from_distance(raw_vec_score)
             rrf_hits_out.append(
                 RagSearchHit(
                     rank=rank_idx,
@@ -905,8 +912,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     content=entry.content,
                     char_count=len(entry.content),
                     metadata=_public_metadata(meta),
-                    vector_distance=dist,
-                    vector_similarity=_cosine_similarity_from_distance(dist),
+                    vector_distance=vec_dist,
+                    vector_similarity=vec_sim,
                     bm25_score=_opt_float(meta.get("_bm25_score")) or bm25_score_by_key.get(key),
                     bm25_explanation=bm25_exp_by_key.get(key),
                     rrf_score=_opt_float(meta.get("_rrf_score")),
@@ -924,9 +931,11 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         for rank_idx, entry in enumerate(final_entries, start=1):
             key = _entry_key(entry)
             meta = entry.metadata or {}
-            dist = _opt_float(meta.get("_vector_score", meta.get("_score")))
-            if dist is None:
-                dist = vector_dist_by_key.get(key)
+            raw_vec_score = _opt_float(meta.get("_vector_score", meta.get("_score")))
+            if raw_vec_score is None:
+                raw_vec_score = vector_dist_by_key.get(key)
+            vec_dist = None if is_engine_score else raw_vec_score
+            vec_sim = raw_vec_score if is_engine_score else _cosine_similarity_from_distance(raw_vec_score)
             prev_rrf = rrf_rank_by_key.get(key)
             reranked_hits_out.append(
                 RagSearchHit(
@@ -940,8 +949,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     content=entry.content,
                     char_count=len(entry.content),
                     metadata=_public_metadata(meta),
-                    vector_distance=dist,
-                    vector_similarity=_cosine_similarity_from_distance(dist),
+                    vector_distance=vec_dist,
+                    vector_similarity=vec_sim,
                     bm25_score=_opt_float(meta.get("_bm25_score")) or bm25_score_by_key.get(key),
                     bm25_explanation=bm25_exp_by_key.get(key),
                     rrf_score=_opt_float(meta.get("_rrf_score")),
@@ -987,7 +996,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             rrf_k=self._rrf_k,
             bm25_query_analysis=bm25_query_analysis,
             latency=RagSearchLatency(
-                vector_ms=round(telemetry.dense_ms, 2),
+                vector_ms=round(telemetry.embed_ms + telemetry.dense_ms, 2),
                 bm25_ms=round(telemetry.sparse_ms, 2),
                 bm25_index_load_ms=bm25_load_ms,
                 bm25_score_ms=bm25_score_ms,

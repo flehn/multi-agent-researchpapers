@@ -966,9 +966,9 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
     monkeypatch.setenv("CRAWL_MAX_ACTIVE_JOBS", "2")
     monkeypatch.setenv("SEARCH_ENGINE_BACKEND", "opensearch")
     monkeypatch.setenv("SEARCH_ENGINE_URL", "https://search-prod.eu-north-1.es.amazonaws.com")
-    monkeypatch.setenv("RERANKER_PROVIDER", "bedrock")
-    monkeypatch.setenv("RERANKER_MODEL_ID", "cohere.rerank-v3-5:0")
-    monkeypatch.setenv("RERANKER_FALLBACK_EMBED_MODEL", "google/gemini-embedding-2")
+    monkeypatch.setenv("RERANKER_PROVIDER", "openrouter")
+    monkeypatch.setenv("RERANKER_MODEL_ID", "nvidia/nemotron-3.5-rerank-8b")
+    monkeypatch.setenv("RERANKER_FALLBACK_EMBED_MODEL", "")
     monkeypatch.setenv("BATCH_WORKER_LOG_GROUP_NAME", "/aws/lambda/paper-qa-prod-batch-ingestion-worker")
 
     # Test count_active_jobs on LocalBatchJobStore & DynamoDBBatchJobStore
@@ -1094,9 +1094,9 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
             "max_active_jobs_global": 3,
         }
         assert cfg["storage_and_sessions"]["search_engine_backend"] == "opensearch"
-        assert cfg["storage_and_sessions"]["reranker_provider"] == "bedrock"
-        assert cfg["storage_and_sessions"]["reranker_model_id"] == "cohere.rerank-v3-5:0"
-        assert cfg["storage_and_sessions"]["reranker_fallback_embed_model"] == "google/gemini-embedding-2"
+        assert cfg["storage_and_sessions"]["reranker_provider"] == "openrouter"
+        assert cfg["storage_and_sessions"]["reranker_model_id"] == "nvidia/nemotron-3.5-rerank-8b"
+        assert cfg["storage_and_sessions"]["reranker_fallback_embed_model"] == ""
         assert cfg["storage_and_sessions"]["reranker_budget_ms"] == 2000.0
 
     # 1. Link with auto_crawl=false (body override) skips spawning crawl
