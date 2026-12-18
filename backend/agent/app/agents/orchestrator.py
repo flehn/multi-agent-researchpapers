@@ -116,6 +116,7 @@ from app.loop.hooks import (
     extract_loaded_skills,
 )
 from app.loop.middleware import register_loop_middlewares
+from app.loop.python_repl_guard import PythonReplGuardHook
 from app.loop.safety_guard import (
     ModelInputSafetyGuardHook,
     build_safety_guard_summary,
@@ -258,7 +259,9 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "MCP tools for external search (arXiv, PubMed, Semantic Scholar, etc.) and distinguish stored "
     "vs. external papers; use `scihub_*` only if other tools report a paywall/inaccessible paper. "
     "Use `present_answer` for structured UI cards.\n"
-    "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`."
+    "- Delegate explanatory visuals or knowledge-card artwork to `generate_image`.\n"
+    "- Restrict `python_repl` to research math/plots (<= 50 MB); refuse shell (`!`), OS/env "
+    "probing, or dummy files."
 )
 
 
@@ -1678,6 +1681,16 @@ class AgentSystemFactory:
                 ToolQuotaHook(
                     agent_name="paper_agent",
                     max_tool_calls=effective_tool_quota,
+                ),
+                *(
+                    [
+                        PythonReplGuardHook(
+                            agent_name="paper_agent",
+                            max_output_bytes=self.settings.sandbox_max_output_file_bytes,
+                        )
+                    ]
+                    if self.settings.enable_python_repl_guard
+                    else []
                 ),
                 safety_guard,
             ],
@@ -4423,8 +4436,8 @@ class AgentSystemFactory:
             summary["reranker_fallback_reason"] = reranker_fallback_reason
         return summary
 
-    @staticmethod
     def _collect_answer_visuals(
+        self,
         wm: SharedWorkingMemory,
         *,
         structured_answer: StructuredAnswer | None,
@@ -4488,12 +4501,36 @@ class AgentSystemFactory:
                 if v is not None:
                     _add(v)
 
-        # 3. Charts/plots explicitly generated in python_repl sandbox
+        # 3. Charts/plots explicitly generated in python_repl sandbox (capped at 50 MB / 4 per turn)
         sandbox_files = getattr(active_sandbox, "collected_output_files", None) or []
+        max_plot_bytes = self.settings.sandbox_max_output_file_bytes
+        max_plots = self.settings.sandbox_max_output_files_per_turn
+        attached_plots = 0
         for output_file in sandbox_files:
             name = str(getattr(output_file, "name", "") or "plot.png")
             content = getattr(output_file, "content", b"")
             if not isinstance(content, (bytes, bytearray)) or not content:
+                continue
+            if attached_plots >= max_plots:
+                wm.record_trace(
+                    "paper_agent",
+                    "guard",
+                    "sandbox_output_file_skipped",
+                    name=name,
+                    reason="max_files_exceeded",
+                    limit=max_plots,
+                )
+                continue
+            if len(content) > max_plot_bytes:
+                wm.record_trace(
+                    "paper_agent",
+                    "guard",
+                    "sandbox_output_file_skipped",
+                    name=name,
+                    reason="size_limit_exceeded",
+                    size_bytes=len(content),
+                    limit_bytes=max_plot_bytes,
+                )
                 continue
             lower = name.lower()
             if lower.endswith(".png"):
@@ -4517,6 +4554,7 @@ class AgentSystemFactory:
                     relevance_note="Generated during quantitative analysis in Python sandbox",
                 )
             )
+            attached_plots += 1
 
         return collected
 

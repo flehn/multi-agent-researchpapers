@@ -317,7 +317,9 @@ def build_agents_overview(
             ),
             description=(
                 "Run reproducible statistical checks, effect sizes, and matplotlib plots inside "
-                f"the isolated sandbox ({settings.sandbox_backend})."
+                f"the isolated sandbox ({settings.sandbox_backend}; inline plot outputs capped at "
+                f"{max(1, round(settings.sandbox_max_output_file_bytes / (1024 * 1024)))} MB, "
+                f"max {settings.sandbox_max_output_files_per_turn}/turn, shell/OS probing blocked)."
             ),
             source="strands.vended_tools.python_repl",
         ),
@@ -356,6 +358,8 @@ def build_agents_overview(
         "SummarizingConversationManager",
         "SnapshotSessionManager",
     ]
+    if python_repl_enabled and settings.enable_python_repl_guard:
+        paper_agent_plugins.insert(2, "PythonReplGuardHook")
     if settings.enable_decision_model and settings.enable_model_input_safety_guard:
         paper_agent_plugins.insert(2, "ModelInputSafetyGuardHook")
     if skill_specs:

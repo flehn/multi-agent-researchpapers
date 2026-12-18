@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 import threading
 from collections.abc import AsyncGenerator
@@ -18,7 +19,11 @@ from strands.sandbox.errors import (
 )
 from strands.sandbox.types import ExecutionResult, FileInfo, OutputFile, StreamChunk
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_AGENTCORE_CODE_INTERPRETER_ID = "aws.codeinterpreter.v1"
+DEFAULT_MAX_OUTPUT_FILE_BYTES = 50 * 1024 * 1024  # 50 MiB
+DEFAULT_MAX_OUTPUT_FILES = 4
 
 _LANGUAGE_ALIASES: dict[str, str] = {
     "python": "python",
@@ -65,12 +70,16 @@ class AgentCoreCodeInterpreterSandbox(Sandbox):
         code_interpreter_id: str = DEFAULT_AGENTCORE_CODE_INTERPRETER_ID,
         session_name: str = "paper-qa-sandbox",
         session_timeout_seconds: int = 900,
+        max_output_file_bytes: int = DEFAULT_MAX_OUTPUT_FILE_BYTES,
+        max_output_files: int = DEFAULT_MAX_OUTPUT_FILES,
         client: Any | None = None,
     ) -> None:
         self.region_name = region_name
         self.code_interpreter_id = code_interpreter_id or DEFAULT_AGENTCORE_CODE_INTERPRETER_ID
         self.session_name = _sanitize_session_name(session_name)
         self.session_timeout_seconds = max(60, min(int(session_timeout_seconds), 28800))
+        self.max_output_file_bytes = max(1024, int(max_output_file_bytes))
+        self.max_output_files = max(1, int(max_output_files))
         self._client = client
         self._session_id: str | None = None
         self._session_lock = asyncio.Lock()
@@ -262,7 +271,31 @@ class AgentCoreCodeInterpreterSandbox(Sandbox):
         )
         chunks, final_result = self._parse_execution_events(events)
         if final_result.output_files:
-            self.collected_output_files.extend(final_result.output_files)
+            kept_files: list[OutputFile] = []
+            for out_file in final_result.output_files:
+                if len(self.collected_output_files) >= self.max_output_files:
+                    logger.warning(
+                        "sandbox_output_file_skipped name=%s reason=max_files_exceeded limit=%d",
+                        out_file.name,
+                        self.max_output_files,
+                    )
+                    continue
+                if len(out_file.content) > self.max_output_file_bytes:
+                    logger.warning(
+                        "sandbox_output_file_skipped name=%s size_bytes=%d limit_bytes=%d",
+                        out_file.name,
+                        len(out_file.content),
+                        self.max_output_file_bytes,
+                    )
+                    continue
+                self.collected_output_files.append(out_file)
+                kept_files.append(out_file)
+            final_result = ExecutionResult(
+                exit_code=final_result.exit_code,
+                stdout=final_result.stdout,
+                stderr=final_result.stderr,
+                output_files=kept_files,
+            )
         for chunk in chunks:
             yield chunk
         yield final_result

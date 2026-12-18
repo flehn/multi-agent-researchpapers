@@ -45,6 +45,8 @@ def create_sandbox(
             code_interpreter_id=settings.sandbox_agentcore_code_interpreter_id,
             session_name=session_name,
             session_timeout_seconds=settings.sandbox_agentcore_session_timeout_seconds,
+            max_output_file_bytes=settings.sandbox_max_output_file_bytes,
+            max_output_files=settings.sandbox_max_output_files_per_turn,
             client=agentcore_client,
         )
 

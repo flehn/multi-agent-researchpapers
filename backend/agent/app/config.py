@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     sandbox_backend: Literal["none", "agentcore", "docker", "ssh"] = "none"
     sandbox_agentcore_code_interpreter_id: str = "aws.codeinterpreter.v1"
     sandbox_agentcore_session_timeout_seconds: int = Field(default=900, ge=60, le=28800)
+    enable_python_repl_guard: bool = True
+    sandbox_max_output_file_bytes: int = Field(
+        default=50 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024
+    )
+    sandbox_max_output_files_per_turn: int = Field(default=4, ge=1, le=20)
     sandbox_docker_container: str | None = None
     sandbox_docker_working_dir: str | None = None
     sandbox_docker_user: str | None = None

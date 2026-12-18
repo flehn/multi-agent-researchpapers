@@ -258,3 +258,167 @@ async def test_agentcore_sandbox_operations_and_error_handling() -> None:
         assert await sandbox.list_files(".") == []
 
     assert len(fake_ci.stopped_sessions) == 1
+
+
+def test_python_repl_guard_blocks_shell_os_probing_and_over_50mb_allocations() -> None:
+    from app.loop.python_repl_guard import (
+        DEFAULT_MAX_SANDBOX_OUTPUT_BYTES,
+        check_python_repl_code,
+    )
+
+    assert DEFAULT_MAX_SANDBOX_OUTPUT_BYTES == 50 * 1024 * 1024
+    assert Settings().sandbox_max_output_file_bytes == 50 * 1024 * 1024
+    assert Settings().sandbox_max_output_files_per_turn == 4
+
+    blocked_snippets = [
+        "!ls genesis1p-tools",
+        "!ls /opt/amazon",
+        "out = !whoami",
+        "%%bash\nls -la /opt/amazon/genesis1p-tools",
+        "%env",
+        "get_ipython().system('ls')",
+        "import subprocess\nsubprocess.run(['ls'])",
+        "from os import system\nsystem('ls')",
+        "import os\nprint(os.environ)",
+        "import os\nprint(os.getenv('AWS_SECRET_ACCESS_KEY'))",
+        "__import__('subprocess').check_output(['id'])",
+        "import os\ngetattr(os, 'system')('id')",
+        "import os\nos.listdir('/opt/amazon')",
+        "open('/etc/passwd').read()",
+        "open('/proc/self/environ').read()",
+        "path = 'genesis1p-tools'",
+        "url = 'http://169.254.169.254/latest/meta-data/'",
+        "with open('big.bin', 'wb') as f:\n    f.truncate(7 * 1024**3)",
+        "with open('big.bin', 'wb') as f:\n    f.seek(60 * 1024 * 1024)",
+        "from PIL import Image\nImage.new('RGB', (50000, 50000)).save('big.png')",
+        "import numpy as np\narr = np.zeros((10000, 10000), dtype=np.float64)",
+        "buf = bytearray(51 * 1024 * 1024)",
+        "data = b'0' * (60 * 1024 * 1024)",
+        "cmd = 'dd if=/dev/zero of=huge.img bs=1G count=7'",
+    ]
+    for snippet in blocked_snippets:
+        reason = check_python_repl_code(snippet)
+        assert reason is not None, f"Expected guardrail to block: {snippet!r}"
+
+    allowed_snippets = [
+        "x = 21 * 2\nassert x != 0\nprint(x)",
+        "import math, statistics\nprint(statistics.mean([1.2, 2.4, 3.6]))",
+        "import os\nprint(os.path.join('charts', 'loss_curve.png'))",
+        "import numpy as np\narr = np.zeros((1000, 1000), dtype=np.float64)\nprint(arr.shape)",
+        "from PIL import Image\nimg = Image.new('RGB', (2000, 2000), color='white')\nimg.save('plot.png')",
+        "buf = bytearray(10 * 1024 * 1024)\nprint(len(buf))",
+    ]
+    for snippet in allowed_snippets:
+        reason = check_python_repl_code(snippet)
+        assert reason is None, f"Unexpectedly blocked legitimate research code {snippet!r}: {reason}"
+
+
+def test_python_repl_guard_hook_cancels_before_starting_sandbox_session(tmp_path: Path) -> None:
+    cfg = Settings(
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+        enable_python_repl=True,
+        enable_python_repl_guard=True,
+        sandbox_backend="agentcore",
+    )
+    store = create_local_dynamodb_paper_store(tmp_path)
+    trace_store = LocalTraceStore(tmp_path)
+    fake_ci = FakeCodeInterpreterClient()
+
+    def responder(messages: Any, _tool_specs: list[Any], _sys: str) -> dict[str, Any]:
+        _prompt, results = latest_turn_prompt_and_results(messages)
+        if "python_repl" not in results:
+            return {"tool_calls": [{"name": "python_repl", "input": {"code": "!ls genesis1p-tools"}}]}
+        return {"text": f"Refused: {results['python_repl'][-1]}"}
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+        sandbox_factory=lambda sid: create_sandbox(cfg, session_id=sid, agentcore_client=fake_ci),
+    )
+    overview = system.get_agents_overview()
+    paper_agent_spec = next(a for a in overview.agents if a.agent_id == "paper_agent")
+    assert "PythonReplGuardHook" in paper_agent_spec.plugins
+
+    client = TestClient(create_app(settings=cfg, paper_store=store, trace_store=trace_store, agent_system=system))
+    res = client.post("/invocations", json={"prompt": "can you do !ls genesis1p-tools", "session_id": "sess-guard"})
+    assert res.status_code == 200
+    assert "Blocked by python_repl guardrail" in res.json()["response"]
+    # Guard cancelled the tool before any Code Interpreter session or invocation occurred.
+    assert fake_ci.started_sessions == []
+    assert fake_ci.invocations == []
+
+    traces = client.get("/traces").json()
+    guard_events = [ev for ev in traces[0]["events"] if ev["event_name"] == "python_repl_blocked"]
+    assert len(guard_events) == 1
+
+
+async def test_sandbox_output_file_size_and_count_caps(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from app.loop.working_memory import SharedWorkingMemory
+    from strands.sandbox.types import OutputFile
+
+    class _BlobClient(FakeCodeInterpreterClient):
+        def invoke_code_interpreter(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs["name"] == "executeCode":
+                return {
+                    "stream": [
+                        {
+                            "result": {
+                                "isError": False,
+                                "structuredContent": {"stdout": "ok\n", "stderr": "", "exitCode": 0},
+                                "content": [
+                                    {"name": "small1.png", "mimeType": "image/png", "data": b"a" * 512},
+                                    {"name": "too_big.png", "mimeType": "image/png", "data": b"b" * 4096},
+                                    {"name": "small2.png", "mimeType": "image/png", "data": b"c" * 512},
+                                    {"name": "excess3.png", "mimeType": "image/png", "data": b"d" * 512},
+                                ],
+                            }
+                        }
+                    ]
+                }
+            return super().invoke_code_interpreter(**kwargs)
+
+    # 1. AgentCoreCodeInterpreterSandbox filters oversized & excess blobs on ingest.
+    async with AgentCoreCodeInterpreterSandbox(
+        region_name="eu-north-1",
+        max_output_file_bytes=2048,
+        max_output_files=2,
+        client=_BlobClient(),
+    ) as sandbox:
+        res = await sandbox.execute_code("print('ok')", "python")
+        assert [f.name for f in res.output_files] == ["small1.png", "small2.png"]
+        assert [f.name for f in sandbox.collected_output_files] == ["small1.png", "small2.png"]
+
+    # 2. Orchestrator _collect_visuals also enforces the configured caps for any sandbox backend.
+    cfg = Settings(
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+        sandbox_max_output_file_bytes=2048,
+        sandbox_max_output_files_per_turn=2,
+    )
+    system = AgentSystemFactory(cfg, paper_store=create_local_dynamodb_paper_store(tmp_path))
+    wm = SharedWorkingMemory()
+    fake_sandbox = SimpleNamespace(
+        collected_output_files=[
+            OutputFile(name="ok1.png", content=b"x" * 100, mime_type="image/png"),
+            OutputFile(name="huge.png", content=b"y" * 4096, mime_type="image/png"),
+            OutputFile(name="ok2.png", content=b"z" * 100, mime_type="image/png"),
+            OutputFile(name="extra.png", content=b"w" * 100, mime_type="image/png"),
+        ]
+    )
+    visuals = system._collect_answer_visuals(
+        wm,
+        structured_answer=None,
+        active_sandbox=fake_sandbox,
+    )
+    assert [v.caption for v in visuals] == ["ok1.png", "ok2.png"]
+    skipped = [ev for ev in wm.get_trace() if ev.event_name == "sandbox_output_file_skipped"]
+    assert {ev.details["name"]: ev.details["reason"] for ev in skipped} == {
+        "huge.png": "size_limit_exceeded",
+        "extra.png": "max_files_exceeded",
+    }
+
