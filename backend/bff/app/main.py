@@ -459,9 +459,10 @@ def create_app(
     feed_cache_ttl_s = (
         feed_cache_ttl_seconds
         if feed_cache_ttl_seconds is not None
-        else float(os.getenv("FEED_CACHE_TTL_SECONDS", "15"))
+        else float(os.getenv("FEED_CACHE_TTL_SECONDS", "60"))
     )
     feed_cache_ttl_s = max(0.0, feed_cache_ttl_s)
+    feed_cache_stale_ttl_s = max(feed_cache_ttl_s * 5.0, 300.0) if feed_cache_ttl_s > 0.0 else 0.0
 
     reranker_provider = (os.getenv("RERANKER_PROVIDER", "bedrock") or "bedrock").strip()
     default_reranker_model = (
@@ -641,17 +642,20 @@ def create_app(
     feed_async_lock = asyncio.Lock()
     feed_cache: dict[str, Any] = {
         "expires_at": 0.0,
+        "stale_until": 0.0,
         "fetched_at_ms": 0,
-        "papers": None,
+        "paper_ids": None,
         "facts": None,
         "version": 0,
+        "refreshing": False,
     }
 
     def _invalidate_feed_cache() -> None:
         with feed_cache_lock:
             feed_cache["version"] = int(feed_cache["version"]) + 1
             feed_cache["expires_at"] = 0.0
-            feed_cache["papers"] = None
+            feed_cache["stale_until"] = 0.0
+            feed_cache["paper_ids"] = None
             feed_cache["facts"] = None
 
     def _fetch_all_facts() -> list[Any]:
@@ -660,56 +664,90 @@ def create_app(
             return list(list_all_fn())
         return list(facts.list_facts(limit=100_000))
 
+    async def _fetch_all_paper_ids() -> list[str]:
+        if isinstance(store, DynamoDBPaperStore):
+            return await store.alist_paper_ids()
+        papers = await asyncio.to_thread(store.list_papers)
+        return [p.paper_id for p in papers]
+
+    async def _refresh_feed_snapshot_locked() -> tuple[list[str], list[Any], int]:
+        with feed_cache_lock:
+            version = int(feed_cache["version"])
+        all_paper_ids, all_facts = await asyncio.gather(
+            _fetch_all_paper_ids(),
+            asyncio.to_thread(_fetch_all_facts),
+        )
+        fetched_at_ms = int(time.time() * 1000)
+        if feed_cache_ttl_s > 0.0:
+            now_mono = time.monotonic()
+            with feed_cache_lock:
+                if int(feed_cache["version"]) == version:
+                    feed_cache["paper_ids"] = list(all_paper_ids)
+                    feed_cache["facts"] = list(all_facts)
+                    feed_cache["fetched_at_ms"] = fetched_at_ms
+                    feed_cache["expires_at"] = now_mono + feed_cache_ttl_s
+                    feed_cache["stale_until"] = now_mono + feed_cache_stale_ttl_s
+        return all_paper_ids, all_facts, fetched_at_ms
+
+    def _schedule_background_feed_refresh() -> None:
+        with feed_cache_lock:
+            if feed_cache["refreshing"]:
+                return
+            feed_cache["refreshing"] = True
+
+        async def _bg() -> None:
+            try:
+                async with feed_async_lock:
+                    await _refresh_feed_snapshot_locked()
+            except Exception:
+                pass
+            finally:
+                with feed_cache_lock:
+                    feed_cache["refreshing"] = False
+
+        task = asyncio.create_task(_bg())
+        background_tasks_registry.add(task)
+        task.add_done_callback(background_tasks_registry.discard)
+
     async def _aget_feed_snapshot(
         *, force_refresh: bool = False
-    ) -> tuple[list[PaperMetadata], list[Any], int]:
+    ) -> tuple[list[str], list[Any], int]:
         if not force_refresh and feed_cache_ttl_s > 0.0:
             now_mono = time.monotonic()
             with feed_cache_lock:
-                if (
-                    feed_cache["papers"] is not None
+                has_cached = (
+                    feed_cache["paper_ids"] is not None
                     and feed_cache["facts"] is not None
-                    and now_mono < float(feed_cache["expires_at"])
-                ):
+                )
+                if has_cached and now_mono < float(feed_cache["expires_at"]):
                     return (
-                        list(feed_cache["papers"]),
+                        list(feed_cache["paper_ids"]),
                         list(feed_cache["facts"]),
                         int(feed_cache["fetched_at_ms"]),
                     )
+                if has_cached and now_mono < float(feed_cache["stale_until"]):
+                    cached = (
+                        list(feed_cache["paper_ids"]),
+                        list(feed_cache["facts"]),
+                        int(feed_cache["fetched_at_ms"]),
+                    )
+                    _schedule_background_feed_refresh()
+                    return cached
         async with feed_async_lock:
             if not force_refresh and feed_cache_ttl_s > 0.0:
                 now_mono = time.monotonic()
                 with feed_cache_lock:
                     if (
-                        feed_cache["papers"] is not None
+                        feed_cache["paper_ids"] is not None
                         and feed_cache["facts"] is not None
                         and now_mono < float(feed_cache["expires_at"])
                     ):
                         return (
-                            list(feed_cache["papers"]),
+                            list(feed_cache["paper_ids"]),
                             list(feed_cache["facts"]),
                             int(feed_cache["fetched_at_ms"]),
                         )
-            with feed_cache_lock:
-                version = int(feed_cache["version"])
-            papers_coro = (
-                store.alist_papers()
-                if isinstance(store, DynamoDBPaperStore)
-                else asyncio.to_thread(store.list_papers)
-            )
-            all_papers, all_facts = await asyncio.gather(
-                papers_coro,
-                asyncio.to_thread(_fetch_all_facts),
-            )
-            fetched_at_ms = int(time.time() * 1000)
-            if feed_cache_ttl_s > 0.0:
-                with feed_cache_lock:
-                    if int(feed_cache["version"]) == version:
-                        feed_cache["papers"] = list(all_papers)
-                        feed_cache["facts"] = list(all_facts)
-                        feed_cache["fetched_at_ms"] = fetched_at_ms
-                        feed_cache["expires_at"] = time.monotonic() + feed_cache_ttl_s
-            return all_papers, all_facts, fetched_at_ms
+            return await _refresh_feed_snapshot_locked()
 
     app = FastAPI(
         title="Paper Q&A Edge BFF",
@@ -2601,13 +2639,14 @@ def create_app(
     @app.get("/api/feed", response_model=PaginatedFeedResponse)
     @app.get("/feed", response_model=PaginatedFeedResponse)
     async def get_feed(
+        response: Response,
         topic: str | None = None,
         theme: str | None = None,
         q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
         include_superseded: bool = False,
-        limit: int = 40,
+        limit: int = 20,
         cursor: str | None = None,
         refresh: bool = False,
         authorization: str | None = Header(default=None),
@@ -2615,12 +2654,18 @@ def create_app(
     ) -> PaginatedFeedResponse:
         """Return public or personalized paper-backed knowledge feed with full corpus counts & cursor pagination."""
         user = _authenticate_optional(authorization, x_origin_verify)
-        all_papers, all_facts, fetched_at_ms = await _aget_feed_snapshot(force_refresh=refresh)
+        all_paper_ids, all_facts, fetched_at_ms = await _aget_feed_snapshot(force_refresh=refresh)
         if user is not None:
+            response.headers["Cache-Control"] = "private, no-store"
             profile = await asyncio.to_thread(interests.get_profile, user.user_id)
-            if not profile.interests and all_papers:
+            if not profile.interests and all_paper_ids:
+                seed_papers = (
+                    await store.alist_papers(limit=12)
+                    if isinstance(store, DynamoDBPaperStore)
+                    else (await asyncio.to_thread(store.list_papers))[:12]
+                )
                 seed_topics: list[str] = []
-                for p in all_papers[:12]:
+                for p in seed_papers:
                     if user.user_id in p.added_by_user_ids:
                         seed_topics.extend(extract_topics_from_paper(p))
                 if seed_topics:
@@ -2631,6 +2676,7 @@ def create_app(
                         source="paper",
                     )
         else:
+            response.headers["Cache-Control"] = "public, max-age=15, stale-while-revalidate=60"
             profile = UserInterestProfile()
 
         verified_count = sum(
@@ -2640,7 +2686,7 @@ def create_app(
             and (include_superseded or getattr(f, "fact_status", "active") != "superseded")
         )
         papers_with_facts_ids = {f.paper_id for f in all_facts}
-        papers_with_facts = sum(1 for p in all_papers if p.paper_id in papers_with_facts_ids)
+        papers_with_facts = sum(1 for pid in all_paper_ids if pid in papers_with_facts_ids)
         effective_include_unverified = (
             include_unverified if include_unverified is not None else (verified_count == 0)
         )
@@ -2695,9 +2741,9 @@ def create_app(
             items=page_items,
             profile=profile,
             total_verified_facts=verified_count,
-            papers_total=len(all_papers),
+            papers_total=len(all_paper_ids),
             papers_with_facts=papers_with_facts,
-            papers_needing_backfill=max(0, len(all_papers) - papers_with_facts),
+            papers_needing_backfill=max(0, len(all_paper_ids) - papers_with_facts),
             next_cursor=next_cursor,
             has_more=has_more,
         )

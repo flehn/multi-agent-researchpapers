@@ -785,6 +785,66 @@ def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_p
     assert fetch_calls == calls_after_feedback + 1
 
 
+def test_bff_feed_uses_fast_paper_ids_without_full_paper_scan(tmp_path: Path) -> None:
+    """GET /api/feed must list paper IDs via alist_paper_ids() rather than reading all meta JSON blobs."""
+    store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    fact_store = LocalFactStore(tmp_path / "facts")
+    interest_store = LocalInterestStore(tmp_path / "interests")
+
+    for p_idx in range(3):
+        doc = parse_paper_bytes(f"Study {p_idx} content.".encode(), filename=f"s{p_idx}.txt")
+        doc.metadata.paper_id = f"p-{p_idx}"
+        doc.metadata.title = f"Study {p_idx}"
+        store.save(doc)
+
+    fact_store.save_facts_for_paper(
+        "p-0",
+        [
+            PaperFact(
+                fact_id="f-fast-1",
+                paper_id="p-0",
+                paper_title="Study 0",
+                claim_text="Sleep improves recall in controlled trials.",
+                verification_status="verified",
+                verification_probability=0.95,
+            )
+        ],
+    )
+    interest_store.add_explicit_interest("anonymous", "Sleep")
+
+    full_scan_calls = 0
+    orig_alist_papers = store.alist_papers
+
+    async def _guard_alist_papers(*args: Any, **kwargs: Any) -> Any:
+        nonlocal full_scan_calls
+        full_scan_calls += 1
+        return await orig_alist_papers(*args, **kwargs)
+
+    store.alist_papers = _guard_alist_papers  # type: ignore[method-assign]
+
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+        require_auth=False,
+        agentcore_client=FakeAgentCoreClient(store),
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        feed_cache_ttl_seconds=60.0,
+    )
+    client = TestClient(app)
+
+    res = client.get("/api/feed", params={"limit": 16})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["papers_total"] == 3
+    assert body["papers_with_facts"] == 1
+    assert body["papers_needing_backfill"] == 2
+    assert len(body["items"]) == 1
+    assert full_scan_calls == 0
+    assert "public" in res.headers.get("cache-control", "")
+    assert "stale-while-revalidate" in res.headers.get("cache-control", "")
+
+
 def test_bff_traces_server_side_filter_params(tmp_path: Path) -> None:
     """Verify GET /api/traces forwards limit, agent, action, status, and job_id and supports action aliases & job prefixes."""
     recorded_calls: list[dict[str, Any]] = []

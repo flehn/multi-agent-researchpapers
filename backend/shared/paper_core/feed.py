@@ -25,7 +25,7 @@ from typing import Literal
 
 import boto3
 from boto3.dynamodb.conditions import Key
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from paper_core.models import (
     CausalStrength,
@@ -901,6 +901,10 @@ class PaperFact(BaseModel):
     revision_note: str = ""
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
 
+    _defaults_ensured: bool = PrivateAttr(default=False)
+    _cached_slugs: frozenset[str] | None = PrivateAttr(default=None)
+    _cached_tokens: frozenset[str] | None = PrivateAttr(default=None)
+
     @field_validator("study_design", mode="before")
     @classmethod
     def _v_design(cls, value: object) -> str:
@@ -915,8 +919,27 @@ class PaperFact(BaseModel):
             return 3
         return max(1, min(5, num))
 
+    def get_match_slugs(self) -> frozenset[str]:
+        if self._cached_slugs is None:
+            slugs = {normalize_topic_slug(t) for t in self.topics}
+            slugs.add(normalize_topic_slug(self.visual_theme))
+            slugs.discard("")
+            self._cached_slugs = frozenset(slugs)
+        return self._cached_slugs
+
+    def get_match_tokens(self) -> frozenset[str]:
+        if self._cached_tokens is None:
+            self._cached_tokens = frozenset(
+                _tokenize_for_match(
+                    f"{' '.join(self.topics)} {self.paper_title} {self.claim_text} {self.framing}"
+                )
+            )
+        return self._cached_tokens
+
     def ensure_defaults(self) -> PaperFact:
         """Normalize derived display fields like study_design_label, provenance, glossary, and visual_theme."""
+        if self._defaults_ensured:
+            return self
         design_label = self.study_design_label.strip() or STUDY_DESIGN_LABELS.get(
             self.study_design, "Research Study"
         )
@@ -953,7 +976,7 @@ class PaperFact(BaseModel):
             study_design=self.study_design,
             sample_size=self.sample_size,
         )
-        return self.model_copy(
+        normalized = self.model_copy(
             update={
                 "study_design_label": design_label,
                 "visual_theme": theme,
@@ -965,6 +988,8 @@ class PaperFact(BaseModel):
                 "glossary": enriched_glossary,
             }
         )
+        normalized._defaults_ensured = True
+        return normalized
 
 
 class UserInterest(BaseModel):
@@ -1140,14 +1165,35 @@ def rank_feed_facts(
     liked_set = set(profile.liked_fact_ids)
     dismissed_set = set(profile.dismissed_fact_ids)
     muted_slugs = {i.slug for i in profile.interests if i.muted}
-    active_interests = [i for i in profile.interests if not i.muted]
     filter_slug = normalize_topic_slug(topic_filter or "")
+    filter_tokens = _tokenize_for_match(topic_filter or "") if filter_slug else set()
     cleaned_query = " ".join((query or "").split())
 
-    scored: list[tuple[float, FeedFactCard]] = []
+    # Precompute active interest weights and token sets once per request (avoids O(N*M) regex work).
+    active_interest_specs: list[tuple[str, str, float, set[str]]] = []
+    for interest in profile.interests:
+        if interest.muted:
+            continue
+        eff_w = effective_interest_weight(interest, now)
+        if eff_w <= 0.0:
+            continue
+        active_interest_specs.append(
+            (interest.slug, interest.label, eff_w, _tokenize_for_match(interest.label))
+        )
+
+    need_slugs = bool(
+        filter_slug
+        or active_interest_specs
+        or (muted_slugs and not saved_only and not cleaned_query)
+    )
+    need_tokens = bool(filter_tokens or active_interest_specs)
+
+    # Score lightweight tuples first and only construct FeedFactCard for the final top-K slice.
+    scored: list[tuple[float, int, PaperFact, list[str]]] = []
     for raw_fact in facts:
         fact = raw_fact.ensure_defaults()
-        if fact.fact_id in dismissed_set and not saved_only:
+        fid = fact.fact_id
+        if fid in dismissed_set and not saved_only:
             continue
         if fact.fact_status == "superseded" and not saved_only and not include_superseded:
             continue
@@ -1155,7 +1201,7 @@ def rank_feed_facts(
             continue
         if not include_unverified and fact.verification_status != "verified":
             continue
-        if saved_only and fact.fact_id not in saved_set:
+        if saved_only and fid not in saved_set:
             continue
 
         query_score = 0.0
@@ -1164,16 +1210,15 @@ def rank_feed_facts(
             if query_score <= 0.0:
                 continue
 
-        fact_slugs = {normalize_topic_slug(t) for t in fact.topics if normalize_topic_slug(t)}
-        fact_slugs.add(normalize_topic_slug(fact.visual_theme))
-        fact_tokens = _tokenize_for_match(
-            f"{' '.join(fact.topics)} {fact.paper_title} {fact.claim_text} {fact.framing}"
-        )
+        fact_slugs = fact.get_match_slugs() if need_slugs else frozenset()
+        fact_tokens = fact.get_match_tokens() if need_tokens else frozenset()
 
-        if filter_slug:
-            filter_tokens = _tokenize_for_match(topic_filter or "")
-            if filter_slug not in fact_slugs and not (filter_tokens and filter_tokens <= fact_tokens):
-                continue
+        if (
+            filter_slug
+            and filter_slug not in fact_slugs
+            and not (filter_tokens and filter_tokens <= fact_tokens)
+        ):
+            continue
 
         # Suppress facts whose primary topics are explicitly muted (unless explicitly filtered/searched/saved)
         if (
@@ -1187,19 +1232,15 @@ def rank_feed_facts(
 
         interest_score = 0.0
         matched_labels: list[str] = []
-        for interest in active_interests:
-            eff_w = effective_interest_weight(interest, now)
-            if eff_w <= 0.0:
-                continue
-            i_tokens = _tokenize_for_match(interest.label)
-            if interest.slug in fact_slugs:
+        for i_slug, i_label, eff_w, i_tokens in active_interest_specs:
+            if i_slug in fact_slugs:
                 interest_score += eff_w * 2.2
-                matched_labels.append(interest.label)
+                matched_labels.append(i_label)
             elif i_tokens and (i_tokens & fact_tokens):
                 overlap = len(i_tokens & fact_tokens) / max(1, len(i_tokens))
                 if overlap >= 0.5:
                     interest_score += eff_w * (1.2 * overlap)
-                    matched_labels.append(interest.label)
+                    matched_labels.append(i_label)
 
         rigor_score = (
             (fact.evidence_rating / 5.0) * 1.1
@@ -1208,7 +1249,7 @@ def rank_feed_facts(
         )
         age_days = max(0.0, (now - fact.created_at_ms) / 86_400_000.0)
         freshness_score = math.pow(0.5, age_days / 21.0) * 0.85
-        saved_boost = 0.25 if fact.fact_id in saved_set else 0.0
+        saved_boost = 0.25 if fid in saved_set else 0.0
 
         if cleaned_query:
             total_score = round(
@@ -1217,12 +1258,18 @@ def rank_feed_facts(
             )
         else:
             total_score = round(interest_score + rigor_score + freshness_score + saved_boost, 4)
+
+        scored.append((total_score, fact.created_at_ms, fact, matched_labels))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    def _to_card(total_score: float, fact: PaperFact, matched_labels: list[str]) -> FeedFactCard:
         visual_url = (
             f"/api/papers/{fact.paper_id}/visuals/{fact.visual_asset_id}"
             if fact.visual_asset_id
             else ""
         )
-        card = FeedFactCard(
+        return FeedFactCard(
             **fact.model_dump(),
             relevance_score=total_score,
             matched_interests=list(dict.fromkeys(matched_labels))[:3],
@@ -1230,29 +1277,26 @@ def rank_feed_facts(
             liked=fact.fact_id in liked_set,
             visual_image_url=visual_url,
         )
-        scored.append((total_score, card))
-
-    scored.sort(key=lambda pair: (pair[0], pair[1].created_at_ms), reverse=True)
 
     if cleaned_query:
-        return [card for _, card in scored[:limit]]
+        return [_to_card(score, fact, labels) for score, _, fact, labels in scored[:limit]]
 
-    # Diversity pass: avoid placing multiple facts from the same paper back-to-back
-    result: list[FeedFactCard] = []
-    remaining = [card for _, card in scored]
+    # Diversity pass over lightweight tuples: avoid placing multiple facts from the same paper back-to-back
+    selected: list[tuple[float, PaperFact, list[str]]] = []
+    remaining = scored
     last_paper_id = ""
-    while remaining and len(result) < limit:
+    while remaining and len(selected) < limit:
         picked_idx = 0
         if last_paper_id and len(remaining) > 1:
             for idx, cand in enumerate(remaining[:8]):
-                if cand.paper_id != last_paper_id:
+                if cand[2].paper_id != last_paper_id:
                     picked_idx = idx
                     break
-        chosen = remaining.pop(picked_idx)
-        result.append(chosen)
-        last_paper_id = chosen.paper_id
+        score, _, chosen_fact, labels = remaining.pop(picked_idx)
+        selected.append((score, chosen_fact, labels))
+        last_paper_id = chosen_fact.paper_id
 
-    return result
+    return [_to_card(score, fact, labels) for score, fact, labels in selected]
 
 
 # ---------------------------------------------------------------------------
@@ -1457,6 +1501,7 @@ class DynamoDBFactStore(FactStore):
                 "KeyConditionExpression": Key("PK").eq("FACT#GLOBAL"),
                 "ScanIndexForward": False,
                 "Limit": min(remaining, 500),
+                "ProjectionExpression": "payload",
             }
             if last_key is not None:
                 query_kwargs["ExclusiveStartKey"] = last_key

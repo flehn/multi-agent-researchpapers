@@ -2548,6 +2548,20 @@ class DynamoDBPaperStore(PaperStore):
         )
         return items, next_cursor
 
+    async def alist_paper_ids(self) -> list[str]:
+        """Return all stored paper IDs from catalog keys in a single listing call (no N+1 reads)."""
+        keys = await self.catalog_storage.list("meta/")
+        if not keys:
+            return []
+        ids: list[str] = []
+        for key in keys:
+            name = key[5:] if key.startswith("meta/") else key
+            if name.endswith(".json"):
+                name = name[:-5]
+            if name:
+                ids.append(name)
+        return ids
+
     async def alist_papers(
         self,
         *,
