@@ -2059,29 +2059,23 @@ export function App() {
 
             <div className="composer-wrap">
               <div className="composer-model-bar" aria-label="Main model selection">
-                <span className="composer-model-label">Model</span>
-                <div className="composer-model-pills" role="radiogroup" aria-label="Choose model">
-                  {AVAILABLE_MAIN_MODELS.map((opt) => {
-                    const active = selectedModelId === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        className={active ? "model-pill active" : "model-pill"}
-                        disabled={loading}
-                        title={`${opt.id} — ${opt.description}`}
-                        onClick={() => setSelectedModelId(opt.id)}
-                      >
-                        <span className="model-pill-name">{opt.label}</span>
-                        <span className="model-pill-provider">
-                          {opt.provider === "openrouter" ? "OpenRouter" : "Gemini"}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+                <label htmlFor="select-main-model" className="composer-model-label">
+                  Model
+                </label>
+                <select
+                  id="select-main-model"
+                  className="composer-model-select"
+                  value={selectedModelId}
+                  disabled={loading}
+                  aria-label="Choose model"
+                  onChange={(e) => setSelectedModelId(e.target.value)}
+                >
+                  {AVAILABLE_MAIN_MODELS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label} ({opt.provider === "openrouter" ? "OpenRouter" : "Gemini"})
+                    </option>
+                  ))}
+                </select>
               </div>
 
               {pendingImages.length > 0 && (

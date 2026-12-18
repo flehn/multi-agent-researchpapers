@@ -570,7 +570,7 @@ body {
 .editorial-welcome {
   width: 100%;
   max-width: 920px;
-  margin: auto;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 1.3rem;
@@ -1697,9 +1697,8 @@ body {
   display: flex;
   align-items: center;
   gap: 0.65rem;
-  padding: 0.45rem 1.4rem 0.25rem;
+  padding: 0.45rem 1.4rem 0.35rem;
   border-bottom: 1px solid rgba(20, 20, 19, 0.06);
-  flex-wrap: wrap;
 }
 
 .composer-model-label {
@@ -1708,48 +1707,39 @@ body {
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--muted);
+  flex-shrink: 0;
 }
 
-.composer-model-pills {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  flex-wrap: wrap;
-}
-
-.model-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.38rem;
-  padding: 0.25rem 0.62rem;
-  border: 1px solid rgba(20, 20, 19, 0.14);
-  background: transparent;
+.composer-model-select {
+  appearance: none;
+  -webkit-appearance: none;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0.32rem 1.85rem 0.32rem 0.68rem;
+  border: 1px solid rgba(20, 20, 19, 0.16);
+  border-radius: 6px;
+  background-color: var(--panel);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23141413' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.58rem center;
   color: var(--text);
-  font-size: 0.74rem;
+  font-family: inherit;
+  font-size: 0.8rem;
   font-weight: 500;
+  line-height: 1.3;
   cursor: pointer;
-  transition: all 0.16s ease;
+  transition: border-color 0.15s ease;
 }
 
-.model-pill:hover:not(:disabled) {
+.composer-model-select:hover:not(:disabled),
+.composer-model-select:focus-visible {
   border-color: var(--obsidian);
+  outline: none;
 }
 
-.model-pill.active {
-  background: var(--obsidian);
-  border-color: var(--obsidian);
-  color: #f9f8f5;
-}
-
-.model-pill-provider {
-  font-size: 0.62rem;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  opacity: 0.68;
-}
-
-.model-pill.active .model-pill-provider {
-  opacity: 0.82;
+.composer-model-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* ============================================================================
@@ -3660,16 +3650,6 @@ button.interest-chip {
     font-weight: 600;
   }
 
-  .mobile-bottom-btn.active::before {
-    content: "";
-    position: absolute;
-    top: -0.25rem;
-    left: 24%;
-    right: 24%;
-    height: 1.5px;
-    background: var(--obsidian);
-  }
-
   .mobile-bottom-dot {
     position: absolute;
     top: 6px;
@@ -3965,31 +3945,15 @@ button.interest-chip {
     padding: 0.85rem 1.05rem;
   }
 
-  /* Keep model selector a sleek single horizontally scrollable row above keyboard */
   .composer-model-bar {
-    padding: 0.4rem 0.85rem 0.25rem;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
+    padding: 0.4rem 0.85rem 0.35rem;
   }
 
-  .composer-model-bar::-webkit-scrollbar {
-    display: none;
-  }
-
-  .composer-model-label {
-    flex-shrink: 0;
-  }
-
-  .composer-model-pills {
-    flex-wrap: nowrap;
-  }
-
-  .model-pill {
-    flex-shrink: 0;
-    white-space: nowrap;
-    min-height: 32px;
+  .composer-model-select {
+    flex: 1;
+    width: 100%;
+    min-height: 34px;
+    font-size: 0.82rem;
   }
 
   .composer {
