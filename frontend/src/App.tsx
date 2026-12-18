@@ -756,21 +756,37 @@ export function App() {
     });
   }, [accessToken]);
 
+  const workspaceHydratedRef = useRef<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
   useEffect(() => {
     handleOAuthCallback()
       .then((token) => {
         const activeToken = token ?? getStoredAccessToken();
         setAccessToken(activeToken);
+        setAuthReady(true);
         if (activeToken) setError(null);
-        if (!cognitoReady || activeToken) {
-          void refreshPapers(activeToken);
-          void refreshChats(activeToken);
-        }
       })
       .catch((err) => {
+        setAuthReady(true);
         setError(err instanceof Error ? err.message : "Authentication callback failed");
       });
-  }, [cognitoReady, refreshPapers, refreshChats]);
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (cognitoReady && !accessToken) {
+      workspaceHydratedRef.current = null;
+      return;
+    }
+    // Defer 400+ paper pagination and chat history fetches while on the Feed view so Feed loads immediately.
+    if (view === "feed" && !viewingPaperId) return;
+    const tokenKey = accessToken ?? "__public__";
+    if (workspaceHydratedRef.current === tokenKey) return;
+    workspaceHydratedRef.current = tokenKey;
+    void refreshPapers(accessToken);
+    void refreshChats(accessToken);
+  }, [authReady, accessToken, cognitoReady, view, viewingPaperId, refreshPapers, refreshChats]);
 
   const filteredChats = useMemo(() => {
     const q = chatSearch.trim().toLowerCase();
