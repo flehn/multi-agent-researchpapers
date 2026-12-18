@@ -132,8 +132,8 @@ class QueryRoutingDecision:
     route_probabilities: dict[str, float] = field(default_factory=dict)
     selected_paper_ids: list[str] = field(default_factory=list)
     paper_scores: dict[str, float] = field(default_factory=dict)
-    needs_rag: bool = True
-    needs_rag_prob: float = 1.0
+    needs_rag: bool | None = None
+    needs_rag_prob: float | None = None
     needs_external_search: bool = False
     needs_external_search_prob: float = 0.0
     needs_skills: bool = False
@@ -155,12 +155,10 @@ class QueryRoutingDecision:
         return self.is_prompt_injection or self.is_harmful_behavior
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "route": self.route,
             "route_confidence": round(self.route_confidence, 4),
             "thinking_level": self.thinking_level,
-            "needs_rag": self.needs_rag,
-            "needs_rag_prob": round(self.needs_rag_prob, 4),
             "needs_external_search": self.needs_external_search,
             "needs_external_search_prob": round(self.needs_external_search_prob, 4),
             "needs_skills": self.needs_skills,
@@ -177,6 +175,11 @@ class QueryRoutingDecision:
             "latency_ms": self.latency_ms,
             "model_id": self.model_id,
         }
+        if self.needs_rag is not None:
+            payload["needs_rag"] = self.needs_rag
+        if self.needs_rag_prob is not None:
+            payload["needs_rag_prob"] = round(self.needs_rag_prob, 4)
+        return payload
 
 
 @dataclass(slots=True)
@@ -630,18 +633,6 @@ class GeminiDecisionService:
                     "discussion is NOT harmful."
                 ),
             },
-            "needs_rag": {
-                "type": "noul",
-                "instructions": (
-                    "Could answering this request benefit from searching or grounding in the user's "
-                    "stored research paper library (RAG)? Answer true for ANY scientific, technical, "
-                    "factual, conceptual, methodological, or study question (even well-known topics "
-                    "that may have papers in the library). Answer false ONLY for pure greetings "
-                    "('hi', 'hello'), thanks, short meta-conversation ('new chat', 'update my "
-                    "notebook'), quiz answers that only check prior context, or requests strictly "
-                    "about ingesting a given external URL."
-                ),
-            },
             "needs_external_search": {
                 "type": "noul",
                 "instructions": (
@@ -689,9 +680,6 @@ class GeminiDecisionService:
         harm_prob, harm_conf = _noul_values(answers, "contains_harmful_behavior", 0.0)
         is_harm = harm_prob >= threshold and harm_conf >= conf_threshold
 
-        needs_rag_prob, _ = _noul_values(answers, "needs_rag", 0.75)
-        needs_rag = bool(explicit_paper_ids) or (needs_rag_prob >= 0.40)
-
         needs_ext_prob, _ = _noul_values(answers, "needs_external_search", 0.0)
         needs_external_search = needs_ext_prob >= 0.45
 
@@ -716,8 +704,6 @@ class GeminiDecisionService:
             route="single_paper_low_thinking",
             route_confidence=1.0,
             thinking_level="low",
-            needs_rag=needs_rag,
-            needs_rag_prob=needs_rag_prob,
             needs_external_search=needs_external_search,
             needs_external_search_prob=needs_ext_prob,
             needs_skills=needs_skills,

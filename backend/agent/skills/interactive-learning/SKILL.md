@@ -7,10 +7,9 @@ description: Teach concepts and answer knowledge questions from the paper librar
 
 Use this skill when the user wants to learn a topic, understand concepts, explore ideas from their papers, or practice with questions.
 
-## 1. Ground in RAG First (and Never Cite Unrelated Papers)
-- Review the pre-selected RAG passages from `DynamoDBMemoryStore` first.
-- If they are incomplete, off-topic, or lack needed evidence, call `search_papers(query, mode, exclude_paper_ids)` with rewritten queries (`mode='keyword'` for exact terms/genes/acronyms, `mode='semantic'` for broader concepts) and inspect specific pages via `read_paper(paper_id, pages=...)`.
-- **Only cite papers that directly support the answer.** Copy the exact `paper_id` and `paper_title` verbatim from your retrieved/read results. If a pre-selected paper is off-topic, ignore it completely — do not include it in `paper_evaluations`.
+## 1. Ground in Library RAG via `search_papers` First (and Never Cite Unrelated Papers)
+- No passages are pre-injected before your turn. Reason about what the user is asking in context of the conversation, then call `search_papers(query, mode, exclude_paper_ids)` with a **self-contained, context-augmented search query** (explicitly naming the topic, goal, and key technical terms/synonyms; use `mode='keyword'` for exact terms/genes/acronyms, `mode='semantic'` for broader concepts, or `mode='hybrid'` by default) and inspect specific pages via `read_paper(paper_id, pages=...)`.
+- **Only cite papers that directly support the answer.** Copy the exact `paper_id` and `paper_title` verbatim from your retrieved/read results. If a retrieved paper is off-topic, ignore it completely — do not include it in `paper_evaluations`.
 - You may bring in helpful foundational or external knowledge (or web search when needed) to make the explanation complete—always clearly distinguish what comes from the stored papers versus general/web knowledge. If the library does not cover the question, say so honestly (`confidence_level='insufficient'`, `paper_evaluations=[]`).
 
 ## 2. Clear Summary & Special Terms Explained

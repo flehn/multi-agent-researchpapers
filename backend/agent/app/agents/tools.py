@@ -455,13 +455,13 @@ def build_paper_search_tools(
     max_searches: int = 6,
     default_max_results: int = 5,
 ) -> list[Any]:
-    """Agent-driven follow-up search (``search_papers``) over the DynamoDB paper library.
+    """Agent-driven library search (``search_papers``) over the paper library.
 
-    The first set of papers is pre-selected automatically (``MemoryManager`` injection runs
-    hybrid BM25 + vector retrieval + reranking on the user's question). When those papers
-    are not enough, the agent calls ``search_papers`` to rerun retrieval with a rewritten
-    query, a different search mode, or with already-seen papers excluded. The UI scope
-    (``allowed_paper_ids``) is always enforced, and a per-turn budget prevents search loops.
+    Library retrieval is agentic and tool-driven (no automatic pre-turn injection): the agent
+    first reasons over the full conversation context, constructs a self-contained augmented
+    search query describing the topic and search goal, and invokes ``search_papers`` when
+    searching the stored paper library is helpful. The UI scope (``allowed_paper_ids``) is
+    always enforced, and a per-turn budget prevents search loops.
     """
     if not isinstance(store, DynamoDBPaperStore):
         raise TypeError("Agent paper search requires DynamoDBPaperStore (strands-dynamodb-storage).")
@@ -476,27 +476,32 @@ def build_paper_search_tools(
         exclude_paper_ids: list[str] | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
-        """Search the stored research paper library again with a new or refined query.
+        """Search the user's stored research paper library using hybrid (BM25 + vector + rerank) RAG.
 
-        Relevant papers for the user's question are already pre-selected and shown to you
-        automatically. Call this tool when those are not enough: they are off-topic, miss
-        part of the question, lack the needed evidence (e.g. no randomized trial, no sample
-        size), or you need more papers for a comparison. Refinement strategies:
-        - Rephrase with synonyms, the technical term, or the plain-English term.
+        No library passages are pre-injected before your turn. Reason over the full conversation
+        history first, then call this tool whenever evidence from the stored paper library helps
+        answer the request. Skip this tool if the user only wants external/online paper discovery
+        (`paper_search_*`) or pure meta-chat.
+
+        Query augmentation rules:
+        - ALWAYS write a self-contained, context-augmented `query` summarizing what you want to
+          find, incorporating the topic, goal, technical terms, and key synonyms from prior turns.
+          Never pass a bare follow-up like "find more", "tell me more", or "online".
+        - Rephrase with synonyms, technical terms, or plain-English equivalents if needed.
         - Narrow (add a population, method, or outcome) or broaden (drop constraints).
-        - Split a multi-part question into one search per sub-question.
-        - Use mode="keyword" for exact names (genes, drugs, acronyms, datasets, authors),
-          mode="semantic" for concepts phrased differently, mode="hybrid" (default) otherwise.
-        - Pass exclude_paper_ids with papers you already have to discover new ones.
+        - Split a multi-part question into one focused search per sub-question.
+        - Use mode="hybrid" (default: BM25 + vector, reranked), mode="keyword" for exact names
+          (genes, drugs, acronyms, datasets, authors), or mode="semantic" for conceptual similarity.
+        - Pass exclude_paper_ids with papers you already retrieved to discover new ones.
         Do not repeat an identical query. Each result has a `paper_id`; call
         `read_paper(paper_id)` for full text, figures, and tables.
 
         Args:
-            query: The rewritten search query (keywords or a natural-language question).
+            query: Self-contained, context-augmented search query (topic + goal + key concepts).
             mode: "hybrid" (BM25 + vector, reranked), "semantic" (vector), or "keyword" (BM25).
             max_results: Number of passages to return (1-20).
             exclude_paper_ids: Paper IDs to leave out, e.g. papers you have already seen.
-            reason: One short sentence on why the previous results were not good enough.
+            reason: One short sentence on what you are searching for and why.
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
         history: list[dict[str, Any]] = list(wm.get("paper_search_history") or [])

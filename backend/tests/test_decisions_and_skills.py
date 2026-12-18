@@ -281,18 +281,19 @@ def test_decision_gating_routing_and_skill_preactivation_end_to_end(tmp_path: Pa
     assert chat_inj.status_code == 200 and "prompt injection" in chat_inj.json()["response"].lower()
     assert len(vlm_invocations) == 0
 
-    # 2. Non-RAG query skips interactive-learning skill and keeps core prompt lean
+    # 2. Metadata query skips interactive-learning skill, runs zero pre-flight auto-RAG, and keeps prompt lean
     r_meta = client.post("/invocations", json={"prompt": "How many papers are in my library?"})
     assert r_meta.status_code == 200
-    assert r_meta.json()["decisions"]["routing"]["needs_rag"] is False
     assert '<active_skill name="interactive-learning">' not in vlm_invocations[-1][1]
     assert len(vlm_invocations[-1][1]) < 3500
+    assert all(t.source != "memory_injection" for t in store.list_rag_searches(limit=20))
 
     # 3. Learning query pre-activates interactive-learning skill and uses search_papers + read_paper
     r_fig = client.post("/invocations", json={"prompt": "Explain Figure 1 in the FlashAttention paper."})
     assert r_fig.status_code == 200
     assert r_fig.json()["decisions"]["routing"]["selected_skills"] == ["interactive-learning"]
     assert '<active_skill name="interactive-learning">' in vlm_invocations[-1][1]
+    assert all(t.source != "memory_injection" for t in store.list_rag_searches(limit=20))
     latest_trace = traces.list_traces(limit=1)[0]
     skills_by_name = {s["name"]: s for s in latest_trace.loaded_skills}
     assert skills_by_name["interactive-learning"]["status"] == "activated"
@@ -340,7 +341,10 @@ async def test_gemini_decision_sdk_payloads_v1beta_and_native_web_search() -> No
             {"name": "literature-review", "description": "Synthesize papers."},
         ],
     )
-    assert routing is not None and routing.needs_rag is True
+    assert routing is not None
+    assert "needs_rag" not in captured_requests[-1]["questions"]
+    assert routing.needs_rag is None
+    assert "needs_rag" not in routing.to_dict()
     assert set(routing.selected_skills) == {"interactive-learning", "literature-review"}
 
     # Native Gemini GoogleSearch + tool combination

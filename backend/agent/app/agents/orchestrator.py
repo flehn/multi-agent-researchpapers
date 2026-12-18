@@ -253,9 +253,12 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "multi-turn study/quiz or explicit note requests (never one-off Q&A).\n"
     "- Use `skills` to activate matching specialized skills and follow any pre-activated "
     "instructions below.\n"
-    "- Ground answers in the library (`search_papers`, `read_paper`); use `paper_search_*` "
-    "MCP tools for external search (arXiv, PubMed, Semantic Scholar, etc.) and distinguish stored "
-    "vs. external papers; use `scihub_*` only if other tools report a paywall/inaccessible paper. "
+    "- Library RAG is tool-driven (nothing is pre-injected). Reason over the full conversation "
+    "first; when stored library evidence helps, call `search_papers` with a self-contained, "
+    "context-augmented query summarizing the topic, goal, and key concepts (never bare follow-ups "
+    "like 'find more'), then `read_paper` for details. For external/online paper search, use "
+    "`paper_search_*` MCP tools with a context-augmented query and distinguish stored vs. external "
+    "papers; use `scihub_*` only if other tools report a paywall/inaccessible paper. "
     "Use `present_answer` for structured UI cards.\n"
     "- Use `generate_image` for visuals/artwork; restrict `python_repl` to research math/plots "
     "(<= 50 MB) and refuse shell (`!`), OS/env probing, or dummy files."
@@ -3973,8 +3976,8 @@ class AgentSystemFactory:
                 "decision_model",
                 "middleware",
                 "QueryRouter",
-                needs_rag=routing.needs_rag,
-                needs_rag_prob=round(routing.needs_rag_prob, 4),
+                needs_external_search=routing.needs_external_search,
+                needs_external_search_prob=round(routing.needs_external_search_prob, 4),
                 needs_skills=routing.needs_skills,
                 selected_skills=list(routing.selected_skills),
                 prompt_injection_prob=round(routing.prompt_injection_prob, 4),
@@ -3992,7 +3995,8 @@ class AgentSystemFactory:
                 text=(
                     f"Decision 1: prompt_injection={routing.is_prompt_injection}, "
                     f"harmful_behavior={routing.is_harmful_behavior}, "
-                    f"needs_rag={routing.needs_rag} ({routing.needs_rag_prob:.0%}), "
+                    f"external_search={routing.needs_external_search} "
+                    f"({routing.needs_external_search_prob:.0%}), "
                     f"skills=[{skills_summary}]."
                 ),
             )
@@ -4603,18 +4607,9 @@ class AgentSystemFactory:
             model_id_override=model_id,
         )
         inline_pdf_bytes = self.model_factory.supports_inline_pdf_blocks(model_id)
-        prefetch_task: asyncio.Task[Any] | None = None
         try:
-            if not _is_trivial_non_rag_prompt(prompt):
-                prefetch_task = self.paper_store.start_prefetch_search(
-                    prompt,
-                    allowed_paper_ids=paper_ids,
-                    max_search_results=self.settings.memory_top_k,
-                    session_id=session_id,
-                    trace_id=trace_id,
-                )
-
-            # Focused Decision 1 pre-flight: prompt injection, RAG yes/no, external search, and skills
+            # Focused Decision 1 pre-flight: safety gate, external MCP routing, and skills
+            # (library RAG is agentic and triggered on-demand via the search_papers tool).
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
@@ -4623,8 +4618,6 @@ class AgentSystemFactory:
             )
             block_reason = self._routing_block_reason(routing)
             if block_reason is not None and routing is not None:
-                if prefetch_task is not None and not prefetch_task.done():
-                    prefetch_task.cancel()
                 self._save_trace(
                     self._build_trace_record(
                         wm,
@@ -4658,25 +4651,6 @@ class AgentSystemFactory:
             if routing is not None:
                 record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
 
-            enable_rag = routing.needs_rag if routing is not None else True
-            if not enable_rag and prefetch_task is not None:
-                if not prefetch_task.done():
-                    prefetch_task.cancel()
-                prefetch_task = None
-            on_telemetry, on_visual_hit, on_paper_hit = self._make_memory_sinks(wm)
-            memory_manager = self.paper_store.build_memory_manager(
-                allowed_paper_ids=paper_ids,
-                max_search_results=self.settings.memory_top_k,
-                enable_injection=enable_rag,
-                telemetry_sink=on_telemetry,
-                visual_hit_sink=on_visual_hit,
-                paper_hit_sink=on_paper_hit,
-                session_id=session_id,
-                trace_id=trace_id,
-                prefetched_query=prompt if prefetch_task is not None else None,
-                prefetched_task=prefetch_task,
-            )
-
             active_sandbox = self._resolve_sandbox(session_id)
             include_mcp = _should_attach_paper_search_mcp(
                 prompt,
@@ -4701,7 +4675,7 @@ class AgentSystemFactory:
                 return self._build_paper_agent(
                     tools=tools,
                     working_memory=wm,
-                    memory_manager=memory_manager,
+                    memory_manager=None,
                     session_id=session_id,
                     user_id=user_id,
                     enable_web_search=self.settings.enable_web_search,
@@ -4924,8 +4898,6 @@ class AgentSystemFactory:
             )
             raise
         finally:
-            if prefetch_task is not None and not prefetch_task.done():
-                prefetch_task.cancel()
             await close_sandbox(active_sandbox)
 
     def _friendly_tool_label(self, tool_name: str) -> str:
@@ -5042,7 +5014,7 @@ class AgentSystemFactory:
         yield {
             "type": "status",
             "phase": "thinking",
-            "message": "Routing question & querying multimodal hybrid storage...",
+            "message": "Checking request safety & preparing agent tools...",
             "session_id": session_id,
             "timestamp_ms": int(time.time() * 1000),
         }
@@ -5054,21 +5026,11 @@ class AgentSystemFactory:
         cycle_num = 0
         seen_reasoning_via_top_level = False
         active_sandbox: Sandbox | None = None
-        prefetch_task: asyncio.Task[Any] | None = None
         short_answer_extractor: _ShortAnswerStreamExtractor | None = None
         emitted_any_text = False
         streamed_present_answer_text = False
 
         try:
-            if not _is_trivial_non_rag_prompt(prompt):
-                prefetch_task = self.paper_store.start_prefetch_search(
-                    prompt,
-                    allowed_paper_ids=paper_ids,
-                    max_search_results=self.settings.memory_top_k,
-                    session_id=session_id,
-                    trace_id=trace_id,
-                )
-
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
@@ -5077,8 +5039,6 @@ class AgentSystemFactory:
             )
             block_reason = self._routing_block_reason(routing)
             if block_reason is not None and routing is not None:
-                if prefetch_task is not None and not prefetch_task.done():
-                    prefetch_task.cancel()
                 self._save_trace(
                     self._build_trace_record(
                         wm,
@@ -5122,30 +5082,11 @@ class AgentSystemFactory:
                     "type": "thinking",
                     "cycle": 0,
                     "message": (
-                        f"Decision 1: RAG={'on' if routing.needs_rag else 'off'}, "
+                        f"Decision 1: external_search={'on' if routing.needs_external_search else 'off'}, "
                         f"skills=[{skills_label}]"
                     ),
                     "timestamp_ms": int(time.time() * 1000),
                 }
-
-            enable_rag = routing.needs_rag if routing is not None else True
-            if not enable_rag and prefetch_task is not None:
-                if not prefetch_task.done():
-                    prefetch_task.cancel()
-                prefetch_task = None
-            on_telemetry, on_visual_hit, on_paper_hit = self._make_memory_sinks(wm)
-            memory_manager = self.paper_store.build_memory_manager(
-                allowed_paper_ids=paper_ids,
-                max_search_results=self.settings.memory_top_k,
-                enable_injection=enable_rag,
-                telemetry_sink=on_telemetry,
-                visual_hit_sink=on_visual_hit,
-                paper_hit_sink=on_paper_hit,
-                session_id=session_id,
-                trace_id=trace_id,
-                prefetched_query=prompt if prefetch_task is not None else None,
-                prefetched_task=prefetch_task,
-            )
 
             active_sandbox = self._resolve_sandbox(session_id)
             include_mcp = _should_attach_paper_search_mcp(
@@ -5171,7 +5112,7 @@ class AgentSystemFactory:
                 return self._build_paper_agent(
                     tools=tools,
                     working_memory=wm,
-                    memory_manager=memory_manager,
+                    memory_manager=None,
                     session_id=session_id,
                     user_id=user_id,
                     enable_web_search=self.settings.enable_web_search,
@@ -5579,7 +5520,5 @@ class AgentSystemFactory:
                 "timestamp_ms": int(time.time() * 1000),
             }
         finally:
-            if prefetch_task is not None and not prefetch_task.done():
-                prefetch_task.cancel()
             await close_sandbox(active_sandbox)
 
