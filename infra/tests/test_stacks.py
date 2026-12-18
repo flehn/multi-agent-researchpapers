@@ -280,6 +280,58 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                 [
                     Match.object_like({"Name": "AWSManagedRulesAmazonIpReputationList"}),
                     Match.object_like({"Name": "BlockScannerPaths"}),
+                    Match.object_like(
+                        {
+                            "Name": "RateLimitUnauthenticatedPerIp",
+                            "Priority": 5,
+                            "Action": {"Block": {"CustomResponse": {"ResponseCode": 429}}},
+                            "Statement": {
+                                "RateBasedStatement": {
+                                    "Limit": 100,
+                                    "EvaluationWindowSec": 60,
+                                    "AggregateKeyType": "FORWARDED_IP",
+                                    "ForwardedIPConfig": {
+                                        "HeaderName": "X-Forwarded-For",
+                                        "FallbackBehavior": "MATCH",
+                                    },
+                                    "ScopeDownStatement": {
+                                        "NotStatement": {
+                                            "Statement": {
+                                                "ByteMatchStatement": {
+                                                    "FieldToMatch": {
+                                                        "SingleHeader": {"Name": "authorization"}
+                                                    },
+                                                    "PositionalConstraint": "STARTS_WITH",
+                                                    "SearchString": "bearer ",
+                                                    "TextTransformations": [
+                                                        {"Priority": 0, "Type": "LOWERCASE"}
+                                                    ],
+                                                }
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    ),
+                    Match.object_like(
+                        {
+                            "Name": "RateLimitPerIp",
+                            "Priority": 6,
+                            "Action": {"Block": {"CustomResponse": {"ResponseCode": 429}}},
+                            "Statement": {
+                                "RateBasedStatement": {
+                                    "Limit": 2000,
+                                    "EvaluationWindowSec": 300,
+                                    "AggregateKeyType": "FORWARDED_IP",
+                                    "ForwardedIPConfig": {
+                                        "HeaderName": "X-Forwarded-For",
+                                        "FallbackBehavior": "MATCH",
+                                    },
+                                }
+                            },
+                        }
+                    ),
                 ]
             )
         },
@@ -296,6 +348,9 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
     bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
     assert "COGNITO_USER_POOL_ID" in bff_env
+    assert bff_env["UNAUTH_RATE_LIMIT_PER_MIN"] == "100"
+    assert bff_env["WAF_AUTHENTICATED_RATE_LIMIT"] == "2000"
+    assert bff_env["TRUSTED_PROXY_HOPS"] == "2"
     assert bff_env["RERANKER_PROVIDER"] == "bedrock"
     assert bff_env["RERANKER_MODEL_ID"] == "cohere.rerank-v3-5:0"
     assert bff_env["RERANKER_FALLBACK_EMBED_MODEL"] == "google/gemini-embedding-2"
@@ -591,3 +646,70 @@ def test_edge_hardening_and_headless_mode_toggles() -> None:
         "AWS::BedrockAgentCore::Runtime",
         {"AuthorizerConfiguration": Match.object_like({"CustomJWTAuthorizer": Match.object_like({})})},
     )
+
+
+def test_waf_rate_limit_overrides_and_direct_alb_ip_mode() -> None:
+    """Direct ALB without CloudFront aggregates by source IP and honors context rate overrides."""
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "dev",
+            "enable_frontend": False,
+            "enable_alb": True,
+            "enable_waf": True,
+            "waf_unauthenticated_rate_limit": 50,
+            "waf_unauthenticated_rate_window_sec": 60,
+            "waf_authenticated_rate_limit": 1500,
+            "waf_authenticated_rate_window_sec": 300,
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+        },
+        env=TEST_ENV,
+    )
+    edge_tpl = Template.from_stack(
+        next(s for s in app.node.children if s.stack_name == "paper-qa-dev-edge")
+    )
+    edge_tpl.has_resource_properties(
+        "AWS::WAFv2::WebACL",
+        {
+            "Rules": Match.array_with(
+                [
+                    Match.object_like(
+                        {
+                            "Name": "RateLimitUnauthenticatedPerIp",
+                            "Statement": {
+                                "RateBasedStatement": Match.object_like(
+                                    {
+                                        "Limit": 50,
+                                        "EvaluationWindowSec": 60,
+                                        "AggregateKeyType": "IP",
+                                    }
+                                )
+                            },
+                        }
+                    ),
+                    Match.object_like(
+                        {
+                            "Name": "RateLimitPerIp",
+                            "Statement": {
+                                "RateBasedStatement": Match.object_like(
+                                    {
+                                        "Limit": 1500,
+                                        "EvaluationWindowSec": 300,
+                                        "AggregateKeyType": "IP",
+                                    }
+                                )
+                            },
+                        }
+                    ),
+                ]
+            )
+        },
+    )
+    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
+    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
+    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    assert bff_env["UNAUTH_RATE_LIMIT_PER_MIN"] == "50"
+    assert bff_env["WAF_AUTHENTICATED_RATE_LIMIT"] == "1500"
+    assert bff_env["TRUSTED_PROXY_HOPS"] == "1"
+

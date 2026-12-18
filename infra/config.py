@@ -34,6 +34,10 @@ class PlatformConfig:
     enable_frontend: bool = True
     enable_alb: bool = True
     enable_waf: bool = True
+    waf_unauthenticated_rate_limit: int = 100
+    waf_unauthenticated_rate_window_sec: int = 60
+    waf_authenticated_rate_limit: int = 2000
+    waf_authenticated_rate_window_sec: int = 300
     enable_agentcore_memory: bool = False
     enable_agentcore_gateway: bool = False
     enable_async_ingestion: bool = False
@@ -131,12 +135,32 @@ class PlatformConfig:
             else "google/gemini-embedding-2"
         )
 
+        valid_waf_windows = {60, 120, 300, 600}
+        raw_unauth_window = int(
+            scope.node.try_get_context("waf_unauthenticated_rate_window_sec") or 60
+        )
+        waf_unauth_window = raw_unauth_window if raw_unauth_window in valid_waf_windows else 60
+        raw_auth_window = int(
+            scope.node.try_get_context("waf_authenticated_rate_window_sec") or 300
+        )
+        waf_auth_window = raw_auth_window if raw_auth_window in valid_waf_windows else 300
+
         return cls(
             project_name=str(scope.node.try_get_context("project_name") or "paper-qa"),
             environment=env_name,
             enable_frontend=_as_bool(scope.node.try_get_context("enable_frontend"), True),
             enable_alb=_as_bool(scope.node.try_get_context("enable_alb"), True),
             enable_waf=_as_bool(scope.node.try_get_context("enable_waf"), True),
+            waf_unauthenticated_rate_limit=max(
+                10,
+                int(scope.node.try_get_context("waf_unauthenticated_rate_limit") or 100),
+            ),
+            waf_unauthenticated_rate_window_sec=waf_unauth_window,
+            waf_authenticated_rate_limit=max(
+                10,
+                int(scope.node.try_get_context("waf_authenticated_rate_limit") or 2000),
+            ),
+            waf_authenticated_rate_window_sec=waf_auth_window,
             enable_agentcore_memory=_as_bool(
                 scope.node.try_get_context("enable_agentcore_memory"), False
             ),

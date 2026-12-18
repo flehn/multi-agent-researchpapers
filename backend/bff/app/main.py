@@ -79,6 +79,7 @@ from paper_core.models import (
     sanitize_paper_for_user,
 )
 from paper_core.rag_evals import RagSearchTrace
+from paper_core.rate_limit import install_unauthenticated_rate_limit_middleware
 from paper_core.reading_list import (
     extract_reading_list_candidates,
     is_reading_list_document,
@@ -404,6 +405,8 @@ def create_app(
     auto_crawl_references: bool | None = None,
     sse_keepalive_interval_seconds: float | None = None,
     feed_cache_ttl_seconds: float | None = None,
+    unauth_rate_limit_per_min: int | None = None,
+    trusted_proxy_hops: int | None = None,
 ) -> FastAPI:
     logger = configure_service_logging("bff")
     region = aws_region or os.getenv("AWS_REGION", "us-east-1")
@@ -421,6 +424,17 @@ def create_app(
         origin_verify_secret
         if origin_verify_secret is not None
         else os.getenv("ORIGIN_VERIFY_SECRET", "")
+    )
+    unauth_rate_limit = (
+        unauth_rate_limit_per_min
+        if unauth_rate_limit_per_min is not None
+        else int(os.getenv("UNAUTH_RATE_LIMIT_PER_MIN", "100"))
+    )
+    waf_auth_rate_limit = int(os.getenv("WAF_AUTHENTICATED_RATE_LIMIT", "2000"))
+    proxy_hops = (
+        trusted_proxy_hops
+        if trusted_proxy_hops is not None
+        else int(os.getenv("TRUSTED_PROXY_HOPS", "0"))
     )
     enable_auto_crawl = (
         auto_crawl_references
@@ -701,6 +715,11 @@ def create_app(
         title="Paper Q&A Edge BFF",
         version="1.0.0",
         description="Authenticated API edge for paper ingestion and Bedrock AgentCore invocation.",
+    )
+    install_unauthenticated_rate_limit_middleware(
+        app,
+        limit_per_min=unauth_rate_limit,
+        trusted_proxy_hops=proxy_hops,
     )
 
     def _authenticate(
@@ -3287,6 +3306,8 @@ def create_app(
                 "require_auth_header": enforce_auth,
                 "jwt_cryptographic_verification": verifier.verifies_cryptographically,
                 "origin_header_verification": bool(expected_origin_secret),
+                "unauthenticated_rate_limit_per_min": unauth_rate_limit,
+                "authenticated_rate_limit_default": waf_auth_rate_limit,
                 "cognito_user_pool_id": os.getenv("COGNITO_USER_POOL_ID", "(frontend-configured)"),
                 "cognito_client_id": os.getenv("COGNITO_CLIENT_ID", "(frontend-configured)"),
                 "cognito_domain": os.getenv("COGNITO_DOMAIN", "(frontend-configured)"),

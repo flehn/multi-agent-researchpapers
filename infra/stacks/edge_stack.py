@@ -266,6 +266,9 @@ class EdgeStack(Stack):
             "SEARCH_ENGINE_COLLECTION": config.search_engine_collection,
             "ENABLE_WAF": str(config.enable_waf).lower(),
             "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
+            "UNAUTH_RATE_LIMIT_PER_MIN": str(config.waf_unauthenticated_rate_limit),
+            "WAF_AUTHENTICATED_RATE_LIMIT": str(config.waf_authenticated_rate_limit),
+            "TRUSTED_PROXY_HOPS": "2" if config.enable_frontend else "1",
             "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
             "AUTO_CRAWL_REFERENCES": str(config.auto_crawl_references).lower(),
             "CRAWL_MAX_DEPTH": str(config.crawl_max_depth),
@@ -398,6 +401,26 @@ class EdgeStack(Stack):
         CfnOutput(self, "AlbDnsName", value=self.alb.load_balancer_dns_name)
 
         if config.enable_waf:
+            # Behind CloudFront, aggregate by client IP from X-Forwarded-For so users sharing
+            # an edge PoP do not share one bucket; fall back to direct source IP without CloudFront.
+            rate_limit_key_kwargs: dict = (
+                {
+                    "aggregate_key_type": "FORWARDED_IP",
+                    "forwarded_ip_config": wafv2.CfnWebACL.ForwardedIPConfigurationProperty(
+                        header_name="X-Forwarded-For",
+                        fallback_behavior="MATCH",
+                    ),
+                }
+                if config.enable_frontend
+                else {"aggregate_key_type": "IP"}
+            )
+            rate_limit_block_action = wafv2.CfnWebACL.RuleActionProperty(
+                block=wafv2.CfnWebACL.BlockActionProperty(
+                    custom_response=wafv2.CfnWebACL.CustomResponseProperty(
+                        response_code=429,
+                    )
+                )
+            )
             self.web_acl = wafv2.CfnWebACL(
                 self,
                 "EdgeWebAcl",
@@ -493,13 +516,54 @@ class EdgeStack(Stack):
                         ),
                     ),
                     wafv2.CfnWebACL.RuleProperty(
-                        name="RateLimitPerIp",
+                        name="RateLimitUnauthenticatedPerIp",
                         priority=5,
-                        action=wafv2.CfnWebACL.RuleActionProperty(block={}),
+                        action=rate_limit_block_action,
                         statement=wafv2.CfnWebACL.StatementProperty(
                             rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(
-                                limit=2000,
-                                aggregate_key_type="IP",
+                                limit=config.waf_unauthenticated_rate_limit,
+                                evaluation_window_sec=config.waf_unauthenticated_rate_window_sec,
+                                scope_down_statement=wafv2.CfnWebACL.StatementProperty(
+                                    not_statement=wafv2.CfnWebACL.NotStatementProperty(
+                                        statement=wafv2.CfnWebACL.StatementProperty(
+                                            byte_match_statement=(
+                                                wafv2.CfnWebACL.ByteMatchStatementProperty(
+                                                    field_to_match=(
+                                                        wafv2.CfnWebACL.FieldToMatchProperty(
+                                                            single_header={"Name": "authorization"}
+                                                        )
+                                                    ),
+                                                    positional_constraint="STARTS_WITH",
+                                                    search_string="bearer ",
+                                                    text_transformations=[
+                                                        wafv2.CfnWebACL.TextTransformationProperty(
+                                                            priority=0,
+                                                            type="LOWERCASE",
+                                                        )
+                                                    ],
+                                                )
+                                            )
+                                        )
+                                    )
+                                ),
+                                **rate_limit_key_kwargs,
+                            )
+                        ),
+                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
+                            cloud_watch_metrics_enabled=True,
+                            metric_name="RateLimitUnauthenticatedPerIp",
+                            sampled_requests_enabled=True,
+                        ),
+                    ),
+                    wafv2.CfnWebACL.RuleProperty(
+                        name="RateLimitPerIp",
+                        priority=6,
+                        action=rate_limit_block_action,
+                        statement=wafv2.CfnWebACL.StatementProperty(
+                            rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(
+                                limit=config.waf_authenticated_rate_limit,
+                                evaluation_window_sec=config.waf_authenticated_rate_window_sec,
+                                **rate_limit_key_kwargs,
                             )
                         ),
                         visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
