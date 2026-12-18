@@ -87,8 +87,12 @@ from app.agents.fact_extractor import (
     synthesize_cross_paper_facts,
 )
 from app.agents.image_agent import (
+    IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS,
+    IMAGE_DEADLINE_RESET_CALLBACK_KEY,
+    ResettableDeadline,
     build_generate_image_tool,
     run_image_generation_agent,
+    run_with_resettable_deadline,
 )
 from app.agents.mcp import create_paper_search_mcp_client, create_scihub_mcp_client
 from app.agents.models import ModelProviderFactory
@@ -4580,6 +4584,27 @@ class AgentSystemFactory:
             )
         return effective
 
+    def _build_request_watchdog(self) -> tuple[ResettableDeadline, Callable[[float], None]]:
+        """Build a request-level deadline that extends when image_generation_agent iterates."""
+        base_timeout = float(self.settings.request_timeout_seconds)
+        max_extended = min(
+            base_timeout
+            + float(self.settings.image_agent_timeout_seconds)
+            * max(1, int(self.settings.image_agent_max_iterations)),
+            max(base_timeout, IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS),
+        )
+        # Keep a post-tool buffer (up to 30s) so paper_agent can finish composing its reply.
+        post_tool_margin = min(30.0, base_timeout * 0.5)
+        watchdog = ResettableDeadline(
+            iteration_timeout=base_timeout,
+            max_total_timeout=max_extended,
+        )
+
+        def _extend_for_subagent(remaining_seconds: float) -> None:
+            watchdog.extend_to_at_least(remaining_seconds, margin_seconds=post_tool_margin)
+
+        return watchdog, _extend_for_subagent
+
     async def invoke(
         self,
         prompt: str,
@@ -4598,6 +4623,7 @@ class AgentSystemFactory:
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
+        request_watchdog, extend_request_deadline = self._build_request_watchdog()
         active_sandbox: Sandbox | None = None
         _, effective_model_id = self.model_factory.resolve_effective_model(
             role="orchestrator",
@@ -4697,6 +4723,7 @@ class AgentSystemFactory:
                 "session_id": session_id,
                 "paper_ids": paper_ids,
                 "request_id": trace_id,
+                IMAGE_DEADLINE_RESET_CALLBACK_KEY: extend_request_deadline,
             }
             limits: Limits = {
                 "turns": self.settings.orchestrator_max_turns,
@@ -4724,7 +4751,11 @@ class AgentSystemFactory:
                 limits=limits,
             )
             try:
-                result = await asyncio.wait_for(coro, timeout=self.settings.request_timeout_seconds)
+                result = await run_with_resettable_deadline(
+                    coro,
+                    request_watchdog,
+                    cancel_signal=signal,
+                )
             except TimeoutError:
                 signal.set()
                 raise
@@ -5001,7 +5032,7 @@ class AgentSystemFactory:
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
-        deadline = time.monotonic() + self.settings.request_timeout_seconds
+        request_watchdog, extend_request_deadline = self._build_request_watchdog()
         _, effective_model_id = self.model_factory.resolve_effective_model(
             role="orchestrator",
             model_id_override=model_id,
@@ -5134,6 +5165,7 @@ class AgentSystemFactory:
                 "session_id": session_id,
                 "paper_ids": paper_ids,
                 "request_id": trace_id,
+                IMAGE_DEADLINE_RESET_CALLBACK_KEY: extend_request_deadline,
             }
             limits: Limits = {
                 "turns": self.settings.orchestrator_max_turns,
@@ -5160,7 +5192,7 @@ class AgentSystemFactory:
                 cancel_signal=signal,
                 limits=limits,
             ):
-                if time.monotonic() > deadline:
+                if request_watchdog.remaining <= 0.0:
                     signal.set()
                     raise TimeoutError("Agent invocation timed out.")
 

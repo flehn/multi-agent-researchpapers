@@ -214,7 +214,7 @@ class Settings(BaseSettings):
     image_agent_max_turns: int = Field(default=10, ge=1, le=20)
     image_agent_max_tool_calls: int = Field(default=12, ge=1, le=30)
     image_agent_max_total_tokens: int = Field(default=96000, ge=256)
-    image_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
+    image_agent_timeout_seconds: float = Field(default=90.0, gt=0.1)
 
     # Background post-ingestion cross-paper fact synthesis (SQS worker in AWS; detached asyncio task locally)
     background_cross_paper_synthesis: bool = True

@@ -27,7 +27,10 @@ import base64
 import contextlib
 import json
 import logging
+import threading
+import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -59,6 +62,113 @@ logger = logging.getLogger("app.image_agent")
 IMAGE_GENERATION_AGENT_NAME = "image_generation_agent"
 DEFAULT_FLUX_MODEL_ID = "black-forest-labs/flux-3-image"
 DEFAULT_OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
+# Hard ceiling keeps multi-iteration refinement safely 30s below the 300s BFF/ALB read timeout.
+IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS = 270.0
+IMAGE_DEADLINE_RESET_CALLBACK_KEY = "_extend_request_deadline"
+
+
+class ResettableDeadline:
+    """Thread-safe monotonic deadline that resets on each new iteration up to a hard cap."""
+
+    def __init__(
+        self,
+        *,
+        iteration_timeout: float,
+        max_total_timeout: float,
+        on_reset: Callable[[float], None] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._iteration_timeout = max(0.05, float(iteration_timeout))
+        now = time.monotonic()
+        self._hard_deadline = now + max(self._iteration_timeout, float(max_total_timeout))
+        self._deadline = min(now + self._iteration_timeout, self._hard_deadline)
+        self._reset_count = 0
+        self._on_reset = on_reset
+
+    @property
+    def iteration_timeout(self) -> float:
+        return self._iteration_timeout
+
+    @property
+    def remaining(self) -> float:
+        with self._lock:
+            return max(0.0, self._deadline - time.monotonic())
+
+    @property
+    def reset_count(self) -> int:
+        with self._lock:
+            return self._reset_count
+
+    def reset(self, reason: str = "") -> float:
+        """Restart the per-iteration timeout from scratch, clamped by the hard cap."""
+        now = time.monotonic()
+        with self._lock:
+            self._deadline = min(now + self._iteration_timeout, self._hard_deadline)
+            self._reset_count += 1
+            new_remaining = max(0.0, self._deadline - now)
+        if self._on_reset is not None:
+            with contextlib.suppress(Exception):
+                self._on_reset(new_remaining)
+        logger.info(
+            "image_agent_timeout_reset reason=%s reset_count=%d remaining_s=%.1f",
+            reason or "iteration",
+            self._reset_count,
+            new_remaining,
+        )
+        return new_remaining
+
+    def extend_to_at_least(
+        self,
+        additional_seconds: float,
+        *,
+        margin_seconds: float = 0.0,
+    ) -> float:
+        """Monotonically push the deadline forward so active subagents are not cut off early."""
+        now = time.monotonic()
+        target = min(
+            now + max(0.0, float(additional_seconds)) + max(0.0, float(margin_seconds)),
+            self._hard_deadline,
+        )
+        with self._lock:
+            if target > self._deadline:
+                self._deadline = target
+                self._reset_count += 1
+            return max(0.0, self._deadline - now)
+
+
+async def run_with_resettable_deadline(
+    coro: Awaitable[Any],
+    watchdog: ResettableDeadline,
+    *,
+    cancel_signal: threading.Event | None = None,
+) -> Any:
+    """Await ``coro`` until completion or until ``watchdog`` expires without being reset."""
+    task = asyncio.create_task(coro)
+    try:
+        while not task.done():
+            remaining = watchdog.remaining
+            if remaining <= 0.0:
+                if cancel_signal is not None:
+                    cancel_signal.set()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                raise TimeoutError(
+                    f"Timed out after {watchdog.iteration_timeout:.1f}s "
+                    f"(resets={watchdog.reset_count})"
+                )
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if done:
+                break
+        return task.result()
+    except BaseException:
+        if not task.done():
+            if cancel_signal is not None:
+                cancel_signal.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        raise
 
 SUPPORTED_RESOLUTIONS = frozenset({"512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K"})
 SUPPORTED_ASPECT_RATIOS = frozenset(
@@ -311,6 +421,7 @@ def build_image_generation_tools(
     default_output_format: str,
     max_iterations: int,
     http_client: httpx.AsyncClient | None = None,
+    on_iteration_progress: Callable[[str], Any] | None = None,
 ) -> list[Any]:
     """Build the FLUX 3 generation and final selection tools for ``image_generation_agent``."""
 
@@ -361,6 +472,11 @@ def build_image_generation_tools(
                     }
                 ],
             }
+
+        # When the critique agent rejects a prior attempt and starts a new iteration,
+        # restart the per-iteration timeout budget from scratch.
+        if total_calls >= 1 and on_iteration_progress is not None:
+            on_iteration_progress(f"critique_iteration_{total_calls + 1}")
 
         eff_ratio = _normalize_aspect_ratio(aspect_ratio or default_aspect_ratio)
         eff_res = _normalize_resolution(resolution or default_resolution)
@@ -462,6 +578,10 @@ def build_image_generation_tools(
             bytes=len(img_bytes),
             cost_usd=cost_usd,
         )
+        # Give the VLM critic a fresh window to inspect the newly rendered image
+        # before deciding whether to approve or start another refinement pass.
+        if on_iteration_progress is not None:
+            on_iteration_progress(f"critique_review_{attempt_num}")
 
         img_fmt = _mime_to_strands_format(mime_type)
         return {
@@ -596,6 +716,7 @@ def build_image_generation_agent(
     http_client: httpx.AsyncClient | None = None,
     model_id_override: str | None = None,
     decision_service: DecisionService | None = None,
+    on_iteration_progress: Callable[[str], Any] | None = None,
 ) -> tuple[Agent, str]:
     """Build an isolated multimodal ``image_generation_agent`` backed by a VLM + FLUX 3 tool."""
     tools = build_image_generation_tools(
@@ -606,6 +727,7 @@ def build_image_generation_agent(
         default_output_format=default_output_format,
         max_iterations=max_iterations,
         http_client=http_client,
+        on_iteration_progress=on_iteration_progress,
     )
     assert_unique_tool_names(tools)
 
@@ -679,6 +801,7 @@ async def run_image_generation_agent(
     parent_wm: SharedWorkingMemory | None = None,
     openrouter_api_key: str | None = None,
     decision_service: DecisionService | None = None,
+    on_timeout_reset: Callable[[float], None] | None = None,
 ) -> ImageGenerationResponse:
     """Run ``image_generation_agent`` standalone or as a subagent.
 
@@ -686,6 +809,11 @@ async def run_image_generation_agent(
     ``<data_dir>/generated_images`` locally). Discarded drafts stay in memory during the
     critique loop. When ``image_store`` is provided, base64 bytes are omitted from the
     JSON payload unless ``include_b64=True``.
+
+    Each new critique iteration restarts ``settings.image_agent_timeout_seconds`` from
+    scratch (bounded by ``IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS``). If a later iteration
+    still times out after at least one image was generated, the best completed image is
+    persisted and returned instead of discarding completed work.
     """
     eff_ratio = _normalize_aspect_ratio(aspect_ratio or settings.image_agent_default_aspect_ratio)
     eff_res = _normalize_resolution(resolution or settings.image_agent_default_resolution)
@@ -731,8 +859,21 @@ async def run_image_generation_agent(
         "total_tokens": settings.image_agent_max_total_tokens,
     }
 
+    per_iteration_timeout = float(settings.image_agent_timeout_seconds)
+    max_total_timeout = min(
+        per_iteration_timeout * eff_max_iter,
+        max(per_iteration_timeout, IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS),
+    )
+    watchdog = ResettableDeadline(
+        iteration_timeout=per_iteration_timeout,
+        max_total_timeout=max_total_timeout,
+        on_reset=on_timeout_reset,
+    )
+    cancel_signal = threading.Event()
+
     agent: Agent | None = None
     critic_model_used = settings.image_agent_model_id.strip() or settings.active_model_id
+    final_text = ""
     try:
         agent, critic_model_used = build_image_generation_agent(
             settings=settings,
@@ -745,8 +886,9 @@ async def run_image_generation_agent(
             max_iterations=eff_max_iter,
             http_client=http_client,
             decision_service=decision_service,
+            on_iteration_progress=watchdog.reset,
         )
-        result = await asyncio.wait_for(
+        result = await run_with_resettable_deadline(
             agent.invoke_async(
                 task_prompt,
                 invocation_state={
@@ -754,38 +896,73 @@ async def run_image_generation_agent(
                     "user_id": user_id,
                     "style": style,
                 },
+                cancel_signal=cancel_signal,
                 limits=limits,
             ),
-            timeout=settings.image_agent_timeout_seconds,
+            watchdog,
+            cancel_signal=cancel_signal,
         )
         final_text = str(result).strip()
     except Exception as exc:
-        err_msg = (
-            f"Image generation agent timed out after {settings.image_agent_timeout_seconds:.0f}s."
-            if isinstance(exc, TimeoutError)
-            else f"Image generation agent failed ({type(exc).__name__}): {exc}"
+        existing_attempts = list(local_wm.get("generated_image_attempts") or [])
+        existing_store: dict[str, tuple[str, bytes]] = dict(
+            local_wm.get("_generated_image_bytes") or {}
         )
-        logger.warning("image_agent_failed err=%s", exc)
-        if parent_wm is not None:
-            parent_wm.merge_child_trace(local_wm)
-            parent_wm.record_trace(
+        has_completed_image = any(
+            isinstance(item, dict) and str(item.get("image_id") or "") in existing_store
+            for item in existing_attempts
+        )
+        if isinstance(exc, TimeoutError) and has_completed_image:
+            final_text = (
+                f"Timed out after {per_iteration_timeout:.0f}s during refinement; "
+                f"returned best completed image from iteration {len(existing_attempts)}."
+            )
+            logger.warning(
+                "image_agent_timeout_fallback attempts=%d resets=%d err=%s",
+                len(existing_attempts),
+                watchdog.reset_count,
+                exc,
+            )
+            local_wm.record_trace(
                 IMAGE_GENERATION_AGENT_NAME,
                 "subagent",
-                "generate_image_error",
-                prompt=prompt[:140],
+                "generate_image_timeout_fallback",
+                attempts=len(existing_attempts),
+                resets=watchdog.reset_count,
+                timeout_seconds=per_iteration_timeout,
+            )
+        else:
+            err_msg = (
+                f"Image generation agent timed out after {per_iteration_timeout:.0f}s."
+                if isinstance(exc, TimeoutError)
+                else f"Image generation agent failed ({type(exc).__name__}): {exc}"
+            )
+            logger.warning(
+                "image_agent_failed type=%s resets=%d err=%s",
+                type(exc).__name__,
+                watchdog.reset_count,
+                exc,
+            )
+            if parent_wm is not None:
+                parent_wm.merge_child_trace(local_wm)
+                parent_wm.record_trace(
+                    IMAGE_GENERATION_AGENT_NAME,
+                    "subagent",
+                    "generate_image_error",
+                    prompt=prompt[:140],
+                    style=style,
+                    error=err_msg,
+                )
+            return ImageGenerationResponse(
+                status="failed",
                 style=style,
+                aspect_ratio=eff_ratio,
+                resolution=eff_res,
+                flux_model=flux_model,
+                critic_model=critic_model_used,
+                message=err_msg,
                 error=err_msg,
             )
-        return ImageGenerationResponse(
-            status="failed",
-            style=style,
-            aspect_ratio=eff_ratio,
-            resolution=eff_res,
-            flux_model=flux_model,
-            critic_model=critic_model_used,
-            message=err_msg,
-            error=err_msg,
-        )
     finally:
         if agent is not None and hasattr(agent, "cleanup"):
             with contextlib.suppress(Exception):
@@ -961,6 +1138,13 @@ def build_generate_image_tool(
             if style.strip().lower() in {"auto", "explanatory", "knowledge_card"}
             else "auto"
         )
+        raw_extend = tool_context.invocation_state.get(IMAGE_DEADLINE_RESET_CALLBACK_KEY)
+        extend_parent: Callable[[float], None] | None = (
+            raw_extend if callable(raw_extend) else None
+        )
+        if extend_parent is not None:
+            with contextlib.suppress(Exception):
+                extend_parent(float(settings.image_agent_timeout_seconds))
 
         outcome = await run_image_generation_agent(
             settings=settings,
@@ -977,6 +1161,7 @@ def build_generate_image_tool(
             image_store=image_store,
             parent_wm=parent_wm,
             decision_service=decision_service,
+            on_timeout_reset=extend_parent,
         )
 
         if outcome.status == "generated" and (outcome.image_url or outcome.image_data_url):

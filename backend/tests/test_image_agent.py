@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -333,4 +334,334 @@ async def test_flux_api_errors_capped_by_max_iterations() -> None:
         )
     assert res.status == "failed"
     assert http_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_critique_iterations_reset_timeout_from_scratch() -> None:
+    """Each new critique iteration resets image_agent_timeout_seconds so multi-pass refinement succeeds."""
+    call_count = 0
+
+    async def slow_per_iteration_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        if request.method == "POST" and str(request.url) == "https://openrouter.ai/api/v1/images":
+            call_count += 1
+            # 3 iterations * 0.15s = 0.45s > single-iteration timeout (0.25s)
+            await asyncio.sleep(0.15)
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "b64_json": base64.b64encode(TINY_PNG_BYTES).decode("ascii"),
+                            "media_type": "image/png",
+                        }
+                    ],
+                    "usage": {"cost": 0.041},
+                },
+            )
+        return httpx.Response(404)
+
+    turn = 0
+
+    def three_pass_critic(messages: Any, _specs: Any, _sp: str) -> dict[str, Any]:
+        nonlocal turn
+        ids = _extract_image_ids(messages)
+        turn += 1
+        if turn == 1:
+            return {"tool_calls": [{"name": "generate_flux_image", "input": {"prompt": "draft 1"}}]}
+        if turn == 2:
+            return {
+                "tool_calls": [
+                    {
+                        "name": "generate_flux_image",
+                        "input": {"prompt": "draft 2 with cleaner labels", "reference_image_id": ids[-1]},
+                    }
+                ]
+            }
+        if turn == 3:
+            return {
+                "tool_calls": [
+                    {
+                        "name": "generate_flux_image",
+                        "input": {"prompt": "draft 3 final polish", "reference_image_id": ids[-1]},
+                    }
+                ]
+            }
+        if turn == 4:
+            return {
+                "tool_calls": [
+                    {
+                        "name": "select_final_image",
+                        "input": {
+                            "image_id": ids[-1],
+                            "quality_score": 5,
+                            "critique": "Iteration 3 resolved every issue.",
+                            "caption": "Final polished diagram",
+                            "style_used": "explanatory",
+                        },
+                    }
+                ]
+            }
+        return {"text": "Selected iteration 3."}
+
+    cfg = Settings(
+        openrouter_api_key="or-test-key",
+        image_agent_timeout_seconds=0.25,
+        image_agent_max_iterations=3,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_per_iteration_handler)) as client:
+        res = await run_image_generation_agent(
+            settings=cfg,
+            model_factory=_RoleRoutingModelFactory(
+                cfg, image_agent_model=SequenceStubModel(responder=three_pass_critic)
+            ),
+            prompt="Diagram of attention",
+            style="explanatory",
+            max_iterations=3,
+            http_client=client,
+        )
+
+    assert call_count == 3
+    assert res.status == "generated"
+    assert res.attempts == 3
+    assert res.quality_score == 5
+    assert res.prompt_used == "draft 3 final polish"
+
+
+@pytest.mark.asyncio
+async def test_single_stalled_iteration_still_times_out() -> None:
+    """A stalled first iteration still terminates cleanly when image_agent_timeout_seconds elapses."""
+
+    async def stalled_handler(request: httpx.Request) -> httpx.Response:  # noqa: ARG001
+        await asyncio.sleep(1.5)
+        return httpx.Response(500)
+
+    stub = SequenceStubModel(
+        steps=[
+            {"tool_calls": [{"name": "generate_flux_image", "input": {"prompt": "stalled attempt"}}]},
+            {"text": "Done."},
+        ]
+    )
+    cfg = Settings(
+        openrouter_api_key="or-test-key",
+        image_agent_timeout_seconds=0.2,
+        image_agent_max_iterations=3,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stalled_handler)) as client:
+        res = await run_image_generation_agent(
+            settings=cfg,
+            model_factory=_RoleRoutingModelFactory(cfg, image_agent_model=stub),
+            prompt="Stalled diagram",
+            max_iterations=3,
+            http_client=client,
+        )
+
+    assert res.status == "failed"
+    assert res.attempts == 0
+    assert "timed out" in (res.error or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_timeout_during_refinement_preserves_completed_image(tmp_path: Path) -> None:
+    """If iteration 2 times out after iteration 1 already succeeded, persist and return iteration 1."""
+    call_count = 0
+
+    async def second_attempt_stalls(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        if request.method == "POST" and str(request.url) == "https://openrouter.ai/api/v1/images":
+            call_count += 1
+            if call_count == 1:
+                await asyncio.sleep(0.03)
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "b64_json": base64.b64encode(TINY_PNG_BYTES).decode("ascii"),
+                                "media_type": "image/png",
+                            }
+                        ],
+                        "usage": {"cost": 0.041},
+                    },
+                )
+            await asyncio.sleep(1.5)
+        return httpx.Response(404)
+
+    turn = 0
+
+    def refine_then_stall_critic(messages: Any, _specs: Any, _sp: str) -> dict[str, Any]:
+        nonlocal turn
+        ids = _extract_image_ids(messages)
+        turn += 1
+        if turn == 1:
+            return {"tool_calls": [{"name": "generate_flux_image", "input": {"prompt": "attempt 1"}}]}
+        return {
+            "tool_calls": [
+                {
+                    "name": "generate_flux_image",
+                    "input": {"prompt": "attempt 2 stalled", "reference_image_id": ids[-1]},
+                }
+            ]
+        }
+
+    img_store = LocalGeneratedImageStore(tmp_path / "images")
+    cfg = Settings(
+        openrouter_api_key="or-test-key",
+        image_agent_timeout_seconds=0.22,
+        image_agent_max_iterations=3,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(second_attempt_stalls)) as client:
+        res = await run_image_generation_agent(
+            settings=cfg,
+            model_factory=_RoleRoutingModelFactory(
+                cfg, image_agent_model=SequenceStubModel(responder=refine_then_stall_critic)
+            ),
+            prompt="Muscle synthesis pathway",
+            style="explanatory",
+            max_iterations=3,
+            http_client=client,
+            image_store=img_store,
+        )
+
+    assert call_count == 2
+    assert res.status == "generated"
+    assert res.attempts == 1
+    assert res.prompt_used == "attempt 1"
+    assert res.image_url.startswith("/api/images/")
+    assert img_store.get(res.image_id) == (TINY_PNG_BYTES, "image/png")
+    assert "timed out" in res.critique.lower()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_invoke_and_stream_extend_deadline_for_image_iterations(
+    tmp_path: Path,
+) -> None:
+    """Both invoke() and invoke_stream() extend their outer deadline when generate_image iterates."""
+
+    async def multi_iter_flux(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and str(request.url) == "https://openrouter.ai/api/v1/images":
+            # 3 iterations * 0.14s = 0.42s > BOTH image_agent_timeout (0.25s) and request_timeout (0.35s)
+            await asyncio.sleep(0.14)
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "b64_json": base64.b64encode(TINY_PNG_BYTES).decode("ascii"),
+                            "media_type": "image/png",
+                        }
+                    ],
+                    "usage": {"cost": 0.041},
+                },
+            )
+        return httpx.Response(404)
+
+    def _make_critic() -> SequenceStubModel:
+        turn = 0
+
+        def _respond(messages: Any, _specs: Any, _sp: str) -> dict[str, Any]:
+            nonlocal turn
+            ids = _extract_image_ids(messages)
+            turn += 1
+            if turn <= 3:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "generate_flux_image",
+                            "input": {
+                                "prompt": f"diagram v{turn}",
+                                **({"reference_image_id": ids[-1]} if ids else {}),
+                            },
+                        }
+                    ]
+                }
+            if turn == 4:
+                return {
+                    "tool_calls": [
+                        {
+                            "name": "select_final_image",
+                            "input": {
+                                "image_id": ids[-1],
+                                "quality_score": 5,
+                                "critique": "Approved on v3.",
+                                "caption": "Refined diagram",
+                                "style_used": "explanatory",
+                            },
+                        }
+                    ]
+                }
+            return {"text": "Done."}
+
+        return SequenceStubModel(responder=_respond)
+
+    cfg = Settings(
+        openrouter_api_key="or-test-key",
+        data_dir=str(tmp_path / "data"),
+        enable_decision_model=False,
+        enable_image_agent=True,
+        request_timeout_seconds=0.35,
+        image_agent_timeout_seconds=0.25,
+        image_agent_max_iterations=3,
+    )
+    store = create_local_dynamodb_paper_store(tmp_path / "store")
+    traces = LocalTraceStore(tmp_path / "traces")
+
+    # 1. Non-streaming invoke()
+    orch_invoke = SequenceStubModel(
+        steps=[
+            {"tool_calls": [{"name": "generate_image", "input": {"request": "Explain attention"}}]},
+            {"text": "Here is your refined diagram."},
+        ]
+    )
+    sys_invoke = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=traces,
+        model_factory=_RoleRoutingModelFactory(
+            cfg, orchestrator_model=orch_invoke, image_agent_model=_make_critic()
+        ),
+        paper_search_mcp_client=None,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(multi_iter_flux)) as client:
+        out = await sys_invoke.invoke(
+            "Generate an explanatory diagram",
+            user_id="u1",
+            session_id="s-invoke",
+            http_client=client,
+        )
+    assert len(out.visuals) == 1
+    assert out.visuals[0].kind == "generated_image"
+    assert out.visuals[0].image_url.startswith("/api/images/")
+
+    # 2. Streaming invoke_stream() parity
+    orch_stream = SequenceStubModel(
+        steps=[
+            {"tool_calls": [{"name": "generate_image", "input": {"request": "Explain attention"}}]},
+            {"text": "Here is your streamed refined diagram."},
+        ]
+    )
+    sys_stream = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=traces,
+        model_factory=_RoleRoutingModelFactory(
+            cfg, orchestrator_model=orch_stream, image_agent_model=_make_critic()
+        ),
+        paper_search_mcp_client=None,
+    )
+    done_event: dict[str, Any] | None = None
+    async with httpx.AsyncClient(transport=httpx.MockTransport(multi_iter_flux)) as client:
+        async for ev in sys_stream.invoke_stream(
+            "Generate an explanatory diagram",
+            user_id="u1",
+            session_id="s-stream",
+            http_client=client,
+        ):
+            if ev.get("type") == "done":
+                done_event = ev
+    assert done_event is not None
+    assert len(done_event.get("visuals") or []) == 1
+    assert done_event["visuals"][0]["kind"] == "generated_image"
+    assert done_event["visuals"][0]["image_url"].startswith("/api/images/")
+
 

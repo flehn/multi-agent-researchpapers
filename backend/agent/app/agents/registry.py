@@ -654,6 +654,7 @@ def build_agents_overview(
         system_prompt=IMAGE_GENERATION_SYSTEM_PROMPT,
         dynamic_prompt_notes=[
             "Supports two archetypes: `explanatory` (conceptual diagrams/illustrations) and `knowledge_card` (text-free editorial art).",
+            "Per-iteration timeout resets from scratch whenever the critic starts a new refinement pass (capped below the 300s HTTP ceiling) and preserves completed attempts on timeout.",
         ],
         tools=image_tools,
         skill_names=[],
