@@ -116,6 +116,11 @@ from app.loop.hooks import (
     extract_loaded_skills,
 )
 from app.loop.middleware import register_loop_middlewares
+from app.loop.safety_guard import (
+    ModelInputSafetyGuardHook,
+    build_safety_guard_summary,
+    record_pre_screened_inputs,
+)
 from app.loop.working_memory import (
     WORKING_MEMORY_STATE_KEY,
     SharedWorkingMemory,
@@ -1364,6 +1369,7 @@ class AgentSystemFactory:
                     model_factory=self.model_factory,
                     image_store=self.image_store,
                     http_client=http_client,
+                    decision_service=self.decision_service,
                 )
             )
         if include_paper_search_mcp and self._paper_search_mcp_client is not None:
@@ -1646,6 +1652,13 @@ class AgentSystemFactory:
             else self.settings.max_tool_calls_per_invocation
         )
 
+        safety_guard = ModelInputSafetyGuardHook(
+            agent_name="paper_agent",
+            decision_service=self.decision_service,
+            settings=self.settings,
+            default_working_memory=working_memory,
+        )
+
         agent_kwargs: dict[str, Any] = {
             "name": "paper_agent",
             "model": self.model_factory.build(
@@ -1665,7 +1678,8 @@ class AgentSystemFactory:
                 ToolQuotaHook(
                     agent_name="paper_agent",
                     max_tool_calls=effective_tool_quota,
-                )
+                ),
+                safety_guard,
             ],
             "callback_handler": None,
         }
@@ -1690,7 +1704,12 @@ class AgentSystemFactory:
         initial_skills = extract_loaded_skills(agent)
         if initial_skills:
             working_memory.set_loaded_skills(initial_skills)
-        register_loop_middlewares(agent, agent_name="paper_agent", working_memory=working_memory)
+        register_loop_middlewares(
+            agent,
+            agent_name="paper_agent",
+            working_memory=working_memory,
+            safety_guard=safety_guard,
+        )
         return agent
 
     async def _run_ingestion_gate(
@@ -1760,6 +1779,7 @@ class AgentSystemFactory:
             http_client=http_client,
             parent_wm=wm,
             scihub_mcp_client=self._scihub_mcp_client,
+            decision_service=self.decision_service,
         )
         saved_papers: list[PaperMetadata] = []
         for sid in dl_result.saved_paper_ids:
@@ -1874,6 +1894,7 @@ class AgentSystemFactory:
             user_id=user_id,
             http_client=http_client,
             parent_wm=wm,
+            decision_service=self.decision_service,
         )
         discovered_preview = [
             {
@@ -1954,6 +1975,7 @@ class AgentSystemFactory:
             http_client=http_client,
             image_store=self.image_store,
             parent_wm=wm,
+            decision_service=self.decision_service,
         )
         self._save_trace(
             self._build_trace_record(
@@ -2112,6 +2134,7 @@ class AgentSystemFactory:
                         stash_workspace=stash_workspace,
                         parent_wm=wm,
                         scihub_mcp_client=self._scihub_mcp_client,
+                        decision_service=self.decision_service,
                     )
                 finally:
                     await stash_workspace.flush_and_cleanup()
@@ -2386,6 +2409,7 @@ class AgentSystemFactory:
                         http_client=http_client,
                         added_by_user_id=user_id,
                         scihub_mcp_client=self._scihub_mcp_client,
+                        decision_service=self.decision_service,
                     ),
                 ]
             agent = self._build_paper_agent(
@@ -3043,6 +3067,7 @@ class AgentSystemFactory:
                         on_progress=_on_progress,
                         added_by_user_id=user_id,
                         scihub_mcp_client=self._scihub_mcp_client,
+                        decision_service=self.decision_service,
                     ),
                 ]
             agent = self._build_paper_agent(
@@ -3573,6 +3598,7 @@ class AgentSystemFactory:
                             added_by_user_id=user_id,
                             model_id_override=model_override,
                             scihub_mcp_client=self._scihub_mcp_client,
+                            decision_service=self.decision_service,
                         )
                         try:
                             async for ev in self._stream_ingestion_agent(
@@ -3943,6 +3969,8 @@ class AgentSystemFactory:
                 selected_skills=list(routing.selected_skills),
                 prompt_injection_prob=round(routing.prompt_injection_prob, 4),
                 is_prompt_injection=routing.is_prompt_injection,
+                harmful_behavior_prob=round(routing.harmful_behavior_prob, 4),
+                is_harmful_behavior=routing.is_harmful_behavior,
                 attached_images=len(images or []),
                 latency_ms=routing.latency_ms,
             )
@@ -3953,11 +3981,30 @@ class AgentSystemFactory:
                 phase="routing",
                 text=(
                     f"Decision 1: prompt_injection={routing.is_prompt_injection}, "
+                    f"harmful_behavior={routing.is_harmful_behavior}, "
                     f"needs_rag={routing.needs_rag} ({routing.needs_rag_prob:.0%}), "
                     f"skills=[{skills_summary}]."
                 ),
             )
         return routing
+
+    @staticmethod
+    def _routing_block_reason(routing: QueryRoutingDecision | None) -> str | None:
+        if routing is None:
+            return None
+        if routing.is_prompt_injection:
+            return (
+                "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
+                f"(p={routing.prompt_injection_prob:.2f}, "
+                f"confidence={routing.prompt_injection_confidence:.2f})."
+            )
+        if routing.is_harmful_behavior:
+            return (
+                "Request rejected by Gemini Decision 1 security gate: harmful behavior detected "
+                f"(p={routing.harmful_behavior_prob:.2f}, "
+                f"confidence={routing.harmful_behavior_confidence:.2f})."
+            )
+        return None
 
     async def _run_claim_verification(
         self,
@@ -4387,14 +4434,10 @@ class AgentSystemFactory:
                 images=images,
                 explicit_paper_ids=paper_ids,
             )
-            if routing is not None and routing.is_prompt_injection:
+            block_reason = self._routing_block_reason(routing)
+            if block_reason is not None and routing is not None:
                 if prefetch_task is not None and not prefetch_task.done():
                     prefetch_task.cancel()
-                reason = (
-                    "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
-                    f"(p={routing.prompt_injection_prob:.2f}, "
-                    f"confidence={routing.prompt_injection_confidence:.2f})."
-                )
                 self._save_trace(
                     self._build_trace_record(
                         wm,
@@ -4405,13 +4448,13 @@ class AgentSystemFactory:
                         session_id=session_id,
                         user_id=user_id,
                         input_summary=prompt,
-                        output_summary=reason,
-                        error=reason,
+                        output_summary=block_reason,
+                        error=block_reason,
                         metrics={"decisions": {"routing": routing.to_dict()}},
                     )
                 )
                 return InvocationOutput(
-                    answer=reason,
+                    answer=block_reason,
                     stop_reason="rejected",
                     session_id=session_id,
                     user_id=user_id,
@@ -4425,6 +4468,8 @@ class AgentSystemFactory:
                 routing=routing,
                 paper_ids=paper_ids,
             )
+            if routing is not None:
+                record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
 
             enable_rag = routing.needs_rag if routing is not None else True
             if not enable_rag and prefetch_task is not None:
@@ -4556,11 +4601,19 @@ class AgentSystemFactory:
             decisions_payload: dict[str, Any] = {}
             if routing is not None:
                 decisions_payload["routing"] = routing.to_dict()
-            claim_verif = await self._run_claim_verification_bounded(
-                wm,
-                answer=answer,
-                cited_paper_ids=cited_paper_ids,
-                structured_answer=structured_answer,
+            safety_summary = build_safety_guard_summary(wm)
+            if safety_summary is not None:
+                decisions_payload["safety_guard"] = safety_summary
+            safety_blocked_reason = wm.get("safety_blocked_reason")
+            claim_verif = (
+                None
+                if safety_blocked_reason
+                else await self._run_claim_verification_bounded(
+                    wm,
+                    answer=answer,
+                    cited_paper_ids=cited_paper_ids,
+                    structured_answer=structured_answer,
+                )
             )
             if claim_verif is not None:
                 decisions_payload["claim_verification"] = claim_verif
@@ -4581,16 +4634,18 @@ class AgentSystemFactory:
             input_summary = (
                 f"{prompt} (+{len(images)} image(s))" if images else prompt
             )
+            trace_status = "rejected" if safety_blocked_reason else "ok"
             trace_record = self._build_trace_record(
                 wm,
                 trace_id=trace_id,
                 action="ask",
-                status="ok",
+                status=trace_status,
                 started_at_ms=started_ms,
                 session_id=session_id,
                 user_id=user_id,
                 input_summary=input_summary,
                 output_summary=answer,
+                error=str(safety_blocked_reason) if safety_blocked_reason else None,
                 sources=sources_payload,
                 metrics=metrics_summary,
             )
@@ -4636,7 +4691,7 @@ class AgentSystemFactory:
                 )
             return InvocationOutput(
                 answer=answer,
-                stop_reason=str(result.stop_reason),
+                stop_reason="rejected" if safety_blocked_reason else str(result.stop_reason),
                 session_id=session_id,
                 user_id=user_id,
                 structured_answer=structured_answer,
@@ -4827,14 +4882,10 @@ class AgentSystemFactory:
                 images=images,
                 explicit_paper_ids=paper_ids,
             )
-            if routing is not None and routing.is_prompt_injection:
+            block_reason = self._routing_block_reason(routing)
+            if block_reason is not None and routing is not None:
                 if prefetch_task is not None and not prefetch_task.done():
                     prefetch_task.cancel()
-                reason = (
-                    "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
-                    f"(p={routing.prompt_injection_prob:.2f}, "
-                    f"confidence={routing.prompt_injection_confidence:.2f})."
-                )
                 self._save_trace(
                     self._build_trace_record(
                         wm,
@@ -4845,18 +4896,20 @@ class AgentSystemFactory:
                         session_id=session_id,
                         user_id=user_id,
                         input_summary=prompt,
-                        output_summary=reason,
-                        error=reason,
+                        output_summary=block_reason,
+                        error=block_reason,
                         metrics={"decisions": {"routing": routing.to_dict()}},
                     )
                 )
                 yield {
                     "type": "done",
-                    "answer": reason,
+                    "response": block_reason,
+                    "answer": block_reason,
                     "session_id": session_id,
                     "sources": [],
+                    "decisions": {"routing": routing.to_dict()},
                     "metrics": {"decisions": {"routing": routing.to_dict()}},
-                    "loop_trace": wm.get_trace(),
+                    "loop_trace": [entry.to_dict() for entry in wm.get_trace()],
                     "timestamp_ms": int(time.time() * 1000),
                 }
                 return
@@ -4866,6 +4919,8 @@ class AgentSystemFactory:
                 routing=routing,
                 paper_ids=paper_ids,
             )
+            if routing is not None:
+                record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
             if routing is not None:
                 skills_label = (
                     ", ".join(routing.selected_skills) if routing.selected_skills else "none"
@@ -5176,11 +5231,19 @@ class AgentSystemFactory:
             decisions_payload: dict[str, Any] = {}
             if routing is not None:
                 decisions_payload["routing"] = routing.to_dict()
-            claim_verif = await self._run_claim_verification_bounded(
-                wm,
-                answer=answer,
-                cited_paper_ids=cited_paper_ids,
-                structured_answer=structured_answer,
+            safety_summary = build_safety_guard_summary(wm)
+            if safety_summary is not None:
+                decisions_payload["safety_guard"] = safety_summary
+            safety_blocked_reason = wm.get("safety_blocked_reason")
+            claim_verif = (
+                None
+                if safety_blocked_reason
+                else await self._run_claim_verification_bounded(
+                    wm,
+                    answer=answer,
+                    cited_paper_ids=cited_paper_ids,
+                    structured_answer=structured_answer,
+                )
             )
             if claim_verif is not None:
                 decisions_payload["claim_verification"] = claim_verif
@@ -5208,12 +5271,13 @@ class AgentSystemFactory:
                 wm,
                 trace_id=trace_id,
                 action="ask",
-                status="ok",
+                status="rejected" if safety_blocked_reason else "ok",
                 started_at_ms=started_ms,
                 session_id=session_id,
                 user_id=user_id,
                 input_summary=input_summary,
                 output_summary=output_summary,
+                error=str(safety_blocked_reason) if safety_blocked_reason else None,
                 sources=sources_payload,
                 metrics=metrics_summary,
             )

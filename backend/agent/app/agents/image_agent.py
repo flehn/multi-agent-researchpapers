@@ -41,11 +41,13 @@ from paper_core.models import (
 from strands import Agent, ToolContext, tool
 from strands.types.agent import Limits
 
+from app.agents.decisions import DecisionService
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names
 from app.config import Settings
 from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook
 from app.loop.middleware import register_loop_middlewares
+from app.loop.safety_guard import ModelInputSafetyGuardHook
 from app.loop.working_memory import (
     WORKING_MEMORY_STATE_KEY,
     SharedWorkingMemory,
@@ -558,6 +560,7 @@ def build_image_generation_agent(
     max_iterations: int,
     http_client: httpx.AsyncClient | None = None,
     model_id_override: str | None = None,
+    decision_service: DecisionService | None = None,
 ) -> tuple[Agent, str]:
     """Build an isolated multimodal ``image_generation_agent`` backed by a VLM + FLUX 3 tool."""
     tools = build_image_generation_tools(
@@ -585,6 +588,21 @@ def build_image_generation_agent(
     )
 
     working_memory.set_system_prompt(IMAGE_GENERATION_SYSTEM_PROMPT)
+    hooks: list[Any] = [
+        ToolQuotaHook(
+            agent_name=IMAGE_GENERATION_AGENT_NAME,
+            max_tool_calls=max(settings.image_agent_max_tool_calls, max_iterations * 2 + 2),
+        )
+    ]
+    safety_guard: ModelInputSafetyGuardHook | None = None
+    if decision_service is not None:
+        safety_guard = ModelInputSafetyGuardHook(
+            agent_name=IMAGE_GENERATION_AGENT_NAME,
+            decision_service=decision_service,
+            settings=settings,
+            default_working_memory=working_memory,
+        )
+        hooks.append(safety_guard)
     agent = Agent(
         name=IMAGE_GENERATION_AGENT_NAME,
         model=model,
@@ -596,18 +614,14 @@ def build_image_generation_agent(
                 default_working_memory=working_memory,
             )
         ],
-        hooks=[
-            ToolQuotaHook(
-                agent_name=IMAGE_GENERATION_AGENT_NAME,
-                max_tool_calls=max(settings.image_agent_max_tool_calls, max_iterations * 2 + 2),
-            )
-        ],
+        hooks=hooks,
         callback_handler=None,
     )
     register_loop_middlewares(
         agent,
         agent_name=IMAGE_GENERATION_AGENT_NAME,
         working_memory=working_memory,
+        safety_guard=safety_guard,
     )
     return agent, critic_model_used
 
@@ -629,6 +643,7 @@ async def run_image_generation_agent(
     image_store: GeneratedImageStore | None = None,
     parent_wm: SharedWorkingMemory | None = None,
     openrouter_api_key: str | None = None,
+    decision_service: DecisionService | None = None,
 ) -> ImageGenerationResponse:
     """Run ``image_generation_agent`` standalone or as a subagent.
 
@@ -694,6 +709,7 @@ async def run_image_generation_agent(
             default_output_format=eff_fmt,
             max_iterations=eff_max_iter,
             http_client=http_client,
+            decision_service=decision_service,
         )
         result = await asyncio.wait_for(
             agent.invoke_async(
@@ -876,6 +892,7 @@ def build_generate_image_tool(
     model_factory: ModelProviderFactory,
     image_store: GeneratedImageStore | None = None,
     http_client: httpx.AsyncClient | None = None,
+    decision_service: DecisionService | None = None,
 ) -> Any:
     """Build the ``generate_image`` Agents-as-Tools wrapper around ``image_generation_agent``."""
 
@@ -924,6 +941,7 @@ def build_generate_image_tool(
             http_client=http_client,
             image_store=image_store,
             parent_wm=parent_wm,
+            decision_service=decision_service,
         )
 
         if outcome.status == "generated" and (outcome.image_url or outcome.image_data_url):

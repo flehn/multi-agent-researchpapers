@@ -30,7 +30,7 @@ flowchart TB
 
     subgraph Models["Model, Embedding & Reranking APIs"]
         VLM["OpenRouter / Gemini 4 Neon\nor Amazon Bedrock Claude"]
-        Decision["gemini-decision-2\nIngestion Gatekeeper · Query Router\nClaim Verifier · Fact Verification"]
+        Decision["gemini-decision-2\nIngestion Gatekeeper · Query Router\nIn-Loop Safety Guard · Claim Verifier"]
         Embed["Embeddings (2048-d)\nnvidia/nemotron-3.5-embed-1b (OpenRouter)"]
         Rerank["Two-Stage Reranker Chain\nPrimary: Amazon Bedrock Cohere Rerank v3.5\nFallback: Gemma / Gemini Embedding (google/gemini-embedding-2)"]
     end

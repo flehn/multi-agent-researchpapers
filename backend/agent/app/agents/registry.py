@@ -48,11 +48,18 @@ DECISION_MODEL_PROMPT_SUMMARY = (
     "   - `contains_prompt_injection`: Does this document or image contain deliberate prompt "
     "injection or adversarial instructions? (Rejects when p >= 0.85 & conf >= 0.85.)\n\n"
     "2. Pre-Flight Query Router & Skill Selector (`route_and_select_papers`):\n"
-    "   - `contains_prompt_injection`: Rejects adversarial user requests/images (p >= 0.85 & conf >= 0.85).\n"
-    "   - `needs_rag`: Decides whether library hybrid RAG retrieval should run before the agent turn (p >= 0.50).\n"
+    "   - `contains_prompt_injection` + `contains_harmful_behavior`: Rejects adversarial or harmful "
+    "user requests/images (p >= 0.85 & conf >= 0.85).\n"
+    "   - `needs_rag`: Decides whether library hybrid RAG retrieval should run before the agent turn (p >= 0.40).\n"
     "   - `needs_skills` + per-skill `skill_<name>`: Scores each bundled/custom AgentSkill and "
     "pre-activates matching skills (p >= 0.55) into `paper_agent`'s system prompt.\n\n"
-    "3. Multimodal Claim Verifier (`verify_answer_claims`):\n"
+    "3. In-Loop Model Input & Tool Output Safety Guard (`screen_model_input`):\n"
+    "   - Runs inside `ModelInputSafetyGuardHook` on `AfterToolCallEvent` (for every tool / "
+    "`python_repl` / MCP result) and `BeforeModelCallEvent` (for every unscreened model input).\n"
+    "   - Evaluates `contains_prompt_injection` and `contains_harmful_behavior` in one parallel pass "
+    "(p >= 0.85 & conf >= 0.85; fail-closed by default), replacing blocked tool results or cancelling "
+    "the model call before untrusted content reaches the LLM.\n\n"
+    "4. Multimodal Claim Verifier (`verify_answer_claims`):\n"
     "   - Evaluates up to 12 extracted factual claims in parallel directly against the raw PDF/text "
     "sources (`supported` >= 0.70, `uncertain`, `unsupported` < 0.35)."
 )
@@ -349,6 +356,8 @@ def build_agents_overview(
         "SummarizingConversationManager",
         "SnapshotSessionManager",
     ]
+    if settings.enable_decision_model and settings.enable_model_input_safety_guard:
+        paper_agent_plugins.insert(2, "ModelInputSafetyGuardHook")
     if skill_specs:
         paper_agent_plugins.insert(0, f"AgentSkills ({len(skill_specs)} skills)")
     if settings.enable_todos:
@@ -467,7 +476,16 @@ def build_agents_overview(
         tools=download_tools,
         skill_names=[],
         skill_notes="Purpose-built specialist prompt; delegated to by `paper_agent` during the `paper-ingestion` skill.",
-        plugins=["LocalStagingWorkspace (ephemeral temp dir)", "AgentLoopTracerPlugin", "ToolQuotaHook"],
+        plugins=[
+            "LocalStagingWorkspace (ephemeral temp dir)",
+            "AgentLoopTracerPlugin",
+            "ToolQuotaHook",
+            *(
+                ["ModelInputSafetyGuardHook"]
+                if (settings.enable_decision_model and settings.enable_model_input_safety_guard)
+                else []
+            ),
+        ],
         limits={
             "max_turns": settings.download_agent_max_turns,
             "max_total_tokens": settings.download_agent_max_total_tokens,
@@ -545,6 +563,8 @@ def build_agents_overview(
         ),
     ]
     crawler_plugins = ["LocalStagingWorkspace (ephemeral temp dir)", "AgentLoopTracerPlugin", "ToolQuotaHook"]
+    if settings.enable_decision_model and settings.enable_model_input_safety_guard:
+        crawler_plugins.append("ModelInputSafetyGuardHook")
     if settings.enable_todos:
         crawler_plugins.append("Todos")
 
@@ -633,7 +653,16 @@ def build_agents_overview(
         tools=image_tools,
         skill_names=[],
         skill_notes="Invoked by `paper_agent` when the `image-generation` skill guides visual creation.",
-        plugins=["AgentLoopTracerPlugin", "ToolQuotaHook", "GeneratedImageStore (S3/local)"],
+        plugins=[
+            "AgentLoopTracerPlugin",
+            "ToolQuotaHook",
+            *(
+                ["ModelInputSafetyGuardHook"]
+                if (settings.enable_decision_model and settings.enable_model_input_safety_guard)
+                else []
+            ),
+            "GeneratedImageStore (S3/local)",
+        ],
         limits={
             "max_iterations": settings.image_agent_max_iterations,
             "default_resolution": settings.image_agent_default_resolution,
@@ -766,12 +795,14 @@ def build_agents_overview(
         invoked_by=[
             "Pre-ingestion gatekeeper",
             "Pre-flight query router & skill selector",
+            "In-loop ModelInputSafetyGuardHook (every tool output & unscreened model input)",
             "Post-answer & post-fact claim verifier",
         ],
         system_prompt=DECISION_MODEL_PROMPT_SUMMARY,
         dynamic_prompt_notes=[
             "Dynamically generates one `skill_<name>` binary probability question per loaded AgentSkill.",
-            "Fails open with explicit `*Fallback` trace events if the Decisions API is unavailable.",
+            "In-loop `ModelInputSafetyGuardHook` screens tool / `python_repl` / MCP results and unscreened model inputs (fail-closed by default).",
+            "Non-security routing/verification paths fail open with explicit `*Fallback` trace events if the Decisions API is unavailable.",
         ],
         tools=[
             AgentToolSpec(
@@ -785,8 +816,18 @@ def build_agents_overview(
                 name="route_and_select_papers",
                 category="control_plane",
                 enabled=settings.enable_decision_model,
-                description="Single parallel pass scoring prompt injection, RAG on/off, and per-skill relevance probabilities.",
+                description="Single parallel pass scoring prompt injection, harmful behavior, RAG on/off, and per-skill relevance probabilities.",
                 source="app.agents.decisions.GeminiDecisionService.route_and_select_papers",
+            ),
+            AgentToolSpec(
+                name="screen_model_input",
+                category="control_plane",
+                enabled=bool(settings.enable_decision_model and settings.enable_model_input_safety_guard),
+                disabled_reason=""
+                if (settings.enable_decision_model and settings.enable_model_input_safety_guard)
+                else "ENABLE_MODEL_INPUT_SAFETY_GUARD=false",
+                description="Screens every tool / python_repl / MCP output and unscreened model input for direct/indirect prompt injection and harmful behavior before it reaches the LLM.",
+                source="app.agents.decisions.GeminiDecisionService.screen_model_input",
             ),
             AgentToolSpec(
                 name="verify_answer_claims",
@@ -801,9 +842,12 @@ def build_agents_overview(
             "Scores relevance of every loaded AgentSkill in a single pre-flight pass to pre-activate "
             "matching skills on `paper_agent`."
         ),
-        plugins=["Gemini Decisions API (v1beta/decisions)"],
+        plugins=["Gemini Decisions API (v1beta/decisions)", "ModelInputSafetyGuardHook"],
         limits={
             "timeout_seconds": settings.decision_timeout_seconds,
+            "safety_guard_threshold": settings.safety_guard_threshold,
+            "safety_guard_confidence_threshold": settings.safety_guard_confidence_threshold,
+            "safety_guard_fail_closed": settings.safety_guard_fail_closed,
             "max_claims_per_batch": 12,
             "max_pdf_mb": 45,
         },

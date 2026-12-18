@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import AsyncGenerator, Callable
+from typing import Any
 
 from strands import Agent
 from strands.middleware import ExecuteToolStage, InvokeModelStage
@@ -18,8 +19,9 @@ def register_loop_middlewares(
     agent: Agent,
     agent_name: str,
     working_memory: SharedWorkingMemory | None = None,
+    safety_guard: Any | None = None,
 ) -> None:
-    """Attach non-mutating Wrap telemetry middlewares on InvokeModelStage and ExecuteToolStage."""
+    """Attach telemetry middlewares and optional safety-guard middleware on agent stages."""
 
     async def measure_model_invocation(
         context: InvokeModelContext,
@@ -83,4 +85,6 @@ def register_loop_middlewares(
             )
 
     agent.add_middleware(InvokeModelStage, measure_model_invocation)
+    if safety_guard is not None and callable(getattr(safety_guard, "register_middleware", None)):
+        safety_guard.register_middleware(agent)
     agent.add_middleware(ExecuteToolStage, measure_tool_execution)

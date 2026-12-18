@@ -31,6 +31,7 @@ from strands.types.agent import Limits
 from strands.vended_tools import read as stash_read_tool
 from strands.vended_tools.web_fetch import make_web_fetch
 
+from app.agents.decisions import DecisionService
 from app.agents.mcp import create_scihub_mcp_client
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names, tool_name_of
@@ -38,6 +39,7 @@ from app.agents.tools import build_ingestion_tools
 from app.config import Settings
 from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook
 from app.loop.middleware import register_loop_middlewares
+from app.loop.safety_guard import ModelInputSafetyGuardHook
 from app.loop.working_memory import (
     WORKING_MEMORY_STATE_KEY,
     SharedWorkingMemory,
@@ -195,6 +197,7 @@ def build_paper_download_agent(
     added_by_user_id: str | None = None,
     model_id_override: str | None = None,
     scihub_mcp_client: MCPClient | None = _UNSET,
+    decision_service: DecisionService | None = None,
 ) -> tuple[Agent, str]:
     """Build a lightweight, isolated ``paper_download_agent`` backed by OpenRouter + Stash."""
     # OpenRouter chat-completions models (meta/muse-ember-1.1, thinkingmachines/inkling-2-mini)
@@ -254,6 +257,22 @@ def build_paper_download_agent(
     )
     assert_unique_tool_names(tools, external_tools=external_tools)
 
+    hooks: list[Any] = [
+        ToolQuotaHook(
+            agent_name=PAPER_DOWNLOAD_AGENT_NAME,
+            max_tool_calls=settings.download_agent_max_tool_calls,
+        )
+    ]
+    safety_guard: ModelInputSafetyGuardHook | None = None
+    if decision_service is not None:
+        safety_guard = ModelInputSafetyGuardHook(
+            agent_name=PAPER_DOWNLOAD_AGENT_NAME,
+            decision_service=decision_service,
+            settings=settings,
+            default_working_memory=working_memory,
+        )
+        hooks.append(safety_guard)
+
     agent = Agent(
         name=PAPER_DOWNLOAD_AGENT_NAME,
         model=model,
@@ -266,18 +285,14 @@ def build_paper_download_agent(
                 default_working_memory=working_memory,
             )
         ],
-        hooks=[
-            ToolQuotaHook(
-                agent_name=PAPER_DOWNLOAD_AGENT_NAME,
-                max_tool_calls=settings.download_agent_max_tool_calls,
-            )
-        ],
+        hooks=hooks,
         callback_handler=None,
     )
     register_loop_middlewares(
         agent,
         agent_name=PAPER_DOWNLOAD_AGENT_NAME,
         working_memory=working_memory,
+        safety_guard=safety_guard,
     )
     return agent, model_used
 
@@ -330,6 +345,7 @@ async def run_paper_download_agent(
     stash_workspace: StashWorkspace | None = None,
     parent_wm: SharedWorkingMemory | None = None,
     scihub_mcp_client: MCPClient | None = _UNSET,
+    decision_service: DecisionService | None = None,
 ) -> DownloadAgentResult:
     """Run ``paper_download_agent`` with automatic fallback from primary to secondary OpenRouter model."""
     existing = await paper_store.afind_existing_paper(
@@ -413,6 +429,7 @@ async def run_paper_download_agent(
                 "on_progress": on_progress,
                 "added_by_user_id": user_id,
                 "model_id_override": model_override,
+                "decision_service": decision_service,
             }
             if scihub_mcp_client is not _UNSET:
                 build_call_kwargs["scihub_mcp_client"] = scihub_mcp_client
@@ -582,6 +599,7 @@ def build_acquire_paper_tool(
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     added_by_user_id: str | None = None,
     scihub_mcp_client: MCPClient | None = _UNSET,
+    decision_service: DecisionService | None = None,
 ) -> Any:
     """Build the ``acquire_paper`` Agents-as-Tools wrapper around ``paper_download_agent``."""
 
@@ -623,6 +641,7 @@ def build_acquire_paper_tool(
             stash_workspace=stash_workspace,
             parent_wm=parent_wm,
             scihub_mcp_client=scihub_mcp_client,
+            decision_service=decision_service,
         )
         return json.dumps(
             {

@@ -49,12 +49,14 @@ from strands.vended_plugins.todos import Todos
 from strands.vended_tools import read as stash_read_tool
 from strands.vended_tools.web_fetch import make_web_fetch
 
+from app.agents.decisions import DecisionService
 from app.agents.download_agent import build_acquire_paper_tool
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names, tool_name_of
 from app.config import Settings
 from app.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook
 from app.loop.middleware import register_loop_middlewares
+from app.loop.safety_guard import ModelInputSafetyGuardHook
 from app.loop.working_memory import (
     WORKING_MEMORY_STATE_KEY,
     SharedWorkingMemory,
@@ -356,6 +358,7 @@ def build_reference_crawler_agent(
     allow_acquire: bool = False,
     model_id_override: str | None = None,
     scihub_mcp_client: Any = None,
+    decision_service: DecisionService | None = None,
 ) -> tuple[Agent, str]:
     """Build the ``reference_crawler_agent`` backed by OpenRouter + Strands Stash + Todos."""
     ref_cap = max_refs_per_paper or settings.reference_crawler_max_refs_per_paper
@@ -374,6 +377,7 @@ def build_reference_crawler_agent(
             "http_client": http_client,
             "on_progress": on_progress,
             "added_by_user_id": added_by_user_id,
+            "decision_service": decision_service,
         }
         if scihub_mcp_client is not None:
             acquire_kwargs["scihub_mcp_client"] = scihub_mcp_client
@@ -421,6 +425,22 @@ def build_reference_crawler_agent(
     if settings.enable_todos:
         plugins.append(Todos())
 
+    hooks: list[Any] = [
+        ToolQuotaHook(
+            agent_name=REFERENCE_CRAWLER_AGENT_NAME,
+            max_tool_calls=settings.reference_crawler_max_tool_calls,
+        )
+    ]
+    safety_guard: ModelInputSafetyGuardHook | None = None
+    if decision_service is not None:
+        safety_guard = ModelInputSafetyGuardHook(
+            agent_name=REFERENCE_CRAWLER_AGENT_NAME,
+            decision_service=decision_service,
+            settings=settings,
+            default_working_memory=working_memory,
+        )
+        hooks.append(safety_guard)
+
     agent = Agent(
         name=REFERENCE_CRAWLER_AGENT_NAME,
         model=model,
@@ -428,18 +448,14 @@ def build_reference_crawler_agent(
         tools=tools,
         memory_manager=stash_workspace.memory_manager,
         plugins=plugins,
-        hooks=[
-            ToolQuotaHook(
-                agent_name=REFERENCE_CRAWLER_AGENT_NAME,
-                max_tool_calls=settings.reference_crawler_max_tool_calls,
-            )
-        ],
+        hooks=hooks,
         callback_handler=None,
     )
     register_loop_middlewares(
         agent,
         agent_name=REFERENCE_CRAWLER_AGENT_NAME,
         working_memory=working_memory,
+        safety_guard=safety_guard,
     )
     return agent, model_used
 
@@ -458,6 +474,7 @@ async def run_reference_crawler_agent(
     stash_workspace: StashWorkspace | None = None,
     allow_acquire: bool = False,
     parent_wm: SharedWorkingMemory | None = None,
+    decision_service: DecisionService | None = None,
 ) -> ReferenceCrawlerResult:
     """Run ``reference_crawler_agent`` for one paper with Stash memory, Todos, and fallback."""
     doc = await paper_store.aget(paper_id)
@@ -541,6 +558,7 @@ async def run_reference_crawler_agent(
                 added_by_user_id=user_id,
                 allow_acquire=allow_acquire,
                 model_id_override=model_override,
+                decision_service=decision_service,
             )
             result = await asyncio.wait_for(
                 agent.invoke_async(

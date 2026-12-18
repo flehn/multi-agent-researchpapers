@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     gemini_thinking_level: str = "low"
     gemini_decision_model_id: str = "gemini-decision-2"
     enable_decision_model: bool = True
+    enable_model_input_safety_guard: bool = True
+    safety_guard_fail_closed: bool = True
+    safety_guard_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    safety_guard_confidence_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
     enable_web_search: bool = True
     enable_web_fetch: bool = True
     enable_notebook: bool = True

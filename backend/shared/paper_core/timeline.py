@@ -193,15 +193,33 @@ def _trace_event_to_entry(
             parts.append(f"is_research_paper={d['is_research_paper_prob']:.2f}")
         if isinstance(d.get("is_paywalled_prob"), (int, float)):
             parts.append(f"paywalled={d['is_paywalled_prob']:.2f}")
+        if d.get("source_name"):
+            parts.append(f"source={d['source_name']}")
         if isinstance(d.get("prompt_injection_prob"), (int, float)):
             parts.append(f"injection={d['prompt_injection_prob']:.2f}")
+        if isinstance(d.get("harmful_behavior_prob"), (int, float)):
+            parts.append(f"harmful={d['harmful_behavior_prob']:.2f}")
         if isinstance(d.get("supported_count"), int) and isinstance(d.get("total_claims"), int):
             parts.append(f"supported={d['supported_count']}/{d['total_claims']}")
         if d.get("image_kind"):
             parts.append(f"image_kind={d['image_kind']}")
         extra = f" ({', '.join(parts)})" if parts else ""
         verdict_str = f" -> {verdict}" if verdict else ""
-        level: TimelineLevel = "warn" if "fallback" in name.lower() or verdict in ("reject", "reject_not_paper", "reject_paywalled", "reject_prompt_injection") else "info"
+        level: TimelineLevel = (
+            "warn"
+            if "fallback" in name.lower()
+            or "blocked" in name.lower()
+            or verdict
+            in (
+                "reject",
+                "reject_not_paper",
+                "reject_paywalled",
+                "reject_prompt_injection",
+                "reject_harmful",
+                "error_blocked",
+            )
+            else "info"
+        )
         return TimelineEntry(
             timestamp_ms=ts_ms,
             time_utc=_format_utc(ts_ms),
