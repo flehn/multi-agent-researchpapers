@@ -40,6 +40,7 @@ from paper_core.models import (
     AVAILABLE_MAIN_MODELS,
     DEFAULT_MAIN_MODEL_ID,
     GEMINI_NEON_MODEL_ID,
+    NEMOTRON_SUPER_VL_MODEL_ID,
     NEMOTRON_ULTRA_MODEL_ID,
     PaperAnalysis,
     PaperDocument,
@@ -134,15 +135,19 @@ def test_selectable_model_normalization_and_provider_routing() -> None:
     cfg = Settings()
     assert cfg.model_provider == "openrouter"
     assert cfg.active_model_id == DEFAULT_MAIN_MODEL_ID == "meta/muse-ember-1.1"
+    assert NEMOTRON_SUPER_VL_MODEL_ID == NEMOTRON_ULTRA_MODEL_ID == "nvidia/nemotron-3.5-super-vl"
     assert [m.id for m in AVAILABLE_MAIN_MODELS] == [
         DEFAULT_MAIN_MODEL_ID,
-        NEMOTRON_ULTRA_MODEL_ID,
+        NEMOTRON_SUPER_VL_MODEL_ID,
         GEMINI_NEON_MODEL_ID,
     ]
     assert normalize_selectable_model_id(None) is None
     assert normalize_selectable_model_id("meta/muse-ember-1.1:free") == "meta/muse-ember-1.1"
     assert normalize_selectable_model_id("https://openrouter.ai/meta/muse-ember-1.1:free") == "meta/muse-ember-1.1"
-    assert normalize_selectable_model_id("https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free") == NEMOTRON_ULTRA_MODEL_ID
+    assert normalize_selectable_model_id("nvidia/nemotron-3.5-super-vl") == "nvidia/nemotron-3.5-super-vl"
+    assert normalize_selectable_model_id("nvidia/nemotron-3.5-super-vl:free") == "nvidia/nemotron-3.5-super-vl"
+    assert normalize_selectable_model_id("nvidia/nemotron-3-ultra-550b-a55b") == "nvidia/nemotron-3.5-super-vl"
+    assert normalize_selectable_model_id("https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free") == "nvidia/nemotron-3.5-super-vl"
     assert normalize_selectable_model_id("gemini-4-neon") == GEMINI_NEON_MODEL_ID
     with pytest.raises(ValueError, match="Unsupported model_id"):
         normalize_selectable_model_id("openai/gpt-99-unlisted")
@@ -163,6 +168,9 @@ def test_selectable_model_normalization_and_provider_routing() -> None:
         "openrouter",
         "meta/muse-ember-1.1",
     )
+    assert factory.resolve_effective_model(
+        model_id_override="nvidia/nemotron-3-ultra-550b-a55b:free"
+    ) == ("openrouter", "nvidia/nemotron-3.5-super-vl")
     assert factory.supports_inline_pdf_blocks() is False
     assert factory.resolve_effective_model(model_id_override=GEMINI_NEON_MODEL_ID) == ("gemini", GEMINI_NEON_MODEL_ID)
     assert factory.supports_inline_pdf_blocks(GEMINI_NEON_MODEL_ID) is True

@@ -45,6 +45,7 @@ import {
   deleteChat,
   deletePaper,
   getApiCallLogs,
+  normalizeMainModelId,
   getChat,
   getIngestionJob,
   listChats,
@@ -290,8 +291,12 @@ const MODEL_STORAGE_KEY = "paper_qa_selected_model_id";
 function readInitialModelId(): string {
   try {
     const saved = window.localStorage.getItem(MODEL_STORAGE_KEY);
-    if (saved && AVAILABLE_MAIN_MODELS.some((m) => m.id === saved)) {
-      return saved;
+    if (saved) {
+      const normalized = normalizeMainModelId(saved);
+      if (normalized !== saved) {
+        window.localStorage.setItem(MODEL_STORAGE_KEY, normalized);
+      }
+      return normalized;
     }
   } catch {
     // ignore storage access errors

@@ -402,7 +402,7 @@ export const ARCH_NODES: ArchNode[] = [
     height: 104,
     description:
       "Primary vision-language reasoning engine powering paper_agent. Reads raw PDF pages, scientific posters, charts, and user-attached screenshots with selectable OpenRouter or Gemini models.",
-    techStack: ["Muse Ember 1.1", "Nemotron 3 Ultra", "Gemini 4 Neon", "Tool Calling"],
+    techStack: ["Muse Ember 1.1", "Nemotron 3.5 Super VL", "Gemini 4 Neon", "Tool Calling"],
     endpointsOrTools: ["Streaming Thinking", "Tool Invocation", "Structured Answer Synthesis"],
     securityNote: "Grounded in retrieved papers and audited by post-answer claim verification.",
   },

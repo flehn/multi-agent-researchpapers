@@ -113,10 +113,11 @@ export interface SelectableModelOption {
 }
 
 export const DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1";
+export const NEMOTRON_SUPER_VL_MODEL_ID = "nvidia/nemotron-3.5-super-vl";
 
 export const AVAILABLE_MAIN_MODELS: SelectableModelOption[] = [
   {
-    id: "meta/muse-ember-1.1",
+    id: DEFAULT_MAIN_MODEL_ID,
     label: "Muse Ember 1.1",
     provider: "openrouter",
     badge: "OpenRouter · Default",
@@ -124,11 +125,11 @@ export const AVAILABLE_MAIN_MODELS: SelectableModelOption[] = [
     is_default: true,
   },
   {
-    id: "nvidia/nemotron-3-ultra-550b-a55b:free",
-    label: "Nemotron 3 Ultra 550B",
+    id: NEMOTRON_SUPER_VL_MODEL_ID,
+    label: "Nemotron 3.5 Super VL",
     provider: "openrouter",
-    badge: "OpenRouter · Free · 550B",
-    description: "NVIDIA Nemotron 3 Ultra 550B-A55B reasoning model via OpenRouter.",
+    badge: "OpenRouter · Multimodal · 120B",
+    description: "NVIDIA Nemotron 3.5 Super VL (120B-A12B) multimodal reasoning model via OpenRouter.",
   },
   {
     id: "gemini-4-neon",
@@ -138,6 +139,25 @@ export const AVAILABLE_MAIN_MODELS: SelectableModelOption[] = [
     description: "Multimodal Gemini 4 Neon with native PDF inspection and Google Search.",
   },
 ];
+
+const LEGACY_MAIN_MODEL_ALIASES: Record<string, string> = {
+  "meta/muse-ember-1.1:free": DEFAULT_MAIN_MODEL_ID,
+  "nvidia/nemotron-3.5-super-vl:free": NEMOTRON_SUPER_VL_MODEL_ID,
+  "nvidia/nemotron-3-ultra-550b-a55b": NEMOTRON_SUPER_VL_MODEL_ID,
+  "nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_SUPER_VL_MODEL_ID,
+};
+
+export function normalizeMainModelId(raw: string | null | undefined): string {
+  const cleaned = (raw ?? "").trim();
+  if (!cleaned) {
+    return DEFAULT_MAIN_MODEL_ID;
+  }
+  const canonical = LEGACY_MAIN_MODEL_ALIASES[cleaned.toLowerCase()] ?? cleaned;
+  if (AVAILABLE_MAIN_MODELS.some((m) => m.id === canonical)) {
+    return canonical;
+  }
+  return DEFAULT_MAIN_MODEL_ID;
+}
 
 export type InterestSource = "explicit" | "paper" | "chat" | "feedback";
 export type FactVerificationStatus = "verified" | "unverified" | "rejected";

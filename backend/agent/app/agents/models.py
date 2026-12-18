@@ -1,4 +1,4 @@
-"""Model factory supporting OpenRouter (Muse Ember 1.1, Nemotron 3 Ultra), Gemini 4 Neon, and Bedrock."""
+"""Model factory for OpenRouter (Muse Ember 1.1, Nemotron 3.5 Super VL), Gemini, and Bedrock."""
 
 from __future__ import annotations
 

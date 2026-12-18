@@ -22,7 +22,8 @@ ClaimStance = Literal["supports", "partially_supports", "contradicts", "contextu
 ModelProviderName = Literal["openrouter", "gemini", "bedrock"]
 
 DEFAULT_MAIN_MODEL_ID = "meta/muse-ember-1.1"
-NEMOTRON_ULTRA_MODEL_ID = "nvidia/nemotron-3-ultra-550b-a55b:free"
+NEMOTRON_SUPER_VL_MODEL_ID = "nvidia/nemotron-3.5-super-vl"
+NEMOTRON_ULTRA_MODEL_ID = NEMOTRON_SUPER_VL_MODEL_ID  # backward-compatible alias
 GEMINI_NEON_MODEL_ID = "gemini-4-neon"
 
 
@@ -47,11 +48,13 @@ AVAILABLE_MAIN_MODELS: tuple[SelectableModelOption, ...] = (
         is_default=True,
     ),
     SelectableModelOption(
-        id=NEMOTRON_ULTRA_MODEL_ID,
-        label="Nemotron 3 Ultra 550B",
+        id=NEMOTRON_SUPER_VL_MODEL_ID,
+        label="Nemotron 3.5 Super VL",
         provider="openrouter",
-        badge="OpenRouter · Free · 550B",
-        description="NVIDIA Nemotron 3 Ultra 550B-A55B reasoning model via OpenRouter.",
+        badge="OpenRouter · Multimodal · 120B",
+        description=(
+            "NVIDIA Nemotron 3.5 Super VL (120B-A12B) multimodal reasoning model via OpenRouter."
+        ),
     ),
     SelectableModelOption(
         id=GEMINI_NEON_MODEL_ID,
@@ -71,14 +74,20 @@ _MODEL_ID_ALIASES: dict[str, str] = {
     "https://openrouter.ai/meta/muse-ember-1.1": DEFAULT_MAIN_MODEL_ID,
     "meta/muse-ember-1.1:free": DEFAULT_MAIN_MODEL_ID,
     "https://openrouter.ai/meta/muse-ember-1.1:free": DEFAULT_MAIN_MODEL_ID,
-    "nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_ULTRA_MODEL_ID,
-    "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_ULTRA_MODEL_ID,
+    "nvidia/nemotron-3.5-super-vl": NEMOTRON_SUPER_VL_MODEL_ID,
+    "https://openrouter.ai/nvidia/nemotron-3.5-super-vl": NEMOTRON_SUPER_VL_MODEL_ID,
+    "nvidia/nemotron-3.5-super-vl:free": NEMOTRON_SUPER_VL_MODEL_ID,
+    "https://openrouter.ai/nvidia/nemotron-3.5-super-vl:free": NEMOTRON_SUPER_VL_MODEL_ID,
+    "nvidia/nemotron-3-ultra-550b-a55b": NEMOTRON_SUPER_VL_MODEL_ID,
+    "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b": NEMOTRON_SUPER_VL_MODEL_ID,
+    "nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_SUPER_VL_MODEL_ID,
+    "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free": NEMOTRON_SUPER_VL_MODEL_ID,
     "gemini-4-neon": GEMINI_NEON_MODEL_ID,
 }
 
 
 def canonicalize_model_id(raw: str | None) -> str:
-    """Map retired/URL model aliases (e.g. meta/muse-ember-1.1:free) to their active slug."""
+    """Map retired/URL model aliases (e.g. :free slugs) to their active slug."""
     cleaned = (raw or "").strip()
     if not cleaned:
         return ""
