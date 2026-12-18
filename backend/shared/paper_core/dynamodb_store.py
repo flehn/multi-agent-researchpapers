@@ -265,6 +265,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         embedder: Any | None = None,
         telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
         visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
+        paper_hit_sink: Callable[[str], None] | None = None,
         trace_source: str = "direct",
         session_id: str = "",
         trace_id: str = "",
@@ -301,6 +302,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self._embedder = embedder
         self._telemetry_sink = telemetry_sink
         self._visual_hit_sink = visual_hit_sink
+        self._paper_hit_sink = paper_hit_sink
         self._trace_source = trace_source
         self._session_id = session_id
         self._trace_id = trace_id
@@ -441,11 +443,20 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         )
 
     @staticmethod
+    def _wants_visuals(query: str) -> bool:
+        q_lower = query.lower()
+        return any(
+            kw in q_lower
+            for kw in ("figure", "fig.", "graph", "chart", "plot", "diagram", "curve", "image", "visual", "table")
+        )
+
+    @staticmethod
     def _apply_ranking_modifiers(
         score: float,
         meta: dict[str, Any],
         *,
         wants_refs: bool,
+        wants_visuals: bool = False,
     ) -> float:
         adjusted = score
         if not wants_refs:
@@ -458,6 +469,10 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 "acknowledgements",
             ):
                 adjusted *= 0.35
+
+        if not wants_visuals and meta.get("chunk_type") == "visual_figure":
+            # Prevent unrequested figure captions from displacing body passages in text Q&A.
+            adjusted *= 0.35
 
         if meta.get("chunk_type") == "verified_fact":
             status = str(meta.get("fact_status") or "active").lower()
@@ -511,6 +526,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
 
         raw_fused = reciprocal_rank_fusion([vector_keys, lexical_keys], k=self._rrf_k)
         wants_refs = self._wants_references(query)
+        wants_visuals = self._wants_visuals(query)
         boosted_fused: dict[str, float] = {}
         for key, item in merged.items():
             raw_score = raw_fused.get(key, 0.0)
@@ -519,6 +535,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 raw_score,
                 item["metadata"],
                 wants_refs=wants_refs,
+                wants_visuals=wants_visuals,
             )
 
         ordered = sorted(merged, key=lambda key: boosted_fused.get(key, 0.0), reverse=True)
@@ -561,11 +578,17 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             telemetry.dense_ms = engine_ms
 
         wants_refs = self._wants_references(query)
+        wants_visuals = self._wants_visuals(query)
         scored_entries: list[tuple[float, MemoryEntry]] = []
         for hit in hits:
             meta = dict(hit.metadata)
             raw_score = float(hit.score)
-            boosted_score = self._apply_ranking_modifiers(raw_score, meta, wants_refs=wants_refs)
+            boosted_score = self._apply_ranking_modifiers(
+                raw_score,
+                meta,
+                wants_refs=wants_refs,
+                wants_visuals=wants_visuals,
+            )
             meta["_key"] = hit.key
             meta["_score"] = round(raw_score, 6)
             meta["_pre_boost_rrf_score"] = round(raw_score, 6)
@@ -621,6 +644,11 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     self.last_telemetry = telemetry
                     if self._telemetry_sink is not None:
                         self._telemetry_sink(telemetry)
+                    if self._paper_hit_sink is not None:
+                        for entry in final_entries:
+                            pid = str((entry.metadata or {}).get("paper_id") or "").strip()
+                            if pid:
+                                self._paper_hit_sink(pid)
                     if self._visual_hit_sink is not None:
                         for entry in final_entries:
                             meta = entry.metadata or {}
@@ -780,6 +808,11 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self.last_telemetry = telemetry
         if self._telemetry_sink is not None:
             self._telemetry_sink(telemetry)
+        if self._paper_hit_sink is not None:
+            for entry in final_entries:
+                pid = str((entry.metadata or {}).get("paper_id") or "").strip()
+                if pid:
+                    self._paper_hit_sink(pid)
         if self._visual_hit_sink is not None:
             for entry in final_entries:
                 meta = entry.metadata or {}
@@ -1124,6 +1157,7 @@ class DynamoDBPaperStore(PaperStore):
         tenant_id: str | None = None,
         telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
         visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
+        paper_hit_sink: Callable[[str], None] | None = None,
         trace_source: str = "direct",
         session_id: str = "",
         trace_id: str = "",
@@ -1158,6 +1192,7 @@ class DynamoDBPaperStore(PaperStore):
             embedder=self.embedder,
             telemetry_sink=_sink,
             visual_hit_sink=visual_hit_sink,
+            paper_hit_sink=paper_hit_sink,
             trace_source=trace_source,
             session_id=session_id,
             trace_id=trace_id,
@@ -1212,6 +1247,7 @@ class DynamoDBPaperStore(PaperStore):
         tenant_id: str | None = None,
         telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
         visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
+        paper_hit_sink: Callable[[str], None] | None = None,
         session_id: str = "",
         trace_id: str = "",
         prefetched_query: str | None = None,
@@ -1225,6 +1261,7 @@ class DynamoDBPaperStore(PaperStore):
             tenant_id=tenant_id,
             telemetry_sink=telemetry_sink,
             visual_hit_sink=visual_hit_sink,
+            paper_hit_sink=paper_hit_sink,
             trace_source="memory_injection",
             session_id=session_id,
             trace_id=trace_id,

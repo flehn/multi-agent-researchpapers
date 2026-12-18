@@ -348,28 +348,32 @@ def test_agent_returns_embedded_figures_and_sandbox_plots_in_answer(
             self.wm = working_memory
 
         async def invoke_async(self, *_args: Any, **_kwargs: Any) -> Any:
-            self.wm.put(
-                "viewed_visuals",
-                [
-                    {
-                        "paper_id": saved.metadata.paper_id,
-                        "paper_title": saved.metadata.title,
-                        "asset_id": first_asset.asset_id,
-                        "page_number": first_asset.page_number,
-                        "caption": first_asset.caption,
-                        "kind": first_asset.kind,
-                        "image_url": f"/api/papers/{saved.metadata.paper_id}/visuals/{first_asset.asset_id}",
-                        "relevance_note": "Inspected via read_paper",
-                    }
-                ],
-                author="read_paper",
-            )
+            self.wm.put("seen_paper_ids", [saved.metadata.paper_id], author="memory_manager")
             self.wm.put(
                 "structured_answer",
                 StructuredAnswer(
                     short_answer="Figure 1 shows sub-45ms latency.",
                     confidence_level="strong",
                     confidence_summary="Direct curve in Figure 1.",
+                    caveats=["Measured on a single synthetic benchmark."],
+                    paper_evaluations=[
+                        {
+                            "paper_id": saved.metadata.paper_id,
+                            "paper_title": saved.metadata.title,
+                        }
+                    ],
+                    visuals=[
+                        {
+                            "paper_id": saved.metadata.paper_id,
+                            "paper_title": saved.metadata.title,
+                            "asset_id": first_asset.asset_id,
+                            "page_number": first_asset.page_number,
+                            "caption": first_asset.caption,
+                            "kind": first_asset.kind,
+                            "image_url": f"/api/papers/{saved.metadata.paper_id}/visuals/{first_asset.asset_id}",
+                            "relevance_note": "Explicitly curated Figure 1",
+                        }
+                    ],
                 ).model_dump(),
                 author="present_answer",
             )
@@ -381,8 +385,131 @@ def test_agent_returns_embedded_figures_and_sandbox_plots_in_answer(
 
     assert len(body["visuals"]) == 2 and len(body["structured_answer"]["visuals"]) == 2
     assert {first_asset.kind, "generated_plot"} == {v["kind"] for v in body["visuals"]}
+    assert body["structured_answer"]["caveats"] == ["Measured on a single synthetic benchmark."]
     plot = next(v for v in body["visuals"] if v["kind"] == "generated_plot")
     assert plot["image_data_url"].startswith("data:image/png;base64,")
+
+
+def test_stray_matched_visuals_and_wrong_paper_citations_are_filtered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 140), False)
+    pix.clear_with(180)
+    png_bytes = pix.tobytes("png")
+
+    pdf_doc = pymupdf.open()
+    page = pdf_doc.new_page(width=595, height=842)
+    page.insert_image(pymupdf.Rect(80, 100, 380, 280), stream=png_bytes)
+    page.insert_text((80, 310), "Figure 1: Unrelated mouse maze chart.", fontsize=10)
+    pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=128)
+    cited_doc = parse_paper_bytes(
+        b"Magnesium L-threonate improved sleep quality in 100 adults.",
+        filename="sleep.txt",
+        content_type="text/plain",
+        title_override="Magnesium Sleep Study",
+    )
+    cited_doc.metadata.status = "processed"
+    cited_saved = store.save(cited_doc)
+
+    unrelated_doc = parse_paper_bytes(pdf_bytes, filename="mice.pdf", content_type="application/pdf")
+    unrelated_doc.metadata.analysis = PaperAnalysis(title="Mouse Maze Study", summary="Unrelated study.")
+    unrelated_doc.metadata.title = "Mouse Maze Study"
+    unrelated_doc.metadata.status = "processed"
+    unrelated_saved = store.save(unrelated_doc, raw_bytes=pdf_bytes, raw_filename="mice.pdf")
+    unrelated_asset = unrelated_saved.visual_assets[0]
+
+    cfg = Settings(paper_store_backend="local", data_dir=str(tmp_path), enable_decision_model=False)
+    factory = AgentSystemFactory(cfg, paper_store=store)
+
+    class FakeAgent:
+        def __init__(self, *, working_memory: Any, **_: Any) -> None:
+            self.wm = working_memory
+
+        async def invoke_async(self, *_args: Any, **_kwargs: Any) -> Any:
+            # Only cited_saved was seen/retrieved this turn; unrelated_saved leaked via matched_visuals
+            self.wm.put("seen_paper_ids", [cited_saved.metadata.paper_id], author="memory_manager")
+            self.wm.put("read_paper_ids", [cited_saved.metadata.paper_id, unrelated_saved.metadata.paper_id], author="read_paper")
+            self.wm.put(
+                "matched_visuals",
+                [
+                    {
+                        "paper_id": unrelated_saved.metadata.paper_id,
+                        "paper_title": unrelated_saved.metadata.title,
+                        "asset_id": unrelated_asset.asset_id,
+                        "page_number": 1,
+                        "caption": "Figure 1: Unrelated mouse maze chart.",
+                        "kind": unrelated_asset.kind,
+                        "image_url": f"/api/papers/{unrelated_saved.metadata.paper_id}/visuals/{unrelated_asset.asset_id}",
+                    }
+                ],
+                author="memory_manager",
+            )
+            self.wm.put(
+                "viewed_visuals",
+                [
+                    {
+                        "paper_id": unrelated_saved.metadata.paper_id,
+                        "paper_title": unrelated_saved.metadata.title,
+                        "asset_id": unrelated_asset.asset_id,
+                        "page_number": 1,
+                        "caption": "Figure 1: Unrelated mouse maze chart.",
+                        "kind": unrelated_asset.kind,
+                        "image_url": f"/api/papers/{unrelated_saved.metadata.paper_id}/visuals/{unrelated_asset.asset_id}",
+                    }
+                ],
+                author="read_paper",
+            )
+            self.wm.put(
+                "structured_answer",
+                StructuredAnswer(
+                    short_answer="Magnesium L-threonate showed modest sleep gains.",
+                    confidence_level="preliminary",
+                    confidence_summary="Single small study.",
+                    caveats=["Small sample of 100 adults; needs replication."],
+                    paper_evaluations=[
+                        # Valid paper_id with wrong/mismatched title -> should be canonicalized
+                        {
+                            "paper_id": cited_saved.metadata.paper_id,
+                            "paper_title": "Wrong Hallucinated Title",
+                        },
+                        # Hallucinated paper_id not in store -> should be dropped
+                        {
+                            "paper_id": "nonexistent-paper-999",
+                            "paper_title": "Fabricated Paper",
+                        },
+                    ],
+                    # Stray visual pointing to uncited paper -> should be dropped
+                    visuals=[
+                        {
+                            "paper_id": unrelated_saved.metadata.paper_id,
+                            "paper_title": unrelated_saved.metadata.title,
+                            "asset_id": unrelated_asset.asset_id,
+                            "page_number": 1,
+                            "caption": "Unrelated chart",
+                            "kind": unrelated_asset.kind,
+                            "image_url": f"/api/papers/{unrelated_saved.metadata.paper_id}/visuals/{unrelated_asset.asset_id}",
+                        }
+                    ],
+                ).model_dump(),
+                author="present_answer",
+            )
+            return SimpleNamespace(stop_reason="end_turn", metrics=None, __str__=lambda self: "Summary.")
+
+    monkeypatch.setattr(factory, "_build_paper_agent", lambda **kw: FakeAgent(working_memory=kw["working_memory"]))
+    client = TestClient(create_app(settings=cfg, paper_store=store, agent_system=factory))
+    body = client.post("/invocations", json={"prompt": "Does magnesium help sleep?"}).json()
+
+    sa = body["structured_answer"]
+    assert body["visuals"] == []
+    assert sa["visuals"] == []
+    assert len(sa["paper_evaluations"]) == 1
+    assert sa["paper_evaluations"][0]["paper_id"] == cited_saved.metadata.paper_id
+    assert sa["paper_evaluations"][0]["paper_title"] == "Magnesium Sleep Study"
+    # Discarded read_paper_ids should not leak into sources when structured_answer is present
+    assert [s["paper_id"] for s in body["sources"]] == [cited_saved.metadata.paper_id]
 
 
 @pytest.mark.asyncio

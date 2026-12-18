@@ -340,11 +340,12 @@ class VisualEvidence(BaseModel):
 
 
 class StructuredAnswer(BaseModel):
-    """UI-first plain-English knowledge answer paired with per-paper scientific rigor ratings & visuals."""
+    """UI-first plain-English summary paired with evidence strength, caveats, glossary, and cited papers."""
 
     short_answer: str
     confidence_level: EvidenceLevel = "moderate"
     confidence_summary: str = ""
+    caveats: list[str] = Field(default_factory=list)
     simple_explanation: list[ExplanationStep] = Field(default_factory=list)
     everyday_analogy: str = ""
     key_takeaways: list[str] = Field(default_factory=list)

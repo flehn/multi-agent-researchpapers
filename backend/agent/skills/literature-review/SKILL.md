@@ -16,4 +16,4 @@ Activate this skill when the user asks for a literature review, survey, state-of
    - **Thematic Comparison Table** (Markdown table with study design, sample size, key quantitative results, and limitations)
    - **Methodological Gaps & Future Directions**
    - **Citations / BibTeX** (only include verified titles/authors from the library or web search; never fabricate DOIs or publication years).
-5. When appropriate for UI rendering, also populate `present_answer` with `paper_evaluations` and any relevant `visuals`.
+5. When appropriate for UI rendering, populate `present_answer` with `short_answer`, `confidence_level`, `confidence_summary`, `caveats`, `glossary`, and verified `paper_evaluations` (using exact `paper_id` and `paper_title` from tool results; do not attach unrequested `visuals`).

@@ -1123,7 +1123,7 @@ def build_ingestion_tools(
 
 
 def build_answer_tools() -> list[Any]:
-    """Tools for rendering structured, UI-first plain-English answers with evidence appraisals & visuals."""
+    """Tools for rendering a focused plain-English summary with evidence score, caveats, and special terms."""
 
     @tool(context=True)
     def present_answer(
@@ -1131,36 +1131,48 @@ def build_answer_tools() -> list[Any]:
         short_answer: str,
         confidence_level: str = "moderate",
         confidence_summary: str = "",
+        caveats: list[str] | None = None,
+        glossary: list[dict[str, str]] | None = None,
+        paper_evaluations: list[dict[str, Any]] | None = None,
         simple_explanation: list[dict[str, str]] | None = None,
         everyday_analogy: str = "",
         key_takeaways: list[str] | None = None,
-        glossary: list[dict[str, str]] | None = None,
-        paper_evaluations: list[dict[str, Any]] | None = None,
         visuals: list[dict[str, Any]] | None = None,
         follow_up_questions: list[str] | None = None,
     ) -> str:
-        """Render the final answer as rich visual UI cards (including relevant paper figures/graphs).
+        """Render the final answer as a concise, grounded UI summary card.
 
-        Call this tool when answering a user's knowledge question. Write every field in simple,
-        everyday English assuming zero prior background knowledge (unless the user explicitly
-        requested a technical format such as BibTeX, CSV/JSON extraction, or code).
+        Call this tool when answering a user's knowledge question. Keep the response focused and
+        easy to read: return a clear plain-English summary (explaining any special or technical
+        terms naturally), an honest evidence strength level, key caveats and limitations, a compact
+        list of special terms explained, and ONLY the papers that directly support the answer.
 
         Args:
-            short_answer: 1-2 crystal-clear sentences answering the user's question in plain English.
-            confidence_level: Overall evidence strength across the papers:
+            short_answer: Clear, plain-English summary answering the user's question directly and
+                explaining any special/technical terms in everyday language. May use brief markdown
+                paragraphs or bullets when helpful.
+            confidence_level: Overall evidence strength across the backing papers:
                 "strong", "moderate", "preliminary", "mixed", or "insufficient".
-            confidence_summary: 1 plain-English sentence explaining WHY evidence strength is at this level.
-            simple_explanation: 2-5 bite-sized step cards walking through the topic from scratch.
-                Each item: {"title": "Short plain heading", "explanation": "Simple 1-3 sentence explanation"}.
-            everyday_analogy: Optional relatable real-world analogy that makes the idea click.
-            key_takeaways: 2-4 short, scannable bullet takeaways in plain English.
-            glossary: Plain-English definitions for any technical/scientific terms mentioned.
-                Each item: {"term": "Technical term", "plain_meaning": "Simple everyday meaning"}.
-            paper_evaluations: Scientific quality appraisal for EACH paper backing the answer.
-            visuals: Relevant figures, graphs, charts, or diagrams from the papers to display in the answer.
-                Each item: {"paper_id": "...", "asset_id": "...", "paper_title": "...", "page_number": 3,
-                "caption": "Figure 2: ...", "relevance_note": "Shows the 3x speedup curve."}.
-            follow_up_questions: 2-3 simple suggested next questions the user might want to explore.
+            confidence_summary: 1 plain-English sentence explaining WHY evidence strength is at
+                this level (e.g., whether findings are causal vs. correlational, small-sample, or
+                missing from the library).
+            caveats: 1-4 concise, honest bullets covering the main caveats and limitations
+                (e.g., observational/correlational design, small or narrow sample, short follow-up,
+                or gaps in the library).
+            glossary: Plain-English definitions for special, technical, or scientific terms used in
+                the summary. Each item: {"term": "Special term", "plain_meaning": "Simple meaning"}.
+            paper_evaluations: ONLY papers from this turn's search/read results that directly back
+                your answer. Copy exact `paper_id` and `paper_title` verbatim from tool results
+                (optional: `citation_pages`, `study_design`, `proves_causation`, `limitations`).
+                Never cite papers that were off-topic or not directly used; pass [] if the library
+                does not cover the question.
+            simple_explanation: Optional legacy field; omit for normal answers.
+            everyday_analogy: Optional legacy field; omit for normal answers.
+            key_takeaways: Optional legacy field; omit for normal answers.
+            visuals: Leave empty for normal answers. Only pass a figure if the user explicitly
+                asked to show a specific figure/graph from a cited paper and you verified its
+                exact `paper_id` and `asset_id`.
+            follow_up_questions: Leave empty (the UI does not display suggested follow-up queries).
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
 
@@ -1239,11 +1251,14 @@ def build_answer_tools() -> list[Any]:
             except Exception:
                 continue
 
+        cleaned_caveats = [str(c).strip() for c in (caveats or []) if str(c).strip()]
+
         try:
             structured = StructuredAnswer(
                 short_answer=short_answer.strip(),
                 confidence_level=confidence_level,  # type: ignore[arg-type]
                 confidence_summary=confidence_summary.strip(),
+                caveats=cleaned_caveats,
                 simple_explanation=steps,
                 everyday_analogy=everyday_analogy.strip(),
                 key_takeaways=[str(t).strip() for t in (key_takeaways or []) if str(t).strip()],
@@ -1266,7 +1281,7 @@ def build_answer_tools() -> list[Any]:
             "tool",
             "present_answer",
             confidence_level=structured.confidence_level,
-            steps=len(structured.simple_explanation),
+            caveats=len(structured.caveats),
             papers_evaluated=len(structured.paper_evaluations),
             visuals=len(structured.visuals),
             glossary_terms=len(structured.glossary),
@@ -1275,10 +1290,11 @@ def build_answer_tools() -> list[Any]:
             {
                 "rendered": True,
                 "confidence_level": structured.confidence_level,
+                "caveats": len(structured.caveats),
                 "papers_evaluated": len(structured.paper_evaluations),
                 "visuals_attached": len(structured.visuals),
                 "note": (
-                    "The interactive UI cards are now populated and this turn is complete."
+                    "The answer summary card is now populated and this turn is complete."
                 ),
             }
         )

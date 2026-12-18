@@ -4118,11 +4118,11 @@ class AgentSystemFactory:
                         "title": getattr(ev, "paper_title", "") or pid,
                         "pages": list(ev.citation_pages or []),
                     }
-
-        for raw_pid in list(wm.get("read_paper_ids") or []):
-            pid = str(raw_pid or "").strip()
-            if pid and pid not in cited_ids:
-                cited_ids.append(pid)
+        else:
+            for raw_pid in list(wm.get("read_paper_ids") or []):
+                pid = str(raw_pid or "").strip()
+                if pid and pid not in cited_ids:
+                    cited_ids.append(pid)
 
         for pid in cited_ids[:8]:
             if pid not in sources_by_id:
@@ -4142,6 +4142,155 @@ class AgentSystemFactory:
 
         sources = [sources_by_id[pid] for pid in cited_ids if pid in sources_by_id]
         return cited_ids, sources
+
+    @staticmethod
+    def _normalize_paper_title_key(title: str) -> str:
+        return re.sub(r"\s+", " ", (title or "").strip().lower())
+
+    async def _ground_structured_answer(
+        self,
+        wm: SharedWorkingMemory,
+        structured_answer: StructuredAnswer | None,
+        *,
+        explicit_paper_ids: list[str] | None = None,
+    ) -> StructuredAnswer | None:
+        """Validate cited papers and visuals against papers actually retrieved/stored this turn.
+
+        Prevents hallucinated paper IDs, cross-paper ID/title swaps, citations to unseen papers,
+        and stray figures from papers not cited in the answer.
+        """
+        if structured_answer is None:
+            return None
+
+        grounded_ids: list[str] = []
+        for source_list in (
+            wm.get("seen_paper_ids") or [],
+            wm.get("read_paper_ids") or [],
+            wm.get("saved_paper_ids") or [],
+            explicit_paper_ids or [],
+        ):
+            for raw_pid in source_list:
+                pid = str(raw_pid or "").strip()
+                if pid and pid not in grounded_ids:
+                    grounded_ids.append(pid)
+        grounded_id_set = set(grounded_ids)
+
+        docs_by_id: dict[str, Any] = {}
+        docs_by_title: dict[str, Any] = {}
+
+        async def _load_doc(pid: str) -> Any | None:
+            if not pid:
+                return None
+            if pid in docs_by_id:
+                return docs_by_id[pid]
+            with contextlib.suppress(Exception):
+                doc = await self.paper_store.aget(pid)
+                if doc is not None:
+                    docs_by_id[pid] = doc
+                    tkey = self._normalize_paper_title_key(doc.metadata.title)
+                    if tkey and tkey not in docs_by_title:
+                        docs_by_title[tkey] = doc
+                    return doc
+            return None
+
+        for pid in grounded_ids:
+            await _load_doc(pid)
+
+        validated_evals = []
+        seen_cited_ids: set[str] = set()
+        dropped_papers = 0
+        canonicalized_papers = 0
+
+        for ev in structured_answer.paper_evaluations:
+            raw_pid = str(ev.paper_id or "").strip()
+            raw_title = str(ev.paper_title or "").strip()
+            title_key = self._normalize_paper_title_key(raw_title)
+
+            matched_doc = None
+            if raw_pid:
+                if not grounded_id_set or raw_pid in grounded_id_set:
+                    matched_doc = await _load_doc(raw_pid)
+                if matched_doc is None and title_key and title_key in docs_by_title:
+                    matched_doc = docs_by_title[title_key]
+            elif title_key and title_key in docs_by_title:
+                matched_doc = docs_by_title[title_key]
+
+            if matched_doc is None:
+                dropped_papers += 1
+                continue
+
+            canonical_pid = str(matched_doc.metadata.paper_id)
+            canonical_title = str(matched_doc.metadata.title or raw_title)
+            if canonical_pid in seen_cited_ids:
+                continue
+            seen_cited_ids.add(canonical_pid)
+
+            if canonical_pid != raw_pid or canonical_title != raw_title:
+                canonicalized_papers += 1
+
+            validated_evals.append(
+                ev.model_copy(
+                    update={
+                        "paper_id": canonical_pid,
+                        "paper_title": canonical_title,
+                    }
+                )
+            )
+
+        validated_visuals: list[VisualEvidence] = []
+        dropped_visuals = 0
+        for vis in structured_answer.visuals:
+            if vis.kind in {"generated_plot", "generated_image"} or vis.image_data_url:
+                validated_visuals.append(vis)
+                continue
+            pid = str(vis.paper_id or "").strip()
+            aid = str(vis.asset_id or "").strip()
+            if not pid or (seen_cited_ids and pid not in seen_cited_ids):
+                dropped_visuals += 1
+                continue
+            doc = await _load_doc(pid)
+            if doc is None:
+                dropped_visuals += 1
+                continue
+            if aid == "raw":
+                if not doc.metadata.has_raw_image:
+                    dropped_visuals += 1
+                    continue
+                canonical_url = f"/api/papers/{pid}/file"
+            else:
+                asset_ids = {a.asset_id for a in (doc.visual_assets or [])}
+                if not aid or aid not in asset_ids:
+                    dropped_visuals += 1
+                    continue
+                canonical_url = f"/api/papers/{pid}/visuals/{aid}"
+            validated_visuals.append(
+                vis.model_copy(
+                    update={
+                        "paper_id": pid,
+                        "paper_title": str(doc.metadata.title or vis.paper_title),
+                        "image_url": canonical_url,
+                    }
+                )
+            )
+
+        if dropped_papers or canonicalized_papers or dropped_visuals:
+            wm.record_trace(
+                "paper_agent",
+                "middleware",
+                "CitationGrounding",
+                kept_papers=len(validated_evals),
+                dropped_papers=dropped_papers,
+                canonicalized_papers=canonicalized_papers,
+                kept_visuals=len(validated_visuals),
+                dropped_visuals=dropped_visuals,
+            )
+
+        return structured_answer.model_copy(
+            update={
+                "paper_evaluations": validated_evals,
+                "visuals": validated_visuals,
+            }
+        )
 
     async def _run_claim_verification_bounded(
         self,
@@ -4187,21 +4336,34 @@ class AgentSystemFactory:
     def _make_memory_sinks(
         self,
         wm: SharedWorkingMemory,
-    ) -> tuple[Callable[[RetrievalTelemetry], None], Callable[[dict[str, Any]], None]]:
-        """Build telemetry and visual-hit sinks for MemoryManager auto-retrieval."""
+    ) -> tuple[
+        Callable[[RetrievalTelemetry], None],
+        Callable[[dict[str, Any]], None],
+        Callable[[str], None],
+    ]:
+        """Build telemetry, visual-hit, and paper-hit sinks for MemoryManager auto-retrieval."""
 
         def _on_telemetry(tel: RetrievalTelemetry) -> None:
             calls = list(wm.get("retrieval_telemetry") or [])
             calls.append(tel.to_dict())
             wm.put("retrieval_telemetry", calls[-20:], author="memory_manager")
 
+        def _on_paper_hit(paper_id: str) -> None:
+            pid = str(paper_id or "").strip()
+            if not pid:
+                return
+            seen = list(wm.get("seen_paper_ids") or [])
+            if pid not in seen:
+                seen.append(pid)
+                wm.put("seen_paper_ids", seen, author="memory_manager")
+
         def _on_visual_hit(meta: dict[str, Any]) -> None:
             pid = str(meta.get("paper_id") or "").strip()
             if not pid:
                 return
+            _on_paper_hit(pid)
             asset_id = str(meta.get("asset_id") or "").strip()
             if not asset_id:
-                # Standalone uploaded image paper matched via multimodal_profile
                 asset_id = "raw"
                 image_url = f"/api/papers/{pid}/file"
                 kind = "uploaded_image"
@@ -4226,7 +4388,7 @@ class AgentSystemFactory:
                 )
                 wm.put("matched_visuals", matched[:12], author="memory_manager")
 
-        return _on_telemetry, _on_visual_hit
+        return _on_telemetry, _on_visual_hit, _on_paper_hit
 
     @staticmethod
     def _summarize_retrieval_telemetry(wm: SharedWorkingMemory) -> dict[str, Any] | None:
@@ -4269,7 +4431,11 @@ class AgentSystemFactory:
         active_sandbox: Sandbox | None,
         max_visuals: int = 6,
     ) -> list[VisualEvidence]:
-        """Collect deduplicated visual evidence (curated, inspected, retrieved, and sandbox plots)."""
+        """Collect deduplicated visual evidence (explicitly curated, generated, and sandbox plots).
+
+        Never auto-attaches background-retrieved ``matched_visuals`` or ``viewed_visuals`` so
+        unrelated supporting graphs do not leak into answers where they do not belong.
+        """
         collected: list[VisualEvidence] = []
         seen: set[str] = set()
 
@@ -4310,7 +4476,7 @@ class AgentSystemFactory:
             except Exception:
                 return None
 
-        # 1. Agent-curated visuals passed to present_answer
+        # 1. Grounded, explicitly agent-curated visuals passed to present_answer
         if structured_answer is not None:
             for item in structured_answer.visuals:
                 _add(item)
@@ -4322,21 +4488,7 @@ class AgentSystemFactory:
                 if v is not None:
                     _add(v)
 
-        # 3. Figures/graphs explicitly inspected via read_paper(paper_id, asset_id=...)
-        for raw in list(wm.get("viewed_visuals") or []):
-            if isinstance(raw, dict):
-                v = _coerce(raw)
-                if v is not None:
-                    _add(v)
-
-        # 4. Figures/graphs retrieved via multimodal search (MemoryManager or search_papers)
-        for raw in list(wm.get("matched_visuals") or []):
-            if isinstance(raw, dict):
-                v = _coerce(raw)
-                if v is not None:
-                    _add(v)
-
-        # 4. Charts/plots generated in python_repl sandbox
+        # 3. Charts/plots explicitly generated in python_repl sandbox
         sandbox_files = getattr(active_sandbox, "collected_output_files", None) or []
         for output_file in sandbox_files:
             name = str(getattr(output_file, "name", "") or "plot.png")
@@ -4476,13 +4628,14 @@ class AgentSystemFactory:
                 if not prefetch_task.done():
                     prefetch_task.cancel()
                 prefetch_task = None
-            on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
+            on_telemetry, on_visual_hit, on_paper_hit = self._make_memory_sinks(wm)
             memory_manager = self.paper_store.build_memory_manager(
                 allowed_paper_ids=paper_ids,
                 max_search_results=self.settings.memory_top_k,
                 enable_injection=enable_rag,
                 telemetry_sink=on_telemetry,
                 visual_hit_sink=on_visual_hit,
+                paper_hit_sink=on_paper_hit,
                 session_id=session_id,
                 trace_id=trace_id,
                 prefetched_query=prompt if prefetch_task is not None else None,
@@ -4581,13 +4734,18 @@ class AgentSystemFactory:
                 if isinstance(raw_structured, dict)
                 else None
             )
+            structured_answer = await self._ground_structured_answer(
+                wm,
+                structured_answer,
+                explicit_paper_ids=paper_ids,
+            )
 
             visuals = self._collect_answer_visuals(
                 wm,
                 structured_answer=structured_answer,
                 active_sandbox=active_sandbox,
             )
-            if structured_answer is not None and visuals:
+            if structured_answer is not None:
                 structured_answer = structured_answer.model_copy(update={"visuals": visuals})
 
             answer = str(result).strip()
@@ -4739,7 +4897,7 @@ class AgentSystemFactory:
         labels = {
             "search_papers": "Searching paper library (hybrid BM25 + multimodal vector)",
             "read_paper": "Reading research paper / figure from DynamoDBStorage",
-            "present_answer": "Building plain-English UI, figures & evidence ratings",
+            "present_answer": "Building plain-English summary, caveats & sources",
             "inspect_webpage": "Inspecting paper webpage",
             "lookup_open_access_pdf": "Searching open-access PDFs",
             "download_and_preview_paper": "Downloading & previewing paper",
@@ -4940,13 +5098,14 @@ class AgentSystemFactory:
                 if not prefetch_task.done():
                     prefetch_task.cancel()
                 prefetch_task = None
-            on_telemetry, on_visual_hit = self._make_memory_sinks(wm)
+            on_telemetry, on_visual_hit, on_paper_hit = self._make_memory_sinks(wm)
             memory_manager = self.paper_store.build_memory_manager(
                 allowed_paper_ids=paper_ids,
                 max_search_results=self.settings.memory_top_k,
                 enable_injection=enable_rag,
                 telemetry_sink=on_telemetry,
                 visual_hit_sink=on_visual_hit,
+                paper_hit_sink=on_paper_hit,
                 session_id=session_id,
                 trace_id=trace_id,
                 prefetched_query=prompt if prefetch_task is not None else None,
@@ -5185,13 +5344,19 @@ class AgentSystemFactory:
                         if not emitted_structured and isinstance(raw_sa, dict):
                             emitted_structured = True
                             validated = StructuredAnswer.model_validate(raw_sa)
+                            grounded_prelim = await self._ground_structured_answer(
+                                wm,
+                                validated,
+                                explicit_paper_ids=paper_ids,
+                            )
+                            if grounded_prelim is not None:
+                                validated = grounded_prelim
                             prelim_visuals = self._collect_answer_visuals(
                                 wm,
                                 structured_answer=validated,
                                 active_sandbox=active_sandbox,
                             )
-                            if prelim_visuals:
-                                validated = validated.model_copy(update={"visuals": prelim_visuals})
+                            validated = validated.model_copy(update={"visuals": prelim_visuals})
                             yield {
                                 "type": "structured_answer",
                                 "structured_answer": validated.model_dump(),
@@ -5212,12 +5377,17 @@ class AgentSystemFactory:
                 if isinstance(raw_structured, dict)
                 else None
             )
+            structured_answer = await self._ground_structured_answer(
+                wm,
+                structured_answer,
+                explicit_paper_ids=paper_ids,
+            )
             visuals = self._collect_answer_visuals(
                 wm,
                 structured_answer=structured_answer,
                 active_sandbox=active_sandbox,
             )
-            if structured_answer is not None and visuals:
+            if structured_answer is not None:
                 structured_answer = structured_answer.model_copy(update={"visuals": visuals})
 
             answer = str(final_result).strip() if final_result is not None else ""
