@@ -351,10 +351,10 @@ jobs:
             -c nemotron_embed_model=nvidia/nemotron-3.5-embed-1b \
             -c nemotron_secret_name=prod_openrouter_api_key_research_papers \
             -c search_engine_backend=opensearch \
-            -c reranker_provider=bedrock \
-            -c reranker_model_id=cohere.rerank-v3-5:0 \
-            -c reranker_fallback_embed_model=google/gemini-embedding-2 \
+            -c reranker_provider=openrouter \
+            -c reranker_model_id=nvidia/nemotron-3.5-rerank-8b \
             -c reranker_budget_ms=2000 \
+            -c reranker_skip_margin=0.0 \
             -c retrieval_mode=hybrid \
             -c bff_cpu=512 \
             -c bff_memory_mib=2048 \
