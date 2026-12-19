@@ -41,8 +41,10 @@ class EdgeStack(Stack):
         agent_runtime_arn: str,
         bff_sg: ec2.ISecurityGroup | None = None,
         cognito_user_pool_id: str = "",
+        cognito_user_pool_arn: str = "",
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
+        ingestion_dlq: sqs.IQueue | None = None,
         opensearch_endpoint: str = "",
         opensearch_arn: str = "",
         **kwargs,
@@ -67,8 +69,10 @@ class EdgeStack(Stack):
                 papers_bucket=papers_bucket,
                 agent_runtime_arn=agent_runtime_arn,
                 cognito_user_pool_id=cognito_user_pool_id,
+                cognito_user_pool_arn=cognito_user_pool_arn,
                 cognito_client_id=cognito_client_id,
                 ingestion_queue=ingestion_queue,
+                ingestion_dlq=ingestion_dlq,
                 opensearch_endpoint=opensearch_endpoint,
                 opensearch_arn=opensearch_arn,
             )
@@ -89,8 +93,10 @@ class EdgeStack(Stack):
         agent_runtime_arn: str,
         bff_sg: ec2.ISecurityGroup | None = None,
         cognito_user_pool_id: str = "",
+        cognito_user_pool_arn: str = "",
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
+        ingestion_dlq: sqs.IQueue | None = None,
         opensearch_endpoint: str = "",
         opensearch_arn: str = "",
     ) -> None:
@@ -134,8 +140,35 @@ class EdgeStack(Stack):
 
         sessions_table.grant_read_write_data(task_def.task_role)
         papers_bucket.grant_read_write(task_def.task_role)
+        sqs_attr_resources: list[str] = []
         if ingestion_queue is not None:
             ingestion_queue.grant_send_messages(task_def.task_role)
+            sqs_attr_resources.append(ingestion_queue.queue_arn)
+        if ingestion_dlq is not None:
+            sqs_attr_resources.append(ingestion_dlq.queue_arn)
+        if sqs_attr_resources:
+            task_def.task_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BffSqsQueueAttributesRead",
+                    actions=["sqs:GetQueueAttributes"],
+                    resources=sqs_attr_resources,
+                )
+            )
+        if cognito_user_pool_arn:
+            task_def.task_role.add_to_policy(
+                iam.PolicyStatement(
+                    sid="BffCognitoAdminManagement",
+                    actions=[
+                        "cognito-idp:ListUsers",
+                        "cognito-idp:AdminGetUser",
+                        "cognito-idp:AdminListGroupsForUser",
+                        "cognito-idp:AdminAddUserToGroup",
+                        "cognito-idp:AdminRemoveUserFromGroup",
+                        "cognito-idp:ListUsersInGroup",
+                    ],
+                    resources=[cognito_user_pool_arn],
+                )
+            )
         task_def.task_role.add_to_policy(
             iam.PolicyStatement(
                 sid="BffAgentStorageTableAccess",
@@ -288,6 +321,11 @@ class EdgeStack(Stack):
             bff_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
             bff_env["ASYNC_INGESTION_MAX_CONCURRENCY"] = str(config.async_ingestion_max_concurrency)
             bff_env["ASYNC_FACT_EXTRACTION"] = "true"
+        if ingestion_dlq is not None:
+            bff_env["INGESTION_DLQ_URL"] = ingestion_dlq.queue_url
+        bff_env["ADMIN_GROUP_NAME"] = "admin"
+        if config.admin_emails:
+            bff_env["ADMIN_EMAILS"] = config.admin_emails
         if config.nemotron_secret_name:
             bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:

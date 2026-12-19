@@ -9,10 +9,10 @@ Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) 
 ```mermaid
 flowchart TB
     subgraph Edge["Client, Auth & Edge Layer"]
-        UI["React SPA (CloudFront + CF Function SPA Rewrite + S3 OAC)\nFeed · Chat · Papers · Lab/Ops (Observability, RAG Evals, Architecture)"]
-        Cognito["Amazon Cognito\nOAuth 2.0 PKCE · Self-Signup\nAuto-Logout on Token Expiry"]
+        UI["React SPA (CloudFront + CF Function SPA Rewrite + S3 OAC)\nFeed · Chat · Papers · Stealth Admin Console (Admins Only)"]
+        Cognito["Amazon Cognito\nOAuth 2.0 PKCE · Self-Signup · admin Group\nAuto-Logout on Token Expiry"]
         WAF["AWS WAFv2 + ALB"]
-        BFF["Edge BFF (ECS Fargate ARM64, 512 CPU / 2048 MiB, HA min=2 in prod)\nRS256 JWKS Auth · SSE Keepalives\nPresigned S3 URLs · Ownership Guards"]
+        BFF["Edge BFF (ECS Fargate ARM64, 512 CPU / 2048 MiB, HA min=2 in prod)\nRS256 JWKS Auth · Admin Role Guards · SSE Keepalives\nPresigned S3 URLs · Ownership Guards"]
     end
 
     subgraph Compute["Amazon Bedrock AgentCore Runtime (ARM64, In-VPC) & Async Workers"]
@@ -25,7 +25,7 @@ flowchart TB
         OpenSearch["Amazon OpenSearch Service 2.17 (In-VPC, SigV4)\nSub-100ms Hybrid BM25 + HNSW k-NN (2048-d)\nSG restricted to AgentCore + BFF (TCP 443)"]
         AgentDDB["AgentStorageTable (strands-dynamodb-storage)\nDynamoDBStorage (pk/sk: papers, chunks, facts,\nfigures, sessions) + Fallback Vector Index"]
         S3["Amazon S3 (PapersBucket)\nDirect Presigned Uploads (staging/)\n+ Auto Offload (>380 KB)"]
-        TracesDDB["SessionsTable (Amazon DynamoDB)\nExecution Traces (GSI1 + TTL) & Crawl Jobs"]
+        TracesDDB["SessionsTable (Amazon DynamoDB)\nExecution Traces (GSI1 + TTL), Crawl Jobs & Admin Roles"]
     end
 
     subgraph Models["Model, Embedding & Reranking APIs"]
@@ -71,9 +71,9 @@ flowchart TB
 ## How It Works
 
 1. **Auth, Edge & Direct Uploads**:
-   - The React SPA is served via CloudFront + S3 OAC with a **CloudFront Function (`VIEWER_REQUEST`)** attached strictly to the default S3 SPA behavior so extensionless deep links (`/feed`, `/chat`, `/papers`, `/observability`) rewrite to `/index.html` while `/api/*` HTTP 401/403/404 responses pass through untouched.
-   - Authentication uses **Amazon Cognito OAuth 2.0 Authorization Code + PKCE** (with self-signup, optional TOTP MFA, and automatic logout on token expiry).
-   - The **Edge BFF** (ECS Fargate ARM64, 512 CPU / 2048 MiB, min 2 tasks in prod behind CloudFront + WAFv2 + ALB) cryptographically verifies Cognito RS256 JWTs via JWKS, enforces per-user ownership checks on jobs, traces, and deletions, issues presigned S3 upload URLs (`POST /api/papers/upload-url`), emits SSE keepalives, and invokes AgentCore Runtime over IAM SigV4.
+   - The React SPA is served via CloudFront + S3 OAC with a **CloudFront Function (`VIEWER_REQUEST`)** attached strictly to the default S3 SPA behavior so extensionless deep links (`/feed`, `/chat`, `/papers`, `/admin`) rewrite to `/index.html` while `/api/*` HTTP 401/403/404 responses pass through untouched.
+   - Authentication uses **Amazon Cognito OAuth 2.0 Authorization Code + PKCE** (with self-signup, optional TOTP MFA, Cognito `admin` group, and automatic logout on token expiry).
+   - The **Edge BFF** (ECS Fargate ARM64, 512 CPU / 2048 MiB, min 2 tasks in prod behind CloudFront + WAFv2 + ALB) cryptographically verifies Cognito RS256 JWTs via JWKS, enforces per-user ownership checks on jobs and deletions, gates internal ops endpoints strictly to admins (returning HTTP 404 to non-admins), issues presigned S3 upload URLs (`POST /api/papers/upload-url`), emits SSE keepalives, and invokes AgentCore Runtime over IAM SigV4.
 
 2. **Unified Multimodal Paper Ingestion, Async Fact Extraction & Bounded Discovery**:
    - Every URL, direct upload, or S3 staged upload is screened by **`gemini-decision-2`** (ingestion gatekeeper) and evaluated by the multimodal VLM agent.
@@ -88,7 +88,7 @@ flowchart TB
 
 4. **Frontend Views**:
    - **Consumer Workspace**: Curated **Feed** with cursor pagination, figure thumbnails, and verbatim-verified findings; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
-   - **Lab / Ops**: **Observability** (server-side filtered traces, unified BFF + AgentCore + Batch Ingestion Worker CloudWatch timelines, and Background Crawls & Jobs management with cancellation), **RAG Evals** (live OpenSearch/DynamoDB hybrid search & reranker debugger), and **Architecture** overview.
+   - **Admin Console (Visible Only to Admins)**: Invisible to standard users and guests. Consolidates **Agent Loops** (interactive per-agent Strands loop visualizer with iteration stepper, context size trajectory, `ctx` & memory options, model I/O, and tool execution/storage lineage), **Observability**, **RAG Evals**, **Architecture**, **Message Queues** (live SQS + DLQ metrics, SNS/EventBridge/Streams audit, timeout invariants, and event schemas), and **Users & Access** (promote/demote admins with immediate Role Store + Cognito sync).
 
 ---
 

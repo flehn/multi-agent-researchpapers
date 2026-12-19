@@ -79,6 +79,14 @@ class AuthStack(Stack):
             f"{self.user_pool.user_pool_id}/.well-known/openid-configuration"
         )
 
+        self.admin_group = cognito.CfnUserPoolGroup(
+            self,
+            "AdminGroup",
+            group_name="admin",
+            user_pool_id=self.user_pool.user_pool_id,
+            description="Platform administrators with access to the internal operations console",
+        )
+
         # Keep cross-stack exports stable regardless of whether AgentCoreStack uses
         # CustomJWT (headless mode) or IAM SigV4 (behind the Edge BFF), preventing
         # CloudFormation "Cannot delete export ... as it is in use" rollbacks.

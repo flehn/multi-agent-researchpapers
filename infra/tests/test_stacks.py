@@ -667,3 +667,49 @@ def test_waf_rate_limit_overrides_and_direct_alb_ip_mode() -> None:
     assert bff_env["WAF_AUTHENTICATED_RATE_LIMIT"] == "1500"
     assert bff_env["TRUSTED_PROXY_HOPS"] == "1"
 
+
+def test_admin_group_and_bff_admin_and_sqs_policies(prod_templates: dict[str, Template]) -> None:
+    """Verify Cognito admin group and scoped BFF IAM permissions for user directory & SQS metrics."""
+    auth_tpl = prod_templates["paper-qa-prod-auth"]
+    auth_tpl.has_resource_properties(
+        "AWS::Cognito::UserPoolGroup",
+        {"GroupName": "admin"},
+    )
+
+    edge_tpl = prod_templates["paper-qa-prod-edge"]
+    edge_tpl.has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "BffSqsQueueAttributesRead",
+                                "Action": "sqs:GetQueueAttributes",
+                            }
+                        ),
+                        Match.object_like(
+                            {
+                                "Sid": "BffCognitoAdminManagement",
+                                "Action": Match.array_with(
+                                    [
+                                        "cognito-idp:ListUsers",
+                                        "cognito-idp:AdminAddUserToGroup",
+                                        "cognito-idp:AdminRemoveUserFromGroup",
+                                    ]
+                                ),
+                            }
+                        ),
+                    ]
+                )
+            }
+        },
+    )
+    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
+    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
+    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    assert bff_env["ADMIN_GROUP_NAME"] == "admin"
+    assert "INGESTION_DLQ_URL" in bff_env
+
+

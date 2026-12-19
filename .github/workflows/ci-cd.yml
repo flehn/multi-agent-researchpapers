@@ -366,6 +366,7 @@ jobs:
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \
             -c enable_alb="${ENABLE_ALB}" \
+            -c admin_emails="${{ vars.ADMIN_EMAILS }}" \
             --outputs-file cdk-outputs.json
 
       - name: Sync GEMINI_API_KEY to AWS Secrets Manager (if provided)
