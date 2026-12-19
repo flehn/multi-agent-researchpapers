@@ -2257,10 +2257,89 @@ class DynamoDBPaperStore(PaperStore):
         items.sort(key=lambda m: m.created_at_ms, reverse=True)
         return items
 
-    async def aupdate_analysis(self, paper_id: str, analysis: PaperAnalysis) -> PaperDocument | None:
+    async def _refresh_paper_profile_vector(
+        self,
+        document: PaperDocument,
+        *,
+        old_profile_key: str,
+        raw_bytes: bytes | None = None,
+    ) -> str:
+        """Re-embed and upsert only the paper-level profile chunk after PaperAnalysis enrichment."""
+        meta = document.metadata
+        base_meta = self._base_memory_metadata(document)
+        profile_text = _build_paper_profile_text(document)
+        profile_type = "multimodal_profile" if meta.has_raw_image else "profile"
+        profile_key = self._memory_key_for(profile_text)
+        profile_meta = {**base_meta, "chunk_type": profile_type}
+
+        multimodal_fn = getattr(self.embedder, "embed_multimodal", None)
+        if meta.has_raw_image and raw_bytes and callable(multimodal_fn):
+            try:
+                profile_vec = await multimodal_fn(
+                    text=profile_text,
+                    image_bytes=raw_bytes,
+                    image_mime_type=meta.content_type,
+                    purpose="document",
+                )
+            except Exception:
+                profile_vec = await self.embedder.embed(profile_text, purpose="document")
+        else:
+            profile_vec = await self.embedder.embed(profile_text, purpose="document")
+
+        if self.search_engine is not None:
+            if old_profile_key and old_profile_key != profile_key:
+                delete_keys_fn = getattr(self.search_engine, "delete_keys", None)
+                if callable(delete_keys_fn):
+                    with contextlib.suppress(Exception):
+                        await delete_keys_fn([old_profile_key])
+            await self.search_engine.upsert_chunks(
+                [
+                    SearchChunk(
+                        key=profile_key,
+                        paper_id=meta.paper_id,
+                        content=profile_text,
+                        vector=profile_vec,
+                        metadata=profile_meta,
+                    )
+                ]
+            )
+            return profile_key
+
+        if old_profile_key and old_profile_key != profile_key:
+            with contextlib.suppress(Exception):
+                await self.memory_storage.delete(old_profile_key)
+        await self.memory_storage.write(
+            profile_key,
+            profile_text.encode("utf-8"),
+            vector=profile_vec,
+            metadata=profile_meta,
+        )
+        raw_keys = await self.catalog_storage.read(self._memkeys_key(meta.paper_id))
+        keys: list[str] = []
+        if raw_keys:
+            with contextlib.suppress(Exception):
+                parsed = json.loads(raw_keys.decode("utf-8"))
+                if isinstance(parsed, list):
+                    keys = [str(k) for k in parsed if isinstance(k, str) and k]
+        keys = [k for k in keys if k != old_profile_key and k != profile_key]
+        keys.insert(0, profile_key)
+        await self.catalog_storage.write(
+            self._memkeys_key(meta.paper_id),
+            json.dumps(keys).encode("utf-8"),
+        )
+        return profile_key
+
+    async def aupdate_analysis(
+        self,
+        paper_id: str,
+        analysis: PaperAnalysis,
+        *,
+        reindex_all: bool = True,
+    ) -> PaperDocument | None:
         doc = await self.aget(paper_id)
         if doc is None:
             return None
+        old_profile_key = self._memory_key_for(_build_paper_profile_text(doc))
         doc.metadata.analysis = analysis
         if analysis.title and analysis.title.strip():
             doc.metadata.title = analysis.title.strip()
@@ -2274,7 +2353,14 @@ class DynamoDBPaperStore(PaperStore):
             self._meta_key(paper_id),
             doc.metadata.model_dump_json().encode("utf-8"),
         )
-        await self._index_paper_vectors(doc, raw_bytes=raw_bytes)
+        if reindex_all:
+            await self._index_paper_vectors(doc, raw_bytes=raw_bytes)
+        else:
+            await self._refresh_paper_profile_vector(
+                doc,
+                old_profile_key=old_profile_key,
+                raw_bytes=raw_bytes,
+            )
         return doc
 
     async def adelete(self, paper_id: str) -> bool:

@@ -451,6 +451,30 @@ def prettify_topic_label(raw: str) -> str:
     return cut.rstrip(" ,;:-")
 
 
+def normalize_topic_list(
+    raw_topics: list[str] | tuple[str, ...] | None,
+    *,
+    max_items: int = 8,
+) -> list[str]:
+    """Deduplicate topic labels by kebab-case slug and format consistently for display."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_topics or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        slug = normalize_topic_slug(text)
+        if not slug or slug in seen or len(slug) < 2:
+            continue
+        seen.add(slug)
+        label = prettify_topic_label(text)
+        if label:
+            cleaned.append(label)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
+
+
 _CORPORATE_AUTHOR_WORDS: frozenset[str] = frozenset(
     {
         "team",
