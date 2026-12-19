@@ -8,9 +8,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { AdminPanel, AdminSection } from "./components/AdminPanel";
 import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
 import { AnswerView } from "./components/AnswerView";
-import { ArchitecturePage } from "./components/ArchitecturePage";
 import { AuthMode, AuthView } from "./components/AuthView";
 import { FeedPage } from "./components/FeedPage";
 import {
@@ -23,11 +23,9 @@ import {
   ModelContextGoalsStrip,
   extractModelContextAndGoals,
 } from "./components/ModelContextGoals";
-import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
 import { PapersPage } from "./components/PapersPage";
 import { ProfilePage } from "./components/ProfilePage";
-import { RagEvalsPage } from "./components/RagEvalsPage";
 import { SessionStateDrawer } from "./components/SessionStateDrawer";
 import { VisualGallery } from "./components/VisualGallery";
 import {
@@ -50,6 +48,7 @@ import {
   deleteAccountData,
   deleteChat,
   deletePaper,
+  getAccountMe,
   getApiCallLogs,
   normalizeMainModelId,
   getChat,
@@ -278,9 +277,7 @@ type AppView =
   | "workspace"
   | "feed"
   | "papers"
-  | "rag_evals"
-  | "observability"
-  | "architecture"
+  | "admin"
   | "profile"
   | "login"
   | "register"
@@ -302,6 +299,19 @@ function readInitialModelId(): string {
     // ignore storage access errors
   }
   return DEFAULT_MAIN_MODEL_ID;
+}
+
+function resolveAdminSectionFromLocation(): AdminSection {
+  const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
+  const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+  const queryPage = new URLSearchParams(window.location.search).get("page")?.toLowerCase() ?? "";
+  const combined = `${path} ${hash} ${queryPage}`;
+  if (combined.includes("rag_evals") || combined.includes("rag-evals")) return "rag_evals";
+  if (combined.includes("observability")) return "observability";
+  if (combined.includes("architecture")) return "architecture";
+  if (combined.includes("queue")) return "queues";
+  if (combined.includes("users")) return "users";
+  return "agent_loops";
 }
 
 function resolveViewFromLocation(): AppView {
@@ -349,20 +359,30 @@ function resolveViewFromLocation(): AppView {
     return "papers";
   }
   if (
+    path === "/admin" ||
+    path.startsWith("/admin/") ||
     path === "/rag_evals" ||
     path === "/rag-evals" ||
+    path === "/observability" ||
+    path === "/architecture" ||
+    path === "/agent-loop" ||
+    path === "/agent-loops" ||
+    path === "/queues" ||
+    hash === "admin" ||
+    hash.startsWith("admin/") ||
     hash === "rag_evals" ||
     hash === "rag-evals" ||
+    hash === "observability" ||
+    hash === "architecture" ||
+    hash === "queues" ||
+    queryPage === "admin" ||
     queryPage === "rag_evals" ||
-    queryPage === "rag-evals"
+    queryPage === "rag-evals" ||
+    queryPage === "observability" ||
+    queryPage === "architecture" ||
+    queryPage === "queues"
   ) {
-    return "rag_evals";
-  }
-  if (path === "/observability" || hash === "observability" || queryPage === "observability") {
-    return "observability";
-  }
-  if (path === "/architecture" || hash === "architecture" || queryPage === "architecture") {
-    return "architecture";
+    return "admin";
   }
   return "feed";
 }
@@ -382,7 +402,7 @@ function formatChatTime(ms: number): string {
 }
 
 const AUTH_GATE_COPY: Record<
-  "workspace" | "papers" | "observability" | "rag_evals" | "profile",
+  "workspace" | "papers" | "profile",
   { kicker: string; title: string; description: string; bullets: string[] }
 > = {
   workspace: {
@@ -407,28 +427,6 @@ const AUTH_GATE_COPY: Record<
       "Open original PDFs and trigger automatic fact extraction",
     ],
   },
-  observability: {
-    kicker: "Lab / Ops · Telemetry",
-    title: "Sign in to inspect traces and background crawls",
-    description:
-      "View AgentCore execution traces, CloudWatch timelines, automated safety & routing checks, and live background reference-crawl jobs.",
-    bullets: [
-      "Filter server-side traces by action, agent, status, or crawl job",
-      "Monitor and cancel active background reference crawls",
-      "Inspect retrieval latency SLOs, token usage, and error reasons",
-    ],
-  },
-  rag_evals: {
-    kicker: "Lab / Ops · Retrieval Diagnostics",
-    title: "Sign in to open the RAG Evals workbench",
-    description:
-      "Run live hybrid search queries, inspect OpenSearch and BM25 rankings, compare reranker scores, and audit chunk-level index coverage.",
-    bullets: [
-      "Benchmark hybrid, semantic, and keyword retrieval side-by-side",
-      "Inspect Cohere Rerank v3.5 and embedding fallback behavior",
-      "Audit indexed documents and recent retrieval search traces",
-    ],
-  },
   profile: {
     kicker: "Account & Security",
     title: "Sign in to manage your profile settings",
@@ -448,7 +446,7 @@ function AuthGateCard({
   onRegister,
   onExploreFeed,
 }: {
-  section: "workspace" | "papers" | "observability" | "rag_evals" | "profile";
+  section: "workspace" | "papers" | "profile";
   onSignIn: () => void;
   onRegister: () => void;
   onExploreFeed: () => void;
@@ -595,7 +593,12 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [labMenuOpen, setLabMenuOpen] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminChecked, setAdminChecked] = useState(false);
+  const [currentUserId, setCurrentUserId] = useState<string>("");
+  const [adminSection, setAdminSection] = useState<AdminSection>(() =>
+    resolveAdminSectionFromLocation()
+  );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatImageInputRef = useRef<HTMLInputElement | null>(null);
@@ -603,11 +606,48 @@ export function App() {
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
-  const labMenuRef = useRef<HTMLDivElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const ingestionAbortRef = useRef<AbortController | null>(null);
   const ingestionPreviewUrlRef = useRef<string | null>(null);
   const cognitoReady = isCognitoConfigured();
+
+  useEffect(() => {
+    const authConfigured = cognitoReady || isDirectCognitoConfigured();
+    if (authConfigured && !accessToken) {
+      setIsAdmin(false);
+      setCurrentUserId("");
+      setAdminChecked(true);
+      return;
+    }
+    let cancelled = false;
+    setAdminChecked(false);
+    getAccountMe(accessToken)
+      .then((me) => {
+        if (cancelled) return;
+        const hasAdmin = Boolean(me.capabilities?.includes("admin_console"));
+        setIsAdmin(hasAdmin);
+        setCurrentUserId(me.user_id || "");
+        setAdminChecked(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setIsAdmin(false);
+        setCurrentUserId("");
+        setAdminChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, cognitoReady]);
+
+  useEffect(() => {
+    if (view === "admin" && adminChecked && !isAdmin) {
+      setView("feed");
+      if (window.location.pathname !== "/") {
+        window.history.replaceState({}, document.title, "/");
+      }
+    }
+  }, [view, adminChecked, isAdmin]);
 
   useEffect(() => {
     const nbCount = Object.keys(sessionNotebooks).length;
@@ -628,24 +668,6 @@ export function App() {
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [prompt]);
-
-  useEffect(() => {
-    if (!labMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (labMenuRef.current && !labMenuRef.current.contains(e.target as Node)) {
-        setLabMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLabMenuOpen(false);
-    };
-    document.addEventListener("mousedown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [labMenuOpen]);
 
   useEffect(() => {
     if (!mobileDrawerOpen) return;
@@ -1337,6 +1359,8 @@ export function App() {
     ingestionAbortRef.current?.abort();
     clearSession();
     setAccessToken(null);
+    setIsAdmin(false);
+    setCurrentUserId("");
     setPapers([]);
     setChats([]);
     setMessages([]);
@@ -1375,8 +1399,6 @@ export function App() {
 
   const authAvailable = cognitoReady || isDirectCognitoConfigured();
   const isGuest = authAvailable && !accessToken;
-  const isLabView =
-    view === "observability" || view === "rag_evals" || view === "architecture";
 
   return (
     <div className="shell">
@@ -1463,76 +1485,21 @@ export function App() {
             </button>
           </div>
 
-          <div ref={labMenuRef} className="lab-ops-menu-wrap topbar-desktop-nav">
+          {isAdmin && (
             <button
-              id="btn-lab-ops-menu"
+              id="btn-admin-console"
               type="button"
-              className={isLabView ? "lab-ops-trigger active" : "lab-ops-trigger"}
-              aria-haspopup="menu"
-              aria-expanded={labMenuOpen}
-              onClick={() => setLabMenuOpen((prev) => !prev)}
+              className={
+                view === "admin"
+                  ? "lab-ops-trigger active topbar-desktop-nav"
+                  : "lab-ops-trigger topbar-desktop-nav"
+              }
+              onClick={() => setView("admin")}
             >
-              <span>
-                {view === "observability"
-                  ? "Lab / Ops · Observability"
-                  : view === "rag_evals"
-                    ? "Lab / Ops · RAG Evals"
-                    : view === "architecture"
-                      ? "Lab / Ops · Architecture"
-                      : "Lab / Ops"}
-              </span>
+              <span>Admin</span>
               {apiErrorCount > 0 && <span className="err-badge">{apiErrorCount}</span>}
-              <span className="lab-ops-chevron" aria-hidden="true">
-                ▾
-              </span>
             </button>
-            {labMenuOpen && (
-              <div className="lab-ops-dropdown" role="menu" aria-label="Developer and operations views">
-                <button
-                  id="tab-observability"
-                  type="button"
-                  role="menuitem"
-                  className={view === "observability" ? "lab-ops-item active" : "lab-ops-item"}
-                  onClick={() => {
-                    setView("observability");
-                    setLabMenuOpen(false);
-                  }}
-                >
-                  <span className="lab-ops-item-title">
-                    Observability
-                    {apiErrorCount > 0 && <span className="err-badge">{apiErrorCount}</span>}
-                  </span>
-                  <span className="lab-ops-item-sub">Traces, CloudWatch &amp; background crawls</span>
-                </button>
-                <button
-                  id="tab-rag-evals"
-                  type="button"
-                  role="menuitem"
-                  className={view === "rag_evals" ? "lab-ops-item active" : "lab-ops-item"}
-                  onClick={() => {
-                    setView("rag_evals");
-                    setLabMenuOpen(false);
-                  }}
-                >
-                  <span className="lab-ops-item-title">RAG Evals</span>
-                  <span className="lab-ops-item-sub">Hybrid search, reranker &amp; index audit</span>
-                </button>
-                <button
-                  id="tab-architecture"
-                  type="button"
-                  role="menuitem"
-                  className={view === "architecture" ? "lab-ops-item active" : "lab-ops-item"}
-                  onClick={() => {
-                    setView("architecture");
-                    setLabMenuOpen(false);
-                  }}
-                >
-                  <span className="lab-ops-item-title">Architecture</span>
-                  <span className="lab-ops-item-sub">Interactive AWS &amp; OpenSearch flow diagram</span>
-                </button>
-              </div>
-            )}
-          </div>
+          )}
 
           {accessToken ? (
             <>
@@ -1623,35 +1590,17 @@ export function App() {
             deleteDataNotice="Permanently delete your Amazon Cognito account, revoke all active sessions, and erase your private chat history and feed interest preferences. Shared research library papers remain available. This action cannot be undone."
           />
         )
-      ) : view === "architecture" ? (
-        <ArchitecturePage />
-      ) : view === "observability" ? (
-        isGuest ? (
-          <AuthGateCard
-            section="observability"
-            onSignIn={() => setView("login")}
-            onRegister={() => setView("register")}
-            onExploreFeed={() => setView("feed")}
-          />
-        ) : (
-          <ObservabilityDashboard accessToken={accessToken} cognitoReady={cognitoReady} />
-        )
-      ) : view === "rag_evals" ? (
-        isGuest ? (
-          <AuthGateCard
-            section="rag_evals"
-            onSignIn={() => setView("login")}
-            onRegister={() => setView("register")}
-            onExploreFeed={() => setView("feed")}
-          />
-        ) : (
-          <RagEvalsPage
-            accessToken={accessToken}
-            cognitoReady={cognitoReady}
-            onOpenPaper={(pid) => openPaperAtPage(pid)}
-          />
-        )
-      ) : view === "feed" ? (
+      ) : view === "admin" && isAdmin ? (
+        <AdminPanel
+          accessToken={accessToken}
+          cognitoReady={cognitoReady}
+          currentUserId={currentUserId}
+          apiErrorCount={apiErrorCount}
+          initialSection={adminSection}
+          onSectionChange={(sec) => setAdminSection(sec)}
+          onOpenPaper={(pid) => openPaperAtPage(pid)}
+        />
+      ) : view === "feed" || view === "admin" ? (
         <FeedPage
           accessToken={accessToken}
           cognitoReady={cognitoReady}
@@ -2337,29 +2286,41 @@ export function App() {
             </button>
           ))}
 
-          <span className="mobile-drawer-kicker mobile-drawer-kicker-ops">Lab / Ops</span>
-          {(
-            [
-              { id: "observability", label: "Observability", errors: apiErrorCount },
-              { id: "rag_evals", label: "RAG Evals" },
-              { id: "architecture", label: "Architecture" },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={view === item.id ? "mobile-drawer-link active" : "mobile-drawer-link"}
-              onClick={() => {
-                setView(item.id);
-                setMobileDrawerOpen(false);
-              }}
-            >
-              <span>{item.label}</span>
-              {"errors" in item && item.errors > 0 && (
-                <span className="err-badge">{item.errors}</span>
-              )}
-            </button>
-          ))}
+          {isAdmin && (
+            <>
+              <span className="mobile-drawer-kicker mobile-drawer-kicker-ops">Admin Console</span>
+              {(
+                [
+                  { id: "agent_loops", label: "Agent Loops" },
+                  { id: "observability", label: "Observability", errors: apiErrorCount },
+                  { id: "rag_evals", label: "RAG Evals" },
+                  { id: "architecture", label: "Architecture" },
+                  { id: "queues", label: "Message Queues" },
+                  { id: "users", label: "Users & Access" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={
+                    view === "admin" && adminSection === item.id
+                      ? "mobile-drawer-link active"
+                      : "mobile-drawer-link"
+                  }
+                  onClick={() => {
+                    setAdminSection(item.id);
+                    setView("admin");
+                    setMobileDrawerOpen(false);
+                  }}
+                >
+                  <span>{item.label}</span>
+                  {"errors" in item && item.errors > 0 && (
+                    <span className="err-badge">{item.errors}</span>
+                  )}
+                </button>
+              ))}
+            </>
+          )}
         </nav>
 
         {!isGuest && (
@@ -2593,23 +2554,21 @@ export function App() {
             Papers{papers.length > 0 ? ` (${papers.length})` : ""}
           </span>
         </button>
-        <button
-          type="button"
-          className={
-            view === "rag_evals" || view === "observability" || view === "architecture"
-              ? "mobile-bottom-btn active"
-              : "mobile-bottom-btn"
-          }
-          onClick={() => setMobileDrawerOpen(true)}
-        >
-          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
-            <circle cx="5" cy="10" r="1.4" fill="currentColor" />
-            <circle cx="10" cy="10" r="1.4" fill="currentColor" />
-            <circle cx="15" cy="10" r="1.4" fill="currentColor" />
-          </svg>
-          <span>Lab / Ops</span>
-          {apiErrorCount > 0 && <span className="mobile-bottom-dot" aria-hidden="true" />}
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            className={view === "admin" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
+            onClick={() => setView("admin")}
+          >
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+              <circle cx="5" cy="10" r="1.4" fill="currentColor" />
+              <circle cx="10" cy="10" r="1.4" fill="currentColor" />
+              <circle cx="15" cy="10" r="1.4" fill="currentColor" />
+            </svg>
+            <span>Admin</span>
+            {apiErrorCount > 0 && <span className="mobile-bottom-dot" aria-hidden="true" />}
+          </button>
+        )}
       </nav>
 
       {viewingPaperId && (

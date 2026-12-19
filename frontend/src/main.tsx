@@ -5,6 +5,7 @@ import "./styles.css";
 import "./editorial.css";
 import "./auth-pages.css";
 import "./profile-page.css";
+import "./admin-panel.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

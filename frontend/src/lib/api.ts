@@ -2720,3 +2720,305 @@ export async function deleteInterest(
   });
 }
 
+export interface AccountSessionInfo {
+  user_id: string;
+  email: string;
+  capabilities?: string[];
+}
+
+export type AdminSource = "cognito_group" | "role_store" | "bootstrap_env" | "local_dev" | "none";
+
+export interface AdminUserRecord {
+  user_id: string;
+  email: string;
+  username: string;
+  status: string;
+  enabled: boolean;
+  is_admin: boolean;
+  admin_source: AdminSource;
+  granted_by: string;
+  granted_at_ms?: number | null;
+  created_at_ms?: number | null;
+  last_seen_at_ms?: number | null;
+  can_demote: boolean;
+}
+
+export interface QueueEventTypeSpec {
+  task_type: string;
+  display_name: string;
+  description: string;
+  producers: string[];
+  consumer: string;
+  target_agent: string;
+  target_action: string;
+  idempotency: string;
+  retry_policy: string;
+  chains_to: string[];
+  payload_schema: Record<string, string>;
+}
+
+export interface QueueLiveMetrics {
+  available: boolean;
+  messages_visible?: number | null;
+  messages_in_flight?: number | null;
+  messages_delayed?: number | null;
+  visibility_timeout_s?: number | null;
+  retention_period_s?: number | null;
+  delay_seconds?: number | null;
+  max_receive_count?: number | null;
+  redrive_target_arn?: string | null;
+  queue_arn?: string | null;
+  error?: string | null;
+}
+
+export interface MessageQueueSpec {
+  queue_id: string;
+  name: string;
+  service: "SQS" | "SNS" | "EventBridge" | "DynamoDB Streams";
+  kind: "sqs_standard" | "sqs_dlq" | "sns_topic" | "eventbridge_bus" | "dynamodb_stream";
+  status: "active" | "local_fallback" | "not_provisioned" | "error";
+  description: string;
+  queue_url: string;
+  encryption: string;
+  configured_visibility_timeout_s?: number | null;
+  configured_retention_days?: number | null;
+  configured_max_receive_count?: number | null;
+  dlq_id?: string | null;
+  producers: string[];
+  consumers: string[];
+  concurrency_note: string;
+  event_types: QueueEventTypeSpec[];
+  live_metrics: QueueLiveMetrics;
+}
+
+export interface TimeoutChainStep {
+  component: string;
+  setting: string;
+  timeout_s: number;
+  role: string;
+}
+
+export interface RecentQueueJobSummary {
+  job_id: string;
+  job_type: string;
+  status: string;
+  user_id: string;
+  seed_title: string;
+  total: number;
+  queued: number;
+  running: number;
+  completed: number;
+  failed: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface MessageQueuesOverviewResponse {
+  generated_at_ms: number;
+  environment: string;
+  aws_region: string;
+  async_mode: "sqs_lambda" | "local_background_tasks";
+  queues: MessageQueueSpec[];
+  timeout_chain: TimeoutChainStep[];
+  recent_jobs: RecentQueueJobSummary[];
+}
+
+export interface MemoryOptionStatus {
+  memory_id: string;
+  name: string;
+  tier: "active_context" | "in_session" | "session_state_ctx" | "long_term" | "external_index";
+  backing_store: string;
+  description: string;
+  available: boolean;
+  populated: boolean;
+  item_count?: number | null;
+  summary: string;
+  keys: string[];
+}
+
+export interface LoopContextSize {
+  tokens_used?: number | null;
+  context_window_limit?: number | null;
+  utilization_pct?: number | null;
+  remaining_tokens?: number | null;
+  delta_tokens?: number | null;
+  message_count?: number | null;
+  system_prompt_chars?: number | null;
+  tool_count?: number | null;
+  source: "context_budget" | "middleware_estimate" | "projected_hook" | "unavailable";
+}
+
+export interface LoopToolCallDetail {
+  tool_use_id: string;
+  tool_name: string;
+  status: string;
+  start_ms?: number | null;
+  duration_ms?: number | null;
+  input?: unknown;
+  result_preview: string;
+  safety_verdict?: string | null;
+  safety_reason?: string | null;
+  execution_location: string;
+  execution_category: string;
+  response_storage: string[];
+}
+
+export interface LoopHookAnnotation {
+  event_name: string;
+  layer: string;
+  timestamp_ms: number;
+  summary: string;
+  details: Record<string, unknown>;
+}
+
+export interface AgentLoopIteration {
+  cycle: number;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  duration_ms?: number | null;
+  model_id: string;
+  context_size: LoopContextSize;
+  before_model_hooks: LoopHookAnnotation[];
+  available_tools: string[];
+  messages_preview: Array<{
+    role?: string;
+    blocks?: string[];
+    chars?: number;
+    preview?: string;
+  }>;
+  injected_context_budget?: Record<string, unknown> | null;
+  ctx_snapshot: Record<string, unknown>;
+  working_memory_snapshot: Record<string, unknown>;
+  model_output_text: string;
+  thinking_steps: Array<Record<string, unknown>>;
+  tool_uses_requested: Array<{
+    tool_use_id?: string;
+    name?: string;
+    input?: unknown;
+  }>;
+  stop_reason: string;
+  has_exception: boolean;
+  has_tool_use: boolean;
+  tools_called: LoopToolCallDetail[];
+  after_tools_end_turn: boolean;
+  compaction_event?: Record<string, unknown> | null;
+  loop_decision:
+    | "continue_loop"
+    | "final_answer"
+    | "end_turn_hook"
+    | "goal_loop_resume"
+    | "error"
+    | "unknown";
+  loop_decision_reason: string;
+}
+
+export interface AgentLoopTimeline {
+  agent_id: string;
+  is_primary: boolean;
+  loop_kind: "strands_event_loop" | "control_plane" | "pipeline";
+  model_id: string;
+  sandbox?: string | null;
+  system_prompt: string;
+  system_prompt_chars: number;
+  loaded_skills: Array<Record<string, unknown>>;
+  initial_message_count: number;
+  initial_user_message: string;
+  available_tools: string[];
+  iterations: AgentLoopIteration[];
+  memory_options: MemoryOptionStatus[];
+  final_stop_reason: string;
+  final_output_summary: string;
+  total_tool_calls: number;
+  peak_context_tokens?: number | null;
+  peak_context_pct?: number | null;
+  context_window_limit?: number | null;
+  non_loop_events: LoopHookAnnotation[];
+}
+
+export interface TraceAgentLoopsResponse {
+  trace_id: string;
+  action: string;
+  status: string;
+  started_at_ms: number;
+  duration_ms: number;
+  session_id: string;
+  user_id: string;
+  primary_agent: string;
+  agents: AgentLoopTimeline[];
+}
+
+export async function getAccountMe(token: string | null): Promise<AccountSessionInfo> {
+  return tracedFetch<AccountSessionInfo>("/account/me", {
+    headers: authHeaders(token),
+  });
+}
+
+export async function listAdminUsers(token: string | null): Promise<AdminUserRecord[]> {
+  return tracedFetch<AdminUserRecord[]>("/admin/users", {
+    headers: authHeaders(token),
+  });
+}
+
+export async function promoteUserToAdmin(
+  userId: string,
+  token: string | null
+): Promise<AdminUserRecord> {
+  return tracedFetch<AdminUserRecord>(
+    `/admin/users/${encodeURIComponent(userId)}/promote`,
+    {
+      method: "POST",
+      headers: authHeaders(token),
+    }
+  );
+}
+
+export async function demoteAdminUser(
+  userId: string,
+  token: string | null
+): Promise<{ revoked: boolean; user: AdminUserRecord | null }> {
+  return tracedFetch<{ revoked: boolean; user: AdminUserRecord | null }>(
+    `/admin/users/${encodeURIComponent(userId)}/demote`,
+    {
+      method: "POST",
+      headers: authHeaders(token),
+    }
+  );
+}
+
+export async function grantAdminByEmail(
+  email: string,
+  token: string | null
+): Promise<AdminUserRecord> {
+  const body = JSON.stringify({ email: email.trim() });
+  return tracedFetch<AdminUserRecord>(
+    "/admin/users/grant-by-email",
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
+export async function getAdminQueues(
+  token: string | null
+): Promise<MessageQueuesOverviewResponse> {
+  return tracedFetch<MessageQueuesOverviewResponse>("/admin/queues", {
+    headers: authHeaders(token),
+  });
+}
+
+export async function getTraceAgentLoop(
+  traceId: string,
+  token: string | null
+): Promise<TraceAgentLoopsResponse> {
+  return tracedFetch<TraceAgentLoopsResponse>(
+    `/admin/traces/${encodeURIComponent(traceId)}/loop`,
+    {
+      headers: authHeaders(token),
+    }
+  );
+}
+
+
