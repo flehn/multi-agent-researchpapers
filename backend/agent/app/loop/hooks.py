@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from paper_core.agent_loop import describe_tool_lineage
 from strands.hooks import (
     AfterInvocationEvent,
     AfterModelCallEvent,
@@ -332,6 +333,34 @@ class AgentLoopTracerPlugin(Plugin):
                 sandbox=type(sandbox_obj).__name__ if sandbox_obj is not None else None,
             )
 
+    @staticmethod
+    def _summarize_message_text(message: Any, *, max_chars: int = 420) -> str:
+        if not isinstance(message, dict):
+            return ""
+        content = message.get("content")
+        if not isinstance(content, list):
+            return ""
+        parts: list[str] = []
+        for block in content[:10]:
+            if not isinstance(block, dict):
+                continue
+            if isinstance(block.get("text"), str) and block["text"].strip():
+                parts.append(block["text"].strip())
+            elif isinstance(block.get("toolUse"), dict):
+                tu = block["toolUse"]
+                parts.append(f"[toolUse:{tu.get('name', 'tool')}]")
+            elif isinstance(block.get("toolResult"), dict):
+                tr = block["toolResult"]
+                parts.append(f"[toolResult:{tr.get('status', 'ok')}]")
+            elif "document" in block:
+                parts.append("[document]")
+            elif "image" in block:
+                parts.append("[image]")
+        joined = " ".join(parts).strip()
+        if len(joined) > max_chars:
+            return f"{joined[:max_chars]}..."
+        return joined
+
     @hook
     def on_message_added(self, event: MessageAddedEvent) -> None:
         wm = self._resolve_wm(event)
@@ -340,12 +369,17 @@ class AgentLoopTracerPlugin(Plugin):
             block_types = [
                 next(iter(b.keys()), "unknown") for b in event.message.get("content", [])
             ]
+            preview = self._summarize_message_text(event.message, max_chars=360)
+            extra: dict[str, Any] = {}
+            if preview:
+                extra["content_preview"] = preview
             wm.record_trace(
                 self.agent_name,
                 "hook",
                 "MessageAddedEvent",
                 role=role,
                 blocks=block_types,
+                **extra,
             )
 
     @hook
@@ -369,14 +403,33 @@ class AgentLoopTracerPlugin(Plugin):
                 event.stop_response.stop_reason if event.stop_response is not None else "error"
             )
             has_thinking = False
+            output_text_preview = ""
+            tool_uses_summary: list[dict[str, Any]] = []
             if event.stop_response is not None and event.stop_response.message is not None:
                 message = event.stop_response.message
                 reasoning_texts, has_redacted = extract_reasoning_from_message(message)
-                next_tools = [
-                    str(b["toolUse"].get("name") or "tool")
-                    for b in message.get("content", [])
-                    if isinstance(b, dict) and "toolUse" in b and isinstance(b["toolUse"], dict)
-                ]
+                text_parts: list[str] = []
+                next_tools: list[str] = []
+                for b in message.get("content", []):
+                    if not isinstance(b, dict):
+                        continue
+                    if isinstance(b.get("text"), str) and b["text"].strip():
+                        text_parts.append(b["text"].strip())
+                    if "toolUse" in b and isinstance(b["toolUse"], dict):
+                        tu = b["toolUse"]
+                        tname = str(tu.get("name") or "tool")
+                        next_tools.append(tname)
+                        tool_uses_summary.append(
+                            {
+                                "tool_use_id": str(tu.get("toolUseId") or ""),
+                                "name": tname,
+                                "input": self._summarize_tool_input(tu.get("input")),
+                            }
+                        )
+                joined_text = "\n".join(text_parts).strip()
+                output_text_preview = (
+                    f"{joined_text[:600]}..." if len(joined_text) > 600 else joined_text
+                )
                 if reasoning_texts or has_redacted:
                     has_thinking = True
                     wm.record_thinking_step(
@@ -388,6 +441,11 @@ class AgentLoopTracerPlugin(Plugin):
                         next_tools=next_tools,
                         redacted=bool(has_redacted and not reasoning_texts),
                     )
+            extra: dict[str, Any] = {"cycle": self._model_cycle}
+            if output_text_preview:
+                extra["output_text_preview"] = output_text_preview
+            if tool_uses_summary:
+                extra["tool_uses"] = tool_uses_summary[:12]
             wm.record_trace(
                 self.agent_name,
                 "hook",
@@ -395,6 +453,7 @@ class AgentLoopTracerPlugin(Plugin):
                 stop_reason=stop_reason,
                 has_exception=event.exception is not None,
                 has_thinking=has_thinking,
+                **extra,
             )
 
     @hook
@@ -459,15 +518,26 @@ class AgentLoopTracerPlugin(Plugin):
     def on_before_tool_call(self, event: BeforeToolCallEvent) -> None:
         wm = self._resolve_wm(event)
         if wm is not None:
+            tool_name = str(event.tool_use.get("name") or "")
             tool_input = self._summarize_tool_input(event.tool_use.get("input"))
-            extra: dict[str, Any] = {"cycle": self._model_cycle}
+            agent = getattr(event, "agent", None)
+            sandbox_obj = getattr(agent, "sandbox", None) if agent is not None else None
+            lineage = describe_tool_lineage(
+                tool_name,
+                sandbox_name=type(sandbox_obj).__name__ if sandbox_obj is not None else None,
+            )
+            extra: dict[str, Any] = {
+                "cycle": self._model_cycle,
+                "execution_location": lineage.execution_location,
+                "execution_category": lineage.execution_category,
+            }
             if tool_input is not None:
                 extra["tool_input"] = tool_input
             wm.record_trace(
                 self.agent_name,
                 "hook",
                 "BeforeToolCallEvent",
-                tool_name=event.tool_use.get("name"),
+                tool_name=tool_name,
                 tool_use_id=event.tool_use.get("toolUseId"),
                 **extra,
             )
@@ -476,11 +546,20 @@ class AgentLoopTracerPlugin(Plugin):
     def on_after_tool_call(self, event: AfterToolCallEvent) -> None:
         wm = self._resolve_wm(event)
         if wm is not None:
-            tool_name = event.tool_use.get("name")
+            tool_name = str(event.tool_use.get("name") or "")
             preview = self._summarize_tool_result(event.result)
+            agent = getattr(event, "agent", None)
+            sandbox_obj = getattr(agent, "sandbox", None) if agent is not None else None
+            lineage = describe_tool_lineage(
+                tool_name,
+                sandbox_name=type(sandbox_obj).__name__ if sandbox_obj is not None else None,
+            )
             extra: dict[str, Any] = {
                 "cycle": self._model_cycle,
                 "tool_use_id": event.tool_use.get("toolUseId"),
+                "execution_location": lineage.execution_location,
+                "execution_category": lineage.execution_category,
+                "response_storage": lineage.response_storage,
             }
             if preview:
                 extra["result_preview"] = preview
