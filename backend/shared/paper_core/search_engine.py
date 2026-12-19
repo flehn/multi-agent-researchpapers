@@ -18,6 +18,7 @@ import math
 import time
 import uuid
 from collections import Counter
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlparse
@@ -25,6 +26,7 @@ from urllib.parse import urlparse
 import httpx
 
 from paper_core.bm25 import reciprocal_rank_fusion, tokenize, tokenize_detailed
+from paper_core.secrets import resolve_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -163,28 +165,45 @@ class QdrantHybridSearchEngine:
         *,
         url: str,
         collection_name: str = DEFAULT_OPENSEARCH_INDEX,
-        dimensions: int = 1024,
+        dimensions: int = 2048,
         api_key: str = "",
-        timeout_seconds: float = 5.0,
+        api_key_secret_arn: str = "",
+        aws_region: str = "us-east-1",
+        timeout_seconds: float = 15.0,
         http_client: httpx.AsyncClient | None = None,
+        secrets_client: Any | None = None,
     ) -> None:
         self.url = url.rstrip("/")
         self.collection_name = collection_name
-        self.dimensions = dimensions
+        self.dimensions = int(dimensions)
         self._api_key = api_key.strip()
+        self._api_key_secret_arn = api_key_secret_arn.strip()
+        self._aws_region = aws_region.strip() or "us-east-1"
+        self._secrets_client = secrets_client
+        self._cached_api_key: str | None = None
         self._timeout = timeout_seconds
         self._external_client = http_client is not None
         self._client: httpx.AsyncClient | None = http_client
         self._collection_ready = False
 
+    def _resolve_api_key(self) -> str:
+        if self._cached_api_key is not None:
+            return self._cached_api_key
+        resolved, _ = resolve_api_key(
+            direct_value=self._api_key,
+            env_vars=("SEARCH_ENGINE_API_KEY", "QDRANT_API_KEY"),
+            secret_arn=self._api_key_secret_arn,
+            json_keys=("qdrant_api_key", "search_engine_api_key", "api_key", "key"),
+            aws_region=self._aws_region,
+            secrets_client=self._secrets_client,
+        )
+        self._cached_api_key = resolved
+        return resolved
+
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            headers = {"Content-Type": "application/json", "Accept": "application/json"}
-            if self._api_key:
-                headers["api-key"] = self._api_key
             self._client = httpx.AsyncClient(
                 base_url=self.url,
-                headers=headers,
                 timeout=self._timeout,
                 limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
             )
@@ -192,9 +211,41 @@ class QdrantHybridSearchEngine:
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self._api_key:
-            headers["api-key"] = self._api_key
+        api_key = self._resolve_api_key()
+        if api_key:
+            headers["api-key"] = api_key
         return headers
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any | None = None,
+        retry_on_timeout: bool = False,
+    ) -> httpx.Response:
+        client = self._get_client()
+        full_url = f"{self.url}{path}" if path.startswith("/") else f"{self.url}/{path}"
+        max_attempts = 2 if retry_on_timeout else 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await client.request(
+                    method.upper(),
+                    full_url,
+                    json=json_body,
+                    headers=self._headers(),
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt >= max_attempts:
+                    raise
+                logger.warning(
+                    "Qdrant %s %s failed (%s); retrying once.",
+                    method.upper(),
+                    path,
+                    type(exc).__name__,
+                )
+                await asyncio.sleep(0.25)
+        raise RuntimeError("Unreachable Qdrant request retry loop.")
 
     async def aclose(self) -> None:
         if self._client is not None and not self._external_client:
@@ -234,9 +285,13 @@ class QdrantHybridSearchEngine:
                     "ef_construct": 128,
                     "on_disk": False,
                 },
+                "on_disk_payload": True,
             }
             create_resp = await client.put(endpoint, json=schema, headers=self._headers())
-            create_resp.raise_for_status()
+            if create_resp.status_code == 409:
+                pass
+            else:
+                create_resp.raise_for_status()
             for field_name in ("paper_id", "tenant_id", "chunk_type"):
                 idx_resp = await client.put(
                     f"{endpoint}/index",
@@ -249,7 +304,13 @@ class QdrantHybridSearchEngine:
             resp.raise_for_status()
         self._collection_ready = True
 
-    async def upsert_chunks(self, chunks: list[SearchChunk]) -> None:
+    async def upsert_chunks(
+        self,
+        chunks: list[SearchChunk],
+        *,
+        batch_size: int = 64,
+        wait: bool = True,
+    ) -> None:
         if not chunks:
             return
         await self.ensure_collection()
@@ -275,11 +336,12 @@ class QdrantHybridSearchEngine:
                     "payload": payload,
                 }
             )
-        batch_size = 128
-        for i in range(0, len(points), batch_size):
+        size = max(1, int(batch_size))
+        wait_param = "true" if wait else "false"
+        for i in range(0, len(points), size):
             resp = await client.put(
-                f"{self.url}/collections/{self.collection_name}/points?wait=true",
-                json={"points": points[i : i + batch_size]},
+                f"{self.url}/collections/{self.collection_name}/points?wait={wait_param}",
+                json={"points": points[i : i + size]},
                 headers=self._headers(),
             )
             resp.raise_for_status()
@@ -443,6 +505,229 @@ class QdrantHybridSearchEngine:
             )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return hits, elapsed_ms
+
+    async def count_documents(self) -> int:
+        resp = await self._request(
+            "POST",
+            f"/collections/{self.collection_name}/points/count",
+            json_body={"exact": True},
+            retry_on_timeout=True,
+        )
+        if resp.status_code == 404:
+            return 0
+        resp.raise_for_status()
+        data = resp.json()
+        result = data.get("result") if isinstance(data, dict) else None
+        return int(result.get("count") or 0) if isinstance(result, dict) else 0
+
+    async def index_stats(self) -> dict[str, Any]:
+        stats: dict[str, Any] = {
+            "backend": self.backend_name,
+            "index_name": self.collection_name,
+            "dimensions": self.dimensions,
+            "quantization": "int8",
+            "doc_count": 0,
+            "indexed_vectors_count": 0,
+            "segments_count": 0,
+            "status": "missing",
+            "index_exists": False,
+        }
+        try:
+            resp = await self._request(
+                "GET",
+                f"/collections/{self.collection_name}",
+                retry_on_timeout=True,
+            )
+            if resp.status_code == 404:
+                return stats
+            resp.raise_for_status()
+            data = resp.json()
+            result = data.get("result") if isinstance(data, dict) else None
+            if isinstance(result, dict):
+                stats["index_exists"] = True
+                stats["doc_count"] = int(result.get("points_count") or 0)
+                stats["indexed_vectors_count"] = int(result.get("indexed_vectors_count") or 0)
+                stats["segments_count"] = int(result.get("segments_count") or 0)
+                stats["status"] = str(result.get("status") or "green")
+        except Exception as exc:
+            stats["error"] = str(exc)
+        return stats
+
+    async def paper_chunk_counts(self, *, max_papers: int = 10000) -> dict[str, int]:
+        """Return exact live chunk counts per ``paper_id`` via Qdrant's facet API."""
+        try:
+            resp = await self._request(
+                "POST",
+                f"/collections/{self.collection_name}/facet",
+                json_body={
+                    "key": "paper_id",
+                    "limit": max(1, int(max_papers)),
+                    "exact": True,
+                },
+                retry_on_timeout=True,
+            )
+            if resp.status_code == 404:
+                return {}
+            resp.raise_for_status()
+            data = resp.json()
+            hits = (
+                data.get("result", {}).get("hits", [])
+                if isinstance(data, dict) and isinstance(data.get("result"), dict)
+                else []
+            )
+            return {
+                str(item["value"]): int(item.get("count") or 0)
+                for item in hits
+                if isinstance(item, dict) and item.get("value")
+            }
+        except Exception:
+            logger.warning("Qdrant paper_chunk_counts facet lookup failed.", exc_info=True)
+            return {}
+
+    async def list_chunks(
+        self,
+        *,
+        paper_id: str | None = None,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch a bounded page of indexed chunks directly from Qdrant (excluding vectors)."""
+        cap = max(1, int(limit))
+        flt = (
+            {"must": [{"key": "paper_id", "match": {"value": paper_id}}]}
+            if paper_id
+            else None
+        )
+        scroll_body: dict[str, Any] = {
+            "limit": cap,
+            "with_payload": True,
+            "with_vector": False,
+        }
+        count_body: dict[str, Any] = {"exact": True}
+        if flt is not None:
+            scroll_body["filter"] = flt
+            count_body["filter"] = flt
+
+        scroll_resp, count_resp = await asyncio.gather(
+            self._request(
+                "POST",
+                f"/collections/{self.collection_name}/points/scroll",
+                json_body=scroll_body,
+                retry_on_timeout=True,
+            ),
+            self._request(
+                "POST",
+                f"/collections/{self.collection_name}/points/count",
+                json_body=count_body,
+                retry_on_timeout=True,
+            ),
+        )
+        if scroll_resp.status_code == 404:
+            return [], 0
+        scroll_resp.raise_for_status()
+        scroll_data = scroll_resp.json()
+        raw_points = (
+            scroll_data.get("result", {}).get("points", [])
+            if isinstance(scroll_data, dict) and isinstance(scroll_data.get("result"), dict)
+            else []
+        )
+        total_count = len(raw_points)
+        if count_resp.status_code < 400:
+            c_res = count_resp.json().get("result")
+            if isinstance(c_res, dict) and c_res.get("count") is not None:
+                total_count = int(c_res["count"])
+
+        rows: list[dict[str, Any]] = []
+        for point in raw_points:
+            payload = dict(point.get("payload") or {})
+            content = str(payload.pop("content", "") or "")
+            key = str(payload.get("_key") or point.get("id") or "")
+            rows.append(
+                {
+                    "key": key,
+                    "paper_id": str(payload.get("paper_id") or ""),
+                    "content": content,
+                    "metadata": payload,
+                    "vector_dimensions": self.dimensions,
+                }
+            )
+        return rows, total_count
+
+    async def analyze_query(self, text: str) -> dict[str, Any]:
+        """Inspect Qdrant sparse lexical tokenization and hashed IDF bucket mapping."""
+        t0 = time.perf_counter()
+        details = tokenize_detailed(text)
+        unique_tokens = list(details["unique_tokens"])[:25]
+        sparse = text_to_sparse_vector(text)
+        n_docs = 0
+        try:
+            n_docs = await self.count_documents()
+        except Exception:
+            n_docs = 0
+        matched_terms = [
+            {
+                "term": tok,
+                "df": 0,
+                "corpus_tf": 0,
+                "idf": 0.0,
+            }
+            for tok in unique_tokens
+        ]
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "raw_query": text,
+            "analyzer": "qdrant-sparse-idf",
+            "backend": self.backend_name,
+            "tokens": list(details["tokens"]),
+            "unique_tokens": unique_tokens,
+            "removed_stopwords": list(details["removed_stopwords"]),
+            "expanded_sub_tokens": list(details["expanded_sub_tokens"]),
+            "sparse_bucket_count": len(sparse["indices"]),
+            "matched_terms": matched_terms,
+            "oov_terms": [],
+            "corpus_doc_count": n_docs,
+            "load_ms": 0.0,
+            "analyze_ms": elapsed_ms,
+        }
+
+    async def search_vector(
+        self,
+        *,
+        query_vector: list[float],
+        top_k: int,
+        allowed_paper_ids: list[str] | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+    ) -> tuple[list[SearchHit], float]:
+        """Run Qdrant INT8 HNSW dense cosine search with float32 rescoring."""
+        return await self.search(
+            query="",
+            query_vector=query_vector,
+            top_k=top_k,
+            mode="semantic",
+            allowed_paper_ids=allowed_paper_ids,
+            excluded_paper_ids=excluded_paper_ids,
+            tenant_id=tenant_id,
+        )
+
+    async def search_bm25(
+        self,
+        *,
+        query: str,
+        top_k: int,
+        allowed_paper_ids: list[str] | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+    ) -> tuple[list[SearchHit], float]:
+        """Run Qdrant IDF-weighted sparse lexical search."""
+        return await self.search(
+            query=query,
+            query_vector=None,
+            top_k=top_k,
+            mode="keyword",
+            allowed_paper_ids=allowed_paper_ids,
+            excluded_paper_ids=excluded_paper_ids,
+            tenant_id=tenant_id,
+        )
 
 
 def _faiss_innerproduct_to_cosine(score: float) -> float:
@@ -1453,6 +1738,78 @@ class OpenSearchHybridSearchEngine:
         )
         return hits, (time.perf_counter() - t0) * 1000.0
 
+    async def iter_all_chunks(
+        self,
+        *,
+        batch_size: int = 200,
+        scroll_ttl: str = "5m",
+    ) -> AsyncIterator[list[SearchChunk]]:
+        """Stream all indexed documents (including full vectors) via OpenSearch scroll API."""
+        size = max(1, min(int(batch_size), 500))
+        scroll_id: str | None = None
+        try:
+            resp = await self._request(
+                "POST",
+                f"/{self.index_name}/_search?scroll={scroll_ttl}",
+                json_body={
+                    "size": size,
+                    "sort": ["_doc"],
+                    "_source": True,
+                    "query": {"match_all": {}},
+                },
+                retry_on_timeout=True,
+            )
+            if resp.status_code == 404:
+                return
+            resp.raise_for_status()
+            data = resp.json()
+            scroll_id = data.get("_scroll_id")
+            while True:
+                raw_hits = (data.get("hits") or {}).get("hits") or []
+                if not raw_hits:
+                    break
+                batch: list[SearchChunk] = []
+                for item in raw_hits:
+                    src = dict(item.get("_source") or {})
+                    vec = src.pop("vector", None)
+                    content = str(src.pop("content", "") or "")
+                    key = str(src.pop("_key", "") or item.get("_id") or "")
+                    paper_id = str(src.get("paper_id") or "")
+                    if not key or not content or not isinstance(vec, list) or len(vec) != self.dimensions:
+                        continue
+                    batch.append(
+                        SearchChunk(
+                            key=key,
+                            paper_id=paper_id,
+                            content=content,
+                            vector=[float(v) for v in vec],
+                            metadata=src,
+                        )
+                    )
+                if batch:
+                    yield batch
+                if not scroll_id:
+                    break
+                resp = await self._request(
+                    "POST",
+                    "/_search/scroll",
+                    json_body={"scroll": scroll_ttl, "scroll_id": scroll_id},
+                    retry_on_timeout=True,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                scroll_id = data.get("_scroll_id") or scroll_id
+        finally:
+            if scroll_id:
+                try:
+                    await self._request(
+                        "DELETE",
+                        "/_search/scroll",
+                        json_body={"scroll_id": [scroll_id]},
+                    )
+                except Exception:
+                    logger.debug("Ignoring OpenSearch scroll cleanup error.", exc_info=True)
+
 
 def build_search_engine(
     *,
@@ -1461,12 +1818,13 @@ def build_search_engine(
     collection_name: str = DEFAULT_OPENSEARCH_INDEX,
     dimensions: int = 2048,
     api_key: str = "",
+    api_key_secret_arn: str = "",
     aws_region: str = "",
     use_sigv4: bool | None = None,
     timeout_seconds: float = 15.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> HybridSearchEngine | None:
-    """Instantiate a production in-VPC hybrid search engine (or ``None`` to use DynamoDB)."""
+    """Instantiate a production hybrid search engine (or ``None`` to use DynamoDB)."""
     normalized = (backend or "dynamodb").strip().lower()
     if normalized in {"dynamodb", "none", ""}:
         return None
@@ -1480,6 +1838,8 @@ def build_search_engine(
             collection_name=collection_name or DEFAULT_OPENSEARCH_INDEX,
             dimensions=dimensions,
             api_key=api_key,
+            api_key_secret_arn=api_key_secret_arn,
+            aws_region=aws_region or "us-east-1",
             timeout_seconds=timeout_seconds,
             http_client=http_client,
         )

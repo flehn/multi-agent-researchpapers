@@ -9,6 +9,9 @@ Security model:
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -17,13 +20,30 @@ from paper_core.admins import AdminService, AdminUserRecord
 from paper_core.agent_loop import TraceAgentLoopsResponse, build_trace_agent_loops
 from paper_core.auth import AuthenticatedUser
 from paper_core.batch_jobs import BatchJobStore
+from paper_core.migrate_search import migrate_opensearch_to_qdrant
 from paper_core.queues import MessageQueuesOverviewResponse, build_message_queues_overview
+from paper_core.search_engine import (
+    DEFAULT_OPENSEARCH_INDEX,
+    OpenSearchHybridSearchEngine,
+    QdrantHybridSearchEngine,
+)
 from paper_core.traces import TraceStore
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 class GrantAdminByEmailRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=320)
+
+
+class MigrateToQdrantRequest(BaseModel):
+    target_url: str = Field(..., min_length=8, max_length=512)
+    collection_name: str = Field(default=DEFAULT_OPENSEARCH_INDEX, min_length=1, max_length=128)
+    batch_size: int = Field(default=48, ge=8, le=128)
+    include_dynamodb_fallback: bool = True
+    skip_references: bool = False
+    dry_run: bool = False
 
 
 def register_admin_routes(
@@ -40,8 +60,17 @@ def register_admin_routes(
     ingestion_queue_url: str,
     ingestion_dlq_url: str,
     max_concurrency: int,
+    get_dynamodb_store: Callable[[], Any] | None = None,
 ) -> None:
     """Register session capability check and admin-only console endpoints on the BFF app."""
+
+    qdrant_migration_state: dict[str, Any] = {
+        "status": "idle",
+        "phase": "idle",
+        "stats": None,
+        "error": None,
+        "task": None,
+    }
 
     @app.get("/api/account/me")
     @app.get("/account/me")
@@ -146,3 +175,104 @@ def register_admin_routes(
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
         return build_trace_agent_loops(record)
+
+    @app.post("/api/admin/search/migrate-qdrant")
+    @app.post("/admin/search/migrate-qdrant")
+    async def trigger_qdrant_migration(
+        payload: MigrateToQdrantRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Start an idempotent background OpenSearch (+ DynamoDB) -> Qdrant vector migration."""
+        require_admin(authorization, x_origin_verify)
+        target_url = payload.target_url.strip()
+        if not target_url.startswith(("https://", "http://")):
+            raise HTTPException(status_code=400, detail="target_url must start with https:// or http://")
+
+        existing_task = qdrant_migration_state.get("task")
+        if existing_task is not None and not existing_task.done():
+            return {
+                "status": "running",
+                "phase": qdrant_migration_state.get("phase"),
+                "stats": qdrant_migration_state.get("stats"),
+                "error": None,
+            }
+
+        ddb_store = get_dynamodb_store() if callable(get_dynamodb_store) else None
+        active_engine = (
+            getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
+            if ddb_store is not None
+            else None
+        )
+        source_opensearch = (
+            active_engine if isinstance(active_engine, OpenSearchHybridSearchEngine) else None
+        )
+        dimensions = int(
+            getattr(source_opensearch, "dimensions", None)
+            or os.getenv("EMBEDDING_DIMENSIONS", "2048")
+        )
+        table_name = os.getenv("AGENT_STORAGE_TABLE_NAME", "")
+        s3_bucket = os.getenv("PAPERS_S3_BUCKET", "")
+        secret_arn = os.getenv("SEARCH_ENGINE_API_KEY_SECRET_ARN", "").strip()
+        direct_key = os.getenv("SEARCH_ENGINE_API_KEY", "").strip()
+
+        qdrant_migration_state.update(
+            {"status": "running", "phase": "starting", "stats": None, "error": None}
+        )
+
+        async def _run_migration() -> None:
+            target = QdrantHybridSearchEngine(
+                url=target_url,
+                collection_name=payload.collection_name.strip() or DEFAULT_OPENSEARCH_INDEX,
+                dimensions=dimensions,
+                api_key=direct_key,
+                api_key_secret_arn=secret_arn,
+                aws_region=aws_region,
+                timeout_seconds=30.0,
+            )
+            try:
+                stats = await migrate_opensearch_to_qdrant(
+                    target_qdrant=target,
+                    source_opensearch=source_opensearch,
+                    dynamodb_table_name=table_name,
+                    aws_region=aws_region,
+                    s3_bucket=s3_bucket,
+                    batch_size=payload.batch_size,
+                    include_dynamodb_fallback=payload.include_dynamodb_fallback,
+                    skip_references=payload.skip_references,
+                    dry_run=payload.dry_run,
+                    progress_out=qdrant_migration_state,
+                )
+                qdrant_migration_state["stats"] = stats.to_dict()
+                qdrant_migration_state["status"] = (
+                    "completed" if stats.errors == 0 else "completed_with_errors"
+                )
+            except Exception as exc:
+                logger.exception("OpenSearch-to-Qdrant migration task failed")
+                qdrant_migration_state["status"] = "failed"
+                qdrant_migration_state["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                await target.aclose()
+
+        qdrant_migration_state["task"] = asyncio.create_task(_run_migration())
+        return {
+            "status": "started",
+            "phase": qdrant_migration_state.get("phase"),
+            "stats": qdrant_migration_state.get("stats"),
+            "error": None,
+        }
+
+    @app.get("/api/admin/search/migrate-qdrant")
+    @app.get("/admin/search/migrate-qdrant")
+    async def get_qdrant_migration_status(
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Return live status and progress counters for the OpenSearch-to-Qdrant migration."""
+        require_admin(authorization, x_origin_verify)
+        return {
+            "status": qdrant_migration_state.get("status", "idle"),
+            "phase": qdrant_migration_state.get("phase", "idle"),
+            "stats": qdrant_migration_state.get("stats"),
+            "error": qdrant_migration_state.get("error"),
+        }

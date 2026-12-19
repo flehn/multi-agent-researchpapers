@@ -242,6 +242,7 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
             "url": cfg.search_engine_url,
             "collection_name": cfg.search_engine_collection,
             "api_key": cfg.search_engine_api_key,
+            "api_key_secret_arn": cfg.search_engine_api_key_secret_arn,
             "dimensions": cfg.embedding_dimensions,
             "aws_region": cfg.aws_region,
         },

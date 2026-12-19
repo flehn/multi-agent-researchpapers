@@ -564,6 +564,7 @@ def create_app(
                 "collection_name": search_engine_collection,
                 "dimensions": dims,
                 "api_key": os.getenv("SEARCH_ENGINE_API_KEY", ""),
+                "api_key_secret_arn": os.getenv("SEARCH_ENGINE_API_KEY_SECRET_ARN", ""),
                 "aws_region": region,
             },
         )
@@ -3211,7 +3212,7 @@ def create_app(
         ddb_store = _require_dynamodb_store()
         engine = getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
         doc_count: int | None = None
-        if engine is not None and getattr(engine, "backend_name", "") == "opensearch":
+        if engine is not None and callable(getattr(engine, "count_documents", None)):
             try:
                 doc_count = await engine.count_documents()
             except Exception:
@@ -3405,6 +3406,7 @@ def create_app(
         ingestion_queue_url=ingestion_queue_url,
         ingestion_dlq_url=ingestion_dlq_url,
         max_concurrency=batch_max_concurrency,
+        get_dynamodb_store=_require_dynamodb_store,
     )
 
     return app

@@ -109,6 +109,7 @@ class Settings(BaseSettings):
     search_engine_url: str = ""
     search_engine_collection: str = "paper_chunks"
     search_engine_api_key: str = ""
+    search_engine_api_key_secret_arn: str = ""
 
     # Structure-aware overlapping chunking (applied to PyMuPDF-extracted PDFs, HTML, and text)
     chunk_chars: int = Field(default=1400, ge=200, le=8000)
