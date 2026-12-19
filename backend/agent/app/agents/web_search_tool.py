@@ -92,7 +92,7 @@ def build_web_search_tool(
         from google import genai
 
         client = genai.Client(api_key=api_key)
-        timeout_s = min(float(settings.request_timeout_seconds), 25.0)
+        timeout_s = min(float(settings.request_timeout_seconds), 45.0)
         prompt = (
             "Search the live web using Google Search to answer the query below accurately. "
             "Provide a concise, factual summary of the findings, note publication dates when "
@@ -106,6 +106,10 @@ def build_web_search_tool(
                     contents=prompt,
                     config=genai.types.GenerateContentConfig(
                         tools=[genai.types.Tool(google_search=genai.types.GoogleSearch())],
+                        thinking_config=genai.types.ThinkingConfig(
+                            thinking_level="low",
+                            include_thoughts=False,
+                        ),
                         temperature=0.1,
                     ),
                 ),

@@ -853,4 +853,37 @@ async def test_web_search_tool_extracts_grounding_and_fails_cleanly_without_key(
     out = json.loads(await tool_fn("quantum error correction"))
     assert "error" in out and "Gemini API credentials" in out["error"]
 
+    # Verify live call config sets low thinking level so Google Search grounding stays fast
+    captured_configs: list[Any] = []
+
+    class FakeModels:
+        async def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
+            captured_configs.append((model, config))
+            return fake_resp
+
+    class FakeClient:
+        def __init__(self, *, api_key: str) -> None:
+            self.aio = SimpleNamespace(models=FakeModels())
+
+    import google.genai as genai_mod
+
+    orig_client = genai_mod.Client
+    genai_mod.Client = FakeClient  # type: ignore[misc]
+    try:
+        cfg_key = Settings(model_provider="openrouter", gemini_api_key="test-key")
+        tool_with_key = build_web_search_tool(
+            settings=cfg_key,
+            model_factory=ModelProviderFactory(cfg_key),
+        )
+        ok_out = json.loads(await tool_with_key("quantum error correction"))
+    finally:
+        genai_mod.Client = orig_client  # type: ignore[misc]
+
+    assert ok_out["sources"] == [{"title": "Nature QEC", "url": "https://nature.example/qec"}]
+    assert len(captured_configs) == 1
+    _, gen_cfg = captured_configs[0]
+    assert gen_cfg.thinking_config is not None
+    assert str(gen_cfg.thinking_config.thinking_level).lower().endswith("low")
+    assert gen_cfg.thinking_config.include_thoughts is False
+
 
