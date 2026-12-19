@@ -145,7 +145,7 @@ export const ARCH_ZONES: ArchZone[] = [
   {
     id: "models",
     label: "Model & Reranking APIs",
-    sublabel: "VLM · Decision 1 · Bedrock Cohere Rerank · Embeddings",
+    sublabel: "VLM · Decision Model · Bedrock Cohere Rerank · Embeddings",
     x: 870,
     y: 20,
     width: 270,
@@ -256,7 +256,7 @@ export const ARCH_NODES: ArchNode[] = [
     width: 282,
     height: 102,
     description:
-      "Amazon Bedrock AgentCore Runtime hosting the Strands VLM paper_agent container (port 8080, linux/arm64). Uses a lightweight ephemeral local staging workspace (no Strands Stash), Working Memory, AgentSkills, and dispatches async fact extraction & reference crawls to SQS/Lambda.",
+      "Amazon Bedrock AgentCore Runtime hosting the Strands VLM Main Agent container (port 8080, linux/arm64). Uses a lightweight ephemeral local staging workspace (no Strands Stash), Working Memory, AgentSkills, and dispatches async fact extraction & reference crawls to SQS/Lambda.",
     techStack: [
       "Bedrock AgentCore",
       "Strands Agents SDK",
@@ -401,7 +401,7 @@ export const ARCH_NODES: ArchNode[] = [
     width: 234,
     height: 104,
     description:
-      "Primary vision-language reasoning engine powering paper_agent. Reads raw PDF pages, scientific posters, charts, and user-attached screenshots with selectable OpenRouter or Gemini models.",
+      "Primary vision-language reasoning engine powering the Main Agent. Reads raw PDF pages, scientific posters, charts, and user-attached screenshots with selectable OpenRouter or Gemini models.",
     techStack: ["Muse Ember 1.1", "Nemotron 3.5 Super VL", "Gemini 4 Neon", "Tool Calling"],
     endpointsOrTools: ["Streaming Thinking", "Tool Invocation", "Structured Answer Synthesis"],
     securityNote: "Grounded in retrieved papers and audited by post-answer claim verification.",
@@ -899,7 +899,7 @@ ETag: "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d"`,
       {
         id: "img-6",
         title: "Multimodal VLM Visual Inspection",
-        summary: "Strands paper_agent passes raw PNG pixels directly to the Multimodal VLM.",
+        summary: "Main Agent passes raw PNG pixels directly to the Multimodal VLM.",
         detail:
           "The VLM reads axes, error bars, equations, author affiliations, and sample sizes directly from the image pixels—no lossy OCR-only pipeline—and synthesizes structured metadata, findings, and rigor notes.",
         protocol: "Multimodal VLM",
@@ -1236,7 +1236,7 @@ data: {
         title: "Direct Multimodal Reading (read_paper)",
         summary: "VLM invokes read_paper(paper_id) to inspect full PDF pages and extracted ablation plots.",
         detail:
-          "Rather than relying solely on text snippets, paper_agent calls read_paper('p_8f21a'). AgentStorageTable resolves the >380 KB S3 pointer and feeds raw PDF/figure images straight into the VLM's vision window.",
+          "Rather than relying solely on text snippets, the Main Agent calls read_paper('p_8f21a'). AgentStorageTable resolves the >380 KB S3 pointer and feeds raw PDF/figure images straight into the VLM's vision window.",
         protocol: "Tool: read_paper",
         latencyMs: 210,
         activeNodes: ["vlm", "runtime", "agent_ddb", "s3"],
@@ -1412,7 +1412,7 @@ data: {
       {
         id: "dl-1",
         title: "User Request Routed to AgentCore Runtime",
-        summary: "SPA streams the discovery request through WAFv2 + Edge BFF to paper_agent.",
+        summary: "SPA streams the discovery request through WAFv2 + Edge BFF to the Main Agent.",
         detail:
           "Edge BFF authenticates the Cognito JWT and invokes Bedrock AgentCore Runtime via IAM SigV4 with SSE streaming enabled so every MCP search and download step appears live in the UI activity feed.",
         protocol: "SSE + IAM SigV4",

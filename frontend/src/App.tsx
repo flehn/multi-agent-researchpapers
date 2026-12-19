@@ -398,7 +398,7 @@ const AUTH_GATE_COPY: Record<
     kicker: "Lab / Ops · Telemetry",
     title: "Sign in to inspect traces and background crawls",
     description:
-      "View AgentCore execution traces, CloudWatch timelines, Decision 1 routing steps, and live background reference-crawl jobs.",
+      "View AgentCore execution traces, CloudWatch timelines, automated safety & routing checks, and live background reference-crawl jobs.",
     bullets: [
       "Filter server-side traces by action, agent, status, or crawl job",
       "Monitor and cancel active background reference crawls",
@@ -541,9 +541,7 @@ export function App() {
   const [sessionNotebooks, setSessionNotebooks] = useState<Record<string, string>>({});
   const [sessionState, setSessionState] = useState<Record<string, unknown>>({});
   const [sessionStash, setSessionStash] = useState<Record<string, unknown>>({});
-  const [sideWindowOpen, setSideWindowOpen] = useState<boolean>(
-    () => typeof window !== "undefined" && window.innerWidth >= 1440
-  );
+  const [sideWindowOpen, setSideWindowOpen] = useState<boolean>(false);
   const prevNotebookCountRef = useRef<number>(0);
 
   const [linkUrl, setLinkUrl] = useState("");
