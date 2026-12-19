@@ -8056,3 +8056,105 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
     width: 100%;
   }
 }
+
+/* Composer model bar & Deep / Long-Running Mode toggle */
+.composer-model-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+  padding: 0.55rem 1.45rem 0.2rem;
+}
+
+.composer-model-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.composer-model-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.composer-model-select {
+  font-size: 0.8rem;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.25rem 0.5rem;
+  max-width: 100%;
+}
+
+.composer-deep-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  padding: 0.28rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.composer-deep-toggle:hover:not(:disabled) {
+  border-color: var(--text);
+  color: var(--text);
+}
+
+.composer-deep-toggle.active {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--panel);
+}
+
+.composer-deep-toggle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.composer-deep-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.45;
+}
+
+.composer-deep-toggle.active .composer-deep-dot {
+  opacity: 1;
+}
+
+.composer-deep-meta {
+  font-size: 0.68rem;
+  font-weight: 500;
+  opacity: 0.8;
+}
+
+@media (max-width: 640px) {
+  .composer-model-bar {
+    padding: 0.45rem 0.75rem 0.15rem;
+    gap: 0.45rem;
+  }
+
+  .composer-model-group {
+    flex: 1 1 180px;
+  }
+
+  .composer-model-select {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+

@@ -1269,3 +1269,34 @@ def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None
     assert len(interest_store.get_profile("user-bob").interests) == 1
 
 
+def test_bff_forwards_deep_mode_on_invoke_and_stream(tmp_path: Path) -> None:
+    """Verify BFF forwards deep_mode=True/False cleanly on both non-streaming and SSE endpoints."""
+    store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    fake_runtime = FakeAgentCoreClient(store)
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+        require_auth=False,
+        agentcore_client=fake_runtime,
+        paper_store=store,
+    )
+    client = TestClient(app)
+
+    r1 = client.post("/api/invocations", json={"prompt": "Deep research", "deep_mode": True})
+    assert r1.status_code == 200
+    assert json.loads(fake_runtime.calls[-1]["payload"])["deep_mode"] is True
+
+    r2 = client.post("/api/invocations", json={"prompt": "Quick question"})
+    assert r2.status_code == 200
+    assert json.loads(fake_runtime.calls[-1]["payload"])["deep_mode"] is False
+
+    with client.stream(
+        "POST",
+        "/api/invocations/stream",
+        json={"prompt": "Deep stream", "deep_mode": True},
+    ) as r3:
+        assert r3.status_code == 200
+        _ = "".join(r3.iter_text())
+    assert json.loads(fake_runtime.calls[-1]["payload"])["deep_mode"] is True
+
+
+

@@ -124,6 +124,7 @@ class BffInvocationRequest(BaseModel):
     session_id: str | None = None
     paper_ids: list[str] | None = None
     model_id: str | None = Field(default=None, max_length=256)
+    deep_mode: bool = False
     images: list[ChatImageAttachment] = Field(default_factory=list, max_length=4)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -848,6 +849,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         session_id = _normalize_runtime_session_id(payload.session_id)
+        deep_mode = bool(payload.deep_mode or payload.metadata.get("deep_mode"))
         resp = _invoke_runtime(
             {
                 "action": "ask",
@@ -856,6 +858,7 @@ def create_app(
                 "session_id": session_id,
                 "paper_ids": payload.paper_ids,
                 "model_id": selected_model_id,
+                "deep_mode": deep_mode,
                 "images": normalized_images,
                 "metadata": payload.metadata,
             },
@@ -1025,6 +1028,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         session_id = _normalize_runtime_session_id(payload.session_id)
+        deep_mode = bool(payload.deep_mode or payload.metadata.get("deep_mode"))
         return _invoke_runtime_stream(
             {
                 "action": "ask",
@@ -1033,6 +1037,7 @@ def create_app(
                 "session_id": session_id,
                 "paper_ids": payload.paper_ids,
                 "model_id": selected_model_id,
+                "deep_mode": deep_mode,
                 "images": normalized_images,
                 "metadata": payload.metadata,
             },

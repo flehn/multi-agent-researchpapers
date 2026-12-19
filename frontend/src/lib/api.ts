@@ -1852,6 +1852,7 @@ export async function askPapers(params: {
   sessionId: string;
   paperIds?: string[];
   modelId?: string;
+  deepMode?: boolean;
   images?: ChatImageAttachment[];
   token: string | null;
 }): Promise<InvocationResult> {
@@ -1860,6 +1861,7 @@ export async function askPapers(params: {
     session_id: params.sessionId,
     paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
     model_id: params.modelId || undefined,
+    deep_mode: Boolean(params.deepMode),
     images: params.images && params.images.length > 0 ? params.images : undefined,
   };
   const body = JSON.stringify(payload);
@@ -1868,6 +1870,7 @@ export async function askPapers(params: {
     session_id: params.sessionId,
     paper_ids: payload.paper_ids,
     model_id: payload.model_id,
+    deep_mode: payload.deep_mode,
     images: params.images?.map((i) => ({
       filename: i.filename,
       content_type: i.content_type,
@@ -1890,6 +1893,7 @@ export async function askPapersStream(params: {
   sessionId: string;
   paperIds?: string[];
   modelId?: string;
+  deepMode?: boolean;
   images?: ChatImageAttachment[];
   token: string | null;
   onEvent: (event: AgentStreamEvent) => void;
@@ -1901,6 +1905,7 @@ export async function askPapersStream(params: {
     session_id: params.sessionId,
     paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
     model_id: params.modelId || undefined,
+    deep_mode: Boolean(params.deepMode),
     images: params.images && params.images.length > 0 ? params.images : undefined,
   };
   const body = JSON.stringify(payload);
@@ -1909,6 +1914,7 @@ export async function askPapersStream(params: {
     session_id: params.sessionId,
     paper_ids: payload.paper_ids,
     model_id: payload.model_id,
+    deep_mode: payload.deep_mode,
     images: params.images?.map((i) => ({
       filename: i.filename,
       content_type: i.content_type,

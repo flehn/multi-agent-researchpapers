@@ -100,6 +100,7 @@ class InvocationRequest(BaseModel):
     prompt: str | None = Field(default=None, max_length=32000)
     stream: bool = False
     model_id: str | None = Field(default=None, max_length=256)
+    deep_mode: bool = False
     url: str | None = None
     title: str | None = None
     authors: str | None = None
@@ -461,6 +462,7 @@ def create_app(
         paper_ids: list[str] | None,
         images: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
+        deep_mode: bool = False,
     ) -> StreamingResponse:
         return _sse_from_event_stream(
             system.invoke_stream(
@@ -470,6 +472,7 @@ def create_app(
                 paper_ids=paper_ids,
                 images=images,
                 model_id=model_id,
+                deep_mode=deep_mode,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -884,6 +887,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         _, resolved_model_id = cfg.resolve_model(selected_model_id)
 
+        deep_mode = bool(payload.deep_mode or payload.metadata.get("deep_mode"))
         if wants_stream:
             return _sse_stream_response(
                 prompt=prompt,
@@ -892,6 +896,7 @@ def create_app(
                 paper_ids=paper_ids,
                 images=decoded_images or None,
                 model_id=selected_model_id,
+                deep_mode=deep_mode,
             )
 
         try:
@@ -902,6 +907,7 @@ def create_app(
                 paper_ids=paper_ids,
                 images=decoded_images or None,
                 model_id=selected_model_id,
+                deep_mode=deep_mode,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -967,6 +973,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        deep_mode = bool(payload.deep_mode or payload.metadata.get("deep_mode"))
         return _sse_stream_response(
             prompt=prompt,
             user_id=user_id,
@@ -974,6 +981,7 @@ def create_app(
             paper_ids=paper_ids,
             images=decoded_images or None,
             model_id=selected_model_id,
+            deep_mode=deep_mode,
         )
 
     @app.get("/config")

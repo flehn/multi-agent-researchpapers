@@ -506,6 +506,24 @@ export function App() {
       // ignore storage errors
     }
   }, []);
+  const [deepMode, setDeepModeState] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("paper_qa_deep_mode") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleDeepMode = useCallback(() => {
+    setDeepModeState((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("paper_qa_deep_mode", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const setView = useCallback((next: AppView) => {
     setViewState(next);
     const hashSegment =
@@ -1196,6 +1214,7 @@ export function App() {
         sessionId,
         paperIds: effectivePaperIds,
         modelId: selectedModelId,
+        deepMode,
         images: attachedImages.map(({ filename, content_type, data_b64 }) => ({
           filename,
           content_type,
@@ -2063,24 +2082,45 @@ export function App() {
             </div>
 
             <div className="composer-wrap">
-              <div className="composer-model-bar" aria-label="Main model selection">
-                <label htmlFor="select-main-model" className="composer-model-label">
-                  Model
-                </label>
-                <select
-                  id="select-main-model"
-                  className="composer-model-select"
-                  value={selectedModelId}
+              <div className="composer-model-bar" aria-label="Main model and mode selection">
+                <div className="composer-model-group">
+                  <label htmlFor="select-main-model" className="composer-model-label">
+                    Model
+                  </label>
+                  <select
+                    id="select-main-model"
+                    className="composer-model-select"
+                    value={selectedModelId}
+                    disabled={loading}
+                    aria-label="Choose model"
+                    onChange={(e) => setSelectedModelId(e.target.value)}
+                  >
+                    {AVAILABLE_MAIN_MODELS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label} ({opt.provider === "openrouter" ? "OpenRouter" : "Gemini"})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  id="btn-deep-mode-toggle"
+                  type="button"
+                  role="switch"
+                  aria-checked={deepMode}
                   disabled={loading}
-                  aria-label="Choose model"
-                  onChange={(e) => setSelectedModelId(e.target.value)}
+                  className={
+                    deepMode ? "composer-deep-toggle active" : "composer-deep-toggle"
+                  }
+                  title="Deep / Long-Running Mode: up to 80 turns, live context budget + compaction, and post-turn Decision Model verification of open goal tasks"
+                  onClick={toggleDeepMode}
                 >
-                  {AVAILABLE_MAIN_MODELS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label} ({opt.provider === "openrouter" ? "OpenRouter" : "Gemini"})
-                    </option>
-                  ))}
-                </select>
+                  <span className="composer-deep-dot" aria-hidden="true" />
+                  <span>Deep Mode</span>
+                  <span className="composer-deep-meta">
+                    {deepMode ? "ON · 80 turns" : "OFF"}
+                  </span>
+                </button>
               </div>
 
               {pendingImages.length > 0 && (
