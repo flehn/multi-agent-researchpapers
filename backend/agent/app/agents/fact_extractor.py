@@ -31,11 +31,13 @@ from paper_core.feed import (
     FactGlossaryTerm,
     FactStore,
     PaperFact,
+    _infer_plain_description,
     extract_topics_from_paper,
     format_short_citation,
     infer_visual_theme,
     normalize_topic_slug,
     prettify_topic_label,
+    truncate_at_word_boundary,
 )
 from paper_core.models import PaperDocument, _normalize_study_design
 from pydantic import BaseModel, Field
@@ -53,6 +55,9 @@ MAX_COMBINED_FACTS_PER_PAPER = 3
 DEFAULT_PAPER_EXCERPT_MAX_CHARS = 80_000
 FACT_VERIFICATION_SUPPORTED_THRESHOLD = 0.70
 FACT_VERIFICATION_REJECTED_THRESHOLD = 0.35
+MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS = 90_000
+MAX_SINGLE_VERIFICATION_PDF_PAGES = 40
+MAX_SINGLE_VERIFICATION_PDF_BYTES = 12 * 1024 * 1024
 
 _YEAR_RE = re.compile(r"\b(19[89]\d|20[0-3]\d)\b")
 _ARXIV_ID_RE = re.compile(r"(?:arxiv[:/\s]+(?:abs/|pdf/)?)(\d{2})(0[1-9]|1[0-2])\.\d{4,5}", re.IGNORECASE)
@@ -135,38 +140,167 @@ _QUOTE_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+_DANGLING_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:also|additionally|furthermore|moreover|in addition)\s*,\s*"
+    r"|(?:this paper|the paper|this study|the study|the authors|researchers)\s+"
+    r"(?:also\s+)?(?:found|showed|shows|demonstrated|demonstrates|reported|reports|revealed|reveals)\s+that\s+"
+    r")",
+    re.IGNORECASE,
+)
+
+_STUDY_DESIGN_PLAIN_IMPLICATIONS: dict[str, str] = {
+    "meta_analysis": (
+        "Because this result pools evidence across multiple independent studies, it gives a more "
+        "reliable big-picture signal than a single small trial—though real-world outcomes still "
+        "depend on how closely your situation matches the groups studied."
+    ),
+    "causal_experiment": (
+        "Because researchers used a controlled experiment rather than simple observation, this "
+        "provides direct evidence that the intervention itself drove the measured change within "
+        "the study's conditions."
+    ),
+    "quasi_experimental": (
+        "This comparison uses a structured natural or matched-group design, offering stronger "
+        "real-world clues than simple correlation while still leaving some room for unmeasured factors."
+    ),
+    "correlational": (
+        "Because this comes from observational data rather than a controlled experiment, it "
+        "highlights a meaningful real-world pattern worth paying attention to, without proving "
+        "on its own that one factor directly caused the other."
+    ),
+    "benchmark_simulation": (
+        "In practice, benchmark gains show where a technique works well under controlled test "
+        "conditions, helping engineers judge trade-offs before relying on it in real-world workflows."
+    ),
+    "qualitative_case_study": (
+        "Case studies offer concrete, detailed insight into how a phenomenon plays out in specific "
+        "settings, even though broader trials are needed to know how widely it generalizes."
+    ),
+    "theoretical_review": (
+        "This synthesis pulls together prior findings into a clearer framework to guide future "
+        "experiments and practical decision-making."
+    ),
+}
+
 
 def _clean_truncate(text: str, max_chars: int) -> str:
     """Truncate text cleanly on sentence or word boundaries (never slicing mid-word)."""
-    cleaned = " ".join((text or "").split()).strip()
-    if max_chars <= 0 or len(cleaned) <= max_chars:
+    return truncate_at_word_boundary(text, max_chars)
+
+
+def _strip_dangling_opener(claim_text: str) -> str:
+    """Remove dangling discourse openers like 'Also, ' or 'This paper found that ' when safe."""
+    cleaned = " ".join((claim_text or "").split()).strip()
+    if not cleaned:
+        return ""
+    match = _DANGLING_PREFIX_RE.match(cleaned)
+    if match:
+        remainder = cleaned[match.end() :].strip()
+        if len(remainder) >= 35:
+            cleaned = remainder[0].upper() + remainder[1:]
+    return cleaned
+
+
+def _is_near_duplicate_text(first: str, second: str) -> bool:
+    """Return True when two texts are identical or nearly identical paraphrases."""
+    a = re.sub(r"[^a-z0-9]+", " ", (first or "").lower()).strip()
+    b = re.sub(r"[^a-z0-9]+", " ", (second or "").lower()).strip()
+    if not a or not b:
+        return False
+    if a == b or a in b or b in a:
+        return True
+    toks_a = _content_tokens(a)
+    toks_b = _content_tokens(b)
+    if not toks_a or not toks_b:
+        return False
+    jaccard = len(toks_a & toks_b) / max(1, len(toks_a | toks_b))
+    return jaccard >= 0.82
+
+
+def _ensure_distinct_plain_description(
+    plain_description: str,
+    *,
+    claim_text: str,
+    framing: str,
+    study_design: str,
+    sample_size: str = "",
+    paper_summary: str = "",
+) -> str:
+    """Guarantee a non-empty, plain-English 'Why it matters' summary distinct from claim_text."""
+    cleaned = _clean_truncate(plain_description, 640)
+    if cleaned and not _is_near_duplicate_text(cleaned, claim_text):
         return cleaned
 
-    window = cleaned[: max_chars + 1]
-    min_sentence_cut = int(max_chars * 0.55)
-    # 1. Prefer ending at a complete sentence boundary within [55%, 100%] of max_chars.
-    best_sent_end = -1
-    for match in re.finditer(r"[.!?](?:\s|$)", window):
-        pos = match.start() + 1
-        if min_sentence_cut <= pos <= max_chars:
-            best_sent_end = pos
-    if best_sent_end != -1:
-        return cleaned[:best_sent_end].strip()
+    inferred = _infer_plain_description("", claim_text=claim_text, framing=framing)
+    if inferred and not _is_near_duplicate_text(inferred, claim_text):
+        return _clean_truncate(inferred, 640)
 
-    # 2. Fall back to the last complete word boundary within max_chars (reserving 3 chars for "...").
-    budget = max(1, max_chars - 3)
-    cut = cleaned[: budget + 1]
-    cut = cut.rsplit(" ", 1)[0] if " " in cut else cleaned[:budget]
-    cut = cut.rstrip(" ,;:-/\\|([{")
-    if cut.count("(") > cut.count(")"):
-        cut = cut[: cut.rfind("(")].rstrip(" ,;:-")
-    if cut.count("[") > cut.count("]"):
-        cut = cut[: cut.rfind("[")].rstrip(" ,;:-")
-    if not cut:
-        return cleaned[:max_chars].strip()
-    if cut.endswith((".", "!", "?")):
-        return cut
-    return f"{cut}..."
+    if paper_summary:
+        for sent in re.split(r"(?<=[.!?])\s+", " ".join(paper_summary.split()).strip()):
+            cand = sent.strip()
+            if len(cand) >= 40 and not _is_near_duplicate_text(cand, claim_text):
+                return _clean_truncate(cand, 640)
+
+    base = _STUDY_DESIGN_PLAIN_IMPLICATIONS.get(
+        study_design,
+        "This finding highlights a measurable pattern from the study while keeping scope and limits clear.",
+    )
+    if sample_size.strip():
+        return _clean_truncate(f"{base} (Scope: {sample_size.strip()}.)", 640)
+    return _clean_truncate(base, 640)
+
+
+def _filter_glossary_to_card_text(
+    glossary: list[FactGlossaryTerm],
+    *,
+    card_text: str,
+) -> list[FactGlossaryTerm]:
+    """Keep only glossary terms that actually appear in the rendered card text."""
+    if not glossary:
+        return []
+    haystack_raw = " ".join((card_text or "").split()).lower()
+    haystack_norm = re.sub(r"[^a-z0-9]+", " ", haystack_raw).strip()
+    haystack_tokens = set(haystack_norm.split())
+    if not haystack_norm:
+        return glossary
+
+    kept: list[FactGlossaryTerm] = []
+    for entry in glossary:
+        raw_term = (entry.term or "").strip()
+        if not raw_term:
+            continue
+        term_norm = re.sub(r"[^a-z0-9]+", " ", raw_term.lower()).strip()
+        if term_norm and term_norm in haystack_norm:
+            kept.append(entry)
+            continue
+
+        # Check base phrase before '(' and acronym inside '(...)', e.g. 'Exact Match (EM)'
+        paren_match = re.match(r"^([^(]+?)\s*\(([^)]+)\)\s*$", raw_term)
+        if paren_match:
+            base_norm = re.sub(r"[^a-z0-9]+", " ", paren_match.group(1).lower()).strip()
+            abbr_raw = paren_match.group(2).strip().lower()
+            if base_norm and len(base_norm) >= 3 and base_norm in haystack_norm:
+                kept.append(entry)
+                continue
+            if abbr_raw and len(abbr_raw) >= 2 and re.search(rf"\b{re.escape(abbr_raw)}\b", haystack_raw):
+                kept.append(entry)
+                continue
+
+        # Allow singular/plural or minor stem match across content tokens (>= 4 chars)
+        sig_tokens = [tok for tok in term_norm.split() if len(tok) >= 4 and tok not in _QUOTE_STOPWORDS]
+        if sig_tokens:
+            matched = sum(
+                1
+                for tok in sig_tokens
+                if tok in haystack_tokens
+                or (len(tok) >= 5 and any(ht.startswith(tok[:5]) or tok.startswith(ht[:5]) for ht in haystack_tokens if len(ht) >= 5))
+            )
+            if matched / len(sig_tokens) >= 0.6:
+                kept.append(entry)
+                continue
+
+    return kept
 
 
 def _normalize_for_quote_match(text: str) -> str:
@@ -319,93 +453,98 @@ def _validate_and_ground_evidence_quote(
 
 
 FACT_EXTRACTION_SYSTEM_PROMPT = (
-    "You are a clear, accurate science communicator turning research papers into simple, "
-    "standalone, intuitive knowledge facts that anyone can understand without needing a PhD.\n\n"
+    "You are a gifted, accurate science communicator turning research papers into crystal-clear, "
+    "engaging, standalone knowledge cards for curious readers who have ZERO background in the paper's field.\n\n"
     "Writing Style Rules:\n"
     "- Extract 2 to 5 distinct, high-value MAIN empirical findings from across the entire paper "
-    "(Results, Tables, Discussion, and Limitations) — do NOT repeat the same abstract sentence "
-    "multiple times or focus on trivial side details.\n"
-    "- **Standalone plain-English headlines**: Every `claim_text` MUST stand completely on its own "
-    "without the reader seeing the paper title or other cards. ALWAYS name the specific method, "
-    "model, intervention, population, or dataset explicitly.\n"
-    "- **NEVER use dangling pronouns or anaphora** at the start of `claim_text` (banned: "
-    "'The same approach...', 'This method...', 'This paper...', 'They found...', 'It also...', "
-    "'The proposed framework...').\n"
-    "- **No raw equations, Big-O notation, or 6-decimal regression tables in `claim_text`**: "
-    "Translate findings into clear everyday English (1-2 crisp sentences, ~18-45 words). Put "
-    "Big-O complexity, exact regression coefficients, and architectural details in `methodology_summary`.\n"
-    "- **NEVER emit methodology-only metadata cards without an empirical outcome**: Every fact MUST "
-    "report a concrete result, comparison, measured effect, or empirical failure mode — never just "
-    "'Researchers trained model X on dataset Y'.\n"
-    "- Keep every number, percentage, and unit faithful to the paper (never invent unit conversions "
-    "or exaggerate strength beyond what the paper actually found).\n"
-    "- Provide `highlight_phrase`: an EXACT contiguous substring of `claim_text` (6-18 words) "
-    "capturing the most important takeaway.\n"
-    "- Provide `framing`: a brief plain-English study context label (e.g., 'Across 12 clinical trials', "
-    "'In an 8-week controlled study', 'In a survey of 4,200 adults', 'In AI benchmark tests').\n\n"
-    "Required 4 Subsections for EVERY fact:\n"
-    "1. `key_caveat` (Caveats & limitations): 1-3 honest, plain-English sentences explaining the main "
-    "limits of this finding — such as small sample size, who was studied, short follow-up duration, "
-    "self-reported data, conflicts/funding, or why it cannot prove cause and effect.\n"
-    "2. `plain_description` (What this means in general / implications): 2-3 clear everyday sentences "
-    "explaining what this finding actually means in practice, why it matters, and what broader "
-    "implications it has for everyday life, decisions, or the wider field.\n"
-    "3. `methodology_summary` (How the research was done, if applicable): 1-3 plain-English sentences "
-    "explaining HOW the study was carried out — including study design, sample/datasets, controls, "
-    "and any Big-O/regression specifics kept out of the headline. Leave empty (`\"\"`) ONLY if not applicable.\n"
-    "4. `glossary` (Specific terms explained): a list of 0-5 objects "
-    "`[{\"term\": \"...\", \"plain_meaning\": \"...\"}]` explaining ONLY the specialized scientific, "
-    "medical, statistical, or technical terms that still appear in the fact or its subsections, in "
-    "1-2 simple everyday sentences each. Do not define ordinary everyday words.\n\n"
+    "(Results, Tables, Discussion, and Limitations)—do NOT repeat the same abstract sentence "
+    "or focus on trivial side details.\n"
+    "- **Insight-first, standalone plain-English headlines (`claim_text`)**: Lead with *what actually "
+    "happened or was discovered* in crisp everyday English (1–2 sentences, ~18–45 words) so a reader "
+    "learns something concrete immediately without seeing the paper title or any other card.\n"
+    "- **Always name the specific thing studied** (method, intervention, model, population, or dataset) "
+    "AND briefly clarify unfamiliar acronyms or benchmarks in everyday words (e.g., 'LoRA, a lightweight "
+    "fine-tuning method, cut GPU memory by 3x...' or 'post-meal blood sugar spikes' instead of bare "
+    "'postprandial glycemic excursion').\n"
+    "- **NEVER use dangling references or study-centric filler**: Ban openers or phrasing like "
+    "'The same approach...', 'This method...', 'This paper...', 'The authors evaluated...', 'They found...', "
+    "'It also...', 'X also beat...', or vague 'on the test questions' without naming the test.\n"
+    "- **No raw equations, Big-O notation, or 6-decimal regression tables in `claim_text`**: Keep "
+    "mathematical/architectural specifics in `methodology_summary`.\n"
+    "- **NEVER emit methodology-only cards without an empirical outcome**: Every fact MUST report a "
+    "concrete result, comparison, measured effect, or empirical failure mode.\n"
+    "- **100% factual faithfulness in `claim_text`**: Keep every number, direction, population, and scope "
+    "strictly supported by the paper (never hype, extrapolate, or add unstated real-world advice inside "
+    "`claim_text`, because an automated verifier checks `claim_text` directly against the paper).\n"
+    "- Provide `highlight_phrase`: an EXACT contiguous substring of `claim_text` (6–18 words) "
+    "capturing the sharpest takeaway.\n"
+    "- Provide `framing`: a brief, plain-English context kicker (e.g., 'Across 12 clinical trials', "
+    "'In an 8-week randomized study', 'In a survey of 4,200 adults', 'In AI coding benchmarks').\n\n"
+    "Required 4 Subsections for EVERY fact (ALL 4 must be thoughtful and beginner-friendly):\n"
+    "1. `plain_description` (Why it matters / the intuition — NEVER empty, NEVER just a rewording of `claim_text`): "
+    "Write 2–3 approachable everyday sentences explaining *why this finding matters*, the intuition behind it, "
+    "or what it means in practice for someone who has never heard of this topic before.\n"
+    "2. `key_caveat` (Keep in mind / limitations): 1–2 honest, plain-English sentences leading with the #1 "
+    "practical reason to stay cautious—such as small sample size, who was studied, short follow-up, "
+    "lab/benchmark-only testing, self-reported data, or why correlation cannot prove cause and effect.\n"
+    "3. `methodology_summary` (How it was studied): 1–2 concrete everyday sentences a high-schooler can "
+    "picture explaining how the researchers tested this (study design, comparison group/baseline, sample or "
+    "datasets, and any technical specifics kept out of the headline).\n"
+    "4. `glossary` (Key terms explained): 0–5 objects `[{\"term\": \"...\", \"plain_meaning\": \"...\"}]` "
+    "explaining ONLY specialized scientific, medical, statistical, or AI terms/acronyms that ACTUALLY APPEAR "
+    "in your `claim_text`, `plain_description`, `key_caveat`, or `methodology_summary`. NEVER define terms "
+    "that do not appear in your card, and never define ordinary everyday words. Keep each `plain_meaning` "
+    "to 1 crisp, friendly sentence.\n\n"
     "Verification & Classification Rules:\n"
-    "- Provide `evidence_quote`: a VERBATIM quote (>= 40 characters) copied directly from the main "
-    "body of `paper_excerpt` (Results/Methods/Discussion — NEVER cover-page title, author list, "
-    "affiliations, or copyright headers) that directly supports the claim.\n"
+    "- Provide `evidence_quote`: a VERBATIM quote (>= 40 characters) copied directly from the main body of "
+    "`paper_excerpt` (Results/Methods/Discussion—NEVER cover-page title, author list, affiliations, or "
+    "copyright headers) that directly supports the claim.\n"
     "- Set `proves_causation` to `true` ONLY for randomized controlled experiments, causal meta-analyses "
-    "of randomized trials, or strong quasi-experimental designs — NEVER `true` for observational/survey "
+    "of randomized trials, or strong quasi-experimental designs—NEVER `true` for observational/survey "
     "studies, benchmark evaluations, or theoretical reviews.\n"
-    "- Return STRICT JSON ONLY (an object with key `facts` containing a list of 2-5 objects), "
+    "- Return STRICT JSON ONLY (an object with key `facts` containing a list of 2–5 objects), "
     "with no markdown or prose outside JSON."
 )
 
 CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
-    "You are a careful research synthesizer checking whether newly extracted facts from a newly added "
+    "You are a careful, clear science communicator checking whether newly extracted facts from a newly added "
     "paper should be combined with similar existing facts or passages from OTHER papers in the library.\n\n"
     "When to combine (be selective — quality over quantity):\n"
     "- ONLY create a combined multi-paper fact when 2 or more papers genuinely study the SAME or "
     "directly connected question, intervention, mechanism, or outcome, AND combining them gives a "
     "clearer, stronger, more nuanced, or updated takeaway than either paper alone.\n"
     "- Good reasons to combine:\n"
-    "  * `corroborated`: Multiple papers find consistent results (e.g., strengthening confidence across "
+    "  * `corroborated`: Multiple papers find consistent results (strengthening confidence across "
     "different groups, settings, or study designs).\n"
     "  * `refined`: A newer, larger, or higher-rigor study (like a meta-analysis or larger RCT) refines, "
-    "narrows, or updates an earlier finding (e.g., clarifying dose, population, or magnitude).\n"
+    "narrows, or updates an earlier finding (clarifying dose, population, or magnitude).\n"
     "  * `contested`: Papers reach conflicting or meaningfully different results on the same question "
     "(explain both sides clearly and note why they may differ, such as study design or population).\n"
     "- Do NOT force a merge if the papers merely share broad keywords or cover different sub-questions. "
     "If no genuinely useful combination exists, return `{\"combined_facts\": []}`.\n"
     "- Return at most 3 combined facts.\n\n"
-    "Style & Structure for each combined fact:\n"
-    "- Write `claim_text` in simple, standalone everyday English (1-2 crisp sentences) naming the "
-    "specific methods/interventions/datasets explicitly (never start with dangling pronouns like "
-    "'This approach...' or 'They found...') and using ONLY numbers/findings actually present in the "
-    "provided papers (never invent pooled statistics that weren't reported).\n"
-    "- Provide `highlight_phrase`: an EXACT contiguous substring of `claim_text` (6-18 words).\n"
+    "Style & Structure for each combined fact (written for readers with ZERO prior background):\n"
+    "- Write `claim_text` as an insight-first, standalone plain-English takeaway (1–2 crisp sentences) "
+    "naming the specific methods/interventions/datasets explicitly, clarifying unfamiliar acronyms inline, "
+    "never starting with dangling pronouns/connectors ('This approach...', 'Also...', 'They found...'), "
+    "and using ONLY numbers/findings strictly present in the provided papers (never invent pooled stats).\n"
+    "- Provide `highlight_phrase`: an EXACT contiguous substring of `claim_text` (6–18 words).\n"
     "- Provide `evidence_quote`: a REAL verbatim quote copied from `evidence_quote` of the input facts "
-    "or `related_paper_passages` — NEVER copy your own `claim_text` as `evidence_quote`!\n"
-    "- Include ALL 4 plain-English subsections:\n"
-    "  1. `key_caveat`: Limitations across the combined studies (gaps, differences in methods, what remains uncertain).\n"
-    "  2. `plain_description`: What this combined picture means in general and its practical implications.\n"
-    "  3. `methodology_summary`: Plain-English comparison of how the contributing studies were done "
-    "(e.g., one used a randomized control group while another relied on a survey).\n"
-    "  4. `glossary`: Specific technical terms explained in simple everyday English (0-5 items).\n"
+    "or `related_paper_passages`—NEVER copy your own `claim_text` as `evidence_quote`.\n"
+    "- Include ALL 4 beginner-friendly subsections:\n"
+    "  1. `plain_description` (NEVER empty, NEVER a repeat of `claim_text`): 2–3 approachable sentences "
+    "explaining why this combined picture matters in practice.\n"
+    "  2. `key_caveat`: Limitations across the combined studies (gaps, method differences, what remains uncertain).\n"
+    "  3. `methodology_summary`: Plain-English comparison of how the contributing studies were done.\n"
+    "  4. `glossary`: ONLY specialized terms/acronyms that ACTUALLY APPEAR in your combined card (0–5 items, "
+    "1 crisp plain-English sentence each).\n"
     "- `supporting_paper_ids`: MUST contain the new paper's ID plus at least one OTHER provided paper ID.\n"
     "- `contradicting_paper_ids`: List paper IDs that disagree if `relationship` is `\"contested\"`, else `[]`.\n"
     "- `supersedes_fact_ids`: List any existing `fact_id`(s) from `related_existing_facts` that are "
     "directly replaced/updated by this combined fact (ALWAYS supersede an older combined fact on the same claim; "
     "only supersede single-paper facts when the combined fact fully captures and updates that exact claim).\n"
-    "- `revision_note`: 1 plain-English sentence explaining how the new paper strengthens, refines, or "
-    "challenges the earlier paper(s).\n"
+    "- `revision_note`: 1 clear plain-English sentence explaining what the new paper adds, strengthens, "
+    "narrows, or challenges compared with the earlier paper(s).\n"
     "- Return STRICT JSON ONLY: `{\"combined_facts\": [...]}`."
 )
 
@@ -641,7 +780,7 @@ def _pick_highlight_phrase(claim_text: str, framing: str = "") -> str:
 def _build_citation_for_doc(doc: PaperDocument, override: str = "") -> str:
     cleaned_override = " ".join((override or "").split()).strip()
     if cleaned_override and len(cleaned_override) >= 6:
-        return cleaned_override.upper()[:96]
+        return _clean_truncate(cleaned_override.upper(), 96)
     analysis = doc.metadata.analysis
     return format_short_citation(
         authors=analysis.authors if analysis else [],
@@ -774,9 +913,10 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
             break
 
     visual_asset_id = doc.visual_assets[0].asset_id if doc.visual_assets else None
+    paper_summary = (analysis.summary if analysis else "") or ""
     facts: list[PaperFact] = []
     for idx, sentence in enumerate(deduped[:MAX_FACTS_PER_PAPER]):
-        clean = sentence.strip()
+        clean = _clean_truncate(_strip_dangling_opener(sentence), 420)
         if not clean.endswith((".", "!", "?")):
             clean += "."
         highlight = _pick_highlight_phrase(clean, default_framing)
@@ -786,12 +926,21 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
             raw_quote=sentence,
             raw_pages=[1],
         )
+        plain_desc = _ensure_distinct_plain_description(
+            "",
+            claim_text=clean,
+            framing=default_framing,
+            study_design=study_design,
+            sample_size=sample_size,
+            paper_summary=paper_summary,
+        )
         fact = PaperFact(
             paper_id=doc.metadata.paper_id,
             paper_title=doc.metadata.title,
             framing=default_framing,
             claim_text=clean,
             highlight_phrase=highlight,
+            plain_description=plain_desc,
             citation_short=citation_short,
             study_design=study_design,
             study_design_label=design_label,
@@ -890,11 +1039,12 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
     analysis = doc.metadata.analysis
     base_topics = extract_topics_from_paper(doc.metadata)
     visual_asset_id = doc.visual_assets[0].asset_id if doc.visual_assets else None
+    paper_summary = (analysis.summary if analysis else "") or ""
     facts: list[PaperFact] = []
     seen_claims: set[str] = set()
 
     for idx, item in enumerate(raw_items[:MAX_FACTS_PER_PAPER]):
-        claim_text = " ".join(str(item.get("claim_text") or "").split()).strip()
+        claim_text = _clean_truncate(_strip_dangling_opener(str(item.get("claim_text") or "")), 420)
         if len(claim_text) < 20:
             continue
         norm_key = re.sub(r"[^a-z0-9]+", " ", claim_text.lower()).strip()
@@ -902,7 +1052,7 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             continue
         seen_claims.add(norm_key)
 
-        framing = " ".join(str(item.get("framing") or "").split()).strip()
+        framing = _clean_truncate(str(item.get("framing") or ""), 140)
         highlight = " ".join(str(item.get("highlight_phrase") or "").split()).strip()
         if not highlight or highlight not in claim_text:
             highlight = _pick_highlight_phrase(claim_text, framing)
@@ -934,6 +1084,7 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
         design = _normalize_study_design(
             item.get("study_design") or (analysis.study_type if analysis else "correlational")
         )
+        design_label = STUDY_DESIGN_LABELS.get(design, "Research Study")
         raw_causal = (
             bool(item.get("proves_causation"))
             if item.get("proves_causation") is not None
@@ -942,11 +1093,42 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
         proves_causation = raw_causal and (design in _CAUSAL_STUDY_DESIGNS)
         citation_short = _build_citation_for_doc(doc, str(item.get("citation_short") or ""))
 
-        plain_description = _clean_truncate(str(item.get("plain_description") or ""), 640)
+        sample_size = _clean_truncate(
+            str(item.get("sample_size") or (analysis.sample_size if analysis else "")), 160
+        )
+        plain_description = _ensure_distinct_plain_description(
+            str(item.get("plain_description") or ""),
+            claim_text=claim_text,
+            framing=framing,
+            study_design=design,
+            sample_size=sample_size,
+            paper_summary=paper_summary,
+        )
         methodology_summary = _clean_truncate(
             str(item.get("methodology_summary") or item.get("how_it_was_done") or ""), 520
         )
-        glossary = _parse_glossary_items(item.get("glossary"))
+        key_caveat = _clean_truncate(
+            str(
+                item.get("key_caveat")
+                or (analysis.limitations[0] if analysis and analysis.limitations else "")
+            ),
+            420,
+        )
+        raw_glossary = _parse_glossary_items(item.get("glossary"))
+        card_text = " ".join(
+            part
+            for part in (
+                framing,
+                claim_text,
+                plain_description,
+                key_caveat,
+                methodology_summary,
+                design_label,
+                sample_size,
+            )
+            if part
+        )
+        glossary = _filter_glossary_to_card_text(raw_glossary, card_text=card_text)
         validated_quote, derived_pages = _validate_and_ground_evidence_quote(
             doc,
             claim_text=claim_text,
@@ -965,19 +1147,11 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             glossary=glossary,
             citation_short=citation_short,
             study_design=design,
-            study_design_label=STUDY_DESIGN_LABELS.get(design, "Research Study"),
+            study_design_label=design_label,
             evidence_rating=item.get("evidence_rating", 4 if proves_causation else 3),
             proves_causation=proves_causation,
-            sample_size=_clean_truncate(
-                str(item.get("sample_size") or (analysis.sample_size if analysis else "")), 160
-            ),
-            key_caveat=_clean_truncate(
-                str(
-                    item.get("key_caveat")
-                    or (analysis.limitations[0] if analysis and analysis.limitations else "")
-                ),
-                420,
-            ),
+            sample_size=sample_size,
+            key_caveat=key_caveat,
             evidence_quote=validated_quote,
             citation_pages=derived_pages,
             topics=topics[:6],
@@ -998,7 +1172,7 @@ async def _verify_facts_against_evidence_docs(
     decision_service: DecisionService | None,
     wm: SharedWorkingMemory | None = None,
 ) -> list[PaperFact]:
-    """Score candidate PaperFacts against one or more source paper documents via gemini-decision-1."""
+    """Score candidate PaperFacts against one or more source paper documents via Gemini Decision 2."""
     if not facts or not evidence_docs or decision_service is None:
         return facts
 
@@ -1015,7 +1189,7 @@ async def _verify_facts_against_evidence_docs(
             )
     except Exception as exc:
         logger.warning(
-            "gemini-decision-1 fact verification failed for %s: %s",
+            "Decision model fact verification failed for %s: %s",
             context_label,
             exc,
         )
@@ -1102,16 +1276,22 @@ async def _verify_facts_with_decision_model(
     decision_service: DecisionService | None,
     wm: SharedWorkingMemory | None = None,
 ) -> list[PaperFact]:
-    """Score every candidate PaperFact against its source paper using gemini-decision-1."""
+    """Score every candidate PaperFact against its source paper using Gemini Decision 2."""
     if not facts or decision_service is None:
         return facts
 
+    excerpt_text = _build_paper_excerpt(doc, max_chars=60_000) or doc.full_text[:60_000]
     evidence_doc: dict[str, Any] = {
         "paper_id": doc.metadata.paper_id,
         "title": doc.metadata.title,
-        "text": doc.full_text[:60000],
+        "text": excerpt_text,
     }
-    if raw_pdf_bytes and doc.metadata.has_raw_pdf:
+    pdf_within_budget = (
+        bool(raw_pdf_bytes)
+        and len(raw_pdf_bytes) <= MAX_SINGLE_VERIFICATION_PDF_BYTES
+        and (len(doc.pages) <= MAX_SINGLE_VERIFICATION_PDF_PAGES or len(excerpt_text.strip()) < 400)
+    )
+    if pdf_within_budget and doc.metadata.has_raw_pdf:
         evidence_doc["pdf_bytes"] = raw_pdf_bytes
     elif raw_pdf_bytes and doc.metadata.has_raw_image:
         evidence_doc["image_bytes"] = raw_pdf_bytes
@@ -1554,7 +1734,7 @@ async def synthesize_cross_paper_facts(
     seen_claims: set[str] = set()
 
     for item in raw_combined[:MAX_COMBINED_FACTS_PER_PAPER]:
-        claim_text = " ".join(str(item.get("claim_text") or "").split()).strip()
+        claim_text = _clean_truncate(_strip_dangling_opener(str(item.get("claim_text") or "")), 420)
         if len(claim_text) < 20:
             continue
         norm_key = re.sub(r"[^a-z0-9]+", " ", claim_text.lower()).strip()
@@ -1597,14 +1777,16 @@ async def synthesize_cross_paper_facts(
         next_version = max(prev_versions, default=1) + 1
         primary_supersedes_id = next((fid for fid in valid_supersedes if fid in related_facts_map), None)
 
-        framing = " ".join(str(item.get("framing") or "").split()).strip() or (
-            f"Across {len(supporting_ids)} papers"
+        framing = _clean_truncate(
+            str(item.get("framing") or "") or f"Across {len(supporting_ids)} papers",
+            140,
         )
         highlight = " ".join(str(item.get("highlight_phrase") or "").split()).strip()
         if not highlight or highlight not in claim_text:
             highlight = _pick_highlight_phrase(claim_text, framing)
 
         design = _normalize_study_design(item.get("study_design") or "correlational")
+        design_label = STUDY_DESIGN_LABELS.get(design, "Multi-Study Synthesis")
         raw_causal = bool(item.get("proves_causation")) if item.get("proves_causation") is not None else False
         proves_causation = raw_causal and (design in _CAUSAL_STUDY_DESIGNS) and fact_status != "contested"
 
@@ -1618,6 +1800,34 @@ async def synthesize_cross_paper_facts(
                 topics.append(prettify_topic_label(str(t)))
         if not topics:
             topics = ["Research"]
+
+        sample_size = _clean_truncate(str(item.get("sample_size") or ""), 160)
+        plain_description = _ensure_distinct_plain_description(
+            str(item.get("plain_description") or ""),
+            claim_text=claim_text,
+            framing=framing,
+            study_design=design,
+            sample_size=sample_size,
+        )
+        methodology_summary = _clean_truncate(str(item.get("methodology_summary") or ""), 520)
+        key_caveat = _clean_truncate(str(item.get("key_caveat") or ""), 420)
+        revision_note = _clean_truncate(str(item.get("revision_note") or ""), 360)
+        raw_glossary = _parse_glossary_items(item.get("glossary"))
+        card_text = " ".join(
+            part
+            for part in (
+                framing,
+                claim_text,
+                plain_description,
+                key_caveat,
+                methodology_summary,
+                revision_note,
+                design_label,
+                sample_size,
+            )
+            if part
+        )
+        glossary = _filter_glossary_to_card_text(raw_glossary, card_text=card_text)
 
         resolved_quote, resolved_pages = _resolve_combined_evidence_quote(
             raw_quote=str(item.get("evidence_quote") or ""),
@@ -1634,19 +1844,19 @@ async def synthesize_cross_paper_facts(
             framing=framing,
             claim_text=claim_text,
             highlight_phrase=highlight,
-            plain_description=_clean_truncate(str(item.get("plain_description") or ""), 640),
-            methodology_summary=_clean_truncate(str(item.get("methodology_summary") or ""), 520),
-            glossary=_parse_glossary_items(item.get("glossary")),
+            plain_description=plain_description,
+            methodology_summary=methodology_summary,
+            glossary=glossary,
             citation_short=_clean_truncate(citation_short, 140),
             supporting_paper_ids=supporting_ids,
             supporting_citations=supporting_citations,
             contradicting_paper_ids=valid_contra,
             study_design=design,
-            study_design_label=STUDY_DESIGN_LABELS.get(design, "Multi-Study Synthesis"),
+            study_design_label=design_label,
             evidence_rating=item.get("evidence_rating", 4 if len(supporting_ids) >= 2 else 3),
             proves_causation=proves_causation,
-            sample_size=_clean_truncate(str(item.get("sample_size") or ""), 160),
-            key_caveat=_clean_truncate(str(item.get("key_caveat") or ""), 420),
+            sample_size=sample_size,
+            key_caveat=key_caveat,
             evidence_quote=resolved_quote,
             citation_pages=resolved_pages,
             topics=topics[:6],
@@ -1655,37 +1865,52 @@ async def synthesize_cross_paper_facts(
             fact_status=fact_status,  # type: ignore[arg-type]
             version=next_version,
             supersedes_fact_id=primary_supersedes_id,
-            revision_note=_clean_truncate(str(item.get("revision_note") or ""), 360),
+            revision_note=revision_note,
         ).ensure_defaults()
         candidates.append((combined_fact, valid_supersedes))
 
     if not candidates:
         return result
 
-    # Verify each combined fact against ALL contributing papers via gemini-decision-1
+    # Verify each combined fact against ALL contributing papers via Gemini Decision 2 using a bounded
+    # total character budget (never attaching multiple large raw PDFs that exceed 262,144 tokens).
     accepted: list[tuple[PaperFact, list[str]]] = []
     for candidate_fact, supersedes_ids in candidates:
         evidence_docs: list[dict[str, Any]] = []
-        per_doc_text_budget = max(12_000, 48_000 // max(1, len(candidate_fact.supporting_paper_ids)))
-        for pid in candidate_fact.supporting_paper_ids:
+        paper_ids_to_verify = list(candidate_fact.supporting_paper_ids)
+        remaining_total_chars = MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS
+        per_doc_text_budget = max(
+            8_000,
+            MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS // max(1, len(paper_ids_to_verify)),
+        )
+        for pid in paper_ids_to_verify:
+            if remaining_total_chars <= 1_000:
+                break
             doc_obj = new_doc if pid == new_pid else other_docs.get(pid)
             if doc_obj is None:
                 with contextlib.suppress(Exception):
                     doc_obj = await paper_store.aget(pid)
             if doc_obj is None:
                 continue
+            doc_cap = min(per_doc_text_budget, remaining_total_chars)
+            excerpt_text = _build_paper_excerpt(doc_obj, max_chars=doc_cap) or doc_obj.full_text[:doc_cap]
+            excerpt_text = excerpt_text[:doc_cap]
+            remaining_total_chars -= len(excerpt_text)
             ev: dict[str, Any] = {
                 "paper_id": pid,
                 "title": doc_obj.metadata.title,
-                "text": doc_obj.full_text[:per_doc_text_budget],
+                "text": excerpt_text,
             }
-            if pid == new_pid and raw_pdf_bytes and doc_obj.metadata.has_raw_pdf:
-                ev["pdf_bytes"] = raw_pdf_bytes
-            elif pid != new_pid and doc_obj.metadata.has_raw_pdf:
-                with contextlib.suppress(Exception):
-                    other_bytes = await paper_store.aget_raw_bytes(pid)
-                    if other_bytes:
-                        ev["pdf_bytes"] = other_bytes
+            # Attach raw PDF only if the paper has virtually no extracted text (e.g. scanned image PDF).
+            if len(excerpt_text.strip()) < 400 and doc_obj.metadata.has_raw_pdf:
+                candidate_pdf: bytes | None = None
+                if pid == new_pid and raw_pdf_bytes:
+                    candidate_pdf = raw_pdf_bytes
+                elif pid != new_pid:
+                    with contextlib.suppress(Exception):
+                        candidate_pdf = await paper_store.aget_raw_bytes(pid)
+                if candidate_pdf and len(candidate_pdf) <= MAX_SINGLE_VERIFICATION_PDF_BYTES:
+                    ev["pdf_bytes"] = candidate_pdf
             evidence_docs.append(ev)
 
         verified_list = await _verify_facts_against_evidence_docs(

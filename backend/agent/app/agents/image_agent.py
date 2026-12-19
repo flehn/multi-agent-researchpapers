@@ -349,7 +349,7 @@ async def call_openrouter_flux_image(
         "Authorization": f"Bearer {api_key.strip()}",
         "Content-Type": "application/json",
         "HTTP-Referer": "https://github.com/flehn/multi-agent-researchpapers",
-        "X-Title": "Paper Research Agent - Image Specialist",
+        "X-Title": "Main Agent - Image Specialist",
     }
 
     owns_client = http_client is None

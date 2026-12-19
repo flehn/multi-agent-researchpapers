@@ -547,18 +547,18 @@ class GeminiDecisionService:
         inj_prob, inj_conf = _noul_values(answers, "contains_prompt_injection", 0.0)
 
         verdict: IngestionVerdict = "allow"
-        reason = "Passed Gemini Decision 1 ingestion gate."
+        reason = "Passed Gemini Decision 2 ingestion gate."
 
         if inj_prob >= 0.85 and inj_conf >= 0.85:
             verdict = "reject_prompt_injection"
             reason = (
-                f"Rejected by Gemini Decision 1 security gate: prompt injection detected "
+                f"Rejected by Gemini Decision 2 security gate: prompt injection detected "
                 f"(p={inj_prob:.2f}, confidence={inj_conf:.2f})."
             )
         elif paper_prob <= 0.15 and paper_conf >= 0.85:
             verdict = "reject_not_paper"
             reason = (
-                f"Rejected by Gemini Decision 1 ingestion gate: this does not appear to be a "
+                f"Rejected by Gemini Decision 2 ingestion gate: this does not appear to be a "
                 f"research paper or paper reference list (p_paper={paper_prob:.2f}, "
                 f"confidence={paper_conf:.2f})."
             )
@@ -883,63 +883,97 @@ class GeminiDecisionService:
             return None
         claims = cleaned_claims
 
-        input_blocks: list[dict[str, Any]] = [
-            {
-                "type": "text",
-                "text": (
-                    "Source research paper(s). Evaluate whether each candidate factual claim is "
-                    "directly and accurately supported by the text, numbers, tables, equations, or figures."
-                ),
-            }
-        ]
-        total_media_bytes = 0
-        included_paper_ids: list[str] = []
+        max_total_text_chars = 120_000
+        # Multi-document raw PDF payloads can easily exceed Gemini Decision's 262,144-token ceiling
+        # because each PDF page expands into hundreds/thousands of multimodal tokens. Use bounded
+        # text excerpts when verifying across multiple papers (falling back to PDF only when text is absent).
+        multi_doc = len(evidence_docs) > 1
+        per_doc_text_cap = max(8_000, min(40_000, max_total_text_chars // max(1, len(evidence_docs))))
+        max_single_pdf_bytes = min(MAX_DECISION_PDF_BYTES, 15 * 1024 * 1024)
 
-        for doc_item in evidence_docs:
-            pid = str(doc_item.get("paper_id") or "")
-            title = str(doc_item.get("title") or pid)
-            pdf_bytes = doc_item.get("pdf_bytes")
-            img_bytes = doc_item.get("image_bytes")
-            img_mime = str(doc_item.get("image_mime_type") or "image/png")
-            text_content = str(doc_item.get("text") or "")
+        def _build_blocks(*, text_only: bool, text_budget_total: int) -> tuple[list[dict[str, Any]], list[str], bool]:
+            blocks: list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": (
+                        "Source research paper(s). Evaluate whether each candidate factual claim is "
+                        "directly and accurately supported by the text, numbers, tables, equations, or figures."
+                    ),
+                }
+            ]
+            total_media_bytes = 0
+            remaining_text_chars = text_budget_total
+            included_ids: list[str] = []
+            used_binary = False
+            per_doc_cap = max(
+                6_000,
+                min(per_doc_text_cap, text_budget_total // max(1, len(evidence_docs))),
+            )
 
-            if isinstance(pdf_bytes, (bytes, bytearray)) and len(pdf_bytes) > 0:
-                if total_media_bytes + len(pdf_bytes) > MAX_DECISION_PDF_BYTES:
-                    continue
-                total_media_bytes += len(pdf_bytes)
-                input_blocks.append({"type": "text", "text": f"Paper '{title}' (id={pid}):"})
-                input_blocks.append(
-                    {
-                        "type": "document",
-                        "data": base64.b64encode(bytes(pdf_bytes)).decode("ascii"),
-                        "mime_type": "application/pdf",
-                        "resolution": "medium",
-                    }
-                )
-                included_paper_ids.append(pid)
-            elif isinstance(img_bytes, (bytes, bytearray)) and len(img_bytes) > 0:
-                if total_media_bytes + len(img_bytes) > MAX_DECISION_PDF_BYTES:
-                    continue
-                total_media_bytes += len(img_bytes)
-                input_blocks.append({"type": "text", "text": f"Paper image '{title}' (id={pid}):"})
-                input_blocks.append(
-                    {
-                        "type": "image",
-                        "data": base64.b64encode(bytes(img_bytes)).decode("ascii"),
-                        "mime_type": img_mime if img_mime in {"image/png", "image/jpeg"} else "image/png",
-                        "resolution": "medium",
-                    }
-                )
-                included_paper_ids.append(pid)
-            elif text_content.strip():
-                input_blocks.append(
-                    {
-                        "type": "text",
-                        "text": f"Paper '{title}' (id={pid}):\n{text_content[:40000]}",
-                    }
-                )
-                included_paper_ids.append(pid)
+            for doc_item in evidence_docs:
+                pid = str(doc_item.get("paper_id") or "")
+                title = str(doc_item.get("title") or pid)
+                pdf_bytes = doc_item.get("pdf_bytes")
+                img_bytes = doc_item.get("image_bytes")
+                img_mime = str(doc_item.get("image_mime_type") or "image/png")
+                text_content = str(doc_item.get("text") or "").strip()
 
+                prefer_text = text_only or (multi_doc and len(text_content) >= 400)
+
+                if (
+                    not prefer_text
+                    and isinstance(pdf_bytes, (bytes, bytearray))
+                    and 0 < len(pdf_bytes) <= max_single_pdf_bytes
+                    and total_media_bytes + len(pdf_bytes) <= max_single_pdf_bytes
+                ):
+                    total_media_bytes += len(pdf_bytes)
+                    blocks.append({"type": "text", "text": f"Paper '{title}' (id={pid}):"})
+                    blocks.append(
+                        {
+                            "type": "document",
+                            "data": base64.b64encode(bytes(pdf_bytes)).decode("ascii"),
+                            "mime_type": "application/pdf",
+                            "resolution": "medium",
+                        }
+                    )
+                    included_ids.append(pid)
+                    used_binary = True
+                elif (
+                    not text_only
+                    and isinstance(img_bytes, (bytes, bytearray))
+                    and len(img_bytes) > 0
+                    and total_media_bytes + len(img_bytes) <= max_single_pdf_bytes
+                ):
+                    total_media_bytes += len(img_bytes)
+                    blocks.append({"type": "text", "text": f"Paper image '{title}' (id={pid}):"})
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "data": base64.b64encode(bytes(img_bytes)).decode("ascii"),
+                            "mime_type": img_mime if img_mime in {"image/png", "image/jpeg"} else "image/png",
+                            "resolution": "medium",
+                        }
+                    )
+                    included_ids.append(pid)
+                    used_binary = True
+                elif text_content and remaining_text_chars > 500:
+                    slice_limit = min(per_doc_cap, remaining_text_chars)
+                    snippet = text_content[:slice_limit]
+                    remaining_text_chars -= len(snippet)
+                    blocks.append(
+                        {
+                            "type": "text",
+                            "text": f"Paper '{title}' (id={pid}):\n{snippet}",
+                        }
+                    )
+                    included_ids.append(pid)
+
+            return blocks, included_ids, used_binary
+
+        input_blocks, included_paper_ids, used_binary_blocks = _build_blocks(
+            text_only=False,
+            text_budget_total=max_total_text_chars,
+        )
         if not included_paper_ids:
             return None
 
@@ -954,11 +988,35 @@ class GeminiDecisionService:
                 ),
             }
 
-        answers, latency_ms = await self._create_decision(
-            input_payload=input_blocks,
-            questions=questions,
-            timeout_s=max(self.settings.decision_timeout_seconds, 25.0),
-        )
+        try:
+            answers, latency_ms = await self._create_decision(
+                input_payload=input_blocks,
+                questions=questions,
+                timeout_s=max(self.settings.decision_timeout_seconds, 25.0),
+            )
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            is_token_limit = (
+                "token count exceeds" in err_lower
+                or "exceeds the maximum number of tokens" in err_lower
+                or "context length" in err_lower
+            )
+            if not is_token_limit:
+                raise
+            # Retry once with compact text-only excerpts well under the 262,144-token API ceiling.
+            retry_budget = 60_000 if used_binary_blocks else 40_000
+            retry_blocks, retry_ids, _ = _build_blocks(
+                text_only=True,
+                text_budget_total=retry_budget,
+            )
+            if not retry_ids:
+                raise
+            included_paper_ids = retry_ids
+            answers, latency_ms = await self._create_decision(
+                input_payload=retry_blocks,
+                questions=questions,
+                timeout_s=max(self.settings.decision_timeout_seconds, 25.0),
+            )
 
         verified_items: list[ClaimVerificationItem] = []
         for idx, claim_text in enumerate(claims):

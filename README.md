@@ -16,7 +16,7 @@ flowchart TB
     end
 
     subgraph Compute["Amazon Bedrock AgentCore Runtime (ARM64, In-VPC) & Async Workers"]
-        Runtime["Strands VLM Paper Agent (paper_agent)\nAgentSkills · search_papers · read_paper · save_paper\npresent_answer · LocalStagingWorkspace · notebook · python_repl"]
+        Runtime["Strands VLM Main Agent (paper_agent)\nAgentSkills · search_papers · read_paper · save_paper\npresent_answer · LocalStagingWorkspace · notebook · python_repl"]
         SQS["Amazon SQS (IngestionQueue + DLQ)\nAsync Batch Ingestion · Reference Crawl · Async Fact Extraction"]
         Worker["Batch Ingestion Worker (AWS Lambda Python 3.12)\nDedup · Bounded Crawl Dispatch · extract_facts"]
     end
@@ -116,7 +116,7 @@ make run-frontend
 make eval-retrieval   # Hybrid BM25 + vector + reranker quality gate
 make bench-latency    # 10k-chunk p95 latency benchmark (<100 ms)
 make eval-decisions   # gemini-decision-2 gatekeeper & router evals
-make eval-agent       # End-to-end Strands paper_agent golden cases
+make eval-agent       # End-to-end Strands Main Agent (paper_agent) golden cases
 ```
 
 ## Deploy to AWS

@@ -463,3 +463,82 @@ def test_image_upload_multi_paper_skill_activation_and_chat_image_attachments(tm
     )
     assert chat_res.status_code == 200 and "JPEG chart" in chat_res.json()["response"]
     assert decision_stub.route_calls[-1]["image_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_verify_claims_list_caps_multi_doc_payload_and_retries_on_token_limit() -> None:
+    """Multi-paper verification prefers bounded text excerpts and retries text-only on token overflow."""
+    recorded_payloads: list[Any] = []
+    call_count = 0
+
+    async def fake_create(*, model: str, input: Any, questions: dict[str, Any]) -> Any:
+        nonlocal call_count
+        call_count += 1
+        recorded_payloads.append(input)
+        if call_count == 1:
+            raise RuntimeError(
+                "Error code: 400 - The input token count exceeds the maximum number of tokens allowed (262144)"
+            )
+        return SimpleNamespace(
+            answers={
+                key: SimpleNamespace(type="noul", noul=0.91, confidence=0.91)
+                for key in questions
+            }
+        )
+
+    cfg = Settings(model_provider="gemini", gemini_api_key="test-key")
+    svc = GeminiDecisionService(cfg, ModelProviderFactory(cfg))
+    svc._client = SimpleNamespace(aio=SimpleNamespace(decisions=SimpleNamespace(create=fake_create)))
+
+    huge_text_a = "Experiment A results: LoRA cut GPU memory by 3x. " * 2500
+    huge_text_b = "Experiment B results: QLoRA further reduced memory usage. " * 2500
+    summary = await svc.verify_claims_list(
+        claims=["LoRA reduced GPU memory by 3x during GPT-3 fine-tuning."],
+        evidence_docs=[
+            {"paper_id": "p1", "title": "Paper A", "text": huge_text_a, "pdf_bytes": b"%PDF-1.5\n" + b"X" * 5000},
+            {"paper_id": "p2", "title": "Paper B", "text": huge_text_b, "pdf_bytes": b"%PDF-1.5\n" + b"Y" * 5000},
+        ],
+    )
+    assert summary is not None and len(summary.claims) == 1
+    assert summary.claims[0].verdict == "supported"
+    assert call_count == 2
+    # Multi-paper verification uses text excerpts rather than raw binary PDFs
+    for payload in recorded_payloads:
+        assert all(block.get("type") != "document" for block in payload)
+    first_total_chars = sum(len(str(b.get("text") or "")) for b in recorded_payloads[0])
+    retry_total_chars = sum(len(str(b.get("text") or "")) for b in recorded_payloads[1])
+    assert first_total_chars <= 125_000
+    assert retry_total_chars <= 45_000
+
+
+def test_ci_system_prompt_budget_with_github_actions_paths(tmp_path: Path) -> None:
+    """Verify non-skill system prompt stays safely under 3500 chars even with longer CI checkout paths."""
+    cfg = Settings(data_dir=str(tmp_path))
+    store = create_local_dynamodb_paper_store(tmp_path)
+    traces = LocalTraceStore(tmp_path)
+    captured: list[str] = []
+
+    def responder(messages: Any, tool_specs: list[Any], sys_prompt: str) -> dict[str, Any]:
+        captured.append(sys_prompt)
+        return {"text": "Library count: 0."}
+
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=traces,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+        decision_service=StubDecisionService(),
+    )
+    client = TestClient(create_app(settings=cfg, paper_store=store, trace_store=traces, agent_system=system))
+    res = client.post("/invocations", json={"prompt": "How many papers are in my library?"})
+    assert res.status_code == 200
+    assert captured
+    sp = captured[-1]
+    assert "Main Agent" in sp
+    # Account for longer GitHub Actions runner path (/home/runner/work/multi-agent-researchpapers/multi-agent-researchpapers)
+    local_root = str(Path(__file__).resolve().parents[2])
+    ci_root = "/home/runner/work/multi-agent-researchpapers/multi-agent-researchpapers"
+    extra_per_skill = max(0, len(ci_root) - len(local_root))
+    estimated_ci_len = len(sp) + sp.count(local_root) * extra_per_skill
+    assert estimated_ci_len < 3500, f"CI system prompt budget exceeded: {estimated_ci_len} >= 3500"
+

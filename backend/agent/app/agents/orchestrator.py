@@ -258,8 +258,9 @@ class _ShortAnswerStreamExtractor:
 logger = logging.getLogger("app.orchestrator")
 
 PAPER_AGENT_SYSTEM_PROMPT = (
-    "You are the Paper Research Agent (multimodal VLM) for a research paper knowledge base.\n\n"
+    "You are the Main Agent (multimodal VLM) for a research paper knowledge base.\n\n"
     "Core principles:\n"
+    "- Write in clear plain English, define jargon/acronyms on first use, and cite only verified papers.\n"
     "- Use `todo_write` only for multi-step ingestion/comparison and `notebook` only for "
     "study/quiz or note requests. Activate matching skills via `skills` and follow pre-activated "
     "instructions below.\n"
@@ -935,6 +936,15 @@ class AgentSystemFactory:
         if not force:
             existing = await asyncio.to_thread(self.fact_store.list_facts_for_paper, paper_id)
             if existing:
+                if wm is not None:
+                    wm.record_trace(
+                        "fact_extractor",
+                        "tool",
+                        "FactExtractionSkipped",
+                        paper_id=paper_id,
+                        reason="already_extracted",
+                        existing_facts_count=len(existing),
+                    )
                 return existing
         doc = await self.paper_store.aget(paper_id)
         if doc is None:
@@ -3122,7 +3132,7 @@ class AgentSystemFactory:
                 "type": "stage",
                 "stage": "screening",
                 "progress": 42,
-                "message": "Screening file with Decision 1 gatekeeper...",
+                "message": "Screening file with Decision Model gatekeeper...",
                 "detail": kind_summary,
                 "timestamp_ms": int(time.time() * 1000),
             }
@@ -3655,7 +3665,7 @@ class AgentSystemFactory:
                     "type": "stage",
                     "stage": "screening",
                     "progress": 35,
-                    "message": "Screening webpage with Decision 1 gatekeeper...",
+                    "message": "Screening webpage with Decision Model gatekeeper...",
                     "detail": str(pre_info.get("title") or cleaned_url)[:120],
                     "timestamp_ms": int(time.time() * 1000),
                 }
@@ -4208,7 +4218,7 @@ class AgentSystemFactory:
                 cycle=0,
                 phase="routing",
                 text=(
-                    f"Decision 1: prompt_injection={routing.is_prompt_injection}, "
+                    f"Decision Model: prompt_injection={routing.is_prompt_injection}, "
                     f"harmful_behavior={routing.is_harmful_behavior}, "
                     f"external_search={routing.needs_external_search} "
                     f"({routing.needs_external_search_prob:.0%}), "
@@ -4223,13 +4233,13 @@ class AgentSystemFactory:
             return None
         if routing.is_prompt_injection:
             return (
-                "Request rejected by Gemini Decision 1 security gate: prompt injection detected "
+                "Request rejected by Gemini Decision 2 security gate: prompt injection detected "
                 f"(p={routing.prompt_injection_prob:.2f}, "
                 f"confidence={routing.prompt_injection_confidence:.2f})."
             )
         if routing.is_harmful_behavior:
             return (
-                "Request rejected by Gemini Decision 1 security gate: harmful behavior detected "
+                "Request rejected by Gemini Decision 2 security gate: harmful behavior detected "
                 f"(p={routing.harmful_behavior_prob:.2f}, "
                 f"confidence={routing.harmful_behavior_confidence:.2f})."
             )
@@ -4921,15 +4931,31 @@ class AgentSystemFactory:
                     model_id_override=model_id,
                 )
 
-            agent = (
-                await asyncio.to_thread(_build_agent)
-                if include_mcp
-                and (
-                    self._paper_search_mcp_client is not None
-                    or self._scihub_mcp_client is not None
-                )
-                else _build_agent()
+            attach_mcp = include_mcp and (
+                self._paper_search_mcp_client is not None
+                or self._scihub_mcp_client is not None
             )
+            if attach_mcp:
+                t_mcp = time.perf_counter()
+                agent = await asyncio.to_thread(_build_agent)
+                mcp_ms = round((time.perf_counter() - t_mcp) * 1000, 1)
+                servers = [
+                    name
+                    for name, client in (
+                        ("paper_search_mcp", self._paper_search_mcp_client),
+                        ("scihub_mcp", self._scihub_mcp_client),
+                    )
+                    if client is not None
+                ]
+                wm.record_trace(
+                    "paper_agent",
+                    "middleware",
+                    "McpToolsConnected",
+                    servers=servers,
+                    latency_ms=mcp_ms,
+                )
+            else:
+                agent = _build_agent()
 
             invocation_state: dict[str, Any] = {
                 WORKING_MEMORY_STATE_KEY: wm,
@@ -5335,7 +5361,7 @@ class AgentSystemFactory:
                     "type": "thinking",
                     "cycle": 0,
                     "message": (
-                        f"Decision 1: external_search={'on' if routing.needs_external_search else 'off'}, "
+                        f"Decision Model: external_search={'on' if routing.needs_external_search else 'off'}, "
                         f"skills=[{skills_label}]"
                     ),
                     "timestamp_ms": int(time.time() * 1000),
@@ -5374,15 +5400,31 @@ class AgentSystemFactory:
                     model_id_override=model_id,
                 )
 
-            agent = (
-                await asyncio.to_thread(_build_agent)
-                if include_mcp
-                and (
-                    self._paper_search_mcp_client is not None
-                    or self._scihub_mcp_client is not None
-                )
-                else _build_agent()
+            attach_mcp = include_mcp and (
+                self._paper_search_mcp_client is not None
+                or self._scihub_mcp_client is not None
             )
+            if attach_mcp:
+                t_mcp = time.perf_counter()
+                agent = await asyncio.to_thread(_build_agent)
+                mcp_ms = round((time.perf_counter() - t_mcp) * 1000, 1)
+                servers = [
+                    name
+                    for name, client in (
+                        ("paper_search_mcp", self._paper_search_mcp_client),
+                        ("scihub_mcp", self._scihub_mcp_client),
+                    )
+                    if client is not None
+                ]
+                wm.record_trace(
+                    "paper_agent",
+                    "middleware",
+                    "McpToolsConnected",
+                    servers=servers,
+                    latency_ms=mcp_ms,
+                )
+            else:
+                agent = _build_agent()
 
             invocation_state: dict[str, Any] = {
                 WORKING_MEMORY_STATE_KEY: wm,

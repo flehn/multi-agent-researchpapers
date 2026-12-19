@@ -1122,3 +1122,193 @@ async def test_cross_paper_check_runs_in_background_without_blocking_user(
         if t.action == "cross_paper_synthesis" and t.status == "error"
     ]
     assert err_traces and "simulated downstream LLM outage" in (err_traces[0].error or "")
+
+
+@pytest.mark.asyncio
+async def test_fact_quality_guards_truncation_glossary_pruning_and_synthesis_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify word-boundary truncation, non-empty distinct plain_description, unused glossary pruning, and synthesis cap."""
+    from app.agents.fact_extractor import MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS
+    from paper_core.feed import truncate_at_word_boundary
+
+    # 1. Word-boundary truncation never cuts mid-word
+    long_caveat = "This trial only tested healthy volunteers over four weeks. Results may not generalize widely."
+    cut = truncate_at_word_boundary(long_caveat, 74)
+    assert not cut.endswith("may n") and not cut.endswith("may n...")
+    assert cut.endswith((".", "..."))
+    assert len(cut) <= 74
+
+    # 2. _coerce_candidate_facts strips dangling openers, fills empty/duplicate plain_description, and prunes unused glossary terms
+    doc = _sample_nutrition_doc(paper_id="p-guard-1")
+    coerced = _coerce_candidate_facts(
+        doc,
+        [
+            {
+                "framing": "In a randomized crossover trial",
+                "claim_text": "Also, taking whey protein before meals lowered post-meal blood sugar spikes by 25 mg/dL.",
+                "plain_description": "",  # Empty -> must be populated!
+                "key_caveat": "Only 48 adults were studied across single test meals.",
+                "methodology_summary": "Researchers randomly gave each adult a whey drink or water on separate days.",
+                "glossary": [
+                    {"term": "Crossover trial", "plain_meaning": "Each participant tries both treatments on different days."},
+                    {"term": "HumanEval", "plain_meaning": "A coding benchmark that never appears in this nutrition card."},
+                    {"term": "MBPP", "plain_meaning": "Another unused coding benchmark term."},
+                ],
+                "study_design": "causal_experiment",
+                "proves_causation": True,
+                "citation_pages": [1],
+            },
+            {
+                "framing": "In a controlled trial",
+                "claim_text": "This paper found that whey protein slowed stomach emptying by 30 minutes in healthy adults.",
+                "plain_description": "Whey protein slowed stomach emptying by 30 minutes in healthy adults.",  # Near-duplicate!
+                "key_caveat": "Measured only during lab test meals.",
+                "methodology_summary": "Gastric emptying was tracked after standardized meals.",
+                "glossary": [
+                    {"term": "Gastric emptying", "plain_meaning": "How fast food leaves the stomach."},
+                    {"term": "TPU", "plain_meaning": "Unused hardware accelerator acronym."},
+                ],
+                "study_design": "causal_experiment",
+                "proves_causation": True,
+                "citation_pages": [1],
+            },
+        ],
+    )
+    assert len(coerced) == 2
+    first, second = coerced[0], coerced[1]
+    assert not first.claim_text.lower().startswith("also,")
+    assert first.claim_text.startswith("Taking whey protein")
+    assert first.plain_description.strip() != ""
+    assert first.plain_description.lower() != first.claim_text.lower()
+    first_terms = {g.term for g in first.glossary}
+    assert "HumanEval" not in first_terms and "MBPP" not in first_terms
+
+    assert not second.claim_text.lower().startswith("this paper found that")
+    assert second.plain_description.strip() != ""
+    assert second.plain_description.lower() != second.claim_text.lower()
+    second_terms = {g.term for g in second.glossary}
+    assert "TPU" not in second_terms and any("gastric" in t.lower() for t in second_terms)
+
+    # 3. Cross-paper synthesis verification caps total text chars <= MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS and avoids raw multi-PDF payloads
+    cfg = Settings(data_dir=str(tmp_path), paper_store_backend="local")
+    store = create_local_dynamodb_paper_store(tmp_path, embedder=LocalHashEmbedder(dimensions=16))
+    fact_store = LocalFactStore(tmp_path)
+    verifier = _FakeDecisionVerifier()
+
+    big_page = "Whey protein preload lowered post-meal blood sugar spikes by 24 mg/dL in adults. " * 1200
+    doc_a = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="cap-a",
+            title="Large Paper A",
+            source_type="upload",
+            source_ref="a.pdf",
+            content_type="application/pdf",
+            has_raw_pdf=True,
+            page_count=2,
+            char_count=len(big_page) * 2,
+        ),
+        pages=[PaperPage(page_number=1, text=big_page), PaperPage(page_number=2, text=big_page)],
+    )
+    doc_b = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="cap-b",
+            title="Large Paper B",
+            source_type="upload",
+            source_ref="b.pdf",
+            content_type="application/pdf",
+            has_raw_pdf=True,
+            page_count=2,
+            char_count=len(big_page) * 2,
+        ),
+        pages=[PaperPage(page_number=1, text=big_page), PaperPage(page_number=2, text=big_page)],
+    )
+    await store.asave(doc_a, raw_bytes=b"%PDF-1.5\n" + b"A" * 5000, raw_filename="a.pdf")
+    await store.asave(doc_b, raw_bytes=b"%PDF-1.5\n" + b"B" * 5000, raw_filename="b.pdf")
+
+    fa = PaperFact(
+        fact_id="f-cap-a",
+        paper_id="cap-a",
+        paper_title="Large Paper A",
+        claim_text="Whey protein lowered post-meal blood sugar spikes by 24 mg/dL.",
+        evidence_quote="Whey protein preload lowered post-meal blood sugar spikes by 24 mg/dL in adults.",
+        verification_status="verified",
+    ).ensure_defaults()
+    fb = PaperFact(
+        fact_id="f-cap-b",
+        paper_id="cap-b",
+        paper_title="Large Paper B",
+        claim_text="Whey protein reduced blood sugar spikes in a second cohort.",
+        evidence_quote="Whey protein preload lowered post-meal blood sugar spikes by 24 mg/dL in adults.",
+        verification_status="verified",
+    ).ensure_defaults()
+    fact_store.save_facts_for_paper("cap-a", [fa])
+    await store.aindex_facts_for_paper("cap-a", [fa])
+
+    async def _fake_synth_llm(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "combined_facts": [
+                {
+                    "relationship": "corroborated",
+                    "framing": "Across 2 trials",
+                    "claim_text": "Whey protein before meals lowered post-meal blood sugar spikes across two trials.",
+                    "plain_description": "",
+                    "key_caveat": "Short follow-up duration.",
+                    "methodology_summary": "Two controlled studies tested whey protein before meals.",
+                    "glossary": [{"term": "UnusedAcronymXYZ", "plain_meaning": "Should be pruned."}],
+                    "supporting_paper_ids": ["cap-b", "cap-a"],
+                    "contradicting_paper_ids": [],
+                    "supersedes_fact_ids": [],
+                    "revision_note": "Second trial confirmed the earlier blood sugar finding.",
+                    "study_design": "causal_experiment",
+                    "proves_causation": True,
+                }
+            ]
+        }
+
+    monkeypatch.setattr("app.agents.fact_extractor._call_structured_json_llm", _fake_synth_llm)
+    captured_docs: list[list[dict[str, Any]]] = []
+    orig_verify = verifier.verify_claims_list
+
+    async def _capturing_verify(*, claims: list[str], evidence_docs: list[dict[str, Any]]) -> Any:
+        captured_docs.append(evidence_docs)
+        return await orig_verify(claims=claims, evidence_docs=evidence_docs)
+
+    verifier.verify_claims_list = _capturing_verify  # type: ignore[method-assign]
+
+    synth = await synthesize_cross_paper_facts(
+        new_doc=doc_b,
+        new_facts=[fb],
+        paper_store=store,
+        fact_store=fact_store,
+        settings=cfg,
+        model_factory=ModelProviderFactory(cfg),
+        decision_service=verifier,
+        raw_pdf_bytes=b"%PDF-1.5\n" + b"B" * 5000,
+        use_llm=True,
+    )
+    assert len(synth.combined_facts) == 1
+    assert synth.combined_facts[0].plain_description.strip() != ""
+    assert all(g.term != "UnusedAcronymXYZ" for g in synth.combined_facts[0].glossary)
+    assert captured_docs
+    total_chars = sum(len(str(d.get("text") or "")) for d in captured_docs[-1])
+    assert total_chars <= MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS
+    assert all("pdf_bytes" not in d for d in captured_docs[-1])
+
+    # 4. Skipping already-extracted facts records FactExtractionSkipped trace event (never blank 0-event trace)
+    from paper_core.traces import LocalTraceStore
+
+    trace_store = LocalTraceStore(tmp_path)
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        fact_store=fact_store,
+        interest_store=LocalInterestStore(tmp_path),
+        decision_service=verifier,
+        paper_search_mcp_client=None,
+    )
+    await system.extract_facts_action(paper_id="cap-a", force=False, use_llm=False)
+    skip_traces = [t for t in trace_store.list_traces(limit=5) if t.action == "extract_facts"]
+    assert skip_traces and any(ev.get("event_name") == "FactExtractionSkipped" for ev in skip_traces[0].events)
+

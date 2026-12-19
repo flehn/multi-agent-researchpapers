@@ -139,7 +139,7 @@ class ModelProviderFactory:
                 "base_url": base_url or self.settings.openrouter_base_url,
                 "default_headers": {
                     "HTTP-Referer": "https://github.com/flehn/multi-agent-researchpapers",
-                    "X-Title": "Paper Research Agent",
+                    "X-Title": "Main Agent",
                 },
             },
             model_id=model_id,

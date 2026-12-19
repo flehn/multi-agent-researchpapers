@@ -432,7 +432,9 @@ def test_agents_overview_catalog_and_trace_agent_filtering(tmp_path: Path) -> No
 
     # Reflects live feature flags and prompts
     paper_agent = agents_by_id["paper_agent"]
-    assert "Paper Research Agent" in paper_agent["system_prompt"]
+    assert paper_agent["display_name"] == "Main Agent"
+    assert "Main Agent" in paper_agent["system_prompt"]
+    assert "Paper Research Agent" not in paper_agent["system_prompt"]
     tools_by_name = {t["name"]: t for t in paper_agent["tools"]}
     assert tools_by_name["search_papers"]["enabled"] is True
     assert tools_by_name["acquire_paper"]["enabled"] is False

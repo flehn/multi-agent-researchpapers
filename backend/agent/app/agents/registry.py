@@ -51,9 +51,9 @@ DECISION_MODEL_PROMPT_SUMMARY = (
     "   - `contains_prompt_injection` + `contains_harmful_behavior`: Rejects adversarial or harmful "
     "user requests/images (p >= 0.85 & conf >= 0.85).\n"
     "   - `needs_external_search`: Lazily attaches external academic paper-search / Sci-Hub MCP tools "
-    "(p >= 0.45); library RAG is agentic and triggered on-demand by `paper_agent` via `search_papers`.\n"
+    "(p >= 0.45); library RAG is agentic and triggered on-demand by Main Agent (`paper_agent`) via `search_papers`.\n"
     "   - `needs_skills` + per-skill `skill_<name>`: Scores each bundled/custom AgentSkill and "
-    "pre-activates matching skills (p >= 0.55) into `paper_agent`'s system prompt.\n\n"
+    "pre-activates matching skills (p >= 0.55) into Main Agent (`paper_agent`)'s system prompt.\n\n"
     "3. In-Loop Model Input & Tool Output Safety Guard (`screen_model_input`):\n"
     "   - Runs inside `ModelInputSafetyGuardHook` on `AfterToolCallEvent` (for every tool / "
     "`python_repl` / MCP result) and `BeforeModelCallEvent` (for every unscreened model input).\n"
@@ -356,7 +356,7 @@ def build_agents_overview(
 
     paper_agent = AgentDefinitionSpec(
         agent_id="paper_agent",
-        display_name="Paper Research Agent",
+        display_name="Main Agent",
         role="orchestrator",
         summary=(
             "Primary multimodal VLM orchestrator handling interactive paper Q&A, structured UI "
@@ -370,7 +370,7 @@ def build_agents_overview(
         system_prompt=paper_agent_system_prompt,
         dynamic_prompt_notes=[
             "Appends ephemeral local staging directory instructions when ingesting multi-paper files/links.",
-            "Injects `<active_skill name=\"...\">` blocks upfront for skills selected by Gemini Decision 1.",
+            "Injects `<active_skill name=\"...\">` blocks upfront for skills selected by the Decision Model.",
             "Appends `<available_skills>` catalog via Strands `AgentSkills` plugin for on-demand activation.",
         ],
         tools=paper_agent_tools,
@@ -456,7 +456,7 @@ def build_agents_overview(
         ),
         actions=["ingest_link", "acquire_paper"],
         invoked_by=[
-            "paper_agent (via acquire_paper & enqueue_paper_downloads)",
+            "Main Agent (`paper_agent`) via acquire_paper & enqueue_paper_downloads",
             "POST /api/papers/link",
             "SQS batch & crawl worker",
         ],
@@ -466,7 +466,7 @@ def build_agents_overview(
         ],
         tools=download_tools,
         skill_names=[],
-        skill_notes="Purpose-built specialist prompt; delegated to by `paper_agent` during the `paper-ingestion` skill.",
+        skill_notes="Purpose-built specialist prompt; delegated to by Main Agent (`paper_agent`) during the `paper-ingestion` skill.",
         plugins=[
             "LocalStagingWorkspace (ephemeral temp dir)",
             "AgentLoopTracerPlugin",
@@ -633,7 +633,7 @@ def build_agents_overview(
         secondary_model_id=settings.image_agent_flux_model_id,
         actions=["generate_image"],
         invoked_by=[
-            "paper_agent (via generate_image tool)",
+            "Main Agent (`paper_agent`) via generate_image tool",
             "POST /api/images/generate",
             "POST /invocations (action=generate_image)",
         ],
@@ -644,7 +644,7 @@ def build_agents_overview(
         ],
         tools=image_tools,
         skill_names=[],
-        skill_notes="Invoked by `paper_agent` when the `image-generation` skill guides visual creation.",
+        skill_notes="Invoked by Main Agent (`paper_agent`) when the `image-generation` skill guides visual creation.",
         plugins=[
             "AgentLoopTracerPlugin",
             "ToolQuotaHook",
@@ -702,7 +702,7 @@ def build_agents_overview(
                 enabled=settings.enable_decision_model,
                 disabled_reason="" if settings.enable_decision_model else "ENABLE_DECISION_MODEL=false",
                 delegates_to_agent="decision_model",
-                description="Verifies every extracted fact claim against the raw PDF/text via Gemini Decision 1.",
+                description="Verifies every extracted fact claim against the raw PDF/text via Gemini Decision 2.",
                 source="app.agents.decisions.GeminiDecisionService.verify_answer_claims",
             ),
         ],
@@ -832,7 +832,7 @@ def build_agents_overview(
         skill_names=skill_names,
         skill_notes=(
             "Scores relevance of every loaded AgentSkill in a single pre-flight pass to pre-activate "
-            "matching skills on `paper_agent`."
+            "matching skills on Main Agent (`paper_agent`)."
         ),
         plugins=["Gemini Decisions API (v1beta/decisions)", "ModelInputSafetyGuardHook"],
         limits={

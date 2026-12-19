@@ -384,10 +384,49 @@ MAX_USER_INTERESTS = 60
 MAX_FEEDBACK_IDS = 500
 
 
+def truncate_at_word_boundary(text: str, max_chars: int) -> str:
+    """Truncate text cleanly on sentence or word boundaries (never slicing mid-word)."""
+    cleaned = " ".join((text or "").split()).strip()
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+
+    window = cleaned[: max_chars + 1]
+    min_sentence_cut = int(max_chars * 0.55)
+    # 1. Prefer ending at a complete sentence boundary within [55%, 100%] of max_chars.
+    best_sent_end = -1
+    for match in re.finditer(r"[.!?](?:\s|$)", window):
+        pos = match.start() + 1
+        if min_sentence_cut <= pos <= max_chars:
+            best_sent_end = pos
+    if best_sent_end != -1:
+        return cleaned[:best_sent_end].strip()
+
+    # 2. Fall back to the last complete word boundary within max_chars (reserving 3 chars for "...").
+    budget = max(1, max_chars - 3)
+    cut = cleaned[: budget + 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    else:
+        return cleaned[:max_chars].strip()
+    cut = cut.rstrip(" ,;:-/\\|([{")
+    if cut.count("(") > cut.count(")"):
+        cut = cut[: cut.rfind("(")].rstrip(" ,;:-")
+    if cut.count("[") > cut.count("]"):
+        cut = cut[: cut.rfind("[")].rstrip(" ,;:-")
+    if not cut:
+        return cleaned[:max_chars].strip()
+    if cut.endswith((".", "!", "?")):
+        return cut
+    return f"{cut}..."
+
+
 def normalize_topic_slug(raw: str) -> str:
     """Convert any topic label into a stable lowercase kebab-case slug."""
     cleaned = re.sub(r"[^a-z0-9]+", "-", (raw or "").strip().lower()).strip("-")
-    return cleaned[:64]
+    if len(cleaned) <= 64:
+        return cleaned
+    trimmed = cleaned[:65].rsplit("-", 1)[0] if "-" in cleaned[:65] else cleaned[:64]
+    return trimmed.strip("-")
 
 
 def prettify_topic_label(raw: str) -> str:
@@ -405,7 +444,11 @@ def prettify_topic_label(raw: str) -> str:
             words.append(token)
         else:
             words.append(token.capitalize())
-    return " ".join(words)[:64]
+    joined = " ".join(words)
+    if len(joined) <= 64:
+        return joined
+    cut = joined[:65].rsplit(" ", 1)[0] if " " in joined[:65] else joined[:64]
+    return cut.rstrip(" ,;:-")
 
 
 _CORPORATE_AUTHOR_WORDS: frozenset[str] = frozenset(
@@ -966,18 +1009,36 @@ class PaperFact(BaseModel):
             framing=self.framing,
             study_design=self.study_design,
         )
-        plain_desc = _infer_plain_description(
-            self.plain_description,
-            claim_text=self.claim_text,
-            framing=self.framing,
+        plain_desc = truncate_at_word_boundary(
+            _infer_plain_description(
+                self.plain_description,
+                claim_text=self.claim_text,
+                framing=self.framing,
+            ),
+            640,
         )
-        method_summary = _infer_methodology_summary(
-            self.methodology_summary,
-            study_design=self.study_design,
-            sample_size=self.sample_size,
+        method_summary = truncate_at_word_boundary(
+            _infer_methodology_summary(
+                self.methodology_summary,
+                study_design=self.study_design,
+                sample_size=self.sample_size,
+            ),
+            520,
         )
+        clean_claim = truncate_at_word_boundary(self.claim_text, 420)
+        clean_highlight = self.highlight_phrase.strip()
+        if clean_highlight and clean_highlight not in clean_claim:
+            clean_highlight = ""
         normalized = self.model_copy(
             update={
+                "framing": truncate_at_word_boundary(self.framing, 140),
+                "claim_text": clean_claim,
+                "highlight_phrase": clean_highlight,
+                "citation_short": truncate_at_word_boundary(self.citation_short, 140),
+                "sample_size": truncate_at_word_boundary(self.sample_size, 160),
+                "key_caveat": truncate_at_word_boundary(self.key_caveat, 420),
+                "evidence_quote": truncate_at_word_boundary(self.evidence_quote, 380),
+                "revision_note": truncate_at_word_boundary(self.revision_note, 360),
                 "study_design_label": design_label,
                 "visual_theme": theme,
                 "topics": clean_topics[:8],
