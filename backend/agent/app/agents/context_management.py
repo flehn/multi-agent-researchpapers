@@ -301,6 +301,7 @@ def build_context_budget_injector(
     deep_mode: bool = False,
     compaction_threshold: float = 0.85,
     advisory_threshold: float = 0.70,
+    on_budget: Any | None = None,
 ) -> ContextInjector:
     """Create a Strands ``ContextInjector`` that injects live token usage & ctx pointers every turn."""
     turn_state = {"turn": 0}
@@ -331,6 +332,7 @@ def build_context_budget_injector(
                         "turn": budget["turn"],
                         "max_turns": budget["max_turns"],
                         "deep_mode": budget["deep_mode"],
+                        "advisory_threshold_pct": budget["advisory_threshold_pct"],
                         "auto_compaction_threshold_pct": budget["auto_compaction_threshold_pct"],
                     },
                 )
@@ -348,6 +350,9 @@ def build_context_budget_injector(
             deep_mode=budget["deep_mode"],
             ctx_archive_keys=sorted(budget["ctx_archive_index"].keys()),
         )
+        if callable(on_budget):
+            with contextlib.suppress(Exception):
+                on_budget(budget)
         return format_context_budget_block(budget)
 
     return ContextInjector(

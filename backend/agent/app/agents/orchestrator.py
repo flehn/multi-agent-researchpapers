@@ -1691,6 +1691,7 @@ class AgentSystemFactory:
         goal_user_prompt: str | None = None,
         goal_timeout_seconds: float | None = None,
         on_goal_decision: Callable[[GoalCompletionDecision, bool], None] | None = None,
+        on_context_budget: Callable[[dict[str, Any]], None] | None = None,
         stash_workspace: StashWorkspace | None = None,
         model_id_override: str | None = None,
     ) -> Agent:
@@ -1783,6 +1784,7 @@ class AgentSystemFactory:
                 deep_mode=deep_mode,
                 compaction_threshold=self.settings.context_compression_threshold,
                 advisory_threshold=self.settings.context_compaction_advisory_threshold,
+                on_budget=on_context_budget,
             )
         )
         plugins.append(
@@ -5469,6 +5471,15 @@ class AgentSystemFactory:
         streamed_present_answer_text = False
         pending_goal_events: list[dict[str, Any]] = []
 
+        def _on_context_budget(budget: dict[str, Any]) -> None:
+            pending_goal_events.append(
+                {
+                    "type": "context_budget",
+                    "context_budget": _sanitize_json_safe(budget),
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+            )
+
         def _on_goal_decision(decision: GoalCompletionDecision, will_resume: bool) -> None:
             nonlocal emitted_structured
             if will_resume:
@@ -5499,6 +5510,16 @@ class AgentSystemFactory:
                     "timestamp_ms": int(time.time() * 1000),
                 }
             )
+            goal_summary = build_goal_completion_summary(wm)
+            if goal_summary is not None:
+                pending_goal_events.append(
+                    {
+                        "type": "goal_check",
+                        "goal_completion": _sanitize_json_safe(goal_summary),
+                        "will_resume": will_resume,
+                        "timestamp_ms": int(time.time() * 1000),
+                    }
+                )
 
         try:
             routing = await self._run_query_router(
@@ -5595,6 +5616,7 @@ class AgentSystemFactory:
                     goal_user_prompt=prompt,
                     goal_timeout_seconds=effective_timeout_s,
                     on_goal_decision=_on_goal_decision,
+                    on_context_budget=_on_context_budget,
                     model_id_override=model_id,
                 )
 

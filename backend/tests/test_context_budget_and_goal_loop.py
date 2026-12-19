@@ -431,6 +431,18 @@ async def test_goal_loop_resumes_when_open_tasks_remain_in_invoke_and_stream(tmp
     assert done["metrics"]["deep_mode"] is True
     thinking_msgs = [e.get("message", "") for e in stream_events if e.get("type") == "thinking"]
     assert any("goals still open" in m for m in thinking_msgs)
+    budget_events = [e for e in stream_events if e.get("type") == "context_budget"]
+    assert len(budget_events) >= 2
+    assert budget_events[-1]["context_budget"]["max_turns"] == 90
+    goal_check_events = [e for e in stream_events if e.get("type") == "goal_check"]
+    assert len(goal_check_events) >= 2
+    assert goal_check_events[0]["will_resume"] is True
+    assert goal_check_events[-1]["goal_completion"]["final_accomplished"] is True
+    session_state_events = [e for e in stream_events if e.get("type") == "session_state"]
+    assert any(
+        len(((e.get("session_state") or {}).get("agent_state") or {}).get("todos") or []) == 2
+        for e in session_state_events
+    )
 
 
 @pytest.mark.asyncio

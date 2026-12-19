@@ -493,7 +493,7 @@ class AgentLoopTracerPlugin(Plugin):
                 duration_s=round(event.duration, 4) if event.duration is not None else None,
                 **extra,
             )
-            if tool_name in {"skills", "notebook"}:
+            if tool_name in {"skills", "notebook", "todo_write", "compact_context"}:
                 self._sync_agent_context(event, wm)
 
     @hook
