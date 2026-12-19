@@ -1312,3 +1312,220 @@ async def test_fact_quality_guards_truncation_glossary_pruning_and_synthesis_cap
     skip_traces = [t for t in trace_store.list_traces(limit=5) if t.action == "extract_facts"]
     assert skip_traces and any(ev.get("event_name") == "FactExtractionSkipped" for ev in skip_traces[0].events)
 
+
+@pytest.mark.asyncio
+async def test_unified_full_paper_analysis_enrichment_upgrades_sparse_download_and_refreshes_profile_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sparse Page-1 downloaded papers get full-paper PaperAnalysis via extract_facts without re-embedding body chunks."""
+    from app.agents.fact_extractor import merge_paper_analysis
+    from app.agents.orchestrator import AgentSystemFactory
+    from paper_core.feed import normalize_topic_list
+    from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata, PaperPage
+    from paper_core.traces import LocalTraceStore
+
+    # 1. Shared topic normalization deduplicates slugs and preserves acronyms cleanly.
+    assert normalize_topic_list(
+        ["large language models", "Large-Language-Models", "rag", "RAG", "ai safety", "x"],
+        max_items=8,
+    ) == ["Large Language Models", "RAG", "AI Safety"]
+
+    # 2. Simulate a sparse paper saved by paper_download_agent from Page 1 only.
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    sparse_doc = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="dl-sparse-1",
+            title="2405.01234.pdf",
+            source_type="link",
+            source_ref="https://arxiv.org/pdf/2405.01234.pdf",
+            content_type="application/pdf",
+            page_count=4,
+            char_count=1800,
+            status="processed",
+            added_by_user_ids=["user-dl"],
+            analysis=PaperAnalysis(
+                title="2405.01234.pdf",
+                authors=["Jane Doe"],
+                summary="Short page 1 abstract.",
+                topics=[],
+                key_findings=[],
+                limitations=[],
+                study_type="",
+                sample_size="",
+                main_approach="",
+                sections=[],
+            ),
+        ),
+        pages=[
+            PaperPage(
+                page_number=1,
+                text="Adaptive Sleep Restriction in Shift Workers. Jane Doe, John Roe. Abstract: We study sleep hygiene.",
+            ),
+            PaperPage(
+                page_number=2,
+                text=(
+                    "Methods: Across 240 rotating-shift nurses randomized over 12 weeks, participants followed "
+                    "a structured circadian light and sleep protocol compared against usual sleep advice."
+                ),
+            ),
+            PaperPage(
+                page_number=3,
+                text=(
+                    "Results: The structured circadian light protocol reduced daytime fatigue scores by 31% "
+                    "(p < 0.01) and improved reaction time by 48 ms compared to the control group."
+                ),
+            ),
+            PaperPage(
+                page_number=4,
+                text="Limitations: Single hospital network and 12-week follow-up window without actigraphy beyond month 3.",
+            ),
+        ],
+    )
+    await store.asave(sparse_doc)
+    before_keys = json.loads(
+        (await store.catalog_storage.read(store._memkeys_key("dl-sparse-1"))).decode("utf-8")
+    )
+    before_body_keys = set(before_keys[1:])
+    assert len(before_body_keys) >= 1
+
+    # Count embedder calls during enrichment — only 1 profile embed + fact indexing (no full body re-embed).
+    embed_calls: list[str] = []
+    orig_embed = store.embedder.embed
+
+    async def _counting_embed(text: str, *, purpose: str = "document") -> list[float]:
+        embed_calls.append(text)
+        return await orig_embed(text, purpose=purpose)
+
+    monkeypatch.setattr(store.embedder, "embed", _counting_embed)
+    monkeypatch.setattr(
+        store,
+        "_index_paper_vectors",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not full-reindex body chunks")),
+    )
+
+    async def _fake_analysis_and_facts_llm(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "paper_analysis": {
+                "title": "Adaptive Sleep Restriction in Shift Workers",
+                "authors": ["Jane Doe", "John Roe"],
+                "journal": "Journal of Sleep Research",
+                "publication_year": 2024,
+                "summary": (
+                    "In a 12-week randomized trial of 240 rotating-shift nurses, a structured circadian "
+                    "light and sleep protocol lowered daytime fatigue by 31% and sped up reaction times by 48 ms."
+                ),
+                "key_findings": [
+                    "Structured circadian light and sleep scheduling reduced daytime fatigue scores by 31% (p < 0.01).",
+                    "Reaction time improved by 48 ms versus usual sleep advice over 12 weeks.",
+                ],
+                "topics": ["circadian rhythm", "Circadian-Rhythm", "sleep hygiene", "shift work"],
+                "study_type": "Randomized Controlled Trial",
+                "sample_size": "240 rotating-shift nurses",
+                "main_approach": "12-week randomized controlled trial comparing structured circadian light + sleep scheduling against usual advice.",
+                "limitations": [
+                    "Conducted within a single hospital network.",
+                    "Follow-up was limited to 12 weeks.",
+                ],
+                "sections": ["Abstract", "Methods", "Results", "Limitations"],
+            },
+            "facts": [
+                {
+                    "framing": "In a 12-week randomized trial of 240 nurses",
+                    "claim_text": (
+                        "A structured circadian light and sleep protocol reduced daytime fatigue scores "
+                        "by 31% and improved reaction time by 48 ms in rotating-shift nurses."
+                    ),
+                    "highlight_phrase": "reduced daytime fatigue scores by 31%",
+                    "plain_description": (
+                        "Aligning light exposure and sleep timing helps shift workers recover alertness "
+                        "between irregular hospital rotations."
+                    ),
+                    "key_caveat": "Tested in a single hospital network over 12 weeks only.",
+                    "methodology_summary": "240 rotating-shift nurses were randomized for 12 weeks to the circadian protocol or usual sleep advice.",
+                    "glossary": [],
+                    "citation_short": "DOE ET AL., J SLEEP RES, 2024",
+                    "study_design": "causal_experiment",
+                    "evidence_rating": 4,
+                    "proves_causation": True,
+                    "sample_size": "240 rotating-shift nurses",
+                    "evidence_quote": (
+                        "The structured circadian light protocol reduced daytime fatigue scores by 31% "
+                        "(p < 0.01) and improved reaction time by 48 ms compared to the control group."
+                    ),
+                    "citation_pages": [3],
+                    "topics": ["sleep hygiene"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr("app.agents.fact_extractor._call_structured_json_llm", _fake_analysis_and_facts_llm)
+
+    cfg = Settings(
+        data_dir=str(tmp_path),
+        paper_store_backend="local",
+        enable_decision_model=False,
+        background_cross_paper_synthesis=False,
+    )
+    fact_store = LocalFactStore(tmp_path)
+    interest_store = LocalInterestStore(tmp_path)
+    trace_store = LocalTraceStore(tmp_path)
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=trace_store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+        paper_search_mcp_client=None,
+    )
+
+    saved_facts = await system.extract_and_store_facts_for_paper(
+        "dl-sparse-1",
+        force=True,
+        use_llm=True,
+        enable_cross_paper_synthesis=False,
+        user_id="user-dl",
+    )
+    assert len(saved_facts) >= 1
+    # Fact cards inherit full-paper normalized topics from the merged analysis.
+    assert "Circadian Rhythm" in saved_facts[0].topics
+    assert "Sleep Hygiene" in saved_facts[0].topics
+
+    # Persisted PaperDocument & PaperMetadata now have full-paper PaperAnalysis.
+    enriched_doc = await store.aget("dl-sparse-1")
+    assert enriched_doc is not None
+    assert enriched_doc.metadata.title == "Adaptive Sleep Restriction in Shift Workers"
+    analysis = enriched_doc.metadata.analysis
+    assert analysis is not None
+    assert analysis.authors == ["Jane Doe", "John Roe"]
+    assert analysis.journal == "Journal of Sleep Research"
+    assert analysis.publication_year == 2024
+    assert "240 rotating-shift nurses" in analysis.summary
+    assert len(analysis.key_findings) == 2
+    assert analysis.topics == ["Circadian Rhythm", "Sleep Hygiene", "Shift Work"]
+    assert analysis.study_type == "Randomized Controlled Trial"
+    assert analysis.sample_size == "240 rotating-shift nurses"
+    assert "12-week randomized controlled trial" in analysis.main_approach
+    assert len(analysis.limitations) == 2
+    assert analysis.sections == ["Abstract", "Methods", "Results", "Limitations"]
+
+    # Profile vector was refreshed while existing body chunk keys remained intact.
+    after_keys = json.loads(
+        (await store.catalog_storage.read(store._memkeys_key("dl-sparse-1"))).decode("utf-8")
+    )
+    assert set(after_keys[1:]) == before_body_keys
+    assert after_keys[0] != before_keys[0]
+    assert any("Circadian Rhythm" in txt and "Randomized Controlled Trial" in txt for txt in embed_calls)
+
+    # User's passive Feed interests received the newly discovered full-paper topics.
+    profile = interest_store.get_profile("user-dl")
+    interest_slugs = {i.slug for i in profile.interests}
+    assert {"circadian-rhythm", "sleep-hygiene", "shift-work"} <= interest_slugs
+
+    # 3. Fallback merge_paper_analysis preserves existing rich fields when LLM omits raw_analysis.
+    preserved = merge_paper_analysis(enriched_doc, raw_analysis=None, facts=saved_facts)
+    assert preserved.title == "Adaptive Sleep Restriction in Shift Workers"
+    assert preserved.summary == analysis.summary
+    assert preserved.key_findings == analysis.key_findings
+    assert preserved.limitations == analysis.limitations
+

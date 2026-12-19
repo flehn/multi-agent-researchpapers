@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import logging
 import re
@@ -37,12 +38,14 @@ from paper_core.feed import (
     PaperFact,
     extract_topics_from_chat_turn,
     extract_topics_from_paper,
+    normalize_topic_slug,
 )
 from paper_core.image_store import GeneratedImageStore, build_generated_image_store
 from paper_core.models import (
     ImageGenerationResponse,
     ImageStyle,
     IngestionResult,
+    PaperAnalysis,
     PaperMetadata,
     StructuredAnswer,
     VisualEvidence,
@@ -960,17 +963,70 @@ class AgentSystemFactory:
                 raw_bytes = await self.paper_store.aget_raw_bytes(paper_id)
 
         t_extract = time.perf_counter()
-        facts = await extract_and_verify_paper_facts(
-            doc,
-            settings=self.settings,
-            model_factory=self.model_factory,
-            decision_service=self.decision_service,
-            raw_pdf_bytes=raw_bytes,
-            http_client=http_client,
-            use_llm=use_llm,
-            wm=wm,
-        )
+        enriched_analysis_box: list[PaperAnalysis] = []
+        extract_kwargs: dict[str, Any] = {
+            "settings": self.settings,
+            "model_factory": self.model_factory,
+            "decision_service": self.decision_service,
+            "raw_pdf_bytes": raw_bytes,
+            "http_client": http_client,
+            "use_llm": use_llm,
+            "wm": wm,
+        }
+        with contextlib.suppress(TypeError, ValueError):
+            if "enriched_analysis_out" in inspect.signature(extract_and_verify_paper_facts).parameters:
+                extract_kwargs["enriched_analysis_out"] = enriched_analysis_box
+        facts = await extract_and_verify_paper_facts(doc, **extract_kwargs)
         extract_ms = round((time.perf_counter() - t_extract) * 1000, 1)
+
+        analysis_enriched = False
+        if enriched_analysis_box:
+            enriched_analysis = enriched_analysis_box[-1]
+            if enriched_analysis != doc.metadata.analysis:
+                old_topic_slugs = {
+                    normalize_topic_slug(t) for t in extract_topics_from_paper(doc.metadata)
+                }
+                update_fn = getattr(self.paper_store, "aupdate_analysis", None)
+                if callable(update_fn):
+                    try:
+                        if "reindex_all" in inspect.signature(update_fn).parameters:
+                            updated_doc = await update_fn(
+                                paper_id,
+                                enriched_analysis,
+                                reindex_all=False,
+                            )
+                        else:
+                            updated_doc = await update_fn(paper_id, enriched_analysis)
+                        if updated_doc is not None:
+                            doc = updated_doc
+                        analysis_enriched = True
+                    except Exception:
+                        logger.warning(
+                            "Failed persisting enriched PaperAnalysis for paper '%s'.",
+                            paper_id,
+                            exc_info=True,
+                        )
+                eff_user = (user_id or "").strip()
+                if (
+                    analysis_enriched
+                    and self.interest_store is not None
+                    and eff_user
+                    and eff_user != "anonymous"
+                ):
+                    with contextlib.suppress(Exception):
+                        new_topics = [
+                            t
+                            for t in extract_topics_from_paper(doc.metadata)
+                            if normalize_topic_slug(t) not in old_topic_slugs
+                        ]
+                        if new_topics:
+                            await asyncio.to_thread(
+                                self.interest_store.record_passive_signals,
+                                eff_user,
+                                new_topics,
+                                source="paper",
+                            )
+
         if not facts:
             if wm is not None:
                 wm.record_trace(
@@ -982,6 +1038,7 @@ class AgentSystemFactory:
                     facts_created=0,
                     facts_verified=0,
                     facts_rejected=0,
+                    analysis_enriched=analysis_enriched,
                     latency_ms=extract_ms,
                 )
             return []
@@ -993,6 +1050,7 @@ class AgentSystemFactory:
                 await index_fn(paper_id, saved)
 
         if wm is not None:
+            current_analysis = doc.metadata.analysis
             wm.record_trace(
                 "fact_extractor",
                 "tool",
@@ -1002,6 +1060,14 @@ class AgentSystemFactory:
                 facts_created=len(saved),
                 facts_verified=sum(1 for f in saved if f.verification_status == "verified"),
                 facts_rejected=sum(1 for f in saved if f.verification_status == "rejected"),
+                analysis_enriched=analysis_enriched,
+                paper_topics_count=len(current_analysis.topics) if current_analysis else 0,
+                paper_key_findings_count=(
+                    len(current_analysis.key_findings) if current_analysis else 0
+                ),
+                paper_limitations_count=(
+                    len(current_analysis.limitations) if current_analysis else 0
+                ),
                 facts_preview=[
                     {
                         "fact_id": f.fact_id,

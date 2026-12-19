@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 import httpx
 from paper_core.dynamodb_store import DynamoDBPaperStore
+from paper_core.feed import normalize_topic_list
 from paper_core.models import (
     ExplanationStep,
     GlossaryTerm,
@@ -1060,7 +1061,7 @@ def build_ingestion_tools(
             publication_year=publication_year if (publication_year and 1900 <= publication_year <= 2100) else None,
             summary=summary.strip(),
             key_findings=[str(f) for f in (key_findings or []) if str(f).strip()],
-            topics=[str(t) for t in (topics or []) if str(t).strip()],
+            topics=normalize_topic_list([str(t) for t in (topics or [])], max_items=8),
             sections=[str(s) for s in (sections or []) if str(s).strip()],
             study_type=study_type.strip(),
             sample_size=sample_size.strip(),

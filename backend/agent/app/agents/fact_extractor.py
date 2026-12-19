@@ -35,11 +35,12 @@ from paper_core.feed import (
     extract_topics_from_paper,
     format_short_citation,
     infer_visual_theme,
+    normalize_topic_list,
     normalize_topic_slug,
     prettify_topic_label,
     truncate_at_word_boundary,
 )
-from paper_core.models import PaperDocument, _normalize_study_design
+from paper_core.models import PaperAnalysis, PaperDocument, _normalize_study_design
 from pydantic import BaseModel, Field
 
 from app.agents.decisions import ClaimVerificationSummary, DecisionService
@@ -495,6 +496,26 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "in your `claim_text`, `plain_description`, `key_caveat`, or `methodology_summary`. NEVER define terms "
     "that do not appear in your card, and never define ordinary everyday words. Keep each `plain_meaning` "
     "to 1 crisp, friendly sentence.\n\n"
+    "Full-Paper Structured Profile (`paper_analysis`):\n"
+    "- Alongside `facts`, ALWAYS produce a complete `paper_analysis` object synthesized from the ENTIRE "
+    "`paper_excerpt` (Abstract/Intro, Methods, Results/Tables, Discussion, and Limitations—NEVER just Page 1), "
+    "so every paper has consistent, high-density metadata regardless of how it was ingested:\n"
+    "  * `title`: clean canonical paper title.\n"
+    "  * `authors`: list of author names as printed (up to 20).\n"
+    "  * `journal`: journal, conference, or venue name (empty string if preprint/unspecified).\n"
+    "  * `publication_year`: 4-digit integer year (or null if genuinely absent).\n"
+    "  * `summary`: 2–4 crisp plain-English sentences covering the full paper's research question, "
+    "main approach, key empirical findings, and broader significance.\n"
+    "  * `key_findings`: 3–6 concrete, standalone empirical findings from across Results, Tables, and Discussion.\n"
+    "  * `topics`: 3–7 concise, clean subject-area topic tags in Title Case (e.g., 'Large Language Models', "
+    "'Glycemic Control', 'Randomized Controlled Trials').\n"
+    "  * `study_type`: concise human-readable study design label (e.g., 'Randomized Controlled Trial', "
+    "'Meta-Analysis', 'Observational Study', 'Benchmark / Simulation', 'Quasi-Experimental', 'Case Study', "
+    "'Review / Theory').\n"
+    "  * `sample_size`: concrete sample/dataset/trial count from Methods or Results (empty string if not applicable).\n"
+    "  * `main_approach`: 1–2 clear sentences summarizing how the study, experiment, or system works.\n"
+    "  * `limitations`: 2–5 specific limitations or caveats noted in the paper.\n"
+    "  * `sections`: ordered list of the paper's main section headings observed in `paper_excerpt`.\n\n"
     "Verification & Classification Rules:\n"
     "- Provide `evidence_quote`: a VERBATIM quote (>= 40 characters) copied directly from the main body of "
     "`paper_excerpt` (Results/Methods/Discussion—NEVER cover-page title, author list, affiliations, or "
@@ -502,7 +523,7 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "- Set `proves_causation` to `true` ONLY for randomized controlled experiments, causal meta-analyses "
     "of randomized trials, or strong quasi-experimental designs—NEVER `true` for observational/survey "
     "studies, benchmark evaluations, or theoretical reviews.\n"
-    "- Return STRICT JSON ONLY (an object with key `facts` containing a list of 2–5 objects), "
+    "- Return STRICT JSON ONLY (an object with keys `paper_analysis` and `facts` containing a list of 2–5 objects), "
     "with no markdown or prose outside JSON."
 )
 
@@ -960,14 +981,169 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
     return facts
 
 
-async def _call_llm_for_fact_candidates(
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:https?://|arxiv[:/\s]+\d{4}\.\d{4,5}|\d{4}\.\d{4,5}(?:v\d+)?$|.*\.(?:pdf|txt|md|png|jpe?g)$)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_placeholder_title(title: str) -> bool:
+    cleaned = " ".join((title or "").split()).strip()
+    if not cleaned or len(cleaned) < 4:
+        return True
+    return bool(_PLACEHOLDER_TITLE_RE.match(cleaned))
+
+
+def _clean_str_list(raw: Any, *, max_items: int, max_chars: int = 360) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        text = _clean_truncate(str(item or ""), max_chars)
+        if not text:
+            continue
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _parse_valid_year(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        yr = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return yr if 1900 <= yr <= 2100 else None
+
+
+def merge_paper_analysis(
+    doc: PaperDocument,
+    *,
+    raw_analysis: dict[str, Any] | None = None,
+    facts: list[PaperFact] | None = None,
+) -> PaperAnalysis:
+    """Merge full-paper LLM ``paper_analysis`` and extracted facts with existing ``PaperAnalysis``.
+
+    Upgrades sparse Page-1 download metadata (short summary, empty topics/findings/limitations/
+    study_type/sample_size/main_approach/sections) to consistent full-paper detail while
+    preserving valid existing fields whenever the LLM omits them.
+    """
+    existing = doc.metadata.analysis
+    raw = raw_analysis if isinstance(raw_analysis, dict) else {}
+    usable_facts = [
+        f
+        for f in (facts or [])
+        if getattr(f, "verification_status", "unverified") != "rejected"
+        and getattr(f, "fact_status", "active") != "superseded"
+    ]
+
+    existing_title = (existing.title if existing and existing.title else doc.metadata.title) or ""
+    raw_title = _clean_truncate(str(raw.get("title") or ""), 240)
+    if raw_title and (_looks_like_placeholder_title(existing_title) or not existing_title.strip()):
+        title = raw_title
+    else:
+        title = existing_title.strip() or raw_title or doc.metadata.title
+
+    existing_authors = _clean_str_list(existing.authors if existing else [], max_items=20, max_chars=120)
+    raw_authors = _clean_str_list(raw.get("authors"), max_items=20, max_chars=120)
+    authors = raw_authors if (raw_authors and len(raw_authors) >= len(existing_authors)) else existing_authors
+
+    raw_journal = _clean_truncate(str(raw.get("journal") or ""), 160)
+    journal = raw_journal or ((existing.journal or "").strip() if existing else "")
+
+    publication_year = (
+        _parse_valid_year(raw.get("publication_year"))
+        or (existing.publication_year if existing else None)
+        or _infer_publication_year(doc)
+    )
+
+    raw_summary = _clean_truncate(str(raw.get("summary") or ""), 1200)
+    existing_summary = (existing.summary or "").strip() if existing else ""
+    # Upgrade Page-1 summaries whenever the full-paper pass returns a substantive summary.
+    summary = raw_summary if len(raw_summary) >= 40 else (existing_summary or raw_summary)
+
+    raw_findings = _clean_str_list(raw.get("key_findings"), max_items=6, max_chars=360)
+    existing_findings = _clean_str_list(existing.key_findings if existing else [], max_items=6, max_chars=360)
+    fact_findings = _clean_str_list([f.claim_text for f in usable_facts], max_items=5, max_chars=360)
+    key_findings = raw_findings or existing_findings or fact_findings
+
+    raw_topics = [str(t) for t in raw.get("topics", [])] if isinstance(raw.get("topics"), list) else []
+    fact_topics = [t for f in usable_facts for t in (f.topics or [])]
+    existing_topics = list(existing.topics) if existing else []
+    inferred_topics = extract_topics_from_paper(doc.metadata)
+    merged_topics = normalize_topic_list(
+        [*raw_topics, *fact_topics, *existing_topics, *inferred_topics],
+        max_items=8,
+    )
+    specific_topics = [t for t in merged_topics if normalize_topic_slug(t) != "research"]
+    topics = specific_topics or merged_topics
+
+    raw_study_type = _clean_truncate(str(raw.get("study_type") or ""), 80)
+    existing_study_type = (existing.study_type or "").strip() if existing else ""
+    fact_study_type = (
+        STUDY_DESIGN_LABELS.get(usable_facts[0].study_design, "") if usable_facts else ""
+    )
+    study_type = raw_study_type or existing_study_type or fact_study_type
+
+    raw_sample = _clean_truncate(str(raw.get("sample_size") or ""), 160)
+    existing_sample = (existing.sample_size or "").strip() if existing else ""
+    fact_sample = next((f.sample_size.strip() for f in usable_facts if f.sample_size.strip()), "")
+    sample_size = raw_sample or existing_sample or fact_sample
+
+    raw_approach = _clean_truncate(str(raw.get("main_approach") or ""), 520)
+    existing_approach = (existing.main_approach or "").strip() if existing else ""
+    fact_approach = next(
+        (f.methodology_summary.strip() for f in usable_facts if f.methodology_summary.strip()),
+        "",
+    )
+    main_approach = raw_approach or existing_approach or fact_approach
+
+    raw_limitations = _clean_str_list(raw.get("limitations"), max_items=5, max_chars=360)
+    existing_limitations = _clean_str_list(
+        existing.limitations if existing else [], max_items=5, max_chars=360
+    )
+    fact_limitations = _clean_str_list(
+        [f.key_caveat for f in usable_facts if f.key_caveat.strip()],
+        max_items=4,
+        max_chars=360,
+    )
+    limitations = raw_limitations or existing_limitations or fact_limitations
+
+    raw_sections = _clean_str_list(raw.get("sections"), max_items=12, max_chars=120)
+    existing_sections = _clean_str_list(existing.sections if existing else [], max_items=12, max_chars=120)
+    sections = raw_sections or existing_sections
+
+    return PaperAnalysis(
+        title=title,
+        authors=authors,
+        journal=journal,
+        publication_year=publication_year,
+        summary=summary,
+        key_findings=key_findings,
+        topics=topics,
+        sections=sections,
+        study_type=study_type,
+        sample_size=sample_size,
+        main_approach=main_approach,
+        limitations=limitations,
+    )
+
+
+async def _call_llm_for_analysis_and_facts(
     doc: PaperDocument,
     *,
     settings: Settings,
     model_factory: ModelProviderFactory,
     http_client: httpx.AsyncClient | None = None,
-) -> list[dict[str, Any]] | None:
-    """Invoke OpenRouter (preferred) or Gemini to extract structured JSON PaperFact candidates."""
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None]:
+    """Invoke OpenRouter (preferred) or Gemini to extract full-paper PaperAnalysis and PaperFacts."""
     analysis = doc.metadata.analysis
     excerpt = _build_paper_excerpt(doc)
     user_payload = {
@@ -984,10 +1160,20 @@ async def _call_llm_for_fact_candidates(
         "paper_excerpt": excerpt,
     }
     user_prompt = (
-        "Extract 2 to 5 clear, standalone, plain-English MAIN empirical findings from the research paper "
-        "below, with all 4 required subsections (caveats/limitations, what this means in general, "
-        "how the research was done, and specific terms explained). Output strict JSON with shape:\n"
-        '{"facts": [{"framing": "brief plain-English study context", '
+        "Analyze the ENTIRE research paper below and output BOTH (1) a complete full-paper "
+        "`paper_analysis` profile AND (2) 2 to 5 clear, standalone, plain-English MAIN empirical "
+        "findings (`facts`) with all 4 required subsections. Output strict JSON with shape:\n"
+        '{"paper_analysis": {"title": "canonical paper title", "authors": ["Author A", "Author B"], '
+        '"journal": "venue or empty string", "publication_year": 2024, '
+        '"summary": "2-4 plain-English sentences covering objective, method, main results, and significance", '
+        '"key_findings": ["concrete finding 1", "concrete finding 2", "concrete finding 3"], '
+        '"topics": ["Topic One", "Topic Two", "Topic Three"], '
+        '"study_type": "Randomized Controlled Trial|Meta-Analysis|Observational Study|Benchmark / Simulation|Quasi-Experimental|Case Study|Review / Theory", '
+        '"sample_size": "concrete sample/dataset/trial count or empty string", '
+        '"main_approach": "1-2 clear sentences summarizing methodology or system design", '
+        '"limitations": ["limitation 1", "limitation 2"], '
+        '"sections": ["Abstract", "Introduction", "Methods", "Results", "Discussion"]}, '
+        '"facts": [{"framing": "brief plain-English study context", '
         '"claim_text": "1-2 standalone plain-English sentences naming the specific method/dataset and empirical outcome", '
         '"highlight_phrase": "exact contiguous 6-18 word takeaway from claim_text", '
         '"key_caveat": "1-3 plain-English sentences on caveats and limitations", '
@@ -1010,11 +1196,36 @@ async def _call_llm_for_fact_candidates(
         model_factory=model_factory,
         http_client=http_client,
     )
-    if isinstance(parsed, dict) and isinstance(parsed.get("facts"), list):
-        return [item for item in parsed["facts"] if isinstance(item, dict)]
+    if isinstance(parsed, dict):
+        raw_analysis = parsed.get("paper_analysis")
+        analysis_dict = raw_analysis if isinstance(raw_analysis, dict) else None
+        raw_facts = parsed.get("facts")
+        facts_list = (
+            [item for item in raw_facts if isinstance(item, dict)]
+            if isinstance(raw_facts, list)
+            else None
+        )
+        return analysis_dict, facts_list
     if isinstance(parsed, list):
-        return [item for item in parsed if isinstance(item, dict)]
-    return None
+        return None, [item for item in parsed if isinstance(item, dict)]
+    return None, None
+
+
+async def _call_llm_for_fact_candidates(
+    doc: PaperDocument,
+    *,
+    settings: Settings,
+    model_factory: ModelProviderFactory,
+    http_client: httpx.AsyncClient | None = None,
+) -> list[dict[str, Any]] | None:
+    """Invoke OpenRouter (preferred) or Gemini to extract structured JSON PaperFact candidates."""
+    _, facts = await _call_llm_for_analysis_and_facts(
+        doc,
+        settings=settings,
+        model_factory=model_factory,
+        http_client=http_client,
+    )
+    return facts
 
 
 def _parse_glossary_items(raw_glossary: Any) -> list[FactGlossaryTerm]:
@@ -1316,21 +1527,34 @@ async def extract_and_verify_paper_facts(
     http_client: httpx.AsyncClient | None = None,
     use_llm: bool = True,
     wm: SharedWorkingMemory | None = None,
+    enriched_analysis_out: list[PaperAnalysis] | None = None,
 ) -> list[PaperFact]:
-    """Extract 2-5 plain-English PaperFacts for a paper and verify them with gemini-decision-1."""
+    """Extract 2-5 plain-English PaperFacts (plus full-paper PaperAnalysis) and verify via Decision model."""
     candidates: list[PaperFact] = []
+    raw_analysis: dict[str, Any] | None = None
+    working_doc = doc
+
     if use_llm:
-        raw_items = await _call_llm_for_fact_candidates(
+        raw_analysis, raw_items = await _call_llm_for_analysis_and_facts(
             doc,
             settings=settings,
             model_factory=model_factory,
             http_client=http_client,
         )
+        if raw_analysis:
+            interim_analysis = merge_paper_analysis(doc, raw_analysis=raw_analysis)
+            updated_meta = doc.metadata.model_copy(
+                update={
+                    "analysis": interim_analysis,
+                    "title": (interim_analysis.title or "").strip() or doc.metadata.title,
+                }
+            )
+            working_doc = doc.model_copy(update={"metadata": updated_meta})
         if raw_items:
-            candidates = _coerce_candidate_facts(doc, raw_items)
+            candidates = _coerce_candidate_facts(working_doc, raw_items)
 
     if len(candidates) < MIN_FACTS_PER_PAPER:
-        fallback = _build_fallback_facts(doc)
+        fallback = _build_fallback_facts(working_doc)
         existing_norms = {
             re.sub(r"[^a-z0-9]+", " ", f.claim_text.lower()).strip() for f in candidates
         }
@@ -1343,15 +1567,21 @@ async def extract_and_verify_paper_facts(
                 break
 
     if not candidates:
+        if enriched_analysis_out is not None and raw_analysis:
+            enriched_analysis_out.append(merge_paper_analysis(doc, raw_analysis=raw_analysis))
         return []
 
     verified = await _verify_facts_with_decision_model(
         candidates[:MAX_FACTS_PER_PAPER],
-        doc=doc,
+        doc=working_doc,
         raw_pdf_bytes=raw_pdf_bytes,
         decision_service=decision_service,
         wm=wm,
     )
+    if enriched_analysis_out is not None:
+        enriched_analysis_out.append(
+            merge_paper_analysis(doc, raw_analysis=raw_analysis, facts=verified)
+        )
     return verified
 
 
