@@ -156,14 +156,24 @@ class Settings(BaseSettings):
     session_storage_backend: Literal["memory", "dynamodb", "s3"] = "dynamodb"
     s3_session_prefix: str = "sessions/"
 
-    # Agent loop limits & Strands auto-summary context compaction
-    orchestrator_max_turns: int = Field(default=8, ge=1, le=30)
+    # Agent loop limits, context budget injection & Strands auto-summary context compaction
+    orchestrator_max_turns: int = Field(default=8, ge=1, le=200)
     max_total_tokens: int = Field(default=320000, ge=256)
-    max_tool_calls_per_invocation: int = Field(default=200, ge=1, le=500)
+    max_tool_calls_per_invocation: int = Field(default=200, ge=1, le=1000)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
     model_context_window_limit: int = Field(default=128000, ge=4096, le=2000000)
-    context_compression_threshold: float = Field(default=0.40, gt=0.0, le=1.0)
+    context_compression_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
+    context_compaction_advisory_threshold: float = Field(default=0.70, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
+
+    # Post-model-call decision-model goal completion loop & Deep / Long-Running mode budgets
+    enable_goal_completion_check: bool = True
+    goal_completion_max_attempts: int = Field(default=3, ge=1, le=20)
+    deep_mode_max_turns: int = Field(default=80, ge=10, le=200)
+    deep_mode_max_total_tokens: int = Field(default=1200000, ge=10000)
+    deep_mode_max_tool_calls: int = Field(default=400, ge=20, le=1000)
+    deep_mode_request_timeout_seconds: float = Field(default=280.0, gt=1.0)
+    deep_mode_goal_max_attempts: int = Field(default=8, ge=1, le=30)
 
     # Multi-paper ingestion loop budgets (reading lists, conference schedules, multi-paper posters)
     ingestion_max_turns: int = Field(default=20, ge=1, le=50)
@@ -404,10 +414,19 @@ class Settings(BaseSettings):
                     f"context_window_limit={self.model_context_window_limit})"
                 ),
                 "model_context_window_limit": self.model_context_window_limit,
+                "context_compression_threshold": self.context_compression_threshold,
+                "context_compaction_advisory_threshold": self.context_compaction_advisory_threshold,
                 "orchestrator_max_turns": self.orchestrator_max_turns,
                 "max_total_tokens": self.max_total_tokens,
                 "max_tool_calls_per_invocation": self.max_tool_calls_per_invocation,
                 "request_timeout_seconds": self.request_timeout_seconds,
+                "enable_goal_completion_check": self.enable_goal_completion_check,
+                "goal_completion_max_attempts": self.goal_completion_max_attempts,
+                "deep_mode_max_turns": self.deep_mode_max_turns,
+                "deep_mode_max_total_tokens": self.deep_mode_max_total_tokens,
+                "deep_mode_max_tool_calls": self.deep_mode_max_tool_calls,
+                "deep_mode_request_timeout_seconds": self.deep_mode_request_timeout_seconds,
+                "deep_mode_goal_max_attempts": self.deep_mode_goal_max_attempts,
             },
             "aws_infrastructure": {
                 "environment": self.environment,

@@ -20,6 +20,8 @@ from typing import Any
 
 SEARCH_PAPERS_TOOL = "search_papers"
 READ_PAPER_TOOL = "read_paper"
+COMPACT_CONTEXT_TOOL = "compact_context"
+READ_CONTEXT_STATE_TOOL = "read_context_state"
 
 # Names owned by third-party integrations that our own tools must never use.
 STASH_TOOL_NAMES = frozenset({"search", "status", "save_note"})

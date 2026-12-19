@@ -537,9 +537,11 @@ class ToolQuotaHook(HookProvider):
         registry.add_callback(BeforeToolCallEvent, self._enforce_quota)
 
     def _reset_count(self, event: BeforeInvocationEvent) -> None:
-        self._fallback_count = 0
         if event.invocation_state is not None:
-            event.invocation_state[self._state_key()] = 0
+            # Preserve cumulative count across GoalLoop resumes sharing the same invocation_state.
+            event.invocation_state.setdefault(self._state_key(), 0)
+        else:
+            self._fallback_count = 0
 
     def _enforce_quota(self, event: BeforeToolCallEvent) -> None:
         key = self._state_key()

@@ -245,6 +245,38 @@ class ClaimVerificationSummary:
         }
 
 
+@dataclass(slots=True)
+class GoalCompletionDecision:
+    """Calibrated post-model-call verdict on whether open goals/todos are sufficiently accomplished."""
+
+    accomplished: bool
+    accomplished_prob: float
+    accomplished_confidence: float
+    unaddressed_work_prob: float
+    unaddressed_work_confidence: float
+    open_tasks: list[str] = field(default_factory=list)
+    task_scores: dict[str, float] = field(default_factory=dict)
+    reason: str = ""
+    attempt: int = 1
+    latency_ms: int = 0
+    model_id: str = "gemini-decision-2"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "accomplished": self.accomplished,
+            "accomplished_prob": round(self.accomplished_prob, 4),
+            "accomplished_confidence": round(self.accomplished_confidence, 4),
+            "unaddressed_work_prob": round(self.unaddressed_work_prob, 4),
+            "unaddressed_work_confidence": round(self.unaddressed_work_confidence, 4),
+            "open_tasks": list(self.open_tasks),
+            "task_scores": {k: round(v, 4) for k, v in self.task_scores.items()},
+            "reason": self.reason,
+            "attempt": self.attempt,
+            "latency_ms": self.latency_ms,
+            "model_id": self.model_id,
+        }
+
+
 class DecisionService(Protocol):
     """Protocol for Gemini Decision 1 operations (enables deterministic unit testing)."""
 
@@ -1040,6 +1072,136 @@ class GeminiDecisionService:
         return ClaimVerificationSummary(
             claims=verified_items,
             paper_ids=included_paper_ids,
+            latency_ms=latency_ms,
+            model_id=self.settings.gemini_decision_model_id,
+        )
+
+    async def evaluate_goal_completion(
+        self,
+        *,
+        user_prompt: str,
+        candidate_response: str,
+        todos: list[dict[str, Any]] | None = None,
+        ctx_archive_index: dict[str, str] | None = None,
+        deep_mode: bool = False,
+        attempt: int = 1,
+    ) -> GoalCompletionDecision | None:
+        """Evaluate whether the assistant sufficiently accomplished the user's goals and open todos."""
+        if not self._is_enabled():
+            return None
+
+        cleaned_prompt = (user_prompt or "").strip()[:6_000]
+        cleaned_response = (candidate_response or "").strip()[:24_000]
+        todo_items = [item for item in (todos or []) if isinstance(item, dict)]
+
+        todo_lines: list[str] = []
+        non_completed_todos: list[tuple[int, str, str]] = []
+        for idx, item in enumerate(todo_items[:25]):
+            status = str(item.get("status") or "pending").strip().lower()
+            label = str(item.get("content") or item.get("activeForm") or "").strip()
+            if not label:
+                continue
+            todo_lines.append(f"- [{status}] {label}")
+            if status != "completed":
+                non_completed_todos.append((idx, status, label))
+
+        archive_lines: list[str] = []
+        if isinstance(ctx_archive_index, dict) and ctx_archive_index:
+            for k, preview in list(ctx_archive_index.items())[:15]:
+                archive_lines.append(f"- {k}: {preview}")
+
+        context_sections = [
+            f"User request / overall goal:\n{cleaned_prompt or '(empty)'}",
+            f"Execution mode: {'deep_long_running' if deep_mode else 'standard'} (attempt {attempt})",
+        ]
+        if todo_lines:
+            context_sections.append("Current goal task list (`todo_write`):\n" + "\n".join(todo_lines))
+        else:
+            context_sections.append("Current goal task list (`todo_write`): (none recorded)")
+        if archive_lines:
+            context_sections.append("Outsourced ctx state archive:\n" + "\n".join(archive_lines))
+        context_sections.append(
+            "Assistant's latest response:\n"
+            + (cleaned_response or "(no text response produced)")
+        )
+
+        input_blocks = [{"type": "text", "text": "\n\n".join(context_sections)}]
+
+        questions: dict[str, dict[str, Any]] = {
+            "goals_accomplished": {
+                "type": "noul",
+                "instructions": (
+                    "Has the assistant sufficiently accomplished all explicit goals and requirements "
+                    "of the user's request with concrete findings/answers rather than stopping early "
+                    "or leaving requested tasks incomplete?"
+                ),
+            },
+            "has_unaddressed_work": {
+                "type": "noul",
+                "instructions": (
+                    "Did the assistant stop prematurely, defer required steps, or leave requested "
+                    "analyses, comparisons, papers, or checklist items unfinished?"
+                ),
+            },
+        }
+        for q_idx, (_, status, label) in enumerate(non_completed_todos[:20]):
+            questions[f"todo_done_{q_idx}"] = {
+                "type": "noul",
+                "instructions": (
+                    f"Has the following currently '{status}' task been fully completed and addressed "
+                    f"in the assistant's response? Task: {label}"
+                ),
+            }
+
+        answers, latency_ms = await self._create_decision(
+            input_payload=input_blocks,
+            questions=questions,
+            timeout_s=self.settings.decision_timeout_seconds,
+        )
+
+        acc_prob, acc_conf = _noul_values(answers, "goals_accomplished", 0.5)
+        unaddr_prob, unaddr_conf = _noul_values(answers, "has_unaddressed_work", 0.5)
+
+        open_tasks: list[str] = []
+        task_scores: dict[str, float] = {}
+        for q_idx, (_, status, label) in enumerate(non_completed_todos[:20]):
+            done_prob, _done_conf = _noul_values(answers, f"todo_done_{q_idx}", 0.0)
+            task_scores[label] = done_prob
+            # Any non-completed todo that is not clearly satisfied (< 0.70) stays open.
+            if done_prob < 0.70:
+                open_tasks.append(f"[{status}] {label}")
+
+        reasons: list[str] = []
+        if open_tasks:
+            reasons.append(f"{len(open_tasks)} open goal task(s) remain incomplete")
+        if acc_prob < 0.65:
+            reasons.append(
+                f"overall goal accomplishment probability is low ({acc_prob:.2f} < 0.65)"
+            )
+        if unaddr_prob >= 0.70 and unaddr_conf >= 0.60:
+            reasons.append(
+                f"unaddressed work detected (p={unaddr_prob:.2f}, conf={unaddr_conf:.2f})"
+            )
+
+        accomplished = not open_tasks and acc_prob >= 0.65 and not (
+            unaddr_prob >= 0.70 and unaddr_conf >= 0.60
+        )
+        reason = (
+            "All goals and tasks appear sufficiently accomplished."
+            if accomplished
+            else "; ".join(reasons) or "Goals are not yet sufficiently accomplished."
+        )
+
+        return GoalCompletionDecision(
+            accomplished=accomplished,
+            accomplished_prob=acc_prob,
+            accomplished_confidence=acc_conf,
+            unaddressed_work_prob=unaddr_prob,
+            unaddressed_work_confidence=unaddr_conf,
+            open_tasks=open_tasks,
+            task_scores=task_scores,
+            reason=reason,
+            attempt=attempt,
             latency_ms=latency_ms,
             model_id=self.settings.gemini_decision_model_id,
         )

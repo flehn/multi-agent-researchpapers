@@ -279,10 +279,31 @@ def build_agents_overview(
             enabled=settings.enable_todos,
             disabled_reason="" if settings.enable_todos else "ENABLE_TODOS=false",
             description=(
-                "Strands Todos plugin checklist streamed live to the UI during multi-paper "
-                "ingestion and multi-step workflows."
+                "Strands Todos plugin goal checklist streamed live to the UI and verified "
+                "post-turn by the Decision Model goal completion loop."
             ),
             source="strands.vended_plugins.todos.Todos",
+        ),
+        AgentToolSpec(
+            name="compact_context",
+            category="control_plane",
+            enabled=True,
+            description=(
+                "Outsource structured findings, notes, and open items into durable ctx state "
+                "(`agent.state['ctx_archive']`) and compact older messages via Strands "
+                "`SummarizingConversationManager.reduce_context`."
+            ),
+            source="app.agents.context_management.build_context_management_tools",
+        ),
+        AgentToolSpec(
+            name="read_context_state",
+            category="control_plane",
+            enabled=True,
+            description=(
+                "List or read outsourced artifacts saved in `agent.state['ctx_archive']`, "
+                "along with active notebooks and goal todos."
+            ),
+            source="app.agents.context_management.build_context_management_tools",
         ),
         AgentToolSpec(
             name="read",
@@ -339,6 +360,7 @@ def build_agents_overview(
             )
         )
     paper_agent_plugins = [
+        "ContextInjector (ContextBudget)",
         "AgentLoopTracerPlugin",
         "ToolQuotaHook",
         "McpToolResultCompactorHook",
@@ -346,13 +368,15 @@ def build_agents_overview(
         "SnapshotSessionManager",
     ]
     if python_repl_enabled and settings.enable_python_repl_guard:
-        paper_agent_plugins.insert(2, "PythonReplGuardHook")
+        paper_agent_plugins.insert(3, "PythonReplGuardHook")
     if settings.enable_decision_model and settings.enable_model_input_safety_guard:
-        paper_agent_plugins.insert(2, "ModelInputSafetyGuardHook")
+        paper_agent_plugins.insert(3, "ModelInputSafetyGuardHook")
     if skill_specs:
         paper_agent_plugins.insert(0, f"AgentSkills ({len(skill_specs)} skills)")
     if settings.enable_todos:
         paper_agent_plugins.append("Todos")
+    if settings.enable_goal_completion_check:
+        paper_agent_plugins.append("GoalLoop (DecisionModel)")
 
     paper_agent = AgentDefinitionSpec(
         agent_id="paper_agent",
@@ -369,6 +393,8 @@ def build_agents_overview(
         invoked_by=["POST /api/invocations", "POST /api/invocations/stream", "POST /api/papers/upload"],
         system_prompt=paper_agent_system_prompt,
         dynamic_prompt_notes=[
+            "Injects live `<context_budget>` token usage, context window %, turn budget, and ctx archive pointers before every model call.",
+            "Appends Deep / Long-Running mode task-list & compaction directives when `deep_mode=true` (up to 80+ turns).",
             "Appends ephemeral local staging directory instructions when ingesting multi-paper files/links.",
             "Injects `<active_skill name=\"...\">` blocks upfront for skills selected by the Decision Model.",
             "Appends `<available_skills>` catalog via Strands `AgentSkills` plugin for on-demand activation.",
@@ -382,12 +408,17 @@ def build_agents_overview(
         plugins=paper_agent_plugins,
         limits={
             "max_turns": settings.orchestrator_max_turns,
+            "deep_mode_max_turns": settings.deep_mode_max_turns,
             "ingestion_max_turns": settings.ingestion_max_turns,
             "max_total_tokens": settings.max_total_tokens,
+            "deep_mode_max_total_tokens": settings.deep_mode_max_total_tokens,
             "max_tool_calls": settings.max_tool_calls_per_invocation,
+            "deep_mode_max_tool_calls": settings.deep_mode_max_tool_calls,
             "timeout_seconds": settings.request_timeout_seconds,
+            "deep_mode_timeout_seconds": settings.deep_mode_request_timeout_seconds,
             "context_window_limit": settings.model_context_window_limit,
             "compression_threshold": settings.context_compression_threshold,
+            "advisory_compaction_threshold": settings.context_compaction_advisory_threshold,
         },
     )
 

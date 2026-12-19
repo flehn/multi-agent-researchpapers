@@ -74,9 +74,14 @@ from strands.vended_tools.python_repl import make_python_repl
 from strands.vended_tools.web_fetch import make_web_fetch
 
 from app.agents.batch_download_tool import build_enqueue_paper_downloads_tool
+from app.agents.context_management import (
+    build_context_budget_injector,
+    build_context_management_tools,
+)
 from app.agents.decisions import (
     DecisionService,
     GeminiDecisionService,
+    GoalCompletionDecision,
     IngestionGateDecision,
     QueryRoutingDecision,
     extract_verifiable_claims_from_structured_answer,
@@ -92,6 +97,7 @@ from app.agents.fact_extractor import (
     extract_and_verify_paper_facts,
     synthesize_cross_paper_facts,
 )
+from app.agents.goal_loop import build_decision_goal_loop, build_goal_completion_summary
 from app.agents.image_agent import (
     IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS,
     IMAGE_DEADLINE_RESET_CALLBACK_KEY,
@@ -260,15 +266,12 @@ logger = logging.getLogger("app.orchestrator")
 PAPER_AGENT_SYSTEM_PROMPT = (
     "You are the Main Agent (multimodal VLM) for a research paper knowledge base.\n\n"
     "Core principles:\n"
-    "- Write in clear plain English, define jargon/acronyms on first use, and cite only verified papers.\n"
-    "- Use `todo_write` only for multi-step ingestion/comparison and `notebook` only for "
-    "study/quiz or note requests. Activate matching skills via `skills` and follow pre-activated "
-    "instructions below.\n"
-    "- Library RAG is tool-driven (nothing pre-injected). Reason over context first; call "
-    "`search_papers` with a self-contained query (topic, goal, key concepts) then `read_paper`. "
-    "Use `paper_search_*` MCP for online discovery (distinguish stored vs. external), "
-    "`acquire_paper` for 1 download (`paper_download_agent`), `enqueue_paper_downloads` for 2+ "
-    "background downloads, and `present_answer` for UI cards.\n"
+    "- Write clear plain English, define jargon/acronyms on first use, and cite only verified papers.\n"
+    "- Use `todo_write` for multi-step goal checklists, `notebook` for study/notes, `skills` to "
+    "activate workflows, and `compact_context`/`read_context_state` when `<context_budget>` is high.\n"
+    "- Library RAG is tool-driven: call `search_papers` then `read_paper`, `paper_search_*` MCP "
+    "for online discovery, `acquire_paper`/`enqueue_paper_downloads` for downloads, and "
+    "`present_answer` for UI cards.\n"
     "- Use `generate_image` for artwork; restrict `python_repl` to research math/plots (<= 50 MB) "
     "and refuse shell (`!`), OS/env probing, or dummy files."
 )
@@ -1465,6 +1468,13 @@ class AgentSystemFactory:
                     max_notebook_size_bytes=self.settings.notebook_max_size_bytes,
                 )
             )
+        tools.extend(
+            build_context_management_tools(
+                default_context_window_limit=self.settings.model_context_window_limit,
+                compaction_threshold=self.settings.context_compression_threshold,
+                advisory_threshold=self.settings.context_compaction_advisory_threshold,
+            )
+        )
         if self.settings.enable_image_agent:
             tools.append(
                 build_generate_image_tool(
@@ -1675,12 +1685,31 @@ class AgentSystemFactory:
         sandbox: Sandbox | None = None,
         preactivated_skills: list[str] | None = None,
         max_tool_calls: int | None = None,
+        max_turns: int | None = None,
         enable_todos: bool = False,
+        deep_mode: bool = False,
+        goal_user_prompt: str | None = None,
+        goal_timeout_seconds: float | None = None,
+        on_goal_decision: Callable[[GoalCompletionDecision, bool], None] | None = None,
         stash_workspace: StashWorkspace | None = None,
         model_id_override: str | None = None,
     ) -> Agent:
         """Build the unified `paper_agent` with a minimal core prompt and skill-driven workflows."""
         system_prompt = PAPER_AGENT_SYSTEM_PROMPT
+
+        if deep_mode:
+            effective_turns_note = max_turns or self.settings.deep_mode_max_turns
+            system_prompt += (
+                f"\n\nDeep / Long-Running Mode is ACTIVE (turn budget: {effective_turns_note} turns):\n"
+                "- First create a clear goal task list with `todo_write` covering every part of the "
+                "user's request, and update task statuses (`in_progress` -> `completed`) as you work.\n"
+                "- Watch `<context_budget>` on every turn. Before context usage reaches the safety net "
+                "(recommended around 70%), call `compact_context` with structured `state_entries`, "
+                "`summary_notes`, and `open_items` so findings survive in ctx state, then use "
+                "`read_context_state` whenever you need them back.\n"
+                "- Be thorough and do not stop early; after you finish, the Decision Model checks "
+                "your goal task list and will continue the loop if tasks remain open."
+            )
 
         if stash_workspace is not None:
             system_prompt += (
@@ -1719,16 +1748,24 @@ class AgentSystemFactory:
             else None
         )
 
-        conversation_manager = (
-            SummarizingConversationManager(
-                summary_ratio=0.4,
-                preserve_recent_messages=self.settings.summary_preserve_recent_messages,
-                proactive_compression={
-                    "compression_threshold": self.settings.context_compression_threshold
-                },
+        # Always attach Strands SummarizingConversationManager so both the proactive safety net
+        # and explicit `compact_context` tool calls reuse Strands SDK compaction cleanly.
+        conversation_manager = SummarizingConversationManager(
+            summary_ratio=0.4,
+            preserve_recent_messages=self.settings.summary_preserve_recent_messages,
+            proactive_compression={
+                "compression_threshold": self.settings.context_compression_threshold
+            },
+        )
+
+        effective_max_turns = (
+            max_turns
+            if max_turns is not None and max_turns > 0
+            else (
+                self.settings.deep_mode_max_turns
+                if deep_mode
+                else self.settings.orchestrator_max_turns
             )
-            if session_id
-            else None
         )
 
         plugins: list[Any] = []
@@ -1736,8 +1773,18 @@ class AgentSystemFactory:
         if self._skills:
             skills_plugin = AgentSkills(skills=self._skills)
             plugins.append(skills_plugin)
-        if enable_todos and self.settings.enable_todos:
+        if (enable_todos or deep_mode) and self.settings.enable_todos:
             plugins.append(Todos())
+        plugins.append(
+            build_context_budget_injector(
+                working_memory=working_memory,
+                default_context_window_limit=self.settings.model_context_window_limit,
+                max_turns=effective_max_turns,
+                deep_mode=deep_mode,
+                compaction_threshold=self.settings.context_compression_threshold,
+                advisory_threshold=self.settings.context_compaction_advisory_threshold,
+            )
+        )
         plugins.append(
             AgentLoopTracerPlugin(
                 agent_name="paper_agent",
@@ -1746,6 +1793,31 @@ class AgentSystemFactory:
         )
         if any(tool_name_of(t) == "present_answer" for t in effective_tools):
             plugins.append(PresentAnswerEndTurnHook())
+        if self.settings.enable_goal_completion_check and goal_user_prompt:
+            goal_attempts = (
+                self.settings.deep_mode_goal_max_attempts
+                if deep_mode
+                else self.settings.goal_completion_max_attempts
+            )
+            plugins.append(
+                build_decision_goal_loop(
+                    user_prompt=goal_user_prompt,
+                    decision_service=self.decision_service,
+                    working_memory=working_memory,
+                    deep_mode=deep_mode,
+                    max_attempts=goal_attempts,
+                    timeout_seconds=(
+                        goal_timeout_seconds
+                        if goal_timeout_seconds is not None and goal_timeout_seconds > 0
+                        else (
+                            self.settings.deep_mode_request_timeout_seconds
+                            if deep_mode
+                            else self.settings.request_timeout_seconds
+                        )
+                    ),
+                    on_decision=on_goal_decision,
+                )
+            )
 
         effective_tool_quota = (
             max_tool_calls
@@ -4808,9 +4880,17 @@ class AgentSystemFactory:
             )
         return effective
 
-    def _build_request_watchdog(self) -> tuple[ResettableDeadline, Callable[[float], None]]:
+    def _build_request_watchdog(
+        self,
+        *,
+        deep_mode: bool = False,
+    ) -> tuple[ResettableDeadline, Callable[[float], None]]:
         """Build a request-level deadline that extends when image_generation_agent iterates."""
-        base_timeout = float(self.settings.request_timeout_seconds)
+        base_timeout = float(
+            self.settings.deep_mode_request_timeout_seconds
+            if deep_mode
+            else self.settings.request_timeout_seconds
+        )
         max_extended = min(
             base_timeout
             + float(self.settings.image_agent_timeout_seconds)
@@ -4838,6 +4918,7 @@ class AgentSystemFactory:
         paper_ids: list[str] | None = None,
         images: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
+        deep_mode: bool = False,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -4847,7 +4928,27 @@ class AgentSystemFactory:
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
-        request_watchdog, extend_request_deadline = self._build_request_watchdog()
+        request_watchdog, extend_request_deadline = self._build_request_watchdog(
+            deep_mode=deep_mode
+        )
+        effective_max_turns = (
+            self.settings.deep_mode_max_turns if deep_mode else self.settings.orchestrator_max_turns
+        )
+        effective_max_total_tokens = (
+            self.settings.deep_mode_max_total_tokens
+            if deep_mode
+            else self.settings.max_total_tokens
+        )
+        effective_max_tool_calls = (
+            self.settings.deep_mode_max_tool_calls
+            if deep_mode
+            else self.settings.max_tool_calls_per_invocation
+        )
+        effective_timeout_s = float(
+            self.settings.deep_mode_request_timeout_seconds
+            if deep_mode
+            else self.settings.request_timeout_seconds
+        )
         active_sandbox: Sandbox | None = None
         _, effective_model_id = self.model_factory.resolve_effective_model(
             role="orchestrator",
@@ -4928,6 +5029,12 @@ class AgentSystemFactory:
                     enable_web_search=self.settings.enable_web_search,
                     sandbox=active_sandbox,
                     preactivated_skills=preactivated,
+                    max_tool_calls=effective_max_tool_calls,
+                    max_turns=effective_max_turns,
+                    enable_todos=True,
+                    deep_mode=deep_mode,
+                    goal_user_prompt=prompt,
+                    goal_timeout_seconds=effective_timeout_s,
                     model_id_override=model_id,
                 )
 
@@ -4962,12 +5069,13 @@ class AgentSystemFactory:
                 "user_id": user_id,
                 "session_id": session_id,
                 "paper_ids": paper_ids,
+                "deep_mode": deep_mode,
                 "request_id": trace_id,
                 IMAGE_DEADLINE_RESET_CALLBACK_KEY: extend_request_deadline,
             }
             limits: Limits = {
-                "turns": self.settings.orchestrator_max_turns,
-                "total_tokens": self.settings.max_total_tokens,
+                "turns": effective_max_turns,
+                "total_tokens": effective_max_total_tokens,
             }
 
             prompt_input: Any = effective_prompt
@@ -5001,6 +5109,16 @@ class AgentSystemFactory:
                 raise
 
             metrics_summary = _extract_compact_metrics(result)
+            metrics_summary["deep_mode"] = deep_mode
+            latest_budget = wm.get("latest_context_budget")
+            if isinstance(latest_budget, dict):
+                metrics_summary["context_budget"] = {
+                    "tokens_used": latest_budget.get("tokens_used"),
+                    "context_window_limit": latest_budget.get("context_window_limit"),
+                    "utilization_pct": latest_budget.get("utilization_pct"),
+                    "turn": latest_budget.get("turn"),
+                    "max_turns": latest_budget.get("max_turns"),
+                }
             retrieval_summary = self._summarize_retrieval_telemetry(wm)
             if retrieval_summary is not None:
                 metrics_summary["retrieval"] = retrieval_summary
@@ -5042,6 +5160,9 @@ class AgentSystemFactory:
             safety_summary = build_safety_guard_summary(wm)
             if safety_summary is not None:
                 decisions_payload["safety_guard"] = safety_summary
+            goal_summary = build_goal_completion_summary(wm)
+            if goal_summary is not None:
+                decisions_payload["goal_completion"] = goal_summary
             safety_blocked_reason = wm.get("safety_blocked_reason")
             claim_verif = (
                 None
@@ -5182,7 +5303,9 @@ class AgentSystemFactory:
             "save_paper": "Saving & indexing paper + figures in DynamoDBStorage",
             "web_fetch": "Fetching web research page",
             "notebook": "Updating research notebook",
-            "todo_write": "Updating ingestion checklist",
+            "todo_write": "Updating goal task checklist",
+            "compact_context": "Compacting context & archiving ctx state",
+            "read_context_state": "Reading outsourced ctx state",
             "read": "Inspecting staged paper file",
             "acquire_paper": "Downloading & verifying paper via paper_download_agent",
             "enqueue_paper_downloads": "Queueing background downloads via paper_download_agent",
@@ -5245,8 +5368,19 @@ class AgentSystemFactory:
             todos = tool_input.get("todos")
             if isinstance(todos, list):
                 done_count = sum(1 for t in todos if isinstance(t, dict) and t.get("status") == "completed")
-                return f"Checklist: {done_count}/{len(todos)} done"
-            return "Updating checklist"
+                return f"Goal checklist: {done_count}/{len(todos)} done"
+            return "Updating goal checklist"
+        if tool_name == "compact_context":
+            entries = tool_input.get("state_entries")
+            count = len(entries) if isinstance(entries, dict) else 0
+            return (
+                f"Archiving {count} ctx key(s) & summarizing older turns"
+                if count
+                else "Summarizing older turns & updating ctx pointers"
+            )
+        if tool_name == "read_context_state":
+            key = str(tool_input.get("key") or "").strip()
+            return f"Key: '{key}'" if key else "Listing archived ctx state keys"
         if tool_name == "read":
             path = str(tool_input.get("path") or tool_input.get("file_path") or "").strip()
             return f"Reading {path[-90:]}" if path else "Reading staged paper file"
@@ -5274,6 +5408,7 @@ class AgentSystemFactory:
         paper_ids: list[str] | None = None,
         images: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
+        deep_mode: bool = False,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -5283,7 +5418,27 @@ class AgentSystemFactory:
         trace_id = request_id or uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         signal = cancel_signal or threading.Event()
-        request_watchdog, extend_request_deadline = self._build_request_watchdog()
+        request_watchdog, extend_request_deadline = self._build_request_watchdog(
+            deep_mode=deep_mode
+        )
+        effective_max_turns = (
+            self.settings.deep_mode_max_turns if deep_mode else self.settings.orchestrator_max_turns
+        )
+        effective_max_total_tokens = (
+            self.settings.deep_mode_max_total_tokens
+            if deep_mode
+            else self.settings.max_total_tokens
+        )
+        effective_max_tool_calls = (
+            self.settings.deep_mode_max_tool_calls
+            if deep_mode
+            else self.settings.max_tool_calls_per_invocation
+        )
+        effective_timeout_s = float(
+            self.settings.deep_mode_request_timeout_seconds
+            if deep_mode
+            else self.settings.request_timeout_seconds
+        )
         _, effective_model_id = self.model_factory.resolve_effective_model(
             role="orchestrator",
             model_id_override=model_id,
@@ -5293,7 +5448,11 @@ class AgentSystemFactory:
         yield {
             "type": "status",
             "phase": "thinking",
-            "message": "Checking request safety & preparing agent tools...",
+            "message": (
+                f"Deep Mode active (up to {effective_max_turns} turns) — checking request safety & tools..."
+                if deep_mode
+                else "Checking request safety & preparing agent tools..."
+            ),
             "session_id": session_id,
             "timestamp_ms": int(time.time() * 1000),
         }
@@ -5308,6 +5467,38 @@ class AgentSystemFactory:
         short_answer_extractor: _ShortAnswerStreamExtractor | None = None
         emitted_any_text = False
         streamed_present_answer_text = False
+        pending_goal_events: list[dict[str, Any]] = []
+
+        def _on_goal_decision(decision: GoalCompletionDecision, will_resume: bool) -> None:
+            nonlocal emitted_structured
+            if will_resume:
+                emitted_structured = False
+                open_preview = (
+                    "; ".join(decision.open_tasks[:3])
+                    if decision.open_tasks
+                    else decision.reason
+                )
+                msg = (
+                    f"Decision Model (attempt {decision.attempt}): goals still open — "
+                    f"continuing loop ({open_preview})"
+                )
+            else:
+                msg = (
+                    f"Decision Model (attempt {decision.attempt}): "
+                    + (
+                        "all goals verified accomplished."
+                        if decision.accomplished
+                        else f"stopping ({decision.reason})."
+                    )
+                )
+            pending_goal_events.append(
+                {
+                    "type": "thinking",
+                    "cycle": cycle_num,
+                    "message": msg,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+            )
 
         try:
             routing = await self._run_query_router(
@@ -5397,6 +5588,13 @@ class AgentSystemFactory:
                     enable_web_search=self.settings.enable_web_search,
                     sandbox=active_sandbox,
                     preactivated_skills=preactivated,
+                    max_tool_calls=effective_max_tool_calls,
+                    max_turns=effective_max_turns,
+                    enable_todos=True,
+                    deep_mode=deep_mode,
+                    goal_user_prompt=prompt,
+                    goal_timeout_seconds=effective_timeout_s,
+                    on_goal_decision=_on_goal_decision,
                     model_id_override=model_id,
                 )
 
@@ -5431,12 +5629,13 @@ class AgentSystemFactory:
                 "user_id": user_id,
                 "session_id": session_id,
                 "paper_ids": paper_ids,
+                "deep_mode": deep_mode,
                 "request_id": trace_id,
                 IMAGE_DEADLINE_RESET_CALLBACK_KEY: extend_request_deadline,
             }
             limits: Limits = {
-                "turns": self.settings.orchestrator_max_turns,
-                "total_tokens": self.settings.max_total_tokens,
+                "turns": effective_max_turns,
+                "total_tokens": effective_max_total_tokens,
             }
 
             prompt_input: Any = effective_prompt
@@ -5603,7 +5802,7 @@ class AgentSystemFactory:
                                     "status": "error" if status == "error" else "ok",
                                     "timestamp_ms": int(time.time() * 1000),
                                 }
-                                if tu_name == "notebook":
+                                if tu_name in {"notebook", "compact_context", "todo_write"}:
                                     yield {
                                         "type": "session_state",
                                         "notebooks": _sanitize_json_safe(wm.get_notebooks()),
@@ -5635,10 +5834,27 @@ class AgentSystemFactory:
                                 "timestamp_ms": int(time.time() * 1000),
                             }
 
+                if pending_goal_events:
+                    while pending_goal_events:
+                        yield pending_goal_events.pop(0)
+
                 if "result" in ev:
                     final_result = ev["result"]
 
+            while pending_goal_events:
+                yield pending_goal_events.pop(0)
+
             metrics_summary = _extract_compact_metrics(final_result)
+            metrics_summary["deep_mode"] = deep_mode
+            latest_budget = wm.get("latest_context_budget")
+            if isinstance(latest_budget, dict):
+                metrics_summary["context_budget"] = {
+                    "tokens_used": latest_budget.get("tokens_used"),
+                    "context_window_limit": latest_budget.get("context_window_limit"),
+                    "utilization_pct": latest_budget.get("utilization_pct"),
+                    "turn": latest_budget.get("turn"),
+                    "max_turns": latest_budget.get("max_turns"),
+                }
             retrieval_summary = self._summarize_retrieval_telemetry(wm)
             if retrieval_summary is not None:
                 metrics_summary["retrieval"] = retrieval_summary
@@ -5679,6 +5895,9 @@ class AgentSystemFactory:
             safety_summary = build_safety_guard_summary(wm)
             if safety_summary is not None:
                 decisions_payload["safety_guard"] = safety_summary
+            goal_summary = build_goal_completion_summary(wm)
+            if goal_summary is not None:
+                decisions_payload["goal_completion"] = goal_summary
             safety_blocked_reason = wm.get("safety_blocked_reason")
             claim_verif = (
                 None

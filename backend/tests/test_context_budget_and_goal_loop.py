@@ -1,0 +1,490 @@
+"""Tests for per-turn context budget injection, model-callable compaction, goal loop, and Deep Mode."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from app.agents.context_management import (
+    CTX_ARCHIVE_STATE_KEY,
+    CTX_BUDGET_STATE_KEY,
+    format_context_budget_block,
+)
+from app.agents.decisions import (
+    GeminiDecisionService,
+    GoalCompletionDecision,
+    QueryRoutingDecision,
+)
+from app.agents.orchestrator import AgentSystemFactory
+from app.config import Settings
+from conftest import StubModelFactory, latest_turn_prompt_and_results
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store
+
+
+def _extract_injected_blocks(messages: list[Any]) -> list[str]:
+    found: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        for block in msg.get("content", []) or []:
+            if isinstance(block, dict):
+                inj = block.get("injected")
+                if isinstance(inj, dict) and isinstance(inj.get("text"), str):
+                    found.append(inj["text"])
+                elif isinstance(block.get("text"), str) and "<context_budget>" in block["text"]:
+                    found.append(block["text"])
+    return found
+
+
+def test_format_context_budget_block_includes_advisory_and_pointers() -> None:
+    block = format_context_budget_block(
+        {
+            "tokens_used": 96_000,
+            "context_window_limit": 128_000,
+            "utilization_pct": 75.0,
+            "remaining_tokens": 32_000,
+            "turn": 12,
+            "max_turns": 80,
+            "deep_mode": True,
+            "advisory_threshold_pct": 70.0,
+            "auto_compaction_threshold_pct": 85.0,
+            "ctx_archive_index": {
+                "paper_metrics": "BLEU=28.4 on WMT14",
+                "open_items": "Compare RoPE vs ALiBi",
+            },
+            "notebooks": ["study_notes"],
+            "todos_summary": {"total": 3, "completed": 1, "in_progress": 1, "pending": 1},
+        }
+    )
+    assert "96,000 / 128,000 (75.0% used, 32,000 remaining)" in block
+    assert "turn: 12 / 80 (deep_mode=true)" in block
+    assert "auto_compaction_safety_net: 85%" in block
+    assert "action_recommended" in block
+    assert "compact_context" in block
+    assert "read_context_state" in block
+    assert "paper_metrics" in block
+    assert "study_notes" in block
+    assert "1 completed, 1 in_progress, 1 pending" in block
+
+
+@pytest.mark.asyncio
+async def test_context_budget_injected_every_turn_and_compact_context_offloads_to_ctx_state(
+    tmp_path: Path,
+) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    seen_budgets: list[str] = []
+    compact_result_payload: dict[str, Any] = {}
+    read_state_payload: dict[str, Any] = {}
+    step = {"n": 0}
+
+    def responder(messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
+        # Handle Strands SummarizingConversationManager summary call cleanly
+        if messages and isinstance(messages[-1], dict):
+            last_text = " ".join(
+                str(b.get("text", ""))
+                for b in messages[-1].get("content", [])
+                if isinstance(b, dict)
+            )
+            if "Please summarize this conversation." in last_text:
+                return {"text": "Summary of earlier research turns and tool results."}
+
+        step["n"] += 1
+        injected = _extract_injected_blocks(messages)
+        if injected:
+            seen_budgets.append(injected[-1])
+
+        _prompt, results = latest_turn_prompt_and_results(messages)
+
+        if step["n"] == 1:
+            return {
+                "tool_calls": [
+                    {
+                        "name": "todo_write",
+                        "input": {
+                            "todos": [
+                                {
+                                    "content": "Archive key findings",
+                                    "activeForm": "Archiving key findings",
+                                    "status": "in_progress",
+                                },
+                                {
+                                    "content": "Read back archived state",
+                                    "activeForm": "Reading back archived state",
+                                    "status": "pending",
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+
+        if step["n"] == 2:
+            # Pad history with another tool call so >= 4 messages exist before compacting
+            return {
+                "tool_calls": [
+                    {
+                        "name": "compact_context",
+                        "input": {
+                            "summary_notes": "Extracted main benchmark numbers from Paper A.",
+                            "state_entries": {
+                                "paper_a_bleu": "28.4 on WMT14 En-De",
+                                "key_caveat": "Evaluated only on short sequences.",
+                            },
+                            "open_items": ["Verify Table 3 ablation"],
+                            "preserve_recent_messages": 2,
+                        },
+                    }
+                ]
+            }
+
+        if step["n"] == 3:
+            raw_compact_list = results.get("compact_context") or []
+            if raw_compact_list:
+                compact_result_payload.update(json.loads(raw_compact_list[-1]))
+            return {
+                "tool_calls": [
+                    {
+                        "name": "read_context_state",
+                        "input": {"key": "paper_a_bleu"},
+                    }
+                ]
+            }
+
+        raw_read_list = results.get("read_context_state") or []
+        if raw_read_list:
+            read_state_payload.update(json.loads(raw_read_list[-1]))
+        return {"text": "Finished archiving, compacting, and reading back paper_a_bleu=28.4."}
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+        enable_paper_search_mcp=False,
+        model_context_window_limit=128_000,
+    )
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+        paper_search_mcp_client=None,
+    )
+    out = await system.invoke(
+        "Compare benchmarks and keep notes compacted.",
+        user_id="u1",
+        session_id="s-compact",
+    )
+
+    assert "28.4" in out.answer
+    # Every model turn received a live <context_budget> block with tokens & window limit
+    assert len(seen_budgets) >= 4
+    assert all("<context_budget>" in b and "/ 128,000" in b for b in seen_budgets)
+    # After compact_context ran (turn 3+), <context_budget> explicitly advertises archived keys!
+    assert any("paper_a_bleu" in b and "read_context_state" in b for b in seen_budgets[2:])
+
+    # compact_context delegated to Strands SummarizingConversationManager and returned pointer map
+    assert compact_result_payload.get("compacted") is True
+    assert compact_result_payload["messages_after"] < compact_result_payload["messages_before"]
+    where_map = compact_result_payload.get("where_to_find_state", {})
+    assert "paper_a_bleu" in where_map.get("ctx_archive_index", {})
+    assert "open_items" in where_map.get("ctx_archive_index", {})
+
+    # read_context_state returned the outsourced entry cleanly after compaction
+    assert read_state_payload.get("found") is True
+    assert read_state_payload["entry"]["value"] == "28.4 on WMT14 En-De"
+
+    # Trace and session state captured ContextBudgetInjected and ContextCompacted
+    trace_events = {e.event_name for e in out.loop_trace}
+    assert "ContextBudgetInjected" in trace_events
+    assert "ContextCompacted" in trace_events
+    assert "ReadContextState" in trace_events
+    agent_state = out.session_state.get("agent_state", {})
+    assert CTX_ARCHIVE_STATE_KEY in agent_state
+    assert CTX_BUDGET_STATE_KEY in agent_state
+    assert out.metrics.get("context_budget", {}).get("context_window_limit") == 128_000
+
+
+class _FakeGoalDecisionService:
+    """Deterministic fake DecisionService that rejects attempt 1 (open todo) and approves attempt 2."""
+
+    def __init__(self) -> None:
+        self.goal_calls: list[dict[str, Any]] = []
+
+    async def route_and_select_papers(self, **_kwargs: Any) -> QueryRoutingDecision:
+        return QueryRoutingDecision(
+            route="single_paper_low_thinking",
+            needs_rag=False,
+            needs_external_search=False,
+        )
+
+    async def screen_model_input(self, **_kwargs: Any) -> Any:
+        from app.agents.decisions import InputSafetyDecision
+
+        return InputSafetyDecision(
+            verdict="allow",
+            prompt_injection_prob=0.01,
+            prompt_injection_confidence=0.99,
+            is_prompt_injection=False,
+            harmful_behavior_prob=0.01,
+            harmful_behavior_confidence=0.99,
+            is_harmful_behavior=False,
+        )
+
+    async def verify_answer_claims(self, **_kwargs: Any) -> None:
+        return None
+
+    async def evaluate_goal_completion(
+        self,
+        *,
+        user_prompt: str,
+        candidate_response: str,
+        todos: list[dict[str, Any]] | None = None,
+        ctx_archive_index: dict[str, str] | None = None,
+        deep_mode: bool = False,
+        attempt: int = 1,
+    ) -> GoalCompletionDecision:
+        self.goal_calls.append(
+            {
+                "user_prompt": user_prompt,
+                "candidate_response": candidate_response,
+                "todos": list(todos or []),
+                "deep_mode": deep_mode,
+                "attempt": attempt,
+            }
+        )
+        open_tasks = [
+            f"[{t.get('status', 'pending')}] {t.get('content', '')}"
+            for t in (todos or [])
+            if str(t.get("status", "pending")).lower() != "completed"
+        ]
+        if open_tasks or (attempt == 1 and "part 2" not in candidate_response.lower()):
+            return GoalCompletionDecision(
+                accomplished=False,
+                accomplished_prob=0.22,
+                accomplished_confidence=0.91,
+                unaddressed_work_prob=0.88,
+                unaddressed_work_confidence=0.90,
+                open_tasks=open_tasks or ["[pending] Complete Part 2 analysis"],
+                reason="Open goal tasks remain incomplete.",
+                attempt=attempt,
+                latency_ms=42,
+            )
+        return GoalCompletionDecision(
+            accomplished=True,
+            accomplished_prob=0.94,
+            accomplished_confidence=0.92,
+            unaddressed_work_prob=0.05,
+            unaddressed_work_confidence=0.91,
+            open_tasks=[],
+            reason="All goals and tasks sufficiently accomplished.",
+            attempt=attempt,
+            latency_ms=38,
+        )
+
+
+@pytest.mark.asyncio
+async def test_goal_loop_skips_simple_qa_without_todos_or_deep_mode(tmp_path: Path) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    fake_dec = _FakeGoalDecisionService()
+
+    def responder(_messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
+        return {"text": "Quick simple answer."}
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=True,
+        enable_model_input_safety_guard=False,
+        enable_paper_search_mcp=False,
+    )
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+        decision_service=fake_dec,  # type: ignore[arg-type]
+        paper_search_mcp_client=None,
+    )
+    out = await system.invoke("What is LoRA?", user_id="u1", session_id="s-simple", deep_mode=False)
+    assert out.answer == "Quick simple answer."
+    # Zero extra decision-model goal checks on simple 1-turn Q&A!
+    assert len(fake_dec.goal_calls) == 0
+    assert "goal_completion" not in out.decisions
+
+
+@pytest.mark.asyncio
+async def test_goal_loop_resumes_when_open_tasks_remain_in_invoke_and_stream(tmp_path: Path) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    fake_dec = _FakeGoalDecisionService()
+    seen_system_prompts: list[str] = []
+    seen_resume_messages: list[str] = []
+    call_idx = {"n": 0}
+
+    def responder(messages: Any, _specs: list[Any], sys_prompt: str) -> dict[str, Any]:
+        seen_system_prompts.append(sys_prompt)
+        call_idx["n"] += 1
+        prompt_text, _results = latest_turn_prompt_and_results(messages)
+        if "You are not done yet" in prompt_text:
+            seen_resume_messages.append(prompt_text)
+
+        if call_idx["n"] == 1:
+            return {
+                "tool_calls": [
+                    {
+                        "name": "todo_write",
+                        "input": {
+                            "todos": [
+                                {
+                                    "content": "Part 1: Summarize baseline",
+                                    "activeForm": "Summarizing baseline",
+                                    "status": "completed",
+                                },
+                                {
+                                    "content": "Part 2: Compare scaling laws",
+                                    "activeForm": "Comparing scaling laws",
+                                    "status": "pending",
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+        if call_idx["n"] == 2:
+            # Prematurely stop while Part 2 is still pending!
+            return {"text": "Part 1 baseline summary is done."}
+        if call_idx["n"] == 3:
+            # After GoalLoop resume directive, mark Part 2 completed!
+            return {
+                "tool_calls": [
+                    {
+                        "name": "todo_write",
+                        "input": {
+                            "todos": [
+                                {
+                                    "content": "Part 1: Summarize baseline",
+                                    "activeForm": "Summarizing baseline",
+                                    "status": "completed",
+                                },
+                                {
+                                    "content": "Part 2: Compare scaling laws",
+                                    "activeForm": "Comparing scaling laws",
+                                    "status": "completed",
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+        return {"text": "Part 1 baseline summary and Part 2 scaling laws comparison complete."}
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=True,
+        enable_model_input_safety_guard=False,
+        enable_paper_search_mcp=False,
+        deep_mode_max_turns=90,
+    )
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+        decision_service=fake_dec,  # type: ignore[arg-type]
+        paper_search_mcp_client=None,
+    )
+
+    out = await system.invoke(
+        "Do a deep 2-part study of baseline and scaling laws.",
+        user_id="u1",
+        session_id="s-deep-invoke",
+        deep_mode=True,
+    )
+    assert "Part 2 scaling laws comparison complete" in out.answer
+    assert len(fake_dec.goal_calls) == 2
+    assert fake_dec.goal_calls[0]["deep_mode"] is True
+    assert len(seen_resume_messages) >= 1
+    assert "Part 2: Compare scaling laws" in seen_resume_messages[0]
+    assert "Deep / Long-Running Mode is ACTIVE (turn budget: 90 turns)" in seen_system_prompts[0]
+    assert out.decisions["goal_completion"]["attempts"] == 2
+    assert out.decisions["goal_completion"]["resumes_triggered"] == 1
+    assert out.decisions["goal_completion"]["final_accomplished"] is True
+    assert out.metrics["deep_mode"] is True
+
+    # Now verify streaming parity via invoke_stream!
+    fake_dec.goal_calls.clear()
+    call_idx["n"] = 0
+    stream_events: list[dict[str, Any]] = []
+    async for ev in system.invoke_stream(
+        "Do a deep 2-part study of baseline and scaling laws.",
+        user_id="u1",
+        session_id="s-deep-stream",
+        deep_mode=True,
+    ):
+        stream_events.append(ev)
+
+    done_events = [e for e in stream_events if e.get("type") == "done"]
+    assert len(done_events) == 1
+    done = done_events[0]
+    assert "Part 2 scaling laws comparison complete" in done["response"]
+    assert done["decisions"]["goal_completion"]["attempts"] == 2
+    assert done["decisions"]["goal_completion"]["resumes_triggered"] == 1
+    assert done["metrics"]["deep_mode"] is True
+    thinking_msgs = [e.get("message", "") for e in stream_events if e.get("type") == "thinking"]
+    assert any("goals still open" in m for m in thinking_msgs)
+
+
+@pytest.mark.asyncio
+async def test_gemini_decision_service_evaluate_goal_completion_parses_open_todos() -> None:
+    cfg = Settings(
+        paper_store_backend="local",
+        enable_decision_model=True,
+        gemini_api_key="test-key",
+    )
+
+    class _StubGeminiDecision(GeminiDecisionService):
+        def __init__(self, settings: Settings) -> None:
+            self.settings = settings
+            self.captured_questions: dict[str, Any] = {}
+
+        def _is_enabled(self) -> bool:
+            return True
+
+        async def _create_decision(
+            self,
+            *,
+            input_payload: Any,
+            questions: dict[str, dict[str, Any]],
+            timeout_s: float | None = None,
+        ) -> tuple[dict[str, Any], int]:
+            from types import SimpleNamespace
+
+            self.captured_questions = questions
+            return (
+                {
+                    "goals_accomplished": SimpleNamespace(noul=0.40, confidence=0.88),
+                    "has_unaddressed_work": SimpleNamespace(noul=0.82, confidence=0.90),
+                    "todo_done_0": SimpleNamespace(noul=0.85, confidence=0.92),
+                    "todo_done_1": SimpleNamespace(noul=0.15, confidence=0.95),
+                },
+                55,
+            )
+
+    svc = _StubGeminiDecision(cfg)
+    decision = await svc.evaluate_goal_completion(
+        user_prompt="Compare papers A, B, and C",
+        candidate_response="Compared A and B.",
+        todos=[
+            {"content": "Read paper A", "status": "completed"},
+            {"content": "Read paper B", "status": "in_progress"},
+            {"content": "Read paper C", "status": "pending"},
+        ],
+        deep_mode=True,
+        attempt=1,
+    )
+    assert decision is not None
+    assert "todo_done_0" in svc.captured_questions
+    assert "todo_done_1" in svc.captured_questions
+    assert "todo_done_2" not in svc.captured_questions  # completed todo excluded
+    assert decision.accomplished is False
+    assert decision.open_tasks == ["[pending] Read paper C"]
+    assert decision.latency_ms == 55
