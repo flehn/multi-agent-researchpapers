@@ -110,11 +110,6 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     "VECTOR_INDEX_NAME": "vector_index",
                     "NEMOTRON_EMBED_URL": "https://openrouter.ai/api/v1/embeddings",
                     "NEMOTRON_EMBED_MODEL": "nvidia/nemotron-3.5-embed-1b",
-                    "RERANKER_PROVIDER": "openrouter",
-                    "RERANKER_URL": "https://openrouter.ai/api/v1/rerank",
-                    "RERANKER_MODEL_ID": "nvidia/nemotron-3.5-rerank-8b",
-                    "RERANKER_BUDGET_MS": "2000",
-                    "RERANKER_SKIP_MARGIN": "0.0",
                     "RETRIEVAL_MODE": "hybrid",
                     "SEARCH_ENGINE_BACKEND": "qdrant",
                     "SEARCH_ENGINE_COLLECTION": "paper_chunks",
@@ -312,11 +307,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert bff_env["UNAUTH_RATE_LIMIT_PER_MIN"] == "100"
     assert bff_env["WAF_AUTHENTICATED_RATE_LIMIT"] == "2000"
     assert bff_env["TRUSTED_PROXY_HOPS"] == "2"
-    assert bff_env["RERANKER_PROVIDER"] == "openrouter"
-    assert bff_env["RERANKER_MODEL_ID"] == "nvidia/nemotron-3.5-rerank-8b"
-    assert "RERANKER_FALLBACK_EMBED_MODEL" not in bff_env
-    assert bff_env["RERANKER_BUDGET_MS"] == "2000"
-    assert bff_env["RERANKER_SKIP_MARGIN"] == "0.0"
+    assert not any(k.startswith("RERANKER_") for k in bff_env)
     assert bff_env["SEARCH_ENGINE_BACKEND"] == "qdrant"
     assert "SEARCH_ENGINE_URL" in bff_env
     assert bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] == "prod_qdrant_api_key_research_papers"

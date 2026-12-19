@@ -38,12 +38,12 @@ const ADMIN_TABS: Array<{ id: AdminSection; label: string; subtitle: string }> =
   {
     id: "rag_evals",
     label: "RAG Evals",
-    subtitle: "Hybrid search, reranker & index audit",
+    subtitle: "Qdrant hybrid search & index audit",
   },
   {
     id: "architecture",
     label: "Architecture",
-    subtitle: "Interactive AWS & OpenSearch system flow",
+    subtitle: "Interactive AWS & Qdrant Cloud system flow",
   },
   {
     id: "queues",

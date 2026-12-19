@@ -40,7 +40,7 @@ const EXEC_CATEGORY_LABEL: Record<string, string> = {
   agentcore_in_process: "AgentCore Runtime (In-Process)",
   sandbox_code_interpreter: "Code Interpreter Sandbox",
   subagent_isolated_loop: "Isolated Sub-Agent Loop",
-  search_and_rerank: "OpenSearch VPC + Rerank API",
+  search_and_rerank: "Qdrant Cloud Hybrid Search",
   external_mcp_server: "External MCP Server",
   sqs_lambda_worker: "Amazon SQS + Lambda Worker",
   external_api: "Outbound HTTPS Fetch",
@@ -452,7 +452,7 @@ export function AgentLoopVisualizer({
                 <div className="loop-env-mem-box">
                   <span className="loop-env-node-kicker">Persistent NoSQL &amp; Index</span>
                   <strong>Long-Term Memory</strong>
-                  <span>DynamoDB ChatHistory &amp; SessionState · OpenSearch · S3</span>
+                  <span>DynamoDB ChatHistory &amp; SessionState · Qdrant Cloud · S3</span>
                 </div>
               </div>
             </div>

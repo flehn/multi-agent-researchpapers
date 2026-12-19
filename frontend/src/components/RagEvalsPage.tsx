@@ -660,9 +660,9 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
     });
   }, [docs, docSearch, docSyncFilter]);
 
-  const isOpenSearchBackend =
-    overview?.bm25_index.managed_by === "opensearch" ||
-    overview?.database_structure.retrieval_pipeline.backend === "opensearch";
+  const isQdrantBackend =
+    overview?.bm25_index.managed_by === "qdrant" ||
+    overview?.database_structure.retrieval_pipeline.backend === "qdrant";
 
   const totalVectorChunks = useMemo(() => {
     if (typeof overview?.total_vector_chunks === "number") return overview.total_vector_chunks;
@@ -699,29 +699,25 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
         </div>
 
         <div className="kpi-card">
-          <span className="kpi-label">Embedding / BM25 Chunks</span>
+          <span className="kpi-label">Dense / Sparse Chunks</span>
           <strong className="kpi-value">
             {(overview?.total_chunks ?? overview?.chunks.length ?? 0).toLocaleString()}
             <span className="kpi-sub">
               {" "}
-              · V:{totalVectorChunks.toLocaleString()} · B:{totalLexicalChunks.toLocaleString()}
+              · D:{totalVectorChunks.toLocaleString()} · S:{totalLexicalChunks.toLocaleString()}
             </span>
           </strong>
         </div>
 
         <div className="kpi-card">
           <span className="kpi-label">
-            {isOpenSearchBackend ? "BM25 Engine" : "BM25 Vocabulary"}
+            {isQdrantBackend ? "Search Engine" : "Lexical Index"}
           </span>
           <strong className="kpi-value">
-            {isOpenSearchBackend ? (
+            {isQdrantBackend ? (
               <>
-                Lucene
-                <span className="kpi-sub">
-                  {" "}
-                  · {formatBytes(overview?.bm25_index.corpus_stats.store_size_bytes)} ·{" "}
-                  {overview?.bm25_index.parameters?.analyzer ?? "english"}
-                </span>
+                Qdrant Cloud
+                <span className="kpi-sub"> · INT8 HNSW · IDF Sparse</span>
               </>
             ) : (
               <>
@@ -1056,7 +1052,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                           </span>
                         </div>
                         <span className="layer-pill">
-                          {isOpenSearchBackend ? "Lucene BM25" : "Okapi BM25"}
+                          {isQdrantBackend ? "Qdrant IDF Sparse" : "Sparse Lexical"}
                         </span>
                       </div>
                       <div className="rag-col-body">
@@ -1597,7 +1593,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                       <dt>indexed passages (N)</dt>
                       <dd>{(bm25Stats.doc_count ?? 0).toLocaleString()}</dd>
                     </div>
-                    {isOpenSearchBackend ? (
+                    {isQdrantBackend ? (
                       <>
                         <div className="infra-kv-row">
                           <dt>indexed papers</dt>
@@ -1607,8 +1603,8 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                           </dd>
                         </div>
                         <div className="infra-kv-row">
-                          <dt>index store size</dt>
-                          <dd>{formatBytes(bm25Stats.store_size_bytes)}</dd>
+                          <dt>quantization</dt>
+                          <dd>INT8 scalar (float32 rescore)</dd>
                         </div>
                         <div className="infra-kv-row">
                           <dt>pending deleted docs</dt>
@@ -1639,14 +1635,14 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
               </div>
             </div>
 
-            {/* Live BM25 Tokenizer Playground */}
+            {/* Live Sparse Tokenizer Playground */}
             <div className="rag-section-card">
               <div className="rag-section-head">
-                <h3>Live BM25 Tokenizer &amp; IDF Inspector</h3>
+                <h3>Live Sparse Tokenizer Inspector</h3>
                 <span className="muted-sm">
-                  {isOpenSearchBackend
-                    ? "Runs live OpenSearch _analyze (english) + _msearch document frequency & IDF lookup"
-                    : "See exactly how BM25 splits compounds, drops stopwords, and weights terms against your database"}
+                  {isQdrantBackend
+                    ? "Runs live paper_core tokenization and Qdrant blake2b sparse bucket hashing"
+                    : "See how query tokenization splits compounds and drops stopwords"}
                 </span>
               </div>
               <form className="rag-runner-bar" onSubmit={handleTestTokenizer}>
@@ -1655,7 +1651,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                   type="text"
                   value={tokInput}
                   onChange={(e) => setTokInput(e.target.value)}
-                  placeholder="Type any query or passage snippet to inspect BM25 tokenization..."
+                  placeholder="Type any query or passage snippet to inspect sparse tokenization..."
                 />
                 <button
                   id="btn-bm25-tokenize"
@@ -1745,11 +1741,11 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
             <div className="rag-section-card">
               <div className="rag-section-head">
                 <h3>
-                  {isOpenSearchBackend
-                    ? "OpenSearch Lucene Inverted Index"
+                  {isQdrantBackend
+                    ? "Qdrant Cloud IDF Sparse Index"
                     : `Indexed Vocabulary (Top ${overview.bm25_index.top_terms.length} Terms)`}
                 </h3>
-                {!isOpenSearchBackend && (
+                {!isQdrantBackend && (
                   <input
                     type="search"
                     className="rag-inline-search"
@@ -1761,12 +1757,10 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
               </div>
               {filteredVocab.length === 0 ? (
                 <p className="muted">
-                  {isOpenSearchBackend
-                    ? `Inverted index is managed natively by Amazon OpenSearch (${(
+                  {isQdrantBackend
+                    ? `Sparse IDF inverted index is managed natively by Qdrant Cloud (${(
                         bm25Stats.doc_count ?? 0
-                      ).toLocaleString()} chunks, ${formatBytes(
-                        bm25Stats.store_size_bytes
-                      )}). Use the Live BM25 Tokenizer & IDF Inspector above to check exact Lucene stemming, document frequency (DF), and IDF weights for any query terms.`
+                      ).toLocaleString()} chunks). Use the Live Sparse Tokenizer Inspector above to inspect tokenization and sparse bucket counts for any query.`
                     : "No vocabulary terms indexed yet."}
                 </p>
               ) : (

@@ -270,23 +270,12 @@ class AgentCoreStack(Stack):
             "VECTOR_INDEX_NAME": config.vector_index_name,
             "NEMOTRON_EMBED_URL": config.nemotron_embed_url,
             "NEMOTRON_EMBED_MODEL": config.nemotron_embed_model,
-            "RERANKER_PROVIDER": config.reranker_provider,
-            "RERANKER_MODEL_ID": config.reranker_model_id,
-            "RERANKER_CANDIDATES": str(config.reranker_candidates),
-            "RERANKER_BUDGET_MS": str(config.reranker_budget_ms),
-            "RERANKER_SKIP_MARGIN": str(config.reranker_skip_margin),
             "RETRIEVAL_MODE": config.retrieval_mode,
             "BM25_CANDIDATES": str(config.bm25_candidates),
             "SEARCH_ENGINE_BACKEND": config.search_engine_backend,
             "SEARCH_ENGINE_COLLECTION": config.search_engine_collection,
             "ENVIRONMENT": config.environment,
         }
-        if config.reranker_provider == "openrouter" and config.reranker_url:
-            runtime_env["RERANKER_URL"] = config.reranker_url
-        if config.reranker_aws_region:
-            runtime_env["RERANKER_AWS_REGION"] = config.reranker_aws_region
-        if config.reranker_fallback_embed_model:
-            runtime_env["RERANKER_FALLBACK_EMBED_MODEL"] = config.reranker_fallback_embed_model
         if resolved_search_engine_url:
             runtime_env["SEARCH_ENGINE_URL"] = resolved_search_engine_url
         if config.search_engine_secret_name:
@@ -299,17 +288,6 @@ class AgentCoreStack(Stack):
             ingestion_queue.grant_send_messages(self.execution_role)
             runtime_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
             runtime_env["ASYNC_FACT_EXTRACTION"] = "true"
-        if config.reranker_provider == "bedrock":
-            self.execution_role.add_to_policy(
-                iam.PolicyStatement(
-                    sid="BedrockRerankAccess",
-                    actions=["bedrock:Rerank", "bedrock:InvokeModel"],
-                    resources=[
-                        f"arn:{self.partition}:bedrock:*::foundation-model/cohere.rerank-*",
-                        f"arn:{self.partition}:bedrock:*::foundation-model/amazon.rerank-*",
-                    ],
-                )
-            )
 
         self.runtime = bedrockagentcore.CfnRuntime(
             self,

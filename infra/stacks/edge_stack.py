@@ -288,12 +288,6 @@ class EdgeStack(Stack):
             "VECTOR_INDEX_NAME": config.vector_index_name,
             "NEMOTRON_EMBED_URL": config.nemotron_embed_url,
             "NEMOTRON_EMBED_MODEL": config.nemotron_embed_model,
-            "RERANKER_PROVIDER": config.reranker_provider,
-            "RERANKER_URL": config.reranker_url,
-            "RERANKER_MODEL_ID": config.reranker_model_id,
-            "RERANKER_CANDIDATES": str(config.reranker_candidates),
-            "RERANKER_BUDGET_MS": str(config.reranker_budget_ms),
-            "RERANKER_SKIP_MARGIN": str(config.reranker_skip_margin),
             "RETRIEVAL_MODE": config.retrieval_mode,
             "BM25_CANDIDATES": str(config.bm25_candidates),
             "SEARCH_ENGINE_BACKEND": config.search_engine_backend,
@@ -310,10 +304,6 @@ class EdgeStack(Stack):
             "CRAWL_MAX_REFS_PER_PAPER": str(config.crawl_max_refs_per_paper),
             "CRAWL_MAX_ACTIVE_JOBS": str(config.crawl_max_active_jobs),
         }
-        if config.reranker_aws_region:
-            bff_env["RERANKER_AWS_REGION"] = config.reranker_aws_region
-        if config.reranker_fallback_embed_model:
-            bff_env["RERANKER_FALLBACK_EMBED_MODEL"] = config.reranker_fallback_embed_model
         if resolved_search_engine_url:
             bff_env["SEARCH_ENGINE_URL"] = resolved_search_engine_url
         if config.search_engine_secret_name:
@@ -333,17 +323,6 @@ class EdgeStack(Stack):
             bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
             bff_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
-        if config.reranker_provider == "bedrock":
-            task_def.task_role.add_to_policy(
-                iam.PolicyStatement(
-                    sid="BffBedrockRerankAccess",
-                    actions=["bedrock:Rerank", "bedrock:InvokeModel"],
-                    resources=[
-                        f"arn:{self.partition}:bedrock:*::foundation-model/cohere.rerank-*",
-                        f"arn:{self.partition}:bedrock:*::foundation-model/amazon.rerank-*",
-                    ],
-                )
-            )
 
         container = task_def.add_container(
             "BffContainer",

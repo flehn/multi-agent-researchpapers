@@ -1,6 +1,6 @@
 # Paper Q&A System
 
-Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) with the **Strands Multi-Agent architecture** (`multi-agent-setup`) into a production system for ingesting research papers (PDFs, images/posters, or URLs), surfacing verified plain-English research facts in a curated Feed, and answering questions with extracted figures, causal & study-rigor ratings, hybrid OpenSearch RAG inspection, and full end-to-end observability.
+Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) with the **Strands Multi-Agent architecture** (`multi-agent-setup`) into a production system for ingesting research papers (PDFs, images/posters, or URLs), surfacing verified plain-English research facts in a curated Feed, and answering questions with extracted figures, causal & study-rigor ratings, Qdrant Cloud hybrid RAG inspection, and full end-to-end observability.
 
 ---
 
@@ -19,20 +19,20 @@ flowchart TB
         Runtime["Strands VLM Main Agent (paper_agent)\nAgentSkills · search_papers · read_paper · save_paper\npresent_answer · LocalStagingWorkspace · notebook · python_repl"]
         SQS["Amazon SQS (IngestionQueue + DLQ)\nAsync Batch Ingestion · Reference Crawl · Async Fact Extraction"]
         Worker["Batch Ingestion Worker (AWS Lambda Python 3.12)\nDedup · Bounded Crawl Dispatch · extract_facts"]
+        KeepAlive["Qdrant Keep-Alive (EventBridge rate 3 days -> Lambda)\nPrevents Qdrant Cloud Free Tier 7-day suspension"]
     end
 
     subgraph Data["Storage & Hybrid Retrieval"]
-        SearchEngine["Qdrant Cloud (Default, INT8 HNSW + IDF Sparse, 2048-d)\nor Optional In-VPC Amazon OpenSearch Service 2.17"]
-        AgentDDB["AgentStorageTable (strands-dynamodb-storage)\nDynamoDBStorage (pk/sk: papers, chunks, facts,\nfigures, sessions) + Fallback Vector Index"]
+        SearchEngine["Qdrant Cloud (INT8 HNSW Dense + IDF Sparse, 2048-d)\nNative Metadata Pre-Filtering & RRF Fusion"]
+        AgentDDB["AgentStorageTable (strands-dynamodb-storage)\nDynamoDBStorage (pk/sk: papers, facts, figures, sessions)"]
         S3["Amazon S3 (PapersBucket)\nDirect Presigned Uploads (staging/)\n+ Auto Offload (>380 KB)"]
         TracesDDB["SessionsTable (Amazon DynamoDB)\nExecution Traces (GSI1 + TTL), Crawl Jobs & Admin Roles"]
     end
 
-    subgraph Models["Model, Embedding & Reranking APIs"]
+    subgraph Models["Model & Embedding APIs"]
         VLM["OpenRouter / Gemini 4 Neon\nor Amazon Bedrock Claude"]
         Decision["gemini-decision-2\nIngestion Gatekeeper · Query Router\nIn-Loop Safety Guard · Claim Verifier"]
         Embed["Embeddings (2048-d)\nnvidia/nemotron-3.5-embed-1b (OpenRouter)"]
-        Rerank["Second-Stage Reranker\nPrimary: nvidia/nemotron-3.5-rerank-8b (OpenRouter)\nOptional: Amazon Bedrock Cohere Rerank v3.5"]
     end
 
     UI <-->|"PKCE Sign-in / Sign-up / Logout"| Cognito
@@ -40,29 +40,28 @@ flowchart TB
     UI -.->|"Direct PUT (presigned URL)"| S3
     BFF -->|"Verify RS256 JWKS"| Cognito
     BFF -->|"InvokeAgentRuntime (IAM SigV4)\nask / ingest_staged / ingest_link / extract_facts"| Runtime
-    BFF -->|"Hybrid Search (HTTPS API Key / SigV4)"| SearchEngine
+    BFF -->|"Hybrid Search (HTTPS API Key)"| SearchEngine
     BFF -->|"Direct reads: papers, feed, visuals, rag_evals"| AgentDDB
     BFF -->|"Presigned upload URLs"| S3
     BFF -->|"Traces, Jobs & CloudWatch Logs (BFF + AgentCore + Worker)"| TracesDDB
     BFF -->|"Enqueue batch / crawl jobs"| SQS
 
-    Runtime -->|"Hybrid Search & Indexing (HTTPS API Key / SigV4)"| SearchEngine
+    Runtime -->|"Hybrid Search & Indexing (HTTPS API Key)"| SearchEngine
     Runtime -->|"Full PDF / image read & session state"| AgentDDB
     Runtime -->|"Enqueue async extract_facts"| SQS
     SQS --> Worker -->|"InvokeAgentRuntime (IAM SigV4)"| Runtime
+    KeepAlive -->|"POST /points/count (every 3 days)"| SearchEngine
     AgentDDB -->|"Offload >380 KB"| S3
     Runtime -->|"Write execution traces"| TracesDDB
 
     Runtime --> VLM
     Runtime --> Decision
     Runtime --> Embed
-    Runtime --> Rerank
     BFF -.->|"Interactive rag_evals search"| Embed
-    BFF -.->|"Interactive rag_evals rerank"| Rerank
 ```
 
 > **Configurable toggles** (in `infra/cdk.json` / `infra/config.py`):
-> - **Hybrid search engine** (`search_engine_backend=qdrant`, `enable_opensearch=false` by default) using Qdrant Cloud (`INT8` HNSW dense + IDF sparse hybrid search, `on_disk_payload=true`, API key via AWS Secrets Manager); set `-c search_engine_backend=opensearch -c enable_opensearch=true` for optional in-VPC OpenSearch or `-c search_engine_backend=dynamodb` for local dev without an external search engine.
+> - **Hybrid search engine** (`search_engine_backend=qdrant` by default) using Qdrant Cloud (`INT8` HNSW dense + IDF sparse hybrid search, `on_disk_payload=true`, API key via AWS Secrets Manager, plus an EventBridge `rate(3 days)` keep-alive Lambda outside VPC); set `-c search_engine_backend=dynamodb` for local dev without an external search engine.
 > - **Async SQS ingestion & fact extraction** (`enable_async_ingestion=true`, `ASYNC_FACT_EXTRACTION=true`) with DLQ and bounded reference crawling (`crawl_max_depth=1`, `crawl_max_papers=200`, `crawl_max_refs_per_paper=200`, `crawl_max_active_jobs=2`).
 > - **Isolated Python REPL sandbox** (`SANDBOX_BACKEND=agentcore|docker|ssh`) using AgentCore Code Interpreter, Docker, or SSH.
 
@@ -77,13 +76,12 @@ flowchart TB
 
 2. **Unified Multimodal Paper Ingestion, Async Fact Extraction & Bounded Discovery**:
    - Every URL, direct upload, or S3 staged upload is screened by **`gemini-decision-2`** (ingestion gatekeeper) and evaluated by the multimodal VLM agent.
-   - `save_paper(...)` extracts overlapping text chunks and embedded PDF figures/pages via PyMuPDF, persists documents, visuals, and raw bytes via **`strands-dynamodb-storage` (`DynamoDBStorage` with automatic S3 offload >380 KB)**, indexes dense + lexical chunks into **Qdrant Cloud** (or optional OpenSearch / DynamoDB fallback), and stages temporary full-text files via a lightweight, self-cleaning `LocalStagingWorkspace` (no `StrandsStash` dependency).
+   - `save_paper(...)` extracts overlapping text chunks and embedded PDF figures/pages via PyMuPDF, persists documents, visuals, and raw bytes via **`strands-dynamodb-storage` (`DynamoDBStorage` with automatic S3 offload >380 KB)**, indexes dense + sparse chunks into **Qdrant Cloud** (or local DynamoDB semantic fallback in dev), and stages temporary full-text files via a lightweight, self-cleaning `LocalStagingWorkspace` (no `StrandsStash` dependency).
    - Post-ingest **verified fact extraction** runs asynchronously via SQS (`task_type="extract_facts"` -> `BatchIngestionWorker` -> AgentCore `extract_facts`), keeping upload latency fast while populating the curated Feed with verbatim-grounded findings and cross-paper synthesis.
    - Optional post-upload **reference discovery** runs through the same SQS worker with strict per-user active job caps (`CRAWL_MAX_ACTIVE_JOBS=2`) and bounded fan-out (`depth=1`, `max_papers=200`, `max_refs=200`) plus cancellation support.
 
-3. **Hybrid Qdrant Retrieval, Reranking & Q&A**:
-   - **Hybrid retrieval** (`SEARCH_ENGINE_BACKEND=qdrant`, `RETRIEVAL_MODE=hybrid`): queries run parallel IDF-weighted sparse lexical search and 2048-d INT8 HNSW cosine search (with float32 rescoring) over `paper_chunks` in Qdrant Cloud with native metadata pre-filtering and RRF fusion, or fall back cleanly to OpenSearch or the DynamoDB-native hybrid engine for local development.
-   - **Second-stage reranking**: fused candidates are re-scored by **`nvidia/nemotron-3.5-rerank-8b`** via OpenRouter (2000 ms budget; optionally switchable to Amazon Bedrock Cohere Rerank v3.5).
+3. **Hybrid Qdrant Retrieval & Q&A**:
+   - **Hybrid retrieval** (`SEARCH_ENGINE_BACKEND=qdrant`, `RETRIEVAL_MODE=hybrid`): queries embed via **`nvidia/nemotron-3.5-embed-1b`** (with 10-minute LRU cache) and tokenize locally into blake2b hashed sparse vectors, then execute parallel IDF-weighted sparse search and 2048-d INT8 HNSW cosine search (with float32 rescoring) over `paper_chunks` in Qdrant Cloud with native metadata pre-filtering and Reciprocal Rank Fusion (RRF, k=60).
    - **Direct reading, routing & verification**: `gemini-decision-2` routes each query (`metadata_only`, `single_paper_low_thinking`, `deep_multimodal_high_thinking`, or `web_research`). The agent discovers papers via `search_papers`, reads full PDFs/images via `read_paper`, keeps notes (`notebook`), and returns structured plain-English answer cards (`present_answer`) backed by post-answer **`gemini-decision-2` claim verification**.
 
 4. **Frontend Views**:
@@ -113,8 +111,8 @@ make run-frontend
 `make check` runs linting (`ruff`), unit/integration tests (`pytest`), and the full offline evaluation suite (see [evals/README.md](evals/README.md)):
 
 ```bash
-make eval-retrieval   # Hybrid BM25 + vector + reranker quality gate
-make bench-latency    # 10k-chunk p95 latency benchmark (<100 ms)
+make eval-retrieval   # Hybrid Qdrant dense + sparse RRF quality gate
+make bench-latency    # 10k-chunk sparse lookup p95 latency benchmark (<100 ms)
 make eval-decisions   # gemini-decision-2 gatekeeper & router evals
 make eval-agent       # End-to-end Strands Main Agent (paper_agent) golden cases
 ```
@@ -123,11 +121,4 @@ make eval-agent       # End-to-end Strands Main Agent (paper_agent) golden cases
 
 ```bash
 cd infra && npx aws-cdk bootstrap && npx aws-cdk deploy --all
-```
-
-To backfill existing DynamoDB paper chunks/vectors into a newly provisioned OpenSearch domain without re-embedding:
-
-```bash
-uv run python scripts/backfill_opensearch.py --dry-run
-uv run python scripts/backfill_opensearch.py
 ```

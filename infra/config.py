@@ -73,15 +73,6 @@ class PlatformConfig:
     nemotron_secret_name: str = "prod_openrouter_api_key_research_papers"
     nemotron_sagemaker_endpoint: str = ""
 
-    reranker_provider: str = "openrouter"
-    reranker_url: str = "https://openrouter.ai/api/v1/rerank"
-    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b"
-    reranker_aws_region: str = ""
-    reranker_fallback_embed_model: str = ""
-    reranker_candidates: int = 20
-    reranker_budget_ms: int = 2000
-    reranker_skip_margin: float = 0.0
-
     retrieval_mode: str = "hybrid"
     bm25_candidates: int = 20
     search_engine_backend: str = "qdrant"
@@ -122,12 +113,6 @@ class PlatformConfig:
         search_engine_backend = str(
             scope.node.try_get_context("search_engine_backend") or "qdrant"
         ).lower()
-        raw_fallback_embed = scope.node.try_get_context("reranker_fallback_embed_model")
-        reranker_fallback_embed_model = (
-            str(raw_fallback_embed).strip()
-            if raw_fallback_embed is not None
-            else ""
-        )
 
         valid_waf_windows = {60, 120, 300, 600}
         raw_unauth_window = int(
@@ -252,34 +237,6 @@ class PlatformConfig:
             ),
             nemotron_sagemaker_endpoint=str(
                 scope.node.try_get_context("nemotron_sagemaker_endpoint") or ""
-            ),
-            reranker_provider=str(
-                scope.node.try_get_context("reranker_provider") or "openrouter"
-            ).lower(),
-            reranker_url=str(
-                scope.node.try_get_context("reranker_url")
-                or "https://openrouter.ai/api/v1/rerank"
-            ),
-            reranker_model_id=str(
-                scope.node.try_get_context("reranker_model_id")
-                or "nvidia/nemotron-3.5-rerank-8b"
-            ),
-            reranker_aws_region=str(
-                scope.node.try_get_context("reranker_aws_region") or ""
-            ).strip(),
-            reranker_fallback_embed_model=reranker_fallback_embed_model,
-            reranker_candidates=int(
-                scope.node.try_get_context("reranker_candidates") or 20
-            ),
-            reranker_budget_ms=int(
-                scope.node.try_get_context("reranker_budget_ms")
-                if scope.node.try_get_context("reranker_budget_ms") is not None
-                else 2000
-            ),
-            reranker_skip_margin=float(
-                scope.node.try_get_context("reranker_skip_margin")
-                if scope.node.try_get_context("reranker_skip_margin") is not None
-                else 0.0
             ),
             retrieval_mode=str(
                 scope.node.try_get_context("retrieval_mode") or "hybrid"
