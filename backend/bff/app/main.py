@@ -18,6 +18,7 @@ from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 import boto3
+import httpx
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import RedirectResponse, StreamingResponse
@@ -3094,15 +3095,26 @@ def create_app(
         cleaned = payload.query.strip()
         if not cleaned:
             raise HTTPException(status_code=400, detail="query must not be empty.")
-        _, trace = await ddb_store.asearch_memory_with_trace(
-            cleaned,
-            max_search_results=payload.top_k,
-            allowed_paper_ids=payload.paper_ids or None,
-            excluded_paper_ids=payload.excluded_paper_ids or None,
-            mode=payload.mode,
-            trace_source="rag_eval_playground",
-            record_trace=payload.record,
-        )
+        try:
+            _, trace = await ddb_store.asearch_memory_with_trace(
+                cleaned,
+                max_search_results=payload.top_k,
+                allowed_paper_ids=payload.paper_ids or None,
+                excluded_paper_ids=payload.excluded_paper_ids or None,
+                mode=payload.mode,
+                trace_source="rag_eval_playground",
+                record_trace=payload.record,
+            )
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                status_code=504,
+                detail="Search backend timed out while running the RAG query. Please retry.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Search backend request failed: {type(exc).__name__}",
+            ) from exc
         return trace
 
     @app.post("/api/rag-evals/bm25/tokenize")

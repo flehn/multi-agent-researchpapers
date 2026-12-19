@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from paper_core.bm25 import reciprocal_rank_fusion, tokenize
+from paper_core.bm25 import reciprocal_rank_fusion, tokenize, tokenize_detailed
 
 logger = logging.getLogger(__name__)
 
@@ -905,6 +905,204 @@ class OpenSearchHybridSearchEngine:
         except Exception as exc:
             stats["error"] = str(exc)
         return stats
+
+    async def paper_chunk_counts(self, *, max_papers: int = 10000) -> dict[str, int]:
+        """Return exact live chunk counts per ``paper_id`` via a single OpenSearch terms agg."""
+        try:
+            resp = await self._request(
+                "POST",
+                f"/{self.index_name}/_search",
+                json_body={
+                    "size": 0,
+                    "aggs": {
+                        "by_paper": {
+                            "terms": {
+                                "field": "paper_id",
+                                "size": max(1, int(max_papers)),
+                            }
+                        }
+                    },
+                },
+                retry_on_timeout=True,
+            )
+            if resp.status_code == 404:
+                return {}
+            resp.raise_for_status()
+            data = resp.json()
+            buckets = (
+                data.get("aggregations", {}).get("by_paper", {}).get("buckets", [])
+                if isinstance(data, dict)
+                else []
+            )
+            return {
+                str(b["key"]): int(b.get("doc_count") or 0)
+                for b in buckets
+                if isinstance(b, dict) and b.get("key")
+            }
+        except Exception:
+            logger.warning("OpenSearch paper_chunk_counts aggregation failed.", exc_info=True)
+            return {}
+
+    async def list_chunks(
+        self,
+        *,
+        paper_id: str | None = None,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Fetch a bounded page of indexed chunks directly from OpenSearch (excluding vectors)."""
+        cap = max(1, int(limit))
+        query_body: dict[str, Any] = (
+            {"term": {"paper_id": paper_id}} if paper_id else {"match_all": {}}
+        )
+        resp = await self._request(
+            "POST",
+            f"/{self.index_name}/_search",
+            json_body={
+                "size": cap,
+                "track_total_hits": True,
+                "_source": {"excludes": ["vector"]},
+                "query": query_body,
+            },
+            retry_on_timeout=True,
+        )
+        if resp.status_code == 404:
+            return [], 0
+        resp.raise_for_status()
+        data = resp.json()
+        hits_obj = data.get("hits", {}) if isinstance(data, dict) else {}
+        total_raw = hits_obj.get("total", 0)
+        total_count = (
+            int(total_raw.get("value") or 0)
+            if isinstance(total_raw, dict)
+            else int(total_raw or 0)
+        )
+        rows: list[dict[str, Any]] = []
+        for item in hits_obj.get("hits") or []:
+            src = dict(item.get("_source") or {})
+            content = str(src.pop("content", "") or "")
+            key = str(src.get("_key") or item.get("_id") or "")
+            rows.append(
+                {
+                    "key": key,
+                    "paper_id": str(src.get("paper_id") or ""),
+                    "content": content,
+                    "metadata": src,
+                    "vector_dimensions": self.dimensions,
+                }
+            )
+        return rows, total_count
+
+    async def analyze_query(self, text: str) -> dict[str, Any]:
+        """Run live OpenSearch Lucene ``english`` analyzer and exact per-term DF/IDF lookup."""
+        t0 = time.perf_counter()
+        local_details = tokenize_detailed(text)
+        tokens: list[str] = []
+        analyzer_used = "english"
+        try:
+            resp = await self._request(
+                "POST",
+                f"/{self.index_name}/_analyze",
+                json_body={"analyzer": analyzer_used, "text": text},
+                retry_on_timeout=True,
+            )
+            if resp.status_code < 400:
+                data = resp.json()
+                tokens = [
+                    str(tok.get("token") or "")
+                    for tok in (data.get("tokens") or [])
+                    if isinstance(tok, dict) and tok.get("token")
+                ]
+        except Exception:
+            logger.warning("OpenSearch _analyze failed; using local tokenizer fallback.", exc_info=True)
+            analyzer_used = "local-fallback"
+
+        if not tokens:
+            tokens = list(local_details["tokens"])
+
+        unique_tokens = list(dict.fromkeys(tokens))[:25]
+        t_analyze = time.perf_counter()
+        n_docs = 0
+        try:
+            n_docs = await self.count_documents()
+        except Exception:
+            n_docs = 0
+
+        matched_terms: list[dict[str, Any]] = []
+        oov_terms: list[str] = []
+        if unique_tokens and n_docs > 0:
+            ndjson_lines: list[str] = []
+            for term in unique_tokens:
+                ndjson_lines.append(json.dumps({"index": self.index_name}, separators=(",", ":")))
+                ndjson_lines.append(
+                    json.dumps(
+                        {
+                            "size": 0,
+                            "track_total_hits": True,
+                            "query": {
+                                "bool": {
+                                    "should": [
+                                        {"term": {"content": term}},
+                                        {"term": {"title": term}},
+                                    ],
+                                    "minimum_should_match": 1,
+                                }
+                            },
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+            raw_body = ("\n".join(ndjson_lines) + "\n").encode("utf-8")
+            try:
+                ms_resp = await self._request(
+                    "POST",
+                    "/_msearch",
+                    raw_body=raw_body,
+                    content_type="application/x-ndjson",
+                    retry_on_timeout=True,
+                )
+                ms_resp.raise_for_status()
+                responses = ms_resp.json().get("responses") or []
+                for term, sub in zip(unique_tokens, responses, strict=False):
+                    total_raw = (sub.get("hits") or {}).get("total", 0) if isinstance(sub, dict) else 0
+                    df = (
+                        int(total_raw.get("value") or 0)
+                        if isinstance(total_raw, dict)
+                        else int(total_raw or 0)
+                    )
+                    if df > 0:
+                        idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+                        matched_terms.append(
+                            {
+                                "term": term,
+                                "df": df,
+                                "corpus_tf": 0,
+                                "idf": round(idf, 4),
+                            }
+                        )
+                    else:
+                        oov_terms.append(term)
+            except Exception:
+                logger.warning("OpenSearch _msearch DF lookup failed.", exc_info=True)
+                oov_terms = list(unique_tokens)
+        else:
+            oov_terms = list(unique_tokens)
+
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        analyze_ms = round((time.perf_counter() - t_analyze) * 1000.0, 2)
+        return {
+            "raw_query": text,
+            "analyzer": analyzer_used,
+            "backend": self.backend_name,
+            "tokens": tokens,
+            "unique_tokens": unique_tokens,
+            "removed_stopwords": local_details["removed_stopwords"],
+            "expanded_sub_tokens": local_details["expanded_sub_tokens"],
+            "matched_terms": matched_terms,
+            "oov_terms": oov_terms,
+            "corpus_doc_count": n_docs,
+            "load_ms": round(max(0.0, total_ms - analyze_ms), 2),
+            "analyze_ms": analyze_ms,
+        }
 
     @staticmethod
     def _build_bool_filter(

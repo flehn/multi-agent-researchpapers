@@ -1132,3 +1132,175 @@ async def test_opensearch_transient_timeout_retry_and_hybrid_branch_degradation(
         assert t2.rrf_results[0].key == "k_b"
 
 
+@pytest.mark.asyncio
+async def test_opensearch_live_overview_chunks_analyzer_and_bff_timeout(tmp_path: Path) -> None:
+    """Verify RAG evals overview uses live OpenSearch counts/chunks, truthful in_sync, complete
+    Lucene BM25 parameters (no missing stopwords_sample), fast _analyze/_msearch tokenizer, and
+    clean 504 response when OpenSearch times out.
+    """
+    from conftest import load_bff_create_app
+    from fastapi.testclient import TestClient
+    from paper_core.traces import LocalTraceStore
+
+    create_bff_app = load_bff_create_app()
+
+    timeout_mode = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if timeout_mode:
+            raise httpx.ReadTimeout("simulated OpenSearch timeout")
+        if request.method == "HEAD":
+            return httpx.Response(200)
+        if request.method == "PUT" and "/_search/pipeline/" in request.url.path:
+            return httpx.Response(200, json={"acknowledged": True})
+        if request.method == "POST" and request.url.path == "/_bulk":
+            return httpx.Response(200, json={"errors": False, "items": []})
+        if request.method == "POST" and request.url.path.endswith("/_delete_by_query"):
+            return httpx.Response(200, json={"deleted": 0})
+        if request.method == "GET" and request.url.path == "/paper_chunks/_stats/docs,store":
+            return httpx.Response(
+                200,
+                json={
+                    "_all": {
+                        "primaries": {
+                            "docs": {"count": 120, "deleted": 3},
+                            "store": {"size_in_bytes": 524_288},
+                        }
+                    }
+                },
+            )
+        if request.method == "GET" and request.url.path == "/paper_chunks/_count":
+            return httpx.Response(200, json={"count": 120})
+        if request.method == "POST" and request.url.path == "/paper_chunks/_analyze":
+            return httpx.Response(
+                200,
+                json={
+                    "tokens": [
+                        {"token": "agent"},
+                        {"token": "loop"},
+                        {"token": "brca1"},
+                    ]
+                },
+            )
+        if request.method == "POST" and request.url.path == "/_msearch":
+            return httpx.Response(
+                200,
+                json={
+                    "responses": [
+                        {"hits": {"total": {"value": 30}}},
+                        {"hits": {"total": {"value": 5}}},
+                        {"hits": {"total": {"value": 0}}},
+                    ]
+                },
+            )
+        if request.method == "POST" and request.url.path == "/paper_chunks/_search":
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("size") == 0 and "aggs" in body:
+                return httpx.Response(
+                    200,
+                    json={
+                        "aggregations": {
+                            "by_paper": {
+                                "buckets": [
+                                    {"key": "p_indexed", "doc_count": 12},
+                                ]
+                            }
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "hits": {
+                        "total": {"value": 12},
+                        "hits": [
+                            {
+                                "_id": "memory/papers/c1",
+                                "_source": {
+                                    "_key": "memory/papers/c1",
+                                    "paper_id": "p_indexed",
+                                    "title": "Indexed Paper",
+                                    "chunk_type": "profile",
+                                    "chunk_index": 0,
+                                    "content": "Agent loop verification profile.",
+                                },
+                            }
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        engine = OpenSearchHybridSearchEngine(
+            url="http://opensearch.local:9200",
+            index_name="paper_chunks",
+            dimensions=8,
+            http_client=client,
+        )
+        store = create_local_dynamodb_paper_store(
+            tmp_path / "os_overview",
+            embedder=LocalHashEmbedder(dimensions=8),
+            dimensions=8,
+            search_engine=engine,
+        )
+        # Save 2 papers: p_indexed has 12 chunks in OpenSearch; p_missing has 0
+        for pid, title in [("p_indexed", "Indexed Paper"), ("p_missing", "Missing Paper")]:
+            doc = parse_paper_bytes(f"Body text for {title}.".encode(), filename=f"{pid}.txt")
+            doc.metadata.paper_id = pid
+            doc.metadata.title = title
+            doc.metadata.status = "processed"
+            await store.asave(doc)
+
+        async def _forbid_local_bm25() -> BM25Index:
+            raise AssertionError("Must NOT load DynamoDB BM25 snapshot when OpenSearch is active!")
+
+        store._load_bm25_index = _forbid_local_bm25  # type: ignore[method-assign]
+
+        # 1. Overview uses live OpenSearch counts + chunks and complete BM25 parameters
+        ov = await store.abuild_rag_evals_overview(include_chunks=True, chunk_limit=20)
+        assert ov["total_chunks"] == 120
+        assert ov["total_vector_chunks"] == 120
+        assert ov["total_lexical_chunks"] == 120
+        assert len(ov["chunks"]) == 1
+        assert ov["chunks"][0]["vector_indexed"] is True
+        assert ov["chunks"][0]["lexical_indexed"] is True
+        docs_by_id = {d["paper_id"]: d for d in ov["documents"]}
+        assert docs_by_id["p_indexed"]["vector_chunk_count"] == 12
+        assert docs_by_id["p_indexed"]["lexical_chunk_count"] == 12
+        assert docs_by_id["p_indexed"]["in_sync"] is True
+        assert docs_by_id["p_missing"]["vector_chunk_count"] == 0
+        assert docs_by_id["p_missing"]["in_sync"] is False
+        # Tab 4 safety: stopwords_sample and Lucene parameters MUST always be present
+        params = ov["bm25_index"]["parameters"]
+        assert params["k1"] == 1.2 and params["b"] == 0.75
+        assert isinstance(params["stopwords_sample"], list) and len(params["stopwords_sample"]) > 0
+
+        # 2. aanalyze_bm25_query delegates to OpenSearch _analyze + _msearch without loading local BM25
+        tok = await store.aanalyze_bm25_query("agent loops BRCA1")
+        assert tok["analyzer"] == "english"
+        assert tok["corpus_doc_count"] == 120
+        assert [m["term"] for m in tok["matched_terms"]] == ["agent", "loop"]
+        assert tok["oov_terms"] == ["brca1"]
+
+        # 3. BFF /api/rag-evals/search returns clean 504 on OpenSearch ReadTimeout
+        timeout_mode = True
+        bff_client = TestClient(
+            create_bff_app(
+                aws_region="eu-north-1",
+                agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+                require_auth=False,
+                agentcore_client=type("D", (), {"invoke_agent_runtime": lambda self, **kw: {"response": b"{}"}})(),
+                paper_store=store,
+                trace_store=LocalTraceStore(tmp_path / "traces"),
+            )
+        )
+        resp = bff_client.post(
+            "/api/rag-evals/search",
+            json={"query": "agent loop", "mode": "keyword", "top_k": 5, "record": False},
+        )
+        assert resp.status_code == 504
+        assert "timed out" in resp.json()["detail"].lower()
+
+
+

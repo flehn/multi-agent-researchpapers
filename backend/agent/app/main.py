@@ -1477,15 +1477,26 @@ def create_app(
         cleaned = payload.query.strip()
         if not cleaned:
             raise HTTPException(status_code=400, detail="query must not be empty.")
-        _, trace = await store.asearch_memory_with_trace(
-            cleaned,
-            max_search_results=payload.top_k,
-            allowed_paper_ids=payload.paper_ids or None,
-            excluded_paper_ids=payload.excluded_paper_ids or None,
-            mode=payload.mode,
-            trace_source="rag_eval_playground",
-            record_trace=payload.record,
-        )
+        try:
+            _, trace = await store.asearch_memory_with_trace(
+                cleaned,
+                max_search_results=payload.top_k,
+                allowed_paper_ids=payload.paper_ids or None,
+                excluded_paper_ids=payload.excluded_paper_ids or None,
+                mode=payload.mode,
+                trace_source="rag_eval_playground",
+                record_trace=payload.record,
+            )
+        except httpx.TimeoutException as exc:
+            raise HTTPException(
+                status_code=504,
+                detail="Search backend timed out while running the RAG query. Please retry.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Search backend request failed: {type(exc).__name__}",
+            ) from exc
         return trace
 
     @app.post("/rag-evals/bm25/tokenize")

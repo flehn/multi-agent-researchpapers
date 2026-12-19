@@ -2948,6 +2948,10 @@ class DynamoDBPaperStore(PaperStore):
 
     async def aanalyze_bm25_query(self, text: str) -> dict[str, Any]:
         """Tokenize and score-inspect an arbitrary query against the live BM25 index."""
+        if self.search_engine is not None:
+            analyze_fn = getattr(self.search_engine, "analyze_query", None)
+            if callable(analyze_fn):
+                return await analyze_fn(text)
         t0 = time.perf_counter()
         index = await self._load_bm25_index()
         load_ms = round((time.perf_counter() - t0) * 1000, 2)
