@@ -32,8 +32,8 @@
     "reranker_skip_margin": 0.0,
     "search_engine_backend": "opensearch",
     "crawl_max_depth": 1,
-    "crawl_max_papers": 15,
-    "crawl_max_refs_per_paper": 10,
+    "crawl_max_papers": 200,
+    "crawl_max_refs_per_paper": 200,
     "crawl_max_active_jobs": 2,
     "auth_callback_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"],
     "auth_logout_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"]

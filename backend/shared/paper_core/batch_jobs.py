@@ -80,8 +80,8 @@ class BatchIngestionJob(BaseModel):
     seed_paper_id: str | None = None
     seed_paper_title: str = ""
     max_depth: int = 1
-    max_papers: int = 15
-    max_refs_per_paper: int = 10
+    max_papers: int = 200
+    max_refs_per_paper: int = 200
     current_depth: int = 0
     cancelled: bool = False
     crawled_paper_ids: list[str] = Field(default_factory=list)

@@ -194,9 +194,9 @@ class Settings(BaseSettings):
     reference_crawler_base_url: str = "https://openrouter.ai/api/v1"
     reference_crawler_model_id: str = DEFAULT_MAIN_MODEL_ID
     reference_crawler_fallback_model_id: str = "thinkingmachines/inkling-2-mini"
-    reference_crawler_max_depth: int = Field(default=3, ge=1, le=6)
-    reference_crawler_max_papers: int = Field(default=150, ge=1, le=500)
-    reference_crawler_max_refs_per_paper: int = Field(default=25, ge=1, le=100)
+    reference_crawler_max_depth: int = Field(default=1, ge=1, le=6)
+    reference_crawler_max_papers: int = Field(default=200, ge=1, le=500)
+    reference_crawler_max_refs_per_paper: int = Field(default=200, ge=1, le=500)
     reference_crawler_max_turns: int = Field(default=12, ge=1, le=30)
     reference_crawler_max_tool_calls: int = Field(default=40, ge=1, le=120)
     reference_crawler_max_total_tokens: int = Field(default=96000, ge=256)

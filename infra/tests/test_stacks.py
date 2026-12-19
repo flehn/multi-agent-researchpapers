@@ -333,8 +333,8 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert bff_env["BATCH_WORKER_LOG_GROUP_NAME"] == "/aws/lambda/paper-qa-prod-batch-ingestion-worker"
     assert bff_env["AUTO_CRAWL_REFERENCES"] == "true"
     assert bff_env["CRAWL_MAX_DEPTH"] == "1"
-    assert bff_env["CRAWL_MAX_PAPERS"] == "15"
-    assert bff_env["CRAWL_MAX_REFS_PER_PAPER"] == "10"
+    assert bff_env["CRAWL_MAX_PAPERS"] == "200"
+    assert bff_env["CRAWL_MAX_REFS_PER_PAPER"] == "200"
     assert bff_env["CRAWL_MAX_ACTIVE_JOBS"] == "2"
     assert bff_env["ASYNC_FACT_EXTRACTION"] == "true"
     assert "INGESTION_QUEUE_URL" in bff_env

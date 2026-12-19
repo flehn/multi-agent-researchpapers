@@ -440,7 +440,7 @@ def extract_reference_candidates(
     # Sort by priority descending, preserving original reference order for ties.
     scored.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
     total_detected = len(scored)
-    cap = max(1, min(max_refs, 100))
+    cap = max(1, min(max_refs, 500))
     selected = [cand for _, _, cand in scored[:cap]]
     truncated = max(0, total_detected - len(selected))
 

@@ -107,7 +107,7 @@ class InvocationRequest(BaseModel):
     paper_id: str | None = None
     job_id: str | None = None
     depth: int = Field(default=0, ge=0, le=10)
-    max_refs_per_paper: int | None = Field(default=None, ge=1, le=100)
+    max_refs_per_paper: int | None = Field(default=None, ge=1, le=500)
     filename: str | None = None
     content_type: str | None = None
     file_b64: str | None = None

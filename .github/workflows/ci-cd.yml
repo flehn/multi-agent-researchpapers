@@ -360,8 +360,8 @@ jobs:
             -c bff_memory_mib=2048 \
             -c bff_min_capacity=2 \
             -c crawl_max_depth=1 \
-            -c crawl_max_papers=15 \
-            -c crawl_max_refs_per_paper=10 \
+            -c crawl_max_papers=200 \
+            -c crawl_max_refs_per_paper=200 \
             -c crawl_max_active_jobs=2 \
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \

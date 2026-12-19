@@ -179,7 +179,7 @@ class BatchIngestRequest(BaseModel):
 class ReferenceCrawlRequest(BaseModel):
     max_depth: int | None = Field(default=None, ge=1, le=6)
     max_papers: int | None = Field(default=None, ge=1, le=500)
-    max_refs_per_paper: int | None = Field(default=None, ge=1, le=100)
+    max_refs_per_paper: int | None = Field(default=None, ge=1, le=500)
 
 
 class RagEvalSearchRequest(BaseModel):
@@ -442,8 +442,8 @@ def create_app(
         else os.getenv("AUTO_CRAWL_REFERENCES", "true").lower() == "true"
     )
     default_crawl_max_depth = max(1, min(int(os.getenv("CRAWL_MAX_DEPTH", "1")), 6))
-    default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "15")), 500))
-    default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "10")), 100))
+    default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "200")), 500))
+    default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "200")), 500))
     crawl_max_active_per_user = max(1, int(os.getenv("CRAWL_MAX_ACTIVE_JOBS", "2")))
     crawl_max_active_global = max(
         crawl_max_active_per_user,

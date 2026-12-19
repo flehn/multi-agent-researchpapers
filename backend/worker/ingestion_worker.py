@@ -45,9 +45,9 @@ from botocore.exceptions import ClientError
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-DEFAULT_MAX_DEPTH = 3
-DEFAULT_MAX_PAPERS = 150
-DEFAULT_MAX_REFS_PER_PAPER = 25
+DEFAULT_MAX_DEPTH = 1
+DEFAULT_MAX_PAPERS = 200
+DEFAULT_MAX_REFS_PER_PAPER = 200
 PAPERS_CATALOG_PK = "papers/catalog"
 _NON_SAVED_RELEASE_STATUSES = frozenset({"failed", "rejected", "paywalled", "duplicate", "cancelled"})
 

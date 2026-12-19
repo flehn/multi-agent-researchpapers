@@ -1088,8 +1088,8 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
         assert cfg["aws_infrastructure"]["auto_crawl_defaults"] == {
             "enabled": True,
             "max_depth": 1,
-            "max_papers": 15,
-            "max_refs_per_paper": 10,
+            "max_papers": 200,
+            "max_refs_per_paper": 200,
             "max_active_jobs_per_user": 2,
             "max_active_jobs_global": 3,
         }
@@ -1107,13 +1107,13 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
     assert r_disabled.status_code == 200
     assert len(sent_sqs) == 0
 
-    # 2. First two active crawls succeed with lowered defaults (depth=1, max_papers=15, max_refs=10)
+    # 2. First two active crawls succeed with default limits (depth=1, max_papers=200, max_refs=200)
     r1 = client.post("/api/papers/link", json={"url": "https://arxiv.org/abs/2401.10001"})
     assert r1.status_code == 200
     assert len(sent_sqs) == 1
     assert sent_sqs[0]["max_depth"] == 1
-    assert sent_sqs[0]["max_papers"] == 15
-    assert sent_sqs[0]["max_refs_per_paper"] == 10
+    assert sent_sqs[0]["max_papers"] == 200
+    assert sent_sqs[0]["max_refs_per_paper"] == 200
 
     r2 = client.post("/api/papers/link", json={"url": "https://arxiv.org/abs/2401.10002"})
     assert r2.status_code == 200

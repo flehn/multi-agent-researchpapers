@@ -160,7 +160,7 @@ def _merge_and_dedup_candidates(
     """Merge agent-resolved candidates (primary) with deterministic candidates (secondary)."""
     seen: set[str] = set(exclude_keys)
     merged: list[ReferenceCandidate] = []
-    cap = max(1, min(max_refs, 100))
+    cap = max(1, min(max_refs, 500))
 
     for cand in (*primary, *secondary):
         if len(merged) >= cap:
@@ -230,7 +230,8 @@ def build_reference_crawler_tools(
                 "truncated_count": extraction.truncated_count,
                 "references_md_path": stash_paths["references_md_path"],
                 "candidates_json_path": stash_paths["candidates_json_path"],
-                "candidates_preview": cand_dicts[:max_refs_per_paper],
+                # Keep tool-response preview compact (full list is persisted in candidates_json_path and merged deterministically).
+                "candidates_preview": cand_dicts[: min(max_refs_per_paper, 25)],
                 "references_text_preview": extraction.references_section_text[:3000],
             }
         )
@@ -320,7 +321,7 @@ def build_reference_crawler_tools(
             seen |= keys
             normalized_new.append(cand.model_dump(mode="json"))
 
-        combined = (existing + normalized_new)[: max(1, min(max_refs_per_paper, 100))]
+        combined = (existing + normalized_new)[: max(1, min(max_refs_per_paper, 500))]
         wm.put("discovered_references", combined, author=REFERENCE_CRAWLER_AGENT_NAME)
 
         # Persist discovered references into Stash as durable per-session memory.

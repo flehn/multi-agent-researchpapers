@@ -44,8 +44,8 @@ class PlatformConfig:
     async_ingestion_max_concurrency: int = 10
     auto_crawl_references: bool = True
     crawl_max_depth: int = 1
-    crawl_max_papers: int = 15
-    crawl_max_refs_per_paper: int = 10
+    crawl_max_papers: int = 200
+    crawl_max_refs_per_paper: int = 200
     crawl_max_active_jobs: int = 2
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
@@ -180,10 +180,10 @@ class PlatformConfig:
                 1, min(6, int(scope.node.try_get_context("crawl_max_depth") or 1))
             ),
             crawl_max_papers=max(
-                1, min(500, int(scope.node.try_get_context("crawl_max_papers") or 15))
+                1, min(500, int(scope.node.try_get_context("crawl_max_papers") or 200))
             ),
             crawl_max_refs_per_paper=max(
-                1, min(100, int(scope.node.try_get_context("crawl_max_refs_per_paper") or 10))
+                1, min(500, int(scope.node.try_get_context("crawl_max_refs_per_paper") or 200))
             ),
             crawl_max_active_jobs=max(
                 1, min(20, int(scope.node.try_get_context("crawl_max_active_jobs") or 2))

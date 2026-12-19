@@ -63,7 +63,7 @@ flowchart TB
 
 > **Configurable toggles** (in `infra/cdk.json` / `infra/config.py`):
 > - **In-VPC Amazon OpenSearch Service** (`search_engine_backend=opensearch`, `enable_opensearch=true` by default) for sub-100ms hybrid BM25 + HNSW k-NN retrieval; set `-c search_engine_backend=dynamodb` to run without OpenSearch.
-> - **Async SQS ingestion & fact extraction** (`enable_async_ingestion=true`, `ASYNC_FACT_EXTRACTION=true`) with DLQ and bounded reference crawling (`crawl_max_depth=1`, `crawl_max_papers=15`, `crawl_max_refs_per_paper=10`, `crawl_max_active_jobs=2`).
+> - **Async SQS ingestion & fact extraction** (`enable_async_ingestion=true`, `ASYNC_FACT_EXTRACTION=true`) with DLQ and bounded reference crawling (`crawl_max_depth=1`, `crawl_max_papers=200`, `crawl_max_refs_per_paper=200`, `crawl_max_active_jobs=2`).
 > - **Isolated Python REPL sandbox** (`SANDBOX_BACKEND=agentcore|docker|ssh`) using AgentCore Code Interpreter, Docker, or SSH.
 
 ---
@@ -79,7 +79,7 @@ flowchart TB
    - Every URL, direct upload, or S3 staged upload is screened by **`gemini-decision-2`** (ingestion gatekeeper) and evaluated by the multimodal VLM agent.
    - `save_paper(...)` extracts overlapping text chunks and embedded PDF figures/pages via PyMuPDF, persists documents, visuals, and raw bytes via **`strands-dynamodb-storage` (`DynamoDBStorage` with automatic S3 offload >380 KB)**, indexes dense + lexical chunks into **Amazon OpenSearch Service** (reusing existing vectors or skipping reference-only dense embeddings), and stages temporary full-text files via a lightweight, self-cleaning `LocalStagingWorkspace` (no `StrandsStash` dependency).
    - Post-ingest **verified fact extraction** runs asynchronously via SQS (`task_type="extract_facts"` -> `BatchIngestionWorker` -> AgentCore `extract_facts`), keeping upload latency fast while populating the curated Feed with verbatim-grounded findings and cross-paper synthesis.
-   - Optional post-upload **reference discovery** runs through the same SQS worker with strict per-user active job caps (`CRAWL_MAX_ACTIVE_JOBS=2`) and bounded fan-out (`depth=1`, `max_papers=15`, `max_refs=10`) plus cancellation support.
+   - Optional post-upload **reference discovery** runs through the same SQS worker with strict per-user active job caps (`CRAWL_MAX_ACTIVE_JOBS=2`) and bounded fan-out (`depth=1`, `max_papers=200`, `max_refs=200`) plus cancellation support.
 
 3. **Hybrid OpenSearch Retrieval, Cohere + Gemma/Gemini Reranking & Q&A**:
    - **Hybrid retrieval** (`SEARCH_ENGINE_BACKEND=opensearch`, `RETRIEVAL_MODE=hybrid`): queries run parallel BM25 keyword search and 2048-d HNSW cosine k-NN search over `paper_chunks` in Amazon OpenSearch Service (with SigV4 auth and metadata pre-filtering), or fall back cleanly to the slimmed DynamoDB-native hybrid engine for local development.

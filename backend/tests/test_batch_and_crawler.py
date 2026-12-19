@@ -504,13 +504,13 @@ def test_bff_link_and_multi_paper_auto_crawl(
     )
     client = TestClient(app)
 
-    # 1. Sync POST /api/papers/link auto-triggers crawl with lowered defaults (depth=1, max_papers=15, max_refs=10)
+    # 1. Sync POST /api/papers/link auto-triggers crawl with defaults (depth=1, max_papers=200, max_refs=200)
     r_sync = client.post("/api/papers/link", json={"url": "https://arxiv.org/pdf/2609.09233"})
     assert r_sync.status_code == 200 and r_sync.json()["paper_id"] == "p-link-sync-1"
     assert len(sent_single) == 1
     assert sent_single[0]["task_type"] == "crawl_references"
     assert sent_single[0]["paper_id"] == "p-link-sync-1"
-    assert sent_single[0]["max_depth"] == 1 and sent_single[0]["max_papers"] == 15 and sent_single[0]["max_refs_per_paper"] == 10
+    assert sent_single[0]["max_depth"] == 1 and sent_single[0]["max_papers"] == 200 and sent_single[0]["max_refs_per_paper"] == 200
 
     # 2. Streaming POST /api/papers/link/stream emits batch_job_created and enqueues crawl_references
     r_stream = client.post("/api/papers/link/stream", json={"url": "https://www.alphaxiv.org/abs/2612.13801"})
@@ -844,4 +844,30 @@ def test_worker_handles_background_cross_paper_synthesis_in_isolated_session() -
         agentcore_client=ac,
         agent_runtime_arn=arn,
     )
+
+
+def test_reference_extraction_and_crawl_caps_support_200_refs() -> None:
+    from app.agents.reference_crawler_agent import _merge_and_dedup_candidates
+    from app.main import InvocationRequest
+    from paper_core.references import extract_reference_candidates
+
+    lines = ["References"]
+    for i in range(1, 136):
+        lines.append(
+            f"[{i}] Author {i}. Paper Title Number {i} on Agent Systems. "
+            f"arXiv:2601.{i:05d}, 2026."
+        )
+    text = "\n".join(lines)
+
+    res = extract_reference_candidates(text, max_refs=200)
+    assert res.total_detected == 135
+    assert len(res.candidates) == 135
+    assert res.truncated_count == 0
+
+    merged = _merge_and_dedup_candidates([], res.candidates, exclude_keys=set(), max_refs=200)
+    assert len(merged) == 135
+
+    req = InvocationRequest(action="crawl_references", paper_id="seed-1", max_refs_per_paper=200)
+    assert req.max_refs_per_paper == 200
+
 
