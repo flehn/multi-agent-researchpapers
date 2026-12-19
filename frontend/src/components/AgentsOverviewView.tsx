@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import {
+import type {
   AgentDefinitionSpec,
   AgentRole,
   AgentSkillSpec,
@@ -7,6 +7,12 @@ import {
   AgentsOverviewResponse,
   ExecutionTraceRecord,
 } from "../lib/api";
+import {
+  AGENT_ROLE_META,
+  formatAgentLabel,
+  formatPluginDisplay,
+  getActionMeta,
+} from "../lib/observabilityDescriptions";
 
 interface Props {
   overview: AgentsOverviewResponse | null;
@@ -20,28 +26,14 @@ interface Props {
   onRefresh: () => void;
 }
 
-const ROLE_LABELS: Record<AgentRole, string> = {
-  orchestrator: "Orchestrator",
-  specialist: "Specialist",
-  pipeline: "Pipeline",
-  control_plane: "Control Plane",
-};
-
-const ROLE_PILL_CLASS: Record<AgentRole, string> = {
-  orchestrator: "skill-activated",
-  specialist: "tool",
-  pipeline: "middleware",
-  control_plane: "decision",
-};
-
 const CATEGORY_LABELS: Record<AgentToolCategory, string> = {
   library: "Library & Q&A",
-  ingestion: "Ingestion",
-  subagent: "Subagent",
-  vended: "Strands Vended",
-  mcp: "External MCP",
-  control_plane: "Decision API",
-  pipeline: "Pipeline",
+  ingestion: "Paper Import",
+  subagent: "Delegates to Specialist",
+  vended: "Built-in Utilities",
+  mcp: "External Search",
+  control_plane: "Safety & Routing",
+  pipeline: "Background Pipeline",
 };
 
 const CATEGORY_PILL_CLASS: Record<AgentToolCategory, string> = {
@@ -79,6 +71,14 @@ export function AgentsOverviewView({
   const agents = overview?.agents ?? [];
   const skills = overview?.skills ?? [];
 
+  const agentsById = useMemo(() => {
+    const map = new Map<string, AgentDefinitionSpec>();
+    for (const a of agents) {
+      map.set(a.agent_id, a);
+    }
+    return map;
+  }, [agents]);
+
   const skillsByName = useMemo(() => {
     const map = new Map<string, AgentSkillSpec>();
     for (const s of skills) {
@@ -92,6 +92,7 @@ export function AgentsOverviewView({
     return agents.filter((agent) => {
       if (roleFilter !== "all" && agent.role !== roleFilter) return false;
       if (!q) return true;
+      const friendlyName = formatAgentLabel(agent.agent_id, agentsById);
       const toolsText = agent.tools.map((t) => `${t.name} ${t.description} ${t.category}`).join(" ");
       const skillsText = agent.skill_names
         .map((n) => {
@@ -100,10 +101,10 @@ export function AgentsOverviewView({
         })
         .join(" ");
       const hay =
-        `${agent.agent_id} ${agent.display_name} ${agent.role} ${agent.summary} ${agent.model_id} ${agent.provider} ${agent.actions.join(" ")} ${agent.system_prompt} ${toolsText} ${skillsText}`.toLowerCase();
+        `${agent.agent_id} ${friendlyName} ${agent.display_name} ${agent.role} ${agent.summary} ${agent.model_id} ${agent.provider} ${agent.actions.join(" ")} ${agent.system_prompt} ${toolsText} ${skillsText}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [agents, roleFilter, search, skillsByName]);
+  }, [agents, agentsById, roleFilter, search, skillsByName]);
 
   const filteredSkills = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -203,23 +204,23 @@ export function AgentsOverviewView({
             className={viewMode === "agents" ? "seg-btn active" : "seg-btn"}
             onClick={() => setViewMode("agents")}
           >
-            Agents Roster ({filteredAgents.length})
+            AI Agents ({filteredAgents.length})
           </button>
           <button
             type="button"
             className={viewMode === "skills" ? "seg-btn active" : "seg-btn"}
             onClick={() => setViewMode("skills")}
           >
-            Skills Library ({filteredSkills.length})
+            Workflow Skills ({filteredSkills.length})
           </button>
         </div>
 
         <div className="agents-overview-summary-pills">
           <span className="layer-pill skill-activated">
-            {totalEnabledAgents}/{agents.length} enabled
+            {totalEnabledAgents}/{agents.length} active
           </span>
-          <span className="layer-pill tool">{totalUniqueTools} unique tools</span>
-          <span className="layer-pill skill">{skills.length} bundled/loaded skills</span>
+          <span className="layer-pill tool">{totalUniqueTools} tools</span>
+          <span className="layer-pill skill">{skills.length} skills</span>
         </div>
       </div>
 
@@ -233,27 +234,35 @@ export function AgentsOverviewView({
                 const stats = traceCountByAgent[agent.agent_id] ?? { total: 0, issues: 0 };
                 const enabledToolsCount = agent.tools.filter((t) => t.enabled).length;
                 const isSelected = selectedAgent?.agent_id === agent.agent_id;
+                const roleMeta = AGENT_ROLE_META[agent.role];
+                const displayName = formatAgentLabel(agent.agent_id, agentsById);
                 return (
                   <button
                     key={agent.agent_id}
                     type="button"
-                    className={isSelected ? "trace-row agent-roster-row active" : "trace-row agent-roster-row"}
+                    className={
+                      isSelected ? "trace-row agent-roster-row active" : "trace-row agent-roster-row"
+                    }
                     onClick={() => {
                       setSelectedAgentId(agent.agent_id);
                       setToolCategoryFilter("all");
                     }}
                   >
                     <div className="trace-row-top">
-                      <span className={`layer-pill ${ROLE_PILL_CLASS[agent.role]}`}>
-                        {ROLE_LABELS[agent.role]}
+                      <span
+                        className={`layer-pill ${roleMeta.pillClass}`}
+                        title={roleMeta.description}
+                      >
+                        {roleMeta.label}
                       </span>
                       <span className={`status-pill ${agent.enabled ? "ok" : "rejected"}`}>
-                        {agent.enabled ? "enabled" : "disabled"}
+                        {agent.enabled ? "Active" : "Disabled"}
                       </span>
-                      <span className="muted-sm">{stats.total} traces</span>
+                      <span className="muted-sm">
+                        {stats.total} {stats.total === 1 ? "run" : "runs"}
+                      </span>
                     </div>
-                    <div className="agent-roster-name">{agent.display_name}</div>
-                    <code className="agent-roster-id">{agent.agent_id}</code>
+                    <div className="agent-roster-name">{displayName}</div>
                     <div className="agent-roster-summary">{agent.summary}</div>
                     <div className="trace-row-meta">
                       <span className="agent-roster-model" title={agent.model_id}>
@@ -272,36 +281,52 @@ export function AgentsOverviewView({
 
           <div className="trace-detail agent-inspector-detail">
             {!selectedAgent ? (
-              <p className="muted">Select an agent on the left to inspect its tools, prompt, and skills.</p>
+              <p className="muted">
+                Select an agent on the left to see what it does, which tools it uses, and its
+                runtime limits.
+              </p>
             ) : (
               <>
-                <div className="trace-detail-head">
-                  <div>
-                    <div className="agent-detail-title-row">
-                      <h3>{selectedAgent.display_name}</h3>
-                      <code className="action-tag">{selectedAgent.agent_id}</code>
-                      <span className={`layer-pill ${ROLE_PILL_CLASS[selectedAgent.role]}`}>
-                        {ROLE_LABELS[selectedAgent.role]}
-                      </span>
-                      <span className={`status-pill ${selectedAgent.enabled ? "ok" : "rejected"}`}>
-                        {selectedAgent.enabled ? "enabled" : "disabled"}
-                      </span>
+                {(() => {
+                  const roleMeta = AGENT_ROLE_META[selectedAgent.role];
+                  const displayName = formatAgentLabel(selectedAgent.agent_id, agentsById);
+                  return (
+                    <div className="trace-detail-head">
+                      <div>
+                        <div className="agent-detail-title-row">
+                          <h3>{displayName}</h3>
+                          <span
+                            className={`layer-pill ${roleMeta.pillClass}`}
+                            title={roleMeta.description}
+                          >
+                            {roleMeta.label}
+                          </span>
+                          <span
+                            className={`status-pill ${selectedAgent.enabled ? "ok" : "rejected"}`}
+                          >
+                            {selectedAgent.enabled ? "Active" : "Disabled"}
+                          </span>
+                        </div>
+                        <p className="agent-detail-summary">{selectedAgent.summary}</p>
+                        <p className="muted-sm" style={{ margin: "0.2rem 0 0" }}>
+                          {roleMeta.description} · Internal ID: <code>{selectedAgent.agent_id}</code>
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn secondary btn-sm"
+                        onClick={() => onSelectTracesForAgent(selectedAgent.agent_id)}
+                      >
+                        See runs ({traceCountByAgent[selectedAgent.agent_id]?.total ?? 0}) →
+                      </button>
                     </div>
-                    <p className="agent-detail-summary">{selectedAgent.summary}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn secondary btn-sm"
-                    onClick={() => onSelectTracesForAgent(selectedAgent.agent_id)}
-                  >
-                    View traces ({traceCountByAgent[selectedAgent.agent_id]?.total ?? 0}) →
-                  </button>
-                </div>
+                  );
+                })()}
 
-                {/* Model, Invocation & Runtime Configuration Grid */}
+                {/* Model, Invocation, Plugins & Limits Grid */}
                 <div className="agent-meta-grid">
                   <div className="agent-meta-card">
-                    <span className="agent-meta-label">Model &amp; Provider</span>
+                    <span className="agent-meta-label">AI Model</span>
                     <div className="agent-meta-val">
                       <code>{selectedAgent.model_id || "—"}</code>
                       {selectedAgent.provider && (
@@ -310,7 +335,7 @@ export function AgentsOverviewView({
                     </div>
                     {selectedAgent.fallback_model_id && (
                       <div className="muted-sm">
-                        Fallback: <code>{selectedAgent.fallback_model_id}</code>
+                        Backup model: <code>{selectedAgent.fallback_model_id}</code>
                       </div>
                     )}
                     {selectedAgent.secondary_model_id && (
@@ -321,30 +346,44 @@ export function AgentsOverviewView({
                   </div>
 
                   <div className="agent-meta-card">
-                    <span className="agent-meta-label">Actions &amp; Entrypoints</span>
+                    <span className="agent-meta-label">Tasks Handled</span>
                     <div className="agent-pill-wrap">
-                      {selectedAgent.actions.map((act) => (
-                        <span key={act} className="action-tag agent-chip">
-                          {act}
-                        </span>
-                      ))}
+                      {selectedAgent.actions.map((act) => {
+                        const meta = getActionMeta(act);
+                        return (
+                          <span
+                            key={act}
+                            className="obs-micro-tag"
+                            title={`${act}: ${meta.description}`}
+                          >
+                            {meta.shortLabel}
+                          </span>
+                        );
+                      })}
                     </div>
                     {selectedAgent.invoked_by.length > 0 && (
                       <div className="muted-sm">
-                        Invoked by: {selectedAgent.invoked_by.join(" · ")}
+                        Triggered by: {selectedAgent.invoked_by.join(" · ")}
                       </div>
                     )}
                   </div>
 
                   <div className="agent-meta-card">
-                    <span className="agent-meta-label">Plugins &amp; Memory</span>
-                    <div className="agent-pill-wrap">
+                    <span className="agent-meta-label">Safety &amp; Memory Helpers</span>
+                    <div className="agent-pill-wrap obs-plugin-wrap">
                       {selectedAgent.plugins.length > 0 ? (
-                        selectedAgent.plugins.map((pl) => (
-                          <span key={pl} className="layer-pill middleware">
-                            {pl}
-                          </span>
-                        ))
+                        selectedAgent.plugins.map((pl) => {
+                          const info = formatPluginDisplay(pl);
+                          return (
+                            <span
+                              key={pl}
+                              className="obs-plugin-pill"
+                              title={`${info.raw}: ${info.description}`}
+                            >
+                              {info.label}
+                            </span>
+                          );
+                        })
                       ) : (
                         <span className="muted-sm">None</span>
                       )}
@@ -352,7 +391,7 @@ export function AgentsOverviewView({
                   </div>
 
                   <div className="agent-meta-card">
-                    <span className="agent-meta-label">Runtime Limits</span>
+                    <span className="agent-meta-label">Safety Limits</span>
                     <dl className="agent-limits-dl">
                       {Object.entries(selectedAgent.limits).map(([k, v]) => (
                         <div key={k} className="agent-limit-row">
@@ -368,7 +407,8 @@ export function AgentsOverviewView({
                 <details className="detail-section trace-inspector-panel" open>
                   <summary className="trace-panel-summary">
                     <span className="trace-panel-title">
-                      Tools &amp; Capabilities ({selectedAgent.tools.filter((t) => t.enabled).length} active
+                      Tools &amp; Capabilities ({selectedAgent.tools.filter((t) => t.enabled).length}{" "}
+                      active
                       {selectedAgent.tools.some((t) => !t.enabled)
                         ? ` / ${selectedAgent.tools.length} total`
                         : ""}
@@ -431,7 +471,8 @@ export function AgentsOverviewView({
                                 className="link-inline-btn agent-delegate-btn"
                                 onClick={() => jumpToAgent(tool.delegates_to_agent!)}
                               >
-                                Delegates to {tool.delegates_to_agent} →
+                                Hands off to {formatAgentLabel(tool.delegates_to_agent, agentsById)}{" "}
+                                →
                               </button>
                             )}
                           </div>
@@ -445,8 +486,7 @@ export function AgentsOverviewView({
                         open={toolCategoryFilter === "mcp"}
                       >
                         <summary>
-                          External Academic Search MCP Tools ({visibleTools.mcp.length} from{" "}
-                          <code>openags/paper-search-mcp</code>)
+                          External Academic Search Tools ({visibleTools.mcp.length})
                           {visibleTools.mcp.every((t) => !t.enabled) && " · disabled"}
                         </summary>
                         <div className="agent-mcp-pills">
@@ -465,52 +505,6 @@ export function AgentsOverviewView({
                   </div>
                 </details>
 
-                {/* System Prompt Section */}
-                <details className="detail-section trace-inspector-panel" open>
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">System Prompt</span>
-                    <span className="trace-panel-meta">
-                      <span className="layer-pill">
-                        {selectedAgent.system_prompt.length.toLocaleString()} chars
-                      </span>
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    <div className="trace-panel-actions">
-                      <span className="muted-sm">
-                        Live base prompt loaded from backend source code
-                      </span>
-                      <button
-                        type="button"
-                        className="text-toggle-btn"
-                        onClick={() =>
-                          void handleCopy(
-                            `prompt:${selectedAgent.agent_id}`,
-                            selectedAgent.system_prompt
-                          )
-                        }
-                      >
-                        {copiedKey === `prompt:${selectedAgent.agent_id}`
-                          ? "Copied!"
-                          : "Copy prompt"}
-                      </button>
-                    </div>
-                    <pre className="code-block trace-system-prompt agent-prompt-block">
-                      {selectedAgent.system_prompt || "(no prompt configured)"}
-                    </pre>
-                    {selectedAgent.dynamic_prompt_notes.length > 0 && (
-                      <div className="agent-dynamic-notes">
-                        <strong>Dynamic Runtime Prompt Additions:</strong>
-                        <ul>
-                          {selectedAgent.dynamic_prompt_notes.map((note, idx) => (
-                            <li key={idx}>{note}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </div>
-                </details>
-
                 {/* Skills Section */}
                 <details
                   className="detail-section trace-inspector-panel"
@@ -518,15 +512,15 @@ export function AgentsOverviewView({
                 >
                   <summary className="trace-panel-summary">
                     <span className="trace-panel-title">
-                      Skills ({selectedAgentSkills.length})
+                      Workflow Skills ({selectedAgentSkills.length})
                     </span>
                     <span className="trace-panel-meta">
                       {selectedAgentSkills.length > 0 ? (
                         <span className="layer-pill skill">
-                          {selectedAgentSkills.length} loaded
+                          {selectedAgentSkills.length} available
                         </span>
                       ) : (
-                        <span className="muted-sm">prompt-driven</span>
+                        <span className="muted-sm">Specialized prompt</span>
                       )}
                     </span>
                   </summary>
@@ -542,17 +536,14 @@ export function AgentsOverviewView({
                           <div key={skill.name} className="trace-skill-card">
                             <div className="trace-skill-head">
                               <code className="trace-skill-name">{skill.name}</code>
-                              <span className="layer-pill skill">SKILL.md</span>
-                              {skill.source && (
-                                <span className="muted-sm trace-skill-source">{skill.source}</span>
-                              )}
+                              <span className="layer-pill skill">Skill Guide</span>
                             </div>
                             {skill.description && (
                               <p className="trace-skill-desc">{skill.description}</p>
                             )}
                             {skill.allowed_tools.length > 0 && (
                               <div className="trace-skill-tools">
-                                <span className="muted-sm">Allowed tools:</span>
+                                <span className="muted-sm">Uses tools:</span>
                                 {skill.allowed_tools.map((toolName) => (
                                   <span key={toolName} className="topic-tag">
                                     {toolName}
@@ -563,7 +554,7 @@ export function AgentsOverviewView({
                             {skill.instructions && (
                               <details className="trace-skill-instructions">
                                 <summary>
-                                  View full skill instructions (
+                                  Read full skill instructions (
                                   {skill.instructions.length.toLocaleString()} chars)
                                 </summary>
                                 <div className="trace-panel-actions" style={{ marginTop: "0.4rem" }}>
@@ -587,6 +578,52 @@ export function AgentsOverviewView({
                     )}
                   </div>
                 </details>
+
+                {/* System Prompt Section — collapsed by default to prevent overwhelming users */}
+                <details className="detail-section trace-inspector-panel" open={false}>
+                  <summary className="trace-panel-summary">
+                    <span className="trace-panel-title">System Instructions (Prompt)</span>
+                    <span className="trace-panel-meta">
+                      <span className="layer-pill">
+                        {selectedAgent.system_prompt.length.toLocaleString()} chars · click to expand
+                      </span>
+                    </span>
+                  </summary>
+                  <div className="trace-panel-body">
+                    <div className="trace-panel-actions">
+                      <span className="muted-sm">
+                        Exact base instructions loaded from backend source code
+                      </span>
+                      <button
+                        type="button"
+                        className="text-toggle-btn"
+                        onClick={() =>
+                          void handleCopy(
+                            `prompt:${selectedAgent.agent_id}`,
+                            selectedAgent.system_prompt
+                          )
+                        }
+                      >
+                        {copiedKey === `prompt:${selectedAgent.agent_id}`
+                          ? "Copied!"
+                          : "Copy prompt"}
+                      </button>
+                    </div>
+                    <pre className="code-block trace-system-prompt agent-prompt-block">
+                      {selectedAgent.system_prompt || "(no prompt configured)"}
+                    </pre>
+                    {selectedAgent.dynamic_prompt_notes.length > 0 && (
+                      <div className="agent-dynamic-notes">
+                        <strong>Dynamic Runtime Additions:</strong>
+                        <ul>
+                          {selectedAgent.dynamic_prompt_notes.map((note, idx) => (
+                            <li key={idx}>{note}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </details>
               </>
             )}
           </div>
@@ -600,7 +637,7 @@ export function AgentsOverviewView({
               <div key={skill.name} className="trace-skill-card skill-library-card">
                 <div className="trace-skill-head">
                   <code className="trace-skill-name">{skill.name}</code>
-                  <span className="layer-pill skill">AgentSkill</span>
+                  <span className="layer-pill skill">Workflow Skill</span>
                   {skill.attached_agents.map((aid) => (
                     <button
                       key={aid}
@@ -608,17 +645,14 @@ export function AgentsOverviewView({
                       className="link-inline-btn skill-agent-link"
                       onClick={() => jumpToAgent(aid)}
                     >
-                      Used by {aid} →
+                      Used by {formatAgentLabel(aid, agentsById)} →
                     </button>
                   ))}
-                  {skill.source && (
-                    <span className="muted-sm trace-skill-source">{skill.source}</span>
-                  )}
                 </div>
                 {skill.description && <p className="trace-skill-desc">{skill.description}</p>}
                 {skill.allowed_tools.length > 0 && (
                   <div className="trace-skill-tools">
-                    <span className="muted-sm">Allowed tools:</span>
+                    <span className="muted-sm">Uses tools:</span>
                     {skill.allowed_tools.map((toolName) => (
                       <span key={toolName} className="topic-tag">
                         {toolName}
@@ -629,8 +663,7 @@ export function AgentsOverviewView({
                 {skill.instructions && (
                   <details className="trace-skill-instructions">
                     <summary>
-                      View full SKILL.md instructions ({skill.instructions.length.toLocaleString()}{" "}
-                      chars)
+                      Read full skill guide ({skill.instructions.length.toLocaleString()} chars)
                     </summary>
                     <div className="trace-panel-actions" style={{ marginTop: "0.4rem" }}>
                       <span className="muted-sm">SKILL.md body</span>

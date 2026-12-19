@@ -319,16 +319,74 @@ export interface QueryRoutingDecision {
   paper_scores?: Record<string, number>;
   needs_rag?: boolean;
   needs_rag_prob?: number;
+  needs_external_search?: boolean;
+  needs_external_search_prob?: number;
   needs_skills?: boolean;
   selected_skills?: string[];
   skill_scores?: Record<string, number>;
   prompt_injection_prob?: number;
   prompt_injection_confidence?: number;
   is_prompt_injection?: boolean;
+  harmful_behavior_prob?: number;
+  harmful_behavior_confidence?: number;
+  is_harmful_behavior?: boolean;
   load_learning_skill?: boolean;
   learning_skill_prob?: number;
   latency_ms: number;
   model_id: string;
+}
+
+export interface IngestionGateDecision {
+  verdict: string;
+  is_research_paper_prob: number;
+  is_research_paper_confidence: number;
+  is_paywalled_prob: number;
+  is_paywalled_confidence: number;
+  prompt_injection_prob: number;
+  prompt_injection_confidence: number;
+  primary_field: string;
+  image_kind?: string | null;
+  reason: string;
+  latency_ms: number;
+  model_id: string;
+}
+
+export interface SafetyGuardCheckRecord {
+  agent?: string;
+  verdict: string;
+  is_blocked?: boolean;
+  prompt_injection_prob?: number;
+  prompt_injection_confidence?: number;
+  is_prompt_injection?: boolean;
+  harmful_behavior_prob?: number;
+  harmful_behavior_confidence?: number;
+  is_harmful_behavior?: boolean;
+  source_kind?: string;
+  source_name?: string;
+  reason?: string;
+  error?: string;
+  latency_ms?: number;
+  model_id?: string;
+}
+
+export interface SafetyGuardSummary {
+  total_checks: number;
+  allowed_count: number;
+  blocked_count: number;
+  error_blocked_count?: number;
+  total_latency_ms?: number;
+  checks: SafetyGuardCheckRecord[];
+}
+
+export interface FactVerificationRecord {
+  context?: string;
+  model_id?: string;
+  total_claims: number;
+  verified_count: number;
+  unverified_count?: number;
+  rejected_count?: number;
+  avg_support_probability?: number;
+  latency_ms?: number;
 }
 
 export interface ClaimVerificationItem {
@@ -351,8 +409,11 @@ export interface ClaimVerificationSummary {
 }
 
 export interface InvocationDecisions {
+  ingestion_gate?: IngestionGateDecision;
   routing?: QueryRoutingDecision;
   claim_verification?: ClaimVerificationSummary;
+  fact_verification?: FactVerificationRecord[];
+  safety_guard?: SafetyGuardSummary;
 }
 
 export interface ChatImageAttachment {

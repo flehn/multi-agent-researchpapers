@@ -5,10 +5,7 @@ import {
   AgentsOverviewResponse,
   ApiCallLog,
   BatchIngestionJob,
-  ClaimVerificationSummary,
   ExecutionTraceRecord,
-  LoopEvent,
-  QueryRoutingDecision,
   RuntimeConfigMap,
   TraceTimelineResponse,
   cancelIngestionJob,
@@ -22,35 +19,31 @@ import {
   subscribeApiCallLogs,
 } from "../lib/api";
 import { getAuthConfig, isCognitoConfigured } from "../lib/auth";
+import {
+  ACTION_DEFAULT_AGENT,
+  DETAIL_TAB_EXPLAINERS,
+  OBS_TAB_EXPLAINERS,
+  canonicalizeAgentName,
+  describeTraceEvent,
+  describeTraceFailureHeadline,
+  explainTimelineEntryText,
+  formatAgentLabel,
+  formatDurationHuman,
+  formatTimeShort,
+  formatTimelineSource,
+  getActionMeta,
+  getTraceStatusMeta,
+} from "../lib/observabilityDescriptions";
 import { AgentsOverviewView } from "./AgentsOverviewView";
 import {
-  ExecutionStoryView,
-  describeRerankerStatus,
-  getRetrievalSloThresholdMs,
-  resolveRuntimeConfigField,
-} from "./ExecutionStoryView";
-
-const AGENT_NAME_ALIASES: Record<string, string> = {
-  reference_crawler: "reference_crawler_agent",
-  download_agent: "paper_download_agent",
-  image_agent: "image_generation_agent",
-};
-
-const ACTION_DEFAULT_AGENT: Record<string, string> = {
-  ask: "paper_agent",
-  ingest_upload: "paper_agent",
-  ingest_link: "paper_agent",
-  backfill_facts: "fact_extractor",
-  cross_paper_synthesis: "fact_synthesizer",
-  crawl_references: "reference_crawler_agent",
-  generate_image: "image_generation_agent",
-};
-
-function canonicalizeAgentName(name: string | null | undefined): string {
-  const cleaned = (name ?? "").trim();
-  if (!cleaned) return "";
-  return AGENT_NAME_ALIASES[cleaned] ?? cleaned;
-}
+  DECISION_FILTER_OPTIONS,
+  DecisionStepCard,
+  DecisionStepRecord,
+  extractDecisionSteps,
+  isDecisionEvent,
+} from "./DecisionStepCard";
+import { ExecutionStoryView } from "./ExecutionStoryView";
+import { ObsJobsPanel } from "./ObsJobsPanel";
 
 function getTraceAgents(trace: ExecutionTraceRecord): { primary: string; all: string[] } {
   const seen: string[] = [];
@@ -102,96 +95,11 @@ function getTraceAgents(trace: ExecutionTraceRecord): { primary: string; all: st
   return { primary, all: seen };
 }
 
-function formatAgentDisplayName(
-  agentId: string,
-  agentsById: Map<string, AgentDefinitionSpec>
-): string {
-  const spec = agentsById.get(agentId);
-  if (spec) return spec.display_name;
-  return agentId
-    .split("_")
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
-interface Props {
-  accessToken: string | null;
-  cognitoReady: boolean;
-}
-
-interface IngestionGatePayload {
-  verdict: string;
-  is_research_paper_prob: number;
-  is_research_paper_confidence: number;
-  is_paywalled_prob: number;
-  is_paywalled_confidence: number;
-  prompt_injection_prob: number;
-  prompt_injection_confidence: number;
-  primary_field: string;
-  reason: string;
-  latency_ms: number;
-  model_id: string;
-}
-
-interface TraceDecisionsPayload {
-  ingestion_gate?: IngestionGatePayload;
-  routing?: QueryRoutingDecision;
-  claim_verification?: ClaimVerificationSummary;
-}
-
-interface DecisionStepRecord {
-  id: string;
-  traceId: string;
-  traceAction: ExecutionTraceRecord["action"];
-  traceStatus: ExecutionTraceRecord["status"];
-  traceInput: string;
-  startedAtMs: number;
-  offsetMs: number;
-  stepName: string;
-  isFallback: boolean;
-  latencyMs: number | null;
-  details: Record<string, unknown>;
-  structured?: {
-    ingestionGate?: IngestionGatePayload;
-    routing?: QueryRoutingDecision;
-    claimVerification?: ClaimVerificationSummary;
-  };
-}
-
-function formatTime(ms: number): string {
-  return new Date(ms).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-function formatPct(prob: number | undefined): string {
-  if (typeof prob !== "number" || Number.isNaN(prob)) return "—";
-  return `${Math.round(prob * 100)}%`;
-}
-
 function formatSectionLabel(key: string): string {
   return key
     .split("_")
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(" ");
-}
-
-function getTraceDecisions(trace: ExecutionTraceRecord): TraceDecisionsPayload {
-  const raw = (trace.metrics as { decisions?: TraceDecisionsPayload } | undefined)?.decisions;
-  return raw && typeof raw === "object" ? raw : {};
-}
-
-function isDecisionEvent(ev: LoopEvent): boolean {
-  return (
-    ev.agent_name === "decision_model" ||
-    ev.event_name.startsWith("IngestionGate") ||
-    ev.event_name.startsWith("QueryRouter") ||
-    ev.event_name.startsWith("ClaimVerification") ||
-    ev.event_name.startsWith("FactVerification")
-  );
 }
 
 function deriveFailureReason(trace: ExecutionTraceRecord): string | null {
@@ -229,296 +137,33 @@ function deriveFailureReason(trace: ExecutionTraceRecord): string | null {
   }
 
   if (trace.status === "error") {
-    return "Trace ended with status 'error' without an explicit error payload. Inspect Timeline & CloudWatch Logs for container timeouts, limit exits, or upstream 429/5xx errors.";
+    return "Run ended with status 'error' without an explicit error message. Check Server Logs for timeouts or upstream provider errors.";
   }
 
   return null;
 }
 
-function formatJobTimestamp(job: BatchIngestionJob): string {
-  const raw = job.updated_at_ms || job.created_at_ms || job.updated_at || job.created_at;
-  if (typeof raw === "number" && raw > 0) {
-    return new Date(raw).toLocaleString();
-  }
-  if (typeof raw === "string" && raw.trim()) {
-    const parsed = Date.parse(raw);
-    return Number.isNaN(parsed) ? raw : new Date(parsed).toLocaleString();
-  }
-  return "—";
+function pickBestDefaultTraceId(items: ExecutionTraceRecord[]): string | null {
+  if (items.length === 0) return null;
+  // Prefer the newest run that actually has story events over a 0-event fast-skipped background check
+  const withEvents = items.find((t) => (t.events?.length ?? 0) > 0);
+  return (withEvents ?? items[0]).trace_id;
 }
 
-function extractDecisionSteps(trace: ExecutionTraceRecord): DecisionStepRecord[] {
-  const decisions = getTraceDecisions(trace);
-  const events = (trace.events ?? []).filter(isDecisionEvent);
-  const steps: DecisionStepRecord[] = [];
-
-  events.forEach((ev, idx) => {
-    const isFallback = ev.event_name.toLowerCase().includes("fallback");
-    const details = ev.details || {};
-    const latencyRaw = details.latency_ms;
-    const latencyMs = typeof latencyRaw === "number" ? latencyRaw : null;
-
-    const structured: DecisionStepRecord["structured"] = {};
-    if (ev.event_name === "IngestionGate" && decisions.ingestion_gate) {
-      structured.ingestionGate = decisions.ingestion_gate;
-    } else if (ev.event_name === "QueryRouter" && decisions.routing) {
-      structured.routing = decisions.routing;
-    } else if (ev.event_name === "ClaimVerification" && decisions.claim_verification) {
-      structured.claimVerification = decisions.claim_verification;
-    }
-
-    steps.push({
-      id: `${trace.trace_id}-${ev.event_name}-${idx}`,
-      traceId: trace.trace_id,
-      traceAction: trace.action,
-      traceStatus: trace.status,
-      traceInput: trace.input_summary,
-      startedAtMs: trace.started_at_ms + Math.round(ev.timestamp_ms),
-      offsetMs: Math.round(ev.timestamp_ms),
-      stepName: ev.event_name,
-      isFallback,
-      latencyMs,
-      details,
-      structured,
-    });
-  });
-
-  // Also surface structured decisions if metrics had them without a matching event
-  if (steps.length === 0) {
-    if (decisions.ingestion_gate) {
-      steps.push({
-        id: `${trace.trace_id}-gate-metric`,
-        traceId: trace.trace_id,
-        traceAction: trace.action,
-        traceStatus: trace.status,
-        traceInput: trace.input_summary,
-        startedAtMs: trace.started_at_ms,
-        offsetMs: 0,
-        stepName: "IngestionGate",
-        isFallback: false,
-        latencyMs: decisions.ingestion_gate.latency_ms,
-        details: decisions.ingestion_gate as unknown as Record<string, unknown>,
-        structured: { ingestionGate: decisions.ingestion_gate },
-      });
-    }
-    if (decisions.routing) {
-      steps.push({
-        id: `${trace.trace_id}-route-metric`,
-        traceId: trace.trace_id,
-        traceAction: trace.action,
-        traceStatus: trace.status,
-        traceInput: trace.input_summary,
-        startedAtMs: trace.started_at_ms,
-        offsetMs: 0,
-        stepName: "QueryRouter",
-        isFallback: false,
-        latencyMs: decisions.routing.latency_ms,
-        details: decisions.routing as unknown as Record<string, unknown>,
-        structured: { routing: decisions.routing },
-      });
-    }
-    if (decisions.claim_verification) {
-      steps.push({
-        id: `${trace.trace_id}-verify-metric`,
-        traceId: trace.trace_id,
-        traceAction: trace.action,
-        traceStatus: trace.status,
-        traceInput: trace.input_summary,
-        startedAtMs: trace.started_at_ms,
-        offsetMs: trace.duration_ms,
-        stepName: "ClaimVerification",
-        isFallback: false,
-        latencyMs: decisions.claim_verification.latency_ms,
-        details: decisions.claim_verification as unknown as Record<string, unknown>,
-        structured: { claimVerification: decisions.claim_verification },
-      });
-    }
-  }
-
-  return steps;
-}
-
-function DecisionStepBody({ step }: { step: DecisionStepRecord }) {
-  const gate = step.structured?.ingestionGate;
-  const routing = step.structured?.routing;
-  const verify = step.structured?.claimVerification;
-
-  if (step.isFallback) {
-    return (
-      <div className="decision-fallback-box">
-        <strong>Fail-open fallback:</strong>{" "}
-        <code>{String(step.details.error ?? "Unknown error")}</code>
-      </div>
-    );
-  }
-
-  if (gate) {
-    const verdictTone =
-      gate.verdict === "allow" ? "ok" : gate.verdict === "escalate" ? "warn" : "bad";
-    return (
-      <div className="decision-card-body">
-        <div className="decision-metrics-row">
-          <span className={`verify-pill ${verdictTone}`}>verdict: {gate.verdict}</span>
-          <span className="decision-pill">
-            p(paper): {formatPct(gate.is_research_paper_prob)} (conf{" "}
-            {formatPct(gate.is_research_paper_confidence)})
-          </span>
-          <span className="decision-pill">p(paywall): {formatPct(gate.is_paywalled_prob)}</span>
-          <span className="decision-pill">
-            p(injection): {formatPct(gate.prompt_injection_prob)}
-          </span>
-          <span className="decision-pill">field: {gate.primary_field}</span>
-        </div>
-        {gate.reason && <p className="decision-reason">{gate.reason}</p>}
-      </div>
-    );
-  }
-
-  if (routing) {
-    const routeProbs = Object.entries(routing.route_probabilities ?? {}).sort(
-      (a, b) => b[1] - a[1]
-    );
-    const paperScores = Object.entries(routing.paper_scores ?? {}).sort((a, b) => b[1] - a[1]);
-    const selectedPaperIds = Array.isArray(routing.selected_paper_ids)
-      ? routing.selected_paper_ids
-      : [];
-    const selectedSkills = Array.isArray(routing.selected_skills) ? routing.selected_skills : [];
-    const skillScores = Object.entries(routing.skill_scores ?? {}).sort((a, b) => b[1] - a[1]);
-    const routeLabel = (routing.route ?? "default").replace(/_/g, " ");
-    return (
-      <div className="decision-card-body">
-        <div className="decision-metrics-row">
-          {typeof routing.needs_rag === "boolean" && (
-            <span className={`verify-pill ${routing.needs_rag ? "ok" : "warn"}`}>
-              RAG: {routing.needs_rag ? "on" : "off"} ({formatPct(routing.needs_rag_prob)})
-            </span>
-          )}
-          {routing.is_prompt_injection && (
-            <span className="verify-pill bad">
-              prompt injection ({formatPct(routing.prompt_injection_prob)})
-            </span>
-          )}
-          {typeof routing.prompt_injection_prob === "number" && !routing.is_prompt_injection && (
-            <span className="decision-pill">
-              p(injection): {formatPct(routing.prompt_injection_prob)}
-            </span>
-          )}
-          {routing.route && (
-            <span className="decision-pill">
-              route: {routeLabel} ({formatPct(routing.route_confidence)})
-            </span>
-          )}
-          {routing.thinking_level && (
-            <span className="decision-pill">thinking_level: {routing.thinking_level}</span>
-          )}
-          {selectedSkills.length > 0 && (
-            <span className="decision-pill">skills: {selectedSkills.join(", ")}</span>
-          )}
-          {selectedPaperIds.length > 0 && (
-            <span className="decision-pill">
-              pre-selected papers: {selectedPaperIds.join(", ")}
-            </span>
-          )}
-        </div>
-        {(routeProbs.length > 0 || paperScores.length > 0 || skillScores.length > 0) && (
-          <div className="decision-subgrid">
-            {skillScores.length > 0 && (
-              <div>
-                <span className="muted-sm">Skill relevance scores</span>
-                <div className="decision-prob-list">
-                  {skillScores.map(([name, prob]) => (
-                    <span
-                      key={name}
-                      className={`topic-tag ${
-                        selectedSkills.includes(name) ? "selected-paper-score" : ""
-                      }`}
-                    >
-                      {name}: {formatPct(prob)}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-            {routeProbs.length > 0 && (
-              <div>
-                <span className="muted-sm">Route probabilities</span>
-                <div className="decision-prob-list">
-                  {routeProbs.map(([name, prob]) => (
-                    <span key={name} className="topic-tag">
-                      {name}: {formatPct(prob)}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-            {paperScores.length > 0 && (
-              <div>
-                <span className="muted-sm">Paper relevance scores</span>
-                <div className="decision-prob-list">
-                  {paperScores.map(([pid, prob]) => (
-                    <span
-                      key={pid}
-                      className={`topic-tag ${
-                        selectedPaperIds.includes(pid) ? "selected-paper-score" : ""
-                      }`}
-                    >
-                      {pid}: {formatPct(prob)}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  if (verify) {
-    const verifyPaperIds = Array.isArray(verify.paper_ids) ? verify.paper_ids : [];
-    const verifyClaims = Array.isArray(verify.claims) ? verify.claims : [];
-    const verifyTone =
-      verify.unsupported_count > 0 ? "bad" : verify.uncertain_count > 0 ? "warn" : "ok";
-    return (
-      <div className="decision-card-body">
-        <div className="decision-metrics-row">
-          <span className={`verify-pill ${verifyTone}`}>
-            {verify.supported_count}/{verify.total_claims} supported (avg{" "}
-            {formatPct(verify.avg_support_probability)})
-          </span>
-          {verify.uncertain_count > 0 && (
-            <span className="verify-pill warn">{verify.uncertain_count} uncertain</span>
-          )}
-          {verify.unsupported_count > 0 && (
-            <span className="verify-pill bad">{verify.unsupported_count} unsupported</span>
-          )}
-          <span className="decision-pill">
-            verified PDFs: {verifyPaperIds.join(", ") || "—"}
-          </span>
-        </div>
-        {verifyClaims.length > 0 && (
-          <ul className="verification-list">
-            {verifyClaims.map((c, idx) => (
-              <li key={idx} className="verification-item">
-                <span className={`claim-score ${c.verdict}`}>
-                  {formatPct(c.supported_probability)} {c.verdict}
-                </span>
-                <span>{c.claim}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-    );
-  }
-
-  return <pre className="event-details">{JSON.stringify(step.details, null, 2)}</pre>;
+interface Props {
+  accessToken: string | null;
+  cognitoReady: boolean;
 }
 
 export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
-  const [subTab, setSubTab] = useState<"traces" | "jobs" | "agents" | "decisions" | "api">(
+  const [subTab, setSubTab] = useState<"traces" | "jobs" | "decisions" | "agents" | "api">(
     "traces"
   );
+  const [showGuide, setShowGuide] = useState(false);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [hidePlumbingEvents, setHidePlumbingEvents] = useState(true);
+  const [expandSummaries, setExpandSummaries] = useState(false);
+
   const [traces, setTraces] = useState<ExecutionTraceRecord[]>([]);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMap | null>(null);
   const [agentsOverview, setAgentsOverview] = useState<AgentsOverviewResponse | null>(null);
@@ -544,6 +189,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
+  const [copiedPromptTraceId, setCopiedPromptTraceId] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeApiCallLogs(() => setApiLogs([...getApiCallLogs()]));
@@ -578,7 +224,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         setJobs(items);
       } catch (err) {
         if (!silent) {
-          setJobsError(err instanceof Error ? err.message : "Failed to load background crawl jobs");
+          setJobsError(err instanceof Error ? err.message : "Failed to load background jobs");
         }
       } finally {
         if (!silent) setJobsLoading(false);
@@ -626,12 +272,14 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
 
         const [items, cfg] = await Promise.all([
           tracesPromise,
-          runtimeConfig ? Promise.resolve(runtimeConfig) : getRuntimeConfig(accessToken).catch(() => null),
+          runtimeConfig
+            ? Promise.resolve(runtimeConfig)
+            : getRuntimeConfig(accessToken).catch(() => null),
         ]);
         setTraces(items);
         if (cfg) setRuntimeConfig(cfg);
         setSelectedTraceId((prev) =>
-          prev && items.some((t) => t.trace_id === prev) ? prev : items[0]?.trace_id ?? null
+          prev && items.some((t) => t.trace_id === prev) ? prev : pickBestDefaultTraceId(items)
         );
       } catch (err) {
         setFetchError(err instanceof Error ? err.message : "Failed to load traces");
@@ -683,7 +331,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
       const updated = await cancelIngestionJob(jobId, accessToken);
       setJobs((prev) => prev.map((j) => (j.job_id === updated.job_id ? updated : j)));
     } catch (err) {
-      setJobsError(err instanceof Error ? err.message : "Failed to cancel crawl job");
+      setJobsError(err instanceof Error ? err.message : "Failed to stop job");
     } finally {
       setCancellingJobId(null);
     }
@@ -696,6 +344,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     setStatusFilter("all");
     setSearch("");
     setSubTab("traces");
+    setMobileDetailOpen(false);
   };
 
   const combinedInfraConfig = useMemo<RuntimeConfigMap>(() => {
@@ -718,9 +367,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const summaryRegion = String(
     runtimeConfig?.aws_infrastructure?.aws_region ?? getAuthConfig().region ?? "unknown"
   );
-  const summaryModel = String(
-    runtimeConfig?.model_and_agent?.active_model_id ?? "loading..."
-  );
+  const summaryModel = String(runtimeConfig?.model_and_agent?.active_model_id ?? "loading…");
   const summaryDecisionModel = String(
     runtimeConfig?.model_and_agent?.gemini_decision_model_id ?? "gemini-decision-2"
   );
@@ -772,7 +419,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     }
     return ordered.map((agentId) => ({
       id: agentId,
-      label: formatAgentDisplayName(agentId, agentsById),
+      label: formatAgentLabel(agentId, agentsById),
       count: traceCountByAgent[agentId]?.total ?? 0,
     }));
   }, [agentsOverview, traceCountByAgent, agentsById]);
@@ -784,8 +431,6 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     }
     return steps.sort((a, b) => b.startedAtMs - a.startedAtMs);
   }, [traces]);
-
-  const [copiedPromptTraceId, setCopiedPromptTraceId] = useState<string | null>(null);
 
   const filteredTraces = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -808,15 +453,16 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
       const agentInfo = traceAgentsMap.get(t.trace_id) ?? getTraceAgents(t);
       if (agentFilter !== "all" && !agentInfo.all.includes(agentFilter)) return false;
       if (q) {
+        const actionLabel = getActionMeta(t.action).label;
         const skillsText = (t.loaded_skills ?? [])
           .map((s) => `${s.name} ${s.description} ${s.status}`)
           .join(" ");
         const thinkingText = (t.thinking_steps ?? []).map((s) => s.text).join(" ");
         const agentsText = agentInfo.all
-          .map((id) => `${id} ${formatAgentDisplayName(id, agentsById)}`)
+          .map((id) => `${id} ${formatAgentLabel(id, agentsById)}`)
           .join(" ");
         const hay =
-          `${t.trace_id} ${t.action} ${agentsText} ${t.input_summary} ${t.output_summary} ${t.error ?? ""} ${t.system_prompt ?? ""} ${skillsText} ${thinkingText}`.toLowerCase();
+          `${t.trace_id} ${t.action} ${actionLabel} ${agentsText} ${t.input_summary} ${t.output_summary} ${t.error ?? ""} ${t.system_prompt ?? ""} ${skillsText} ${thinkingText}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -849,13 +495,15 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   const filteredDecisionSteps = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allDecisionSteps.filter((step) => {
-      if (statusFilter === "ok" && step.isFallback) return false;
-      if (statusFilter === "issues" && !step.isFallback && step.traceStatus === "ok") return false;
-      if (decisionStepFilter !== "all" && !step.stepName.startsWith(decisionStepFilter)) {
+      if (statusFilter === "ok" && (step.isFallback || step.isBlocked)) return false;
+      if (statusFilter === "issues" && !step.isFallback && !step.isBlocked && step.traceStatus === "ok") {
+        return false;
+      }
+      if (decisionStepFilter !== "all" && step.categoryKey !== decisionStepFilter) {
         return false;
       }
       if (q) {
-        const hay = `${step.stepName} ${step.traceId} ${step.traceAction} ${step.traceInput} ${JSON.stringify(step.details)}`.toLowerCase();
+        const hay = `${step.stepName} ${step.categoryKey} ${step.traceId} ${step.traceAction} ${step.traceInput} ${JSON.stringify(step.details)}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -876,23 +524,31 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
   }, [apiLogs, statusFilter, search]);
 
   const selectedTrace = useMemo(
-    () => filteredTraces.find((t) => t.trace_id === selectedTraceId) ?? filteredTraces[0] ?? null,
+    () =>
+      filteredTraces.find((t) => t.trace_id === selectedTraceId) ??
+      filteredTraces.find((t) => (t.events?.length ?? 0) > 0) ??
+      filteredTraces[0] ??
+      null,
     [filteredTraces, selectedTraceId]
   );
 
   useEffect(() => {
     setEventAgentFilter("all");
+    setExpandSummaries(false);
   }, [selectedTrace?.trace_id]);
 
   const selectedTraceAgents = useMemo(
-    () => (selectedTrace ? traceAgentsMap.get(selectedTrace.trace_id) ?? getTraceAgents(selectedTrace) : { primary: "", all: [] }),
+    () =>
+      selectedTrace
+        ? traceAgentsMap.get(selectedTrace.trace_id) ?? getTraceAgents(selectedTrace)
+        : { primary: "", all: [] },
     [selectedTrace, traceAgentsMap]
   );
 
   const selectedTraceEventAgents = useMemo(() => {
     const counts = new Map<string, number>();
     for (const ev of selectedTrace?.events ?? []) {
-      const canon = canonicalizeAgentName(ev.agent_name) || "unknown";
+      const canon = canonicalizeAgentName(ev.agent_name) || "system";
       counts.set(canon, (counts.get(canon) ?? 0) + 1);
     }
     return Array.from(counts.entries());
@@ -900,11 +556,20 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
 
   const filteredSelectedTraceEvents = useMemo(() => {
     const events = selectedTrace?.events ?? [];
-    if (eventAgentFilter === "all") return events;
-    return events.filter(
-      (ev) => (canonicalizeAgentName(ev.agent_name) || "unknown") === eventAgentFilter
-    );
-  }, [selectedTrace, eventAgentFilter]);
+    return events.filter((ev) => {
+      if (
+        eventAgentFilter !== "all" &&
+        (canonicalizeAgentName(ev.agent_name) || "system") !== eventAgentFilter
+      ) {
+        return false;
+      }
+      if (hidePlumbingEvents) {
+        const desc = describeTraceEvent(ev);
+        if (desc.isPlumbing) return false;
+      }
+      return true;
+    });
+  }, [selectedTrace, eventAgentFilter, hidePlumbingEvents]);
 
   const [timeline, setTimeline] = useState<TraceTimelineResponse | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(false);
@@ -938,11 +603,6 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     void loadTimeline(selectedTrace.trace_id, includeCloudwatch);
   }, [selectedTrace?.trace_id, includeCloudwatch, loadTimeline]);
 
-  const selectedTraceDecisionSteps = useMemo(
-    () => (selectedTrace ? extractDecisionSteps(selectedTrace) : []),
-    [selectedTrace]
-  );
-
   const selectedTraceSkills = selectedTrace?.loaded_skills ?? [];
   const selectedTraceThinkingSteps = selectedTrace?.thinking_steps ?? [];
   const selectedTraceSystemPrompt = selectedTrace?.system_prompt ?? "";
@@ -960,10 +620,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         setCopiedPromptTraceId((curr) => (curr === traceId ? null : curr));
       }, 1800);
     } catch {
-      // Clipboard may be unavailable in non-HTTPS contexts
+      // Clipboard may be unavailable
     }
   }
 
+  const okTraceCount = traces.filter((t) => t.status === "ok").length;
   const errorTraceCount = traces.filter((t) => t.status !== "ok").length;
   const failedApiCount = apiLogs.filter((l) => !l.ok).length;
   const avgDuration =
@@ -977,166 +638,241 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
     decisionLatencies.length > 0
       ? Math.round(decisionLatencies.reduce((acc, v) => acc + v, 0) / decisionLatencies.length)
       : 0;
+  const blockedDecisionCount = allDecisionSteps.filter((s) => s.isBlocked).length;
+
+  const activeTabInfo = OBS_TAB_EXPLAINERS[subTab];
+  const activeDetailInfo = DETAIL_TAB_EXPLAINERS[traceDetailTab];
 
   return (
-    <div className="obs-root">
-      <div className="obs-kpis">
+    <div className="obs-root obs-redesign">
+      {/* Calm Editorial Page Header + Guide Toggle */}
+      <header className="obs-hero-header">
+        <div className="obs-hero-copy">
+          <h2 className="obs-hero-title">Observability</h2>
+          <p className="obs-hero-subtitle">
+            Understand what the AI did behind the scenes — every question, safety check, tool call,
+            and background download explained in plain English.
+          </p>
+        </div>
+        <div className="obs-hero-actions">
+          <button
+            type="button"
+            className={`btn secondary btn-sm ${showGuide ? "is-active-guide" : ""}`}
+            aria-expanded={showGuide}
+            onClick={() => setShowGuide((v) => !v)}
+          >
+            {showGuide ? "Hide guide" : "? How to read this"}
+          </button>
+          {subTab === "jobs" ? (
+            <button
+              type="button"
+              className="btn secondary btn-sm"
+              disabled={jobsLoading}
+              onClick={() => void refreshJobs(false)}
+            >
+              {jobsLoading ? "Refreshing…" : "Refresh"}
+            </button>
+          ) : subTab !== "api" ? (
+            <button
+              type="button"
+              className="btn secondary btn-sm"
+              disabled={loading || (subTab === "agents" && agentsLoading)}
+              onClick={() => void refreshTraces(subTab === "agents")}
+            >
+              {loading || (subTab === "agents" && agentsLoading) ? "Refreshing…" : "Refresh"}
+            </button>
+          ) : (
+            <button type="button" className="btn secondary btn-sm" onClick={clearApiCallLogs}>
+              Clear API Log
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Optional Beginner Onboarding Strip */}
+      {showGuide && (
+        <section className="obs-guide-panel" aria-label="How to read Observability">
+          <div className="obs-guide-card">
+            <span className="obs-guide-num">1</span>
+            <div>
+              <strong>Activity &amp; Traces</strong>
+              <p>
+                Every row is one complete run — such as asking the Main Agent a question, importing
+                a paper, or extracting feed facts. Click any row to read its step-by-step story.
+              </p>
+            </div>
+          </div>
+          <div className="obs-guide-card">
+            <span className="obs-guide-num">2</span>
+            <div>
+              <strong>Safety &amp; Routing Checks</strong>
+              <p>
+                Before and after the AI thinks, a fast Decision Model screens inputs and tool
+                outputs for prompt injection, selects helpful skills, and verifies factual claims
+                against source PDFs.
+              </p>
+            </div>
+          </div>
+          <div className="obs-guide-card">
+            <span className="obs-guide-num">3</span>
+            <div>
+              <strong>AI Turns &amp; Tools</strong>
+              <p>
+                An AI run often happens in loops: the Main Agent thinks (Turn 1), calls tools like
+                library search or PDF reading, then writes your grounded answer. Expand{" "}
+                <em>Technical details</em> on any step if you ever want raw JSON.
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 4 Clean Plain-English KPI Cards */}
+      <div className="obs-kpis obs-kpis-4">
         <button
           type="button"
           className="kpi-card kpi-card-interactive"
-          onClick={() => setSubTab("agents")}
-          title="Inspect all registered agents, tools, system prompts, and skills"
+          onClick={() => setSubTab("traces")}
         >
-          <span className="kpi-label">Registered Agents</span>
-          <strong className="kpi-value">
-            {agentsOverview ? agentsOverview.agents.length : "—"}
-            {agentsOverview && (
-              <span className="kpi-sub"> · {agentsOverview.skills.length} skills</span>
-            )}
-          </strong>
-        </button>
-        <div className="kpi-card">
-          <span className="kpi-label">Agent Traces</span>
+          <span className="kpi-label">Recent Runs</span>
           <strong className="kpi-value">{traces.length}</strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Decision Model Steps</span>
-          <strong className="kpi-value">
-            {allDecisionSteps.length}
-            {avgDecisionLatency > 0 && (
-              <span className="kpi-sub"> · {avgDecisionLatency} ms avg</span>
-            )}
-          </strong>
-        </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Trace Errors / Rejected</span>
+          <span className="kpi-helper">
+            {okTraceCount} succeeded · questions, uploads &amp; tasks
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="kpi-card kpi-card-interactive"
+          onClick={() => {
+            setSubTab("traces");
+            setStatusFilter((curr) => (curr === "issues" ? "all" : "issues"));
+          }}
+        >
+          <span className="kpi-label">Issues &amp; Blocks</span>
           <strong className={`kpi-value ${errorTraceCount > 0 ? "text-danger" : ""}`}>
             {errorTraceCount}
           </strong>
-        </div>
+          <span className="kpi-helper">
+            {errorTraceCount === 0
+              ? "All recent runs completed cleanly"
+              : "Errors, paywalls, or safety blocks"}
+          </span>
+        </button>
+
         <div className="kpi-card">
-          <span className="kpi-label">Avg Agent Latency</span>
-          <strong className="kpi-value">{avgDuration} ms</strong>
+          <span className="kpi-label">Typical Run Speed</span>
+          <strong className="kpi-value">{formatDurationHuman(avgDuration)}</strong>
+          <span className="kpi-helper">Average time from request to answer</span>
         </div>
-        <div className="kpi-card">
-          <span className="kpi-label">Browser API Calls (Errors)</span>
-          <strong className={`kpi-value ${failedApiCount > 0 ? "text-danger" : ""}`}>
-            {apiLogs.length} ({failedApiCount})
+
+        <button
+          type="button"
+          className="kpi-card kpi-card-interactive"
+          onClick={() => setSubTab("decisions")}
+        >
+          <span className="kpi-label">Safety &amp; Routing Checks</span>
+          <strong className="kpi-value">
+            {allDecisionSteps.length}
+            {avgDecisionLatency > 0 && (
+              <span className="kpi-sub"> · {formatDurationHuman(avgDecisionLatency)} avg</span>
+            )}
           </strong>
+          <span className="kpi-helper">
+            {blockedDecisionCount > 0
+              ? `${blockedDecisionCount} blocked for safety`
+              : "Automated guardrails & claim checks"}
+          </span>
+        </button>
+      </div>
+
+      {/* Primary Navigation Tabs (Mobile-Friendly Wrap/Scroll) */}
+      <div className="obs-nav-strip">
+        <div className="obs-tabs-row" role="tablist" aria-label="Observability sections">
+          {(
+            [
+              { id: "traces", count: filteredTraces.length },
+              { id: "jobs", count: jobs.length },
+              { id: "decisions", count: filteredDecisionSteps.length },
+              { id: "agents", count: agentsOverview?.agents.length ?? 0 },
+              { id: "api", count: filteredApiLogs.length, badgeAlert: failedApiCount > 0 },
+            ] as Array<{
+              id: "traces" | "jobs" | "decisions" | "agents" | "api";
+              count: number;
+              badgeAlert?: boolean;
+            }>
+          ).map((tab) => {
+            const meta = OBS_TAB_EXPLAINERS[tab.id];
+            const active = subTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`obs-tab-btn ${active ? "active" : ""}`}
+                onClick={() => {
+                  setSubTab(tab.id);
+                  setMobileDetailOpen(false);
+                }}
+              >
+                <span>{meta.label}</span>
+                <span className={`obs-tab-count ${tab.badgeAlert ? "is-alert" : ""}`}>
+                  {tab.count}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      <details className="infra-config-panel">
-        <summary className="infra-config-summary">
-          <span className="infra-config-title">
-            Infrastructure &amp; Runtime Variables ({totalVarCount})
-          </span>
-          <span className="infra-config-pills">
-            <span className="layer-pill">Region: {summaryRegion}</span>
-            <span className="layer-pill tool">Provider: {summaryProvider}</span>
-            <span className="layer-pill middleware">Model: {summaryModel}</span>
-            <span className="layer-pill decision">Decision: {summaryDecisionModel}</span>
-          </span>
-        </summary>
-        <div className="infra-config-grid">
-          {Object.entries(combinedInfraConfig).map(([sectionKey, entries]) => (
-            <div key={sectionKey} className="infra-config-group">
-              <h4>{formatSectionLabel(sectionKey)}</h4>
-              <dl className="infra-kv-list">
-                {Object.entries(entries).map(([k, v]) => (
-                  <div key={k} className="infra-kv-row">
-                    <dt>{k}</dt>
-                    <dd>{typeof v === "object" ? JSON.stringify(v) : String(v)}</dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          ))}
-        </div>
-      </details>
-
-      <div className="obs-toolbar">
-        <div className="seg-group">
-          <button
-            type="button"
-            className={subTab === "traces" ? "seg-btn active" : "seg-btn"}
-            onClick={() => setSubTab("traces")}
-          >
-            Agent Traces &amp; Events ({filteredTraces.length})
-          </button>
-          <button
-            type="button"
-            className={subTab === "jobs" ? "seg-btn active" : "seg-btn"}
-            onClick={() => setSubTab("jobs")}
-          >
-            Background Crawls &amp; Jobs ({jobs.length})
-          </button>
-          <button
-            type="button"
-            className={subTab === "agents" ? "seg-btn active" : "seg-btn"}
-            onClick={() => setSubTab("agents")}
-          >
-            Agents, Tools &amp; Skills ({agentsOverview?.agents.length ?? 0})
-          </button>
-          <button
-            type="button"
-            className={subTab === "decisions" ? "seg-btn active" : "seg-btn"}
-            onClick={() => setSubTab("decisions")}
-          >
-            Decision Model Steps ({filteredDecisionSteps.length})
-          </button>
-          <button
-            type="button"
-            className={subTab === "api" ? "seg-btn active" : "seg-btn"}
-            onClick={() => setSubTab("api")}
-          >
-            API Calls &amp; Errors ({filteredApiLogs.length})
-          </button>
-        </div>
+      {/* Contextual 1-Sentence Explainer + Inline Filters */}
+      <div className="obs-tab-explainer">
+        <p className="obs-tab-explainer-text">{activeTabInfo.description}</p>
 
         <div className="obs-filters">
           {subTab !== "agents" && (
             <select
-              aria-label="Filter by status"
+              aria-label="Filter by outcome"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value as "all" | "ok" | "issues")}
             >
-              <option value="all">All statuses</option>
-              <option value="ok">OK only</option>
-              <option value="issues">Errors / Rejected / Fallbacks</option>
+              <option value="all">All outcomes</option>
+              <option value="ok">Succeeded only</option>
+              <option value="issues">Issues, blocks &amp; fallbacks</option>
             </select>
           )}
 
           {subTab === "traces" && (
             <>
               <select
-                aria-label="Filter traces by agent"
+                aria-label="Filter runs by agent"
                 value={agentFilter}
                 onChange={(e) => setAgentFilter(e.target.value)}
               >
-                <option value="all">All agents ({traces.length})</option>
+                <option value="all">All agents ({availableAgentOptions.length})</option>
                 {availableAgentOptions.map((opt) => (
                   <option key={opt.id} value={opt.id}>
-                    {opt.label} ({opt.id}) · {opt.count}
+                    {opt.label} ({opt.count})
                   </option>
                 ))}
               </select>
 
               <select
-                aria-label="Filter traces by action"
+                aria-label="Filter runs by task type"
                 value={actionFilter}
                 onChange={(e) => setActionFilter(e.target.value)}
               >
-                <option value="all">All actions</option>
-                <option value="ask">ask</option>
-                <option value="ingestion">ingestion (upload + link)</option>
-                <option value="ingest_link">ingest_link</option>
-                <option value="ingest_upload">ingest_upload</option>
-                <option value="extract_facts">extract_facts</option>
-                <option value="backfill_facts">backfill_facts</option>
-                <option value="cross_paper_synthesis">cross_paper_synthesis</option>
-                <option value="crawl_references">crawl_references</option>
-                <option value="generate_image">generate_image</option>
+                <option value="all">All task types</option>
+                <option value="ask">Answered a Question (ask)</option>
+                <option value="ingestion">All Paper Imports (upload + link)</option>
+                <option value="ingest_upload">Processed Uploaded File</option>
+                <option value="ingest_link">Imported Paper Link</option>
+                <option value="extract_facts">Extracted Feed Facts</option>
+                <option value="backfill_facts">Backfilled Library Facts</option>
+                <option value="cross_paper_synthesis">Linked Facts Across Papers</option>
+                <option value="crawl_references">Crawled Cited References</option>
+                <option value="generate_image">Generated Visual</option>
               </select>
             </>
           )}
@@ -1148,24 +884,24 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
               onChange={(e) => setRoleFilter(e.target.value as "all" | AgentRole)}
             >
               <option value="all">All roles</option>
-              <option value="orchestrator">Orchestrator</option>
-              <option value="specialist">Specialists</option>
-              <option value="pipeline">Pipeline</option>
-              <option value="control_plane">Control Plane</option>
+              <option value="orchestrator">Main Coordinator</option>
+              <option value="specialist">Specialist Workers</option>
+              <option value="pipeline">Background Pipelines</option>
+              <option value="control_plane">Safety &amp; Routing</option>
             </select>
           )}
 
           {subTab === "decisions" && (
             <select
-              aria-label="Filter by decision step"
+              aria-label="Filter by check type"
               value={decisionStepFilter}
               onChange={(e) => setDecisionStepFilter(e.target.value)}
             >
-              <option value="all">All decision steps</option>
-              <option value="IngestionGate">IngestionGate</option>
-              <option value="QueryRouter">QueryRouter</option>
-              <option value="ClaimVerification">ClaimVerification</option>
-              <option value="FactVerification">FactVerification</option>
+              {DECISION_FILTER_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
             </select>
           )}
 
@@ -1173,52 +909,32 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
             type="search"
             placeholder={
               subTab === "agents"
-                ? "Search agents, tools, prompts, skills..."
+                ? "Search agents, tools, skills…"
                 : subTab === "jobs"
-                  ? "Search crawl jobs by seed title or job_id..."
-                  : "Search traces, agents, prompts, skills, thoughts..."
+                  ? "Search jobs by paper title or ID…"
+                  : subTab === "decisions"
+                    ? "Search safety & routing checks…"
+                    : "Search questions, papers, agents…"
             }
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
-
-          {subTab === "jobs" ? (
-            <button
-              type="button"
-              className="btn secondary"
-              disabled={jobsLoading}
-              onClick={() => void refreshJobs(false)}
-            >
-              {jobsLoading ? "Refreshing..." : "Refresh Jobs"}
-            </button>
-          ) : subTab !== "api" ? (
-            <button
-              type="button"
-              className="btn secondary"
-              disabled={loading || (subTab === "agents" && agentsLoading)}
-              onClick={() => void refreshTraces(subTab === "agents")}
-            >
-              {loading || (subTab === "agents" && agentsLoading) ? "Refreshing..." : "Refresh"}
-            </button>
-          ) : (
-            <button type="button" className="btn secondary" onClick={clearApiCallLogs}>
-              Clear API Log
-            </button>
-          )}
         </div>
       </div>
 
+      {/* Quick Filter Pills for Activity & Traces */}
       {subTab === "traces" && (
-        <div className="obs-quick-filters" role="group" aria-label="Quick trace filters">
-          <span className="obs-quick-label">Quick filter:</span>
+        <div className="obs-quick-filters" role="group" aria-label="Quick filters">
+          <span className="obs-quick-label">Show:</span>
           {(
             [
-              { id: "all", label: "All", action: "all", agent: "all" },
-              { id: "ask", label: "Q&A (ask)", action: "ask", agent: "all" },
-              { id: "ingestion", label: "Ingestion", action: "ingestion", agent: "all" },
+              { id: "all", label: "Everything", action: "all", agent: "all" },
+              { id: "ask", label: "Questions (Q&A)", action: "ask", agent: "all" },
+              { id: "ingestion", label: "Paper Imports", action: "ingestion", agent: "all" },
+              { id: "facts", label: "Feed Facts", action: "extract_facts", agent: "all" },
               {
                 id: "crawler",
-                label: "Reference Crawler",
+                label: "Citation Crawls",
                 action: "crawl_references",
                 agent: "all",
               },
@@ -1245,7 +961,7 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           {jobIdFilter && (
             <span className="obs-active-job-pill">
               <span>
-                Job: <code>{jobIdFilter}</code>
+                Filtered to Job <code>#{jobIdFilter}</code>
               </span>
               <button
                 type="button"
@@ -1265,239 +981,304 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
       )}
       {jobsError && subTab === "jobs" && <div className="banner-error">{jobsError}</div>}
 
+      {/* MAIN TAB CONTENT */}
       {subTab === "traces" ? (
-        <div className="obs-split">
-          <div className="trace-list">
+        <div
+          className={`obs-split obs-traces-split ${mobileDetailOpen ? "is-mobile-detail" : ""}`}
+        >
+          {/* Left Rail: Scannable Plain-English Trace List */}
+          <div className="trace-list" aria-label="Recent AI runs">
             {filteredTraces.length === 0 ? (
-              <p className="muted">
-                {jobIdFilter
-                  ? `No child traces found yet for job "${jobIdFilter}". Click Refresh or clear the job filter.`
-                  : agentFilter !== "all" || actionFilter !== "all"
-                    ? `No traces matched the current server filter. Try selecting "All" or click Refresh.`
-                    : "No traces recorded yet. Ingest a paper or ask a question, then click Refresh."}
-              </p>
+              <div className="obs-empty-card">
+                <strong>No runs match your current filter</strong>
+                <p className="muted-sm">
+                  {jobIdFilter
+                    ? `No child runs found yet for job #${jobIdFilter}. Click Refresh or clear the job filter.`
+                    : agentFilter !== "all" || actionFilter !== "all" || statusFilter !== "all"
+                      ? 'Try switching filters back to "Everything" or click Refresh.'
+                      : "Ask a question in Chat or upload a paper, then click Refresh."}
+                </p>
+              </div>
             ) : (
               filteredTraces.map((trace) => {
                 const traceAgents = traceAgentsMap.get(trace.trace_id) ?? getTraceAgents(trace);
+                const actionMeta = getActionMeta(trace.action);
+                const statusMeta = getTraceStatusMeta(trace.status);
+                const primaryAgentLabel = formatAgentLabel(traceAgents.primary, agentsById);
                 const otherAgentsCount = Math.max(0, traceAgents.all.length - 1);
-                const dCount = extractDecisionSteps(trace).length;
-                const thinkingCount = trace.thinking_steps?.length ?? 0;
-                const skillCount = trace.loaded_skills?.length ?? 0;
-                const notebookCount = Object.keys(trace.notebooks ?? {}).length;
-                const stashCount = Object.keys(trace.stash ?? {}).length;
-                const synthEvents = (trace.events ?? []).filter(
-                  (e) => e.event_name === "CrossPaperFactSynthesis"
-                );
-                const combinedFactsCount = synthEvents.reduce(
-                  (sum, e) => sum + Number((e.details as Record<string, unknown>)?.combined_facts_created ?? 0),
-                  0
-                );
+
+                const decisionSteps = extractDecisionSteps(trace);
+                const hasSafetyBlock = decisionSteps.some((d) => d.isBlocked);
+                const combinedFactsCount = (trace.events ?? [])
+                  .filter((e) => e.event_name === "CrossPaperFactSynthesis")
+                  .reduce(
+                    (sum, e) =>
+                      sum +
+                      Number((e.details as Record<string, unknown>)?.combined_facts_created ?? 0),
+                    0
+                  );
                 const crawlDiscoveredCount = (trace.events ?? [])
                   .filter((e) => e.event_name === "ReferenceCrawlDiscovered")
                   .reduce(
-                    (sum, e) => sum + Number((e.details as Record<string, unknown>)?.discovered_count ?? 0),
+                    (sum, e) =>
+                      sum + Number((e.details as Record<string, unknown>)?.discovered_count ?? 0),
                     0
                   );
+                const isSelected = selectedTrace?.trace_id === trace.trace_id;
+
                 return (
                   <button
                     key={trace.trace_id}
                     type="button"
-                    className={
-                      selectedTrace?.trace_id === trace.trace_id
-                        ? "trace-row active"
-                        : "trace-row"
-                    }
-                    onClick={() => setSelectedTraceId(trace.trace_id)}
+                    className={isSelected ? "trace-row obs-run-row active" : "trace-row obs-run-row"}
+                    onClick={() => {
+                      setSelectedTraceId(trace.trace_id);
+                      setMobileDetailOpen(true);
+                    }}
                   >
                     <div className="trace-row-top">
-                      <span className={`status-pill ${trace.status}`}>{trace.status}</span>
-                      <span className="action-tag">{trace.action}</span>
-                      <span className="trace-row-badges">
-                        {traceAgents.primary && (
-                          <span
-                            className="layer-pill agent-tag-pill"
-                            title={`Participating agents: ${traceAgents.all.join(", ")}`}
-                          >
-                            {traceAgents.primary}
-                            {otherAgentsCount > 0 ? ` +${otherAgentsCount}` : ""}
-                          </span>
+                      <span className="obs-run-action-title">{actionMeta.shortLabel}</span>
+                      <span
+                        className={`status-pill ${trace.status}`}
+                        title={statusMeta.description}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    </div>
+
+                    <div className="obs-run-input">
+                      {trace.input_summary || "(Background task)"}
+                    </div>
+
+                    <div className="trace-row-meta obs-run-footer">
+                      <span
+                        className="obs-run-agent"
+                        title={`Agents involved: ${traceAgents.all
+                          .map((a) => formatAgentLabel(a, agentsById))
+                          .join(", ")}`}
+                      >
+                        {primaryAgentLabel}
+                        {otherAgentsCount > 0 ? ` +${otherAgentsCount}` : ""}
+                      </span>
+                      <span className="obs-run-timing">
+                        {formatDurationHuman(trace.duration_ms)} · {formatTimeShort(trace.started_at_ms)}
+                      </span>
+                    </div>
+
+                    {(hasSafetyBlock || combinedFactsCount > 0 || crawlDiscoveredCount > 0) && (
+                      <div className="obs-run-highlights">
+                        {hasSafetyBlock && (
+                          <span className="verify-pill bad">Safety check blocked</span>
                         )}
-                        {dCount > 0 && <span className="layer-pill decision">D1: {dCount}</span>}
                         {combinedFactsCount > 0 && (
-                          <span className="layer-pill skill">
-                            Combined: {combinedFactsCount}
+                          <span className="verify-pill ok">
+                            {combinedFactsCount} combined fact{combinedFactsCount === 1 ? "" : "s"}
                           </span>
                         )}
                         {crawlDiscoveredCount > 0 && (
-                          <span className="layer-pill tool">
-                            Refs: {crawlDiscoveredCount}
+                          <span className="obs-micro-tag">
+                            {crawlDiscoveredCount} cited paper
+                            {crawlDiscoveredCount === 1 ? "" : "s"} found
                           </span>
                         )}
-                        {thinkingCount > 0 && (
-                          <span className="layer-pill thinking">Think: {thinkingCount}</span>
-                        )}
-                        {skillCount > 0 && (
-                          <span className="layer-pill skill">Skills: {skillCount}</span>
-                        )}
-                        {notebookCount > 0 && (
-                          <span className="layer-pill tool">NB: {notebookCount}</span>
-                        )}
-                        {stashCount > 0 && (
-                          <span className="layer-pill middleware">WM: {stashCount}</span>
-                        )}
-                      </span>
-                      <span className="muted-sm">{trace.duration_ms} ms</span>
-                    </div>
-                    <div className="trace-row-input">{trace.input_summary || "(empty input)"}</div>
-                    <div className="trace-row-meta">
-                      <span>{formatTime(trace.started_at_ms)}</span>
-                      <span>{(trace.events ?? []).length} events</span>
-                    </div>
+                      </div>
+                    )}
                   </button>
                 );
               })
             )}
           </div>
 
-          <div className="trace-detail">
+          {/* Right Pane: Selected Trace Detail */}
+          <div className="trace-detail obs-run-detail">
             {!selectedTrace ? (
-              <p className="muted">Select a trace on the left to inspect every agent event.</p>
+              <div className="obs-empty-card">
+                <strong>Select a run on the left</strong>
+                <p className="muted-sm">
+                  Click any question, paper import, or background task to see a plain-English
+                  walkthrough of every step.
+                </p>
+              </div>
             ) : (
               <>
-                <div className="trace-detail-head">
-                  <div>
-                    <h3>
-                      {selectedTrace.action} · <code>{selectedTrace.trace_id}</code>
-                    </h3>
-                    <p className="muted-sm">
-                      Started {new Date(selectedTrace.started_at_ms).toLocaleString()} ·{" "}
-                      {selectedTrace.duration_ms} ms · Session{" "}
-                      <code>{selectedTrace.session_id || "—"}</code>
-                    </p>
-                    {selectedTraceAgents.all.length > 0 && (
-                      <div className="trace-detail-agents-row">
-                        <span className="muted-sm">Agents:</span>
-                        {selectedTraceAgents.all.map((aid) => (
-                          <button
-                            key={aid}
-                            type="button"
-                            className={`layer-pill agent-tag-pill agent-tag-btn ${
-                              agentFilter === aid ? "is-filtered" : ""
-                            }`}
-                            title={`Filter traces by ${aid}`}
-                            onClick={() =>
-                              setAgentFilter((curr) => (curr === aid ? "all" : aid))
-                            }
-                          >
-                            {aid}
-                            {aid === selectedTraceAgents.primary ? " ★" : ""}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <span className={`status-pill ${selectedTrace.status}`}>
-                    {selectedTrace.status}
-                  </span>
-                </div>
+                <button
+                  type="button"
+                  className="btn secondary btn-sm obs-mobile-back-btn"
+                  onClick={() => setMobileDetailOpen(false)}
+                >
+                  ← Back to all runs
+                </button>
 
                 {(() => {
-                  const failureReason = deriveFailureReason(selectedTrace);
-                  if (!failureReason) return null;
+                  const actionMeta = getActionMeta(selectedTrace.action);
+                  const statusMeta = getTraceStatusMeta(selectedTrace.status);
                   return (
-                    <div className="error-box" role="alert">
-                      <strong>Failure / Stop Reason:</strong>
-                      <pre>{failureReason}</pre>
+                    <div className="trace-detail-head obs-detail-head">
+                      <div>
+                        <div className="obs-detail-title-row">
+                          <h3>{actionMeta.label}</h3>
+                          <span
+                            className={`status-pill ${selectedTrace.status}`}
+                            title={statusMeta.description}
+                          >
+                            {statusMeta.label}
+                          </span>
+                        </div>
+                        <p className="obs-detail-action-desc">{actionMeta.description}</p>
+                        <div className="obs-detail-meta-strip">
+                          <span>
+                            {new Date(selectedTrace.started_at_ms).toLocaleString()} ·{" "}
+                            <strong>{formatDurationHuman(selectedTrace.duration_ms)}</strong>
+                          </span>
+                          <span className="muted-sm">
+                            Run ID <code>{selectedTrace.trace_id}</code>
+                          </span>
+                        </div>
+                        {selectedTraceAgents.all.length > 0 && (
+                          <div className="trace-detail-agents-row">
+                            <span className="muted-sm">Handled by:</span>
+                            {selectedTraceAgents.all.map((aid) => (
+                              <button
+                                key={aid}
+                                type="button"
+                                className={`obs-agent-chip ${
+                                  agentFilter === aid ? "is-filtered" : ""
+                                }`}
+                                title={`Click to filter runs by ${formatAgentLabel(aid, agentsById)}`}
+                                onClick={() =>
+                                  setAgentFilter((curr) => (curr === aid ? "all" : aid))
+                                }
+                              >
+                                {formatAgentLabel(aid, agentsById)}
+                                {aid === selectedTraceAgents.primary ? " (Lead)" : ""}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   );
                 })()}
 
-                <div className="detail-grid">
-                  <div>
-                    <strong>Input</strong>
-                    <pre className="code-block">{selectedTrace.input_summary || "—"}</pre>
+                {/* Friendly Failure Callout */}
+                {(() => {
+                  const failureReason = deriveFailureReason(selectedTrace);
+                  const headline = describeTraceFailureHeadline(selectedTrace, failureReason);
+                  if (!headline) return null;
+                  return (
+                    <div className="error-box obs-failure-callout" role="alert">
+                      <strong>{headline.title}</strong>
+                      <p style={{ margin: "0.25rem 0 0" }}>{headline.summary}</p>
+                      {failureReason && (
+                        <details className="obs-tech-drawer" style={{ marginTop: "0.4rem" }}>
+                          <summary>Exact error message</summary>
+                          <pre>{failureReason}</pre>
+                        </details>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* Compact Request -> Outcome Summary (keeps Execution Story above the fold!) */}
+                <div className="obs-io-strip">
+                  <div className="obs-io-box">
+                    <span className="obs-io-label">What was requested</span>
+                    <p className={`obs-io-text ${expandSummaries ? "is-expanded" : ""}`}>
+                      {selectedTrace.input_summary || "—"}
+                    </p>
                   </div>
-                  <div>
-                    <strong>Output</strong>
-                    <pre className="code-block">
+                  <div className="obs-io-box">
+                    <span className="obs-io-label">Outcome summary</span>
+                    <p className={`obs-io-text ${expandSummaries ? "is-expanded" : ""}`}>
                       {selectedTrace.output_summary ||
                         (selectedTrace.status === "error"
-                          ? "(no output produced before failure — see Failure / Stop Reason above)"
+                          ? "No final answer was produced before the error."
                           : "—")}
-                    </pre>
+                    </p>
                   </div>
+                  {((selectedTrace.input_summary?.length ?? 0) > 160 ||
+                    (selectedTrace.output_summary?.length ?? 0) > 160) && (
+                    <button
+                      type="button"
+                      className="text-toggle-btn obs-io-expand-btn"
+                      onClick={() => setExpandSummaries((v) => !v)}
+                    >
+                      {expandSummaries ? "Show less" : "Read full request & outcome"}
+                    </button>
+                  )}
                 </div>
 
-                <div className="trace-detail-tabs" role="tablist" aria-label="Trace inspection view">
-                  <button
-                    type="button"
-                    className={traceDetailTab === "story" ? "seg-btn active" : "seg-btn"}
-                    onClick={() => setTraceDetailTab("story")}
+                {/* Inner Trace Detail Tabs */}
+                <div className="obs-detail-tabs-wrap">
+                  <div
+                    className="trace-detail-tabs"
+                    role="tablist"
+                    aria-label="Run inspection view"
                   >
-                    Execution Story
-                  </button>
-                  <button
-                    type="button"
-                    className={traceDetailTab === "timeline" ? "seg-btn active" : "seg-btn"}
-                    onClick={() => setTraceDetailTab("timeline")}
-                  >
-                    Timeline &amp; Logs{timeline ? ` (${timeline.entries.length})` : ""}
-                  </button>
-                  <button
-                    type="button"
-                    className={traceDetailTab === "context" ? "seg-btn active" : "seg-btn"}
-                    onClick={() => setTraceDetailTab("context")}
-                  >
-                    Context &amp; Skills ({selectedTraceSkills.length})
-                  </button>
-                  <button
-                    type="button"
-                    className={traceDetailTab === "raw" ? "seg-btn active" : "seg-btn"}
-                    onClick={() => setTraceDetailTab("raw")}
-                  >
-                    Raw Events &amp; Metrics ({(selectedTrace.events ?? []).length})
-                  </button>
+                    <button
+                      type="button"
+                      className={traceDetailTab === "story" ? "seg-btn active" : "seg-btn"}
+                      onClick={() => setTraceDetailTab("story")}
+                    >
+                      {DETAIL_TAB_EXPLAINERS.story.label}
+                    </button>
+                    <button
+                      type="button"
+                      className={traceDetailTab === "timeline" ? "seg-btn active" : "seg-btn"}
+                      onClick={() => setTraceDetailTab("timeline")}
+                    >
+                      {DETAIL_TAB_EXPLAINERS.timeline.label}
+                      {timeline ? ` (${timeline.entries.length})` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      className={traceDetailTab === "context" ? "seg-btn active" : "seg-btn"}
+                      onClick={() => setTraceDetailTab("context")}
+                    >
+                      {DETAIL_TAB_EXPLAINERS.context.label}
+                      {activatedSkillsCount > 0 ? ` (${activatedSkillsCount} active)` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      className={traceDetailTab === "raw" ? "seg-btn active" : "seg-btn"}
+                      onClick={() => setTraceDetailTab("raw")}
+                    >
+                      {DETAIL_TAB_EXPLAINERS.raw.label} ({(selectedTrace.events ?? []).length})
+                    </button>
+                  </div>
+                  <p className="muted-sm obs-detail-tab-hint">{activeDetailInfo.description}</p>
                 </div>
 
+                {/* 1. STEP-BY-STEP STORY */}
                 {traceDetailTab === "story" && (
-                  <ExecutionStoryView trace={selectedTrace} runtimeConfig={runtimeConfig} />
+                  <ExecutionStoryView
+                    trace={selectedTrace}
+                    runtimeConfig={runtimeConfig}
+                    agentsById={agentsById}
+                  />
                 )}
 
-                {/* End-to-End Timeline (Trace + CloudWatch Logs) */}
+                {/* 2. SERVER LOGS (Trace + CloudWatch) */}
                 {traceDetailTab === "timeline" && (
-                <details className="detail-section trace-inspector-panel" open>
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">
-                      End-to-End Timeline (Trace + CloudWatch Logs)
-                    </span>
-                    <span className="trace-panel-meta">
-                      {timelineLoading ? (
-                        <span className="layer-pill">Loading…</span>
-                      ) : timeline ? (
-                        <>
-                          <span className="layer-pill">{timeline.entries.length} events</span>
-                          {timeline.cloudwatch_enabled ? (
-                            <span className="layer-pill tool">
-                              CloudWatch ({timeline.cloudwatch_log_groups.length})
-                            </span>
-                          ) : (
-                            <span className="layer-pill">Trace only</span>
-                          )}
-                        </>
-                      ) : null}
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    <div className="trace-panel-actions">
+                  <div className="detail-section trace-inspector-panel obs-panel-card">
+                    <div className="trace-panel-actions" style={{ marginBottom: "0.65rem" }}>
                       <span className="muted-sm">
                         {timeline?.cloudwatch_enabled
-                          ? `Merged with CloudWatch: ${timeline.cloudwatch_log_groups.join(", ")}`
+                          ? `Merged with live AWS CloudWatch logs (${timeline.cloudwatch_log_groups.length} log groups)`
                           : timeline?.cloudwatch_error
-                            ? `CloudWatch unavailable (${timeline.cloudwatch_error})`
-                            : "Unified chronological view of BFF ECS, Decision 1, AgentCore, and tool events"}
+                            ? `CloudWatch logs unavailable (${timeline.cloudwatch_error})`
+                            : "Chronological view of server, Decision Model, AI runtime, and tool events"}
                       </span>
                       <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
-                        <label className="muted-sm" style={{ display: "inline-flex", gap: "0.3rem", alignItems: "center", cursor: "pointer" }}>
+                        <label
+                          className="muted-sm"
+                          style={{
+                            display: "inline-flex",
+                            gap: "0.3rem",
+                            alignItems: "center",
+                            cursor: "pointer",
+                          }}
+                        >
                           <input
                             type="checkbox"
                             checked={includeCloudwatch}
@@ -1531,8 +1312,8 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                             <tr>
                               <th>Time (UTC)</th>
                               <th className="num">Offset</th>
-                              <th>Source</th>
-                              <th>Event</th>
+                              <th>Component</th>
+                              <th>What Happened</th>
                             </tr>
                           </thead>
                           <tbody>
@@ -1540,16 +1321,10 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                               const offsetSec = entry.offset_ms / 1000;
                               const offsetLabel =
                                 offsetSec === 0
-                                  ? "0.0s"
-                                  : `${offsetSec > 0 ? "+" : ""}${offsetSec.toFixed(1)}s`;
-                              const sourceClass =
-                                entry.source === "Decision 1"
-                                  ? "decision"
-                                  : entry.source === "Tool"
-                                    ? "tool"
-                                    : entry.source === "BFF ECS"
-                                      ? "middleware"
-                                      : "thinking";
+                                  ? "0.0 s"
+                                  : `${offsetSec > 0 ? "+" : ""}${offsetSec.toFixed(1)} s`;
+                              const srcInfo = formatTimelineSource(entry.source);
+                              const friendlyEvent = explainTimelineEntryText(entry);
                               return (
                                 <tr
                                   key={`${entry.timestamp_ms}-${entry.source}-${idx}`}
@@ -1562,15 +1337,18 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                                     <code className="e2e-offset-badge">{offsetLabel}</code>
                                   </td>
                                   <td>
-                                    <span className={`layer-pill ${sourceClass}`}>
-                                      {entry.source}
+                                    <span
+                                      className={`layer-pill ${srcInfo.cssClass}`}
+                                      title={srcInfo.tooltip}
+                                    >
+                                      {srcInfo.label}
                                     </span>
                                   </td>
                                   <td className="e2e-event-cell">
-                                    <div className="e2e-event-text">{entry.event}</div>
+                                    <div className="e2e-event-text">{friendlyEvent}</div>
                                     {entry.details && (
                                       <details className="e2e-event-details">
-                                        <summary>Raw log / traceback</summary>
+                                        <summary>Raw server log / traceback</summary>
                                         <pre className="code-block">{entry.details}</pre>
                                       </details>
                                     )}
@@ -1582,760 +1360,423 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                         </table>
                       </div>
                     ) : !timelineLoading ? (
-                      <p className="muted-sm">No timeline events available for this trace.</p>
+                      <p className="muted-sm">No server log entries available for this run.</p>
                     ) : null}
                   </div>
-                </details>
                 )}
 
+                {/* 3. PROMPT & MEMORY */}
                 {traceDetailTab === "context" && (
-                <>
-                {/* System Prompt */}
-                <details
-                  className="detail-section trace-inspector-panel"
-                  open={false}
-                >
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">System Prompt</span>
-                    <span className="trace-panel-meta">
-                      {selectedTraceSystemPrompt ? (
-                        <span className="layer-pill">
-                          {selectedTraceSystemPrompt.length.toLocaleString()} chars
+                  <>
+                    {/* Loaded Skills */}
+                    <details
+                      className="detail-section trace-inspector-panel"
+                      open={selectedTraceSkills.length > 0}
+                    >
+                      <summary className="trace-panel-summary">
+                        <span className="trace-panel-title">
+                          Workflow Skills ({activatedSkillsCount} activated of{" "}
+                          {selectedTraceSkills.length} available)
                         </span>
-                      ) : (
-                        <span className="muted-sm">not invoked</span>
-                      )}
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    {selectedTraceSystemPrompt ? (
-                      <>
-                        <div className="trace-panel-actions">
-                          <span className="muted-sm">
-                            Effective system prompt sent to the model (including plugin injections)
-                          </span>
-                          <button
-                            type="button"
-                            className="text-toggle-btn"
-                            onClick={() =>
-                              void handleCopySystemPrompt(
-                                selectedTrace.trace_id,
-                                selectedTraceSystemPrompt
-                              )
-                            }
-                          >
-                            {copiedPromptTraceId === selectedTrace.trace_id
-                              ? "Copied!"
-                              : "Copy prompt"}
-                          </button>
-                        </div>
-                        <pre className="code-block trace-system-prompt">
-                          {selectedTraceSystemPrompt}
-                        </pre>
-                      </>
-                    ) : (
-                      <p className="muted">
-                        No agent system prompt recorded (this trace completed before invoking the
-                        agent, e.g. blocked by the pre-ingestion gatekeeper).
-                      </p>
-                    )}
-                  </div>
-                </details>
-
-                {/* Loaded Skills */}
-                <details
-                  className="detail-section trace-inspector-panel"
-                  open={selectedTraceSkills.length > 0}
-                >
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">
-                      Loaded Skills ({selectedTraceSkills.length})
-                    </span>
-                    <span className="trace-panel-meta">
-                      {selectedTraceSkills.length > 0 ? (
-                        <>
-                          {activatedSkillsCount > 0 && (
+                        <span className="trace-panel-meta">
+                          {activatedSkillsCount > 0 ? (
                             <span className="layer-pill skill-activated">
-                              {activatedSkillsCount} activated
+                              {activatedSkillsCount} used in this run
                             </span>
+                          ) : (
+                            <span className="muted-sm">none activated</span>
                           )}
-                          <span className="layer-pill skill">
-                            {selectedTraceSkills.length - activatedSkillsCount} available
-                          </span>
-                        </>
-                      ) : (
-                        <span className="muted-sm">none loaded</span>
-                      )}
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    {selectedTraceSkills.length === 0 ? (
-                      <p className="muted">
-                        No Strands AgentSkills were loaded for this run. Configure{" "}
-                        <code>AGENT_SKILLS_DIRS</code> or attach <code>AgentSkills</code> to load{" "}
-                        <code>SKILL.md</code> skills.
-                      </p>
-                    ) : (
-                      <div className="trace-skills-grid">
-                        {selectedTraceSkills.map((skill, idx) => (
-                          <div
-                            key={`${skill.name}-${idx}`}
-                            className={`trace-skill-card ${skill.status === "activated" ? "is-activated" : ""}`}
-                          >
-                            <div className="trace-skill-head">
-                              <code className="trace-skill-name">{skill.name}</code>
-                              <span
-                                className={`layer-pill ${
-                                  skill.status === "activated" ? "skill-activated" : "skill"
+                        </span>
+                      </summary>
+                      <div className="trace-panel-body">
+                        {selectedTraceSkills.length === 0 ? (
+                          <p className="muted">
+                            No specialized workflow skills were attached to this run.
+                          </p>
+                        ) : (
+                          <div className="trace-skills-grid">
+                            {selectedTraceSkills.map((skill, idx) => (
+                              <div
+                                key={`${skill.name}-${idx}`}
+                                className={`trace-skill-card ${
+                                  skill.status === "activated" ? "is-activated" : ""
                                 }`}
                               >
-                                {skill.status}
-                              </span>
-                              {skill.source && (
-                                <span className="muted-sm trace-skill-source">{skill.source}</span>
-                              )}
-                            </div>
-                            {skill.description && (
-                              <p className="trace-skill-desc">{skill.description}</p>
-                            )}
-                            {skill.allowed_tools && skill.allowed_tools.length > 0 && (
-                              <div className="trace-skill-tools">
-                                <span className="muted-sm">Allowed tools:</span>
-                                {skill.allowed_tools.map((toolName) => (
-                                  <span key={toolName} className="topic-tag">
-                                    {toolName}
+                                <div className="trace-skill-head">
+                                  <code className="trace-skill-name">{skill.name}</code>
+                                  <span
+                                    className={`layer-pill ${
+                                      skill.status === "activated" ? "skill-activated" : "skill"
+                                    }`}
+                                  >
+                                    {skill.status === "activated" ? "Active" : "Available"}
                                   </span>
-                                ))}
+                                </div>
+                                {skill.description && (
+                                  <p className="trace-skill-desc">{skill.description}</p>
+                                )}
+                                {skill.instructions && (
+                                  <details className="trace-skill-instructions">
+                                    <summary>Read skill instructions</summary>
+                                    <pre className="code-block">{skill.instructions}</pre>
+                                  </details>
+                                )}
                               </div>
-                            )}
-                            {skill.instructions && (
-                              <details className="trace-skill-instructions">
-                                <summary>View skill instructions</summary>
-                                <pre className="code-block">{skill.instructions}</pre>
-                              </details>
-                            )}
+                            ))}
                           </div>
-                        ))}
+                        )}
                       </div>
-                    )}
-                  </div>
-                </details>
+                    </details>
 
-                {/* Thinking Steps */}
-                <details
-                  className="detail-section trace-inspector-panel"
-                  open={selectedTraceThinkingSteps.length > 0}
-                >
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">
-                      Thinking Steps ({selectedTraceThinkingSteps.length})
-                    </span>
-                    <span className="trace-panel-meta">
-                      {selectedTraceThinkingSteps.length > 0 ? (
-                        <span className="layer-pill thinking">
-                          {selectedTraceThinkingSteps.length}{" "}
-                          {selectedTraceThinkingSteps.length === 1 ? "step" : "steps"}
+                    {/* Thinking Steps */}
+                    <details
+                      className="detail-section trace-inspector-panel"
+                      open={selectedTraceThinkingSteps.length > 0}
+                    >
+                      <summary className="trace-panel-summary">
+                        <span className="trace-panel-title">
+                          AI Reasoning Notes ({selectedTraceThinkingSteps.length})
                         </span>
-                      ) : (
-                        <span className="muted-sm">none captured</span>
-                      )}
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    {selectedTraceThinkingSteps.length === 0 ? (
-                      <p className="muted">
-                        No model or routing thinking steps were captured for this trace.
-                      </p>
-                    ) : (
-                      <div className="thinking-steps-stack">
-                        {selectedTraceThinkingSteps.map((step, idx) => (
-                          <div key={`${step.step}-${idx}`} className="thinking-step-card">
-                            <div className="thinking-step-head">
-                              <span className="thinking-step-num">Step {step.step}</span>
-                              <span className="event-time">
-                                +{Math.round(step.timestamp_ms)} ms
-                              </span>
-                              <span className="layer-pill thinking">{step.phase}</span>
-                              <strong className="event-agent">{step.agent_name}</strong>
-                              {step.cycle > 0 && (
-                                <span className="muted-sm">Cycle {step.cycle}</span>
-                              )}
-                              {step.stop_reason && (
-                                <span className="topic-tag">stop: {step.stop_reason}</span>
-                              )}
-                              {step.next_tools && step.next_tools.length > 0 && (
-                                <span className="layer-pill tool">
-                                  → {step.next_tools.join(", ")}
-                                </span>
-                              )}
-                            </div>
-                            {step.text ? (
-                              <pre className="thinking-step-text">{step.text}</pre>
-                            ) : step.redacted ? (
-                              <p className="muted">
-                                Model returned a redacted reasoning block (plain-text summary not
-                                exposed by provider).
-                              </p>
-                            ) : (
-                              <p className="muted">(empty thinking step)</p>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </details>
-
-                {/* Notebook */}
-                <details
-                  className="detail-section trace-inspector-panel"
-                  open={selectedTraceNotebooks.length > 0}
-                >
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">
-                      Notebook ({selectedTraceNotebooks.length})
-                    </span>
-                    <span className="trace-panel-meta">
-                      {selectedTraceNotebooks.length > 0 ? (
-                        <span className="layer-pill tool">
-                          {selectedTraceNotebooks.length}{" "}
-                          {selectedTraceNotebooks.length === 1 ? "notebook" : "notebooks"}
+                        <span className="trace-panel-meta">
+                          <span className="muted-sm">Internal planning notes captured during turns</span>
                         </span>
-                      ) : (
-                        <span className="muted-sm">empty</span>
-                      )}
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    {selectedTraceNotebooks.length === 0 ? (
-                      <p className="muted">
-                        No notebook entries were written in this session (the agent only uses{" "}
-                        <code>notebook</code> for multi-step plans, notes, or open questions).
-                      </p>
-                    ) : (
-                      <div className="thinking-steps-stack">
-                        {selectedTraceNotebooks.map(([nbName, nbContent]) => (
-                          <div key={nbName} className="thinking-step-card">
-                            <div className="thinking-step-head">
-                              <code className="trace-skill-name">{nbName}</code>
-                              <span className="muted-sm">
-                                {nbContent.length.toLocaleString()} chars ·{" "}
-                                {nbContent.split("\n").length} lines
-                              </span>
-                            </div>
-                            <pre className="code-block">{nbContent || "(empty)"}</pre>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </details>
-
-                {/* Session State & Invocation Context (ctx) */}
-                <details
-                  className="detail-section trace-inspector-panel"
-                  open={selectedTraceSessionStateKeys.length > 0}
-                >
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">
-                      Session State &amp; Context (ctx)
-                    </span>
-                    <span className="trace-panel-meta">
-                      {selectedTraceSessionStateKeys.length > 0 ? (
-                        <span className="layer-pill middleware">
-                          {selectedTraceSessionStateKeys.join(" · ")}
-                        </span>
-                      ) : (
-                        <span className="muted-sm">not captured</span>
-                      )}
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    {selectedTraceSessionStateKeys.length === 0 ? (
-                      <p className="muted">
-                        No Strands session state or invocation context (<code>ctx</code>) was
-                        recorded for this trace.
-                      </p>
-                    ) : (
-                      <div className="thinking-steps-stack">
-                        {selectedTraceSessionStateKeys.map((sectionKey) => (
-                          <div key={sectionKey} className="thinking-step-card">
-                            <div className="thinking-step-head">
-                              <span className="layer-pill middleware">
-                                {formatSectionLabel(sectionKey)}
-                              </span>
-                            </div>
-                            <pre className="code-block">
-                              {JSON.stringify(selectedTraceSessionState[sectionKey], null, 2)}
-                            </pre>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </details>
-
-                {/* Working Memory Variables */}
-                <details
-                  className="detail-section trace-inspector-panel"
-                  open={selectedTraceStash.length > 0}
-                >
-                  <summary className="trace-panel-summary">
-                    <span className="trace-panel-title">
-                      Working Memory ({selectedTraceStash.length})
-                    </span>
-                    <span className="trace-panel-meta">
-                      {selectedTraceStash.length > 0 ? (
-                        <span className="layer-pill">
-                          {selectedTraceStash.length}{" "}
-                          {selectedTraceStash.length === 1 ? "variable" : "variables"}
-                        </span>
-                      ) : (
-                        <span className="muted-sm">empty</span>
-                      )}
-                    </span>
-                  </summary>
-                  <div className="trace-panel-body">
-                    {selectedTraceStash.length === 0 ? (
-                      <p className="muted">
-                        No working-memory variables were recorded during this invocation.
-                      </p>
-                    ) : (
-                      <div className="thinking-steps-stack">
-                        {selectedTraceStash.map(([varName, rawEntry]) => {
-                          const isWrapped =
-                            rawEntry !== null &&
-                            typeof rawEntry === "object" &&
-                            "value" in (rawEntry as Record<string, unknown>);
-                          const author = isWrapped
-                            ? String((rawEntry as { author?: unknown }).author ?? "")
-                            : "";
-                          const val = isWrapped
-                            ? (rawEntry as { value?: unknown }).value
-                            : rawEntry;
-                          return (
-                            <div key={varName} className="thinking-step-card">
-                              <div className="thinking-step-head">
-                                <code className="trace-skill-name">{varName}</code>
-                                {author && <span className="topic-tag">by {author}</span>}
+                      </summary>
+                      <div className="trace-panel-body">
+                        {selectedTraceThinkingSteps.length === 0 ? (
+                          <p className="muted">
+                            No internal reasoning notes were captured for this run.
+                          </p>
+                        ) : (
+                          <div className="thinking-steps-stack">
+                            {selectedTraceThinkingSteps.map((step, idx) => (
+                              <div key={`${step.step}-${idx}`} className="thinking-step-card">
+                                <div className="thinking-step-head">
+                                  <span className="thinking-step-num">Note {step.step}</span>
+                                  <span className="event-time">
+                                    +{formatDurationHuman(step.timestamp_ms)}
+                                  </span>
+                                  <strong className="event-agent">
+                                    {formatAgentLabel(step.agent_name, agentsById)}
+                                  </strong>
+                                  {step.cycle > 0 && (
+                                    <span className="muted-sm">Turn {step.cycle}</span>
+                                  )}
+                                  {step.next_tools && step.next_tools.length > 0 && (
+                                    <span className="layer-pill tool">
+                                      Next: {step.next_tools.join(", ")}
+                                    </span>
+                                  )}
+                                </div>
+                                {step.text ? (
+                                  <pre className="thinking-step-text">{step.text}</pre>
+                                ) : step.redacted ? (
+                                  <p className="muted">
+                                    Reasoning summary was kept private by the AI provider.
+                                  </p>
+                                ) : (
+                                  <p className="muted">(empty note)</p>
+                                )}
                               </div>
-                              <pre className="code-block">
-                                {typeof val === "string" ? val : JSON.stringify(val, null, 2)}
-                              </pre>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                </details>
-                </>
-                )}
-
-                {(traceDetailTab === "story" || traceDetailTab === "raw") && (
-                <>
-                {selectedTraceDecisionSteps.length > 0 && (
-                  <div className="detail-section">
-                    <strong>
-                      Gemini Decision Steps ({selectedTraceDecisionSteps.length})
-                    </strong>
-                    <div className="decision-steps-stack">
-                      {selectedTraceDecisionSteps.map((step) => (
-                        <div
-                          key={step.id}
-                          className={`decision-step-card ${step.isFallback ? "fallback" : ""}`}
-                        >
-                          <div className="decision-step-head">
-                            <span className="event-time">+{step.offsetMs} ms</span>
-                            <span className="layer-pill decision">
-                              {String(step.details.model_id ?? summaryDecisionModel)}
-                            </span>
-                            <code className="event-name">{step.stepName}</code>
-                            {step.latencyMs !== null && (
-                              <span className="muted-sm">{step.latencyMs} ms</span>
-                            )}
+                            ))}
                           </div>
-                          <DecisionStepBody step={step} />
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {(() => {
-                  const retrieval = (
-                    selectedTrace.metrics as {
-                      retrieval?: {
-                        backend?: string;
-                        call_count?: number;
-                        avg_total_ms?: number;
-                        max_total_ms?: number;
-                        embed_cache_hits?: number;
-                        reranker_provider?: string;
-                        reranker_model_id?: string;
-                        reranker_fallback_used?: boolean;
-                        calls?: Array<{
-                          backend?: string;
-                          mode?: string;
-                          total_ms?: number;
-                          embed_ms?: number;
-                          dense_ms?: number;
-                          sparse_ms?: number;
-                          fuse_ms?: number;
-                          rerank_ms?: number;
-                          embed_cache_hit?: boolean;
-                          rerank_skipped?: boolean;
-                          rerank_skip_reason?: string;
-                          rerank_provider?: string;
-                          rerank_model?: string;
-                          rerank_active_model?: string;
-                          rerank_fallback_used?: boolean;
-                          rerank_fallback_reason?: string;
-                          candidate_count?: number;
-                          result_count?: number;
-                        }>;
-                      };
-                    }
-                  )?.retrieval;
-                  if (!retrieval) return null;
-                  const backendName =
-                    retrieval.backend ||
-                    retrieval.calls?.[0]?.backend ||
-                    resolveRuntimeConfigField(runtimeConfig, ["search_engine_backend"]) ||
-                    "dynamodb";
-                  const slo = getRetrievalSloThresholdMs(backendName);
-                  const underSlo = (retrieval.max_total_ms ?? 0) < slo.thresholdMs;
-                  const rerankInfo = describeRerankerStatus(retrieval, runtimeConfig);
-                  return (
-                    <div className="detail-section retrieval-telemetry-box">
-                      <div className="decision-step-head">
-                        <strong>Retrieval Latency Telemetry</strong>
-                        <span
-                          className={`verify-pill ${underSlo ? "ok" : "warn"}`}
-                          title={`SLO threshold for ${backendName}: < ${slo.label}`}
-                        >
-                          max {retrieval.max_total_ms ?? 0} ms{" "}
-                          {underSlo ? `(<${slo.label} SLO)` : `(>${slo.label})`}
-                        </span>
-                        <span className="decision-pill">backend: {backendName}</span>
-                        <span
-                          className={`verify-pill ${rerankInfo.tone === "warn" ? "warn" : rerankInfo.tone === "ok" ? "ok" : ""}`}
-                          title={rerankInfo.detail}
-                        >
-                          rerank: {rerankInfo.label}
-                        </span>
-                        <span className="decision-pill">
-                          avg: {retrieval.avg_total_ms ?? 0} ms · calls: {retrieval.call_count ?? 0}
-                        </span>
-                        <span className="decision-pill">
-                          embed cache hits: {retrieval.embed_cache_hits ?? 0}
-                        </span>
+                        )}
                       </div>
-                      {Array.isArray(retrieval.calls) && retrieval.calls.length > 0 && (
-                        <div className="retrieval-calls-list">
-                          {retrieval.calls.map((c, cIdx) => (
-                            <div key={cIdx} className="retrieval-call-row">
-                              <span>
-                                #{cIdx + 1} <code>{c.mode ?? "hybrid"}</code> (
-                                {c.backend ?? backendName})
-                              </span>
-                              <span>
-                                total <strong>{c.total_ms ?? 0}ms</strong> (embed {c.embed_ms ?? 0}ms ·
-                                dense {c.dense_ms ?? 0}ms · sparse {c.sparse_ms ?? 0}ms · rerank{" "}
-                                {c.rerank_ms ?? 0}ms)
-                              </span>
-                              <span>
-                                {c.result_count ?? 0}/{c.candidate_count ?? 0} hits
-                                {c.embed_cache_hit ? " · cache-hit" : ""}
-                                {c.rerank_fallback_used
-                                  ? ` · fallback(${c.rerank_fallback_reason || "embedding"})`
-                                  : c.rerank_skipped
-                                    ? ` · rerank-skipped(${c.rerank_skip_reason || "auto"})`
-                                    : ""}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
-                </>
-                )}
+                    </details>
 
-                {traceDetailTab === "raw" && (
-                <>
-                {Object.keys(selectedTrace.metrics ?? {}).length > 0 && (
-                  <details className="detail-section">
-                    <summary>Metrics (JSON)</summary>
-                    <pre className="code-block">
-                      {JSON.stringify(selectedTrace.metrics, null, 2)}
-                    </pre>
-                  </details>
-                )}
-
-                {(selectedTrace.sources ?? []).length > 0 && (
-                  <details className="detail-section">
-                    <summary>Sources ({(selectedTrace.sources ?? []).length})</summary>
-                    <ul>
-                      {(selectedTrace.sources ?? []).map((s, idx) => (
-                        <li key={idx}>
-                          <strong>{s.paper_title}</strong> (p. {s.page_number}): {s.excerpt}
-                        </li>
-                      ))}
-                    </ul>
-                  </details>
-                )}
-
-                <div className="detail-section">
-                  <div className="event-section-head">
-                    <strong>
-                      Agent Loop Events ({filteredSelectedTraceEvents.length}
-                      {eventAgentFilter !== "all"
-                        ? ` of ${(selectedTrace.events ?? []).length}`
-                        : ""}
-                      )
-                    </strong>
-                    {selectedTraceEventAgents.length > 1 && (
-                      <div className="agent-filter-chips">
-                        <button
-                          type="button"
-                          className={eventAgentFilter === "all" ? "chip-btn active" : "chip-btn"}
-                          onClick={() => setEventAgentFilter("all")}
-                        >
-                          All ({(selectedTrace.events ?? []).length})
-                        </button>
-                        {selectedTraceEventAgents.map(([aid, count]) => (
-                          <button
-                            key={aid}
-                            type="button"
-                            className={eventAgentFilter === aid ? "chip-btn active" : "chip-btn"}
-                            onClick={() => setEventAgentFilter(aid)}
-                          >
-                            {aid} ({count})
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <div className="event-timeline">
-                    {filteredSelectedTraceEvents.map((ev, idx) => {
-                      const decisionEv = isDecisionEvent(ev);
-                      const thinkingEv = ev.layer === "thinking" || ev.event_name === "ThinkingStep";
-                      return (
-                        <div
-                          key={idx}
-                          className={`event-item ${
-                            decisionEv
-                              ? "event-item-decision"
-                              : thinkingEv
-                                ? "event-item-thinking"
-                                : ""
-                          }`}
-                        >
-                          <div className="event-head">
-                            <span className="event-time">+{Math.round(ev.timestamp_ms)} ms</span>
-                            <span
-                              className={`layer-pill ${
-                                decisionEv ? "decision" : thinkingEv ? "thinking" : ev.layer
-                              }`}
-                            >
-                              {decisionEv ? "decision" : ev.layer}
-                            </span>
-                            <strong className="event-agent">{ev.agent_name}</strong>
-                            <code className="event-name">{ev.event_name}</code>
+                    {/* Notebook */}
+                    <details
+                      className="detail-section trace-inspector-panel"
+                      open={selectedTraceNotebooks.length > 0}
+                    >
+                      <summary className="trace-panel-summary">
+                        <span className="trace-panel-title">
+                          Agent Scratchpad Notebook ({selectedTraceNotebooks.length})
+                        </span>
+                        <span className="trace-panel-meta">
+                          <span className="muted-sm">
+                            {selectedTraceNotebooks.length > 0
+                              ? `${selectedTraceNotebooks.length} saved`
+                              : "empty"}
+                          </span>
+                        </span>
+                      </summary>
+                      <div className="trace-panel-body">
+                        {selectedTraceNotebooks.length === 0 ? (
+                          <p className="muted">
+                            No scratchpad notes were written in this session.
+                          </p>
+                        ) : (
+                          <div className="thinking-steps-stack">
+                            {selectedTraceNotebooks.map(([nbName, nbContent]) => (
+                              <div key={nbName} className="thinking-step-card">
+                                <div className="thinking-step-head">
+                                  <code className="trace-skill-name">{nbName}</code>
+                                  <span className="muted-sm">
+                                    {nbContent.length.toLocaleString()} chars
+                                  </span>
+                                </div>
+                                <pre className="code-block">{nbContent || "(empty)"}</pre>
+                              </div>
+                            ))}
                           </div>
-                          {Object.keys(ev.details || {}).length > 0 && (
-                            <pre className="event-details">
-                              {JSON.stringify(ev.details, null, 2)}
-                            </pre>
+                        )}
+                      </div>
+                    </details>
+
+                    {/* System Prompt (collapsed by default) */}
+                    <details className="detail-section trace-inspector-panel" open={false}>
+                      <summary className="trace-panel-summary">
+                        <span className="trace-panel-title">System Instructions Sent to AI</span>
+                        <span className="trace-panel-meta">
+                          {selectedTraceSystemPrompt ? (
+                            <span className="layer-pill">
+                              {selectedTraceSystemPrompt.length.toLocaleString()} chars
+                            </span>
+                          ) : (
+                            <span className="muted-sm">not invoked</span>
                           )}
+                        </span>
+                      </summary>
+                      <div className="trace-panel-body">
+                        {selectedTraceSystemPrompt ? (
+                          <>
+                            <div className="trace-panel-actions">
+                              <span className="muted-sm">
+                                Full system prompt including active skill instructions
+                              </span>
+                              <button
+                                type="button"
+                                className="text-toggle-btn"
+                                onClick={() =>
+                                  void handleCopySystemPrompt(
+                                    selectedTrace.trace_id,
+                                    selectedTraceSystemPrompt
+                                  )
+                                }
+                              >
+                                {copiedPromptTraceId === selectedTrace.trace_id
+                                  ? "Copied!"
+                                  : "Copy prompt"}
+                              </button>
+                            </div>
+                            <pre className="code-block trace-system-prompt">
+                              {selectedTraceSystemPrompt}
+                            </pre>
+                          </>
+                        ) : (
+                          <p className="muted">
+                            No system prompt recorded (this run completed without calling a chat
+                            model).
+                          </p>
+                        )}
+                      </div>
+                    </details>
+
+                    {/* Session State & Working Memory (collapsed by default) */}
+                    <details className="detail-section trace-inspector-panel" open={false}>
+                      <summary className="trace-panel-summary">
+                        <span className="trace-panel-title">
+                          Session State &amp; Working Memory (
+                          {selectedTraceSessionStateKeys.length + selectedTraceStash.length})
+                        </span>
+                        <span className="trace-panel-meta">
+                          <span className="muted-sm">Internal runtime state (advanced)</span>
+                        </span>
+                      </summary>
+                      <div className="trace-panel-body">
+                        {selectedTraceSessionStateKeys.length === 0 &&
+                        selectedTraceStash.length === 0 ? (
+                          <p className="muted">No session state variables were recorded.</p>
+                        ) : (
+                          <div className="thinking-steps-stack">
+                            {selectedTraceSessionStateKeys.map((sectionKey) => (
+                              <div key={sectionKey} className="thinking-step-card">
+                                <div className="thinking-step-head">
+                                  <span className="layer-pill middleware">
+                                    {formatSectionLabel(sectionKey)}
+                                  </span>
+                                </div>
+                                <pre className="code-block">
+                                  {JSON.stringify(selectedTraceSessionState[sectionKey], null, 2)}
+                                </pre>
+                              </div>
+                            ))}
+                            {selectedTraceStash.map(([varName, rawEntry]) => {
+                              const isWrapped =
+                                rawEntry !== null &&
+                                typeof rawEntry === "object" &&
+                                "value" in (rawEntry as Record<string, unknown>);
+                              const author = isWrapped
+                                ? String((rawEntry as { author?: unknown }).author ?? "")
+                                : "";
+                              const val = isWrapped
+                                ? (rawEntry as { value?: unknown }).value
+                                : rawEntry;
+                              return (
+                                <div key={varName} className="thinking-step-card">
+                                  <div className="thinking-step-head">
+                                    <code className="trace-skill-name">{varName}</code>
+                                    {author && (
+                                      <span className="topic-tag">
+                                        by {formatAgentLabel(author, agentsById)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <pre className="code-block">
+                                    {typeof val === "string" ? val : JSON.stringify(val, null, 2)}
+                                  </pre>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                  </>
+                )}
+
+                {/* 4. TECHNICAL DATA (Raw Events, Metrics JSON, Sources) */}
+                {traceDetailTab === "raw" && (
+                  <>
+                    {(selectedTrace.sources ?? []).length > 0 && (
+                      <details className="detail-section trace-inspector-panel">
+                        <summary className="trace-panel-summary">
+                          <span className="trace-panel-title">
+                            Retrieved Source Excerpts ({(selectedTrace.sources ?? []).length})
+                          </span>
+                        </summary>
+                        <div className="trace-panel-body">
+                          <ul className="verification-list">
+                            {(selectedTrace.sources ?? []).map((s, idx) => (
+                              <li key={idx} className="muted-sm">
+                                <strong>{s.paper_title}</strong> (p. {s.page_number}): {s.excerpt}
+                              </li>
+                            ))}
+                          </ul>
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
-                </>
+                      </details>
+                    )}
+
+                    {Object.keys(selectedTrace.metrics ?? {}).length > 0 && (
+                      <details className="detail-section trace-inspector-panel">
+                        <summary className="trace-panel-summary">
+                          <span className="trace-panel-title">Raw Metrics (JSON)</span>
+                        </summary>
+                        <div className="trace-panel-body">
+                          <pre className="code-block">
+                            {JSON.stringify(selectedTrace.metrics, null, 2)}
+                          </pre>
+                        </div>
+                      </details>
+                    )}
+
+                    <div className="detail-section">
+                      <div className="event-section-head obs-raw-events-head">
+                        <div>
+                          <strong>
+                            Event Log ({filteredSelectedTraceEvents.length} of{" "}
+                            {(selectedTrace.events ?? []).length})
+                          </strong>
+                          <label className="obs-plumbing-toggle muted-sm">
+                            <input
+                              type="checkbox"
+                              checked={hidePlumbingEvents}
+                              onChange={(e) => setHidePlumbingEvents(e.target.checked)}
+                            />
+                            Hide internal loop plumbing
+                          </label>
+                        </div>
+                        {selectedTraceEventAgents.length > 1 && (
+                          <div className="agent-filter-chips">
+                            <button
+                              type="button"
+                              className={eventAgentFilter === "all" ? "chip-btn active" : "chip-btn"}
+                              onClick={() => setEventAgentFilter("all")}
+                            >
+                              All ({(selectedTrace.events ?? []).length})
+                            </button>
+                            {selectedTraceEventAgents.map(([aid, count]) => (
+                              <button
+                                key={aid}
+                                type="button"
+                                className={eventAgentFilter === aid ? "chip-btn active" : "chip-btn"}
+                                onClick={() => setEventAgentFilter(aid)}
+                              >
+                                {formatAgentLabel(aid, agentsById)} ({count})
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="event-timeline">
+                        {filteredSelectedTraceEvents.length === 0 ? (
+                          <p className="muted-sm">
+                            No events match the current filter. Uncheck "Hide internal loop
+                            plumbing" to inspect every low-level hook event.
+                          </p>
+                        ) : (
+                          filteredSelectedTraceEvents.map((ev, idx) => {
+                            const desc = describeTraceEvent(ev);
+                            const decisionEv = isDecisionEvent(ev);
+                            return (
+                              <div
+                                key={idx}
+                                className={`event-item ${decisionEv ? "event-item-decision" : ""}`}
+                              >
+                                <div className="event-head">
+                                  <span className="event-time">
+                                    +{formatDurationHuman(ev.timestamp_ms)}
+                                  </span>
+                                  <span
+                                    className={`verify-pill ${
+                                      desc.tone === "ok"
+                                        ? "ok"
+                                        : desc.tone === "bad"
+                                          ? "bad"
+                                          : desc.tone === "warn"
+                                            ? "warn"
+                                            : ""
+                                    }`}
+                                  >
+                                    {desc.badgeLabel}
+                                  </span>
+                                  <strong>{desc.title}</strong>
+                                  <span className="obs-micro-tag">
+                                    {formatAgentLabel(ev.agent_name, agentsById)}
+                                  </span>
+                                </div>
+                                <p className="obs-raw-event-summary">{desc.summary}</p>
+                                {Object.keys(ev.details || {}).length > 0 && (
+                                  <details className="obs-tech-drawer">
+                                    <summary>
+                                      Technical JSON · <code>{ev.event_name}</code> ({ev.layer})
+                                    </summary>
+                                    <pre className="event-details">
+                                      {JSON.stringify(ev.details, null, 2)}
+                                    </pre>
+                                  </details>
+                                )}
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  </>
                 )}
               </>
             )}
           </div>
         </div>
       ) : subTab === "jobs" ? (
-        <div className="obs-jobs-view">
-          {jobsLoading && jobs.length === 0 ? (
-            <p className="muted">Loading background crawl and batch ingestion jobs...</p>
-          ) : filteredJobs.length === 0 ? (
-            <p className="muted">
-              No background crawl or batch ingestion jobs recorded yet. Upload a paper or reading
-              list in the Papers tab to track reference discovery jobs here.
-            </p>
-          ) : (
-            <div className="obs-jobs-grid">
-              {filteredJobs.map((job) => {
-                const seedTitle =
-                  job.seed_title || job.seed_paper_title || job.filename || job.job_id;
-                const totalDispatched = job.total_dispatched ?? job.total_items ?? 0;
-                const doneCount =
-                  (job.saved_count ?? 0) +
-                  (job.duplicate_count ?? 0) +
-                  (job.paywalled_count ?? 0) +
-                  (job.rejected_count ?? 0) +
-                  (job.failed_count ?? 0) +
-                  (job.cancelled_count ?? 0);
-                const progressDenom = Math.max(1, totalDispatched, job.max_papers ?? 1);
-                const pct = Math.min(100, Math.round((doneCount / progressDenom) * 100));
-                const isRunning =
-                  (job.status === "running" || job.status === "queued") && !job.cancelled;
-                const statusTone =
-                  job.status === "completed"
-                    ? "ok"
-                    : job.status === "failed"
-                      ? "error"
-                      : job.status === "cancelled"
-                        ? "rejected"
-                        : "paywalled";
-
-                return (
-                  <article key={job.job_id} className="obs-job-card">
-                    <div className="obs-job-head">
-                      <div className="obs-job-title-block">
-                        <div className="obs-job-kicker-row">
-                          <span className={`status-pill ${statusTone}`}>
-                            {job.cancelled ? "cancelled" : job.status}
-                          </span>
-                          <span className="action-tag">
-                            {job.job_type === "reference_crawl"
-                              ? "Reference Crawl"
-                              : "Reading List Batch"}
-                          </span>
-                          <code className="muted-sm">{job.job_id}</code>
-                        </div>
-                        <h4 className="obs-job-title" title={seedTitle}>
-                          {seedTitle}
-                        </h4>
-                        <span className="muted-sm">
-                          Updated {formatJobTimestamp(job)}
-                          {job.max_depth !== undefined
-                            ? ` · Depth ${job.current_depth ?? 0}/${job.max_depth}`
-                            : ""}
-                          {job.max_papers !== undefined ? ` · Cap ${job.max_papers} papers` : ""}
-                        </span>
-                      </div>
-
-                      <div className="obs-job-actions">
-                        <button
-                          type="button"
-                          className="btn secondary btn-sm"
-                          onClick={() => handleInspectJobTraces(job.job_id)}
-                        >
-                          View Child Traces →
-                        </button>
-                        {isRunning && (
-                          <button
-                            type="button"
-                            className="btn danger btn-sm"
-                            disabled={cancellingJobId === job.job_id}
-                            onClick={() => void handleCancelJob(job.job_id)}
-                          >
-                            {cancellingJobId === job.job_id ? "Cancelling..." : "Cancel Crawl"}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="obs-job-progress">
-                      <div className="obs-job-progress-track">
-                        <div
-                          className={`obs-job-progress-fill status-${job.status}`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <span className="muted-sm">
-                        {doneCount} / {totalDispatched} dispatched ({pct}%)
-                      </span>
-                    </div>
-
-                    <div className="obs-job-stats">
-                      <span className="verify-pill ok">Saved: {job.saved_count ?? 0}</span>
-                      {(job.processing_count ?? 0) > 0 && (
-                        <span className="decision-pill">
-                          In-flight: {job.processing_count}
-                        </span>
-                      )}
-                      {(job.queued_count ?? 0) > 0 && (
-                        <span className="decision-pill">Queued: {job.queued_count}</span>
-                      )}
-                      {(job.failed_count ?? 0) > 0 && (
-                        <span className="verify-pill bad">Failed: {job.failed_count}</span>
-                      )}
-                      {(job.paywalled_count ?? 0) > 0 && (
-                        <span className="verify-pill warn">
-                          Paywalled: {job.paywalled_count}
-                        </span>
-                      )}
-                      {(job.rejected_count ?? 0) > 0 && (
-                        <span className="verify-pill warn">
-                          Rejected: {job.rejected_count}
-                        </span>
-                      )}
-                      {(job.duplicate_count ?? 0) > 0 && (
-                        <span className="decision-pill">
-                          Duplicates: {job.duplicate_count}
-                        </span>
-                      )}
-                      {(job.cancelled_count ?? 0) > 0 && (
-                        <span className="decision-pill">
-                          Cancelled: {job.cancelled_count}
-                        </span>
-                      )}
-                    </div>
-
-                    {Array.isArray(job.items) && job.items.length > 0 && (
-                      <details className="obs-job-items-drawer">
-                        <summary>
-                          Inspect {job.items.length} dispatched item
-                          {job.items.length === 1 ? "" : "s"}
-                        </summary>
-                        <div className="obs-job-items-list">
-                          {job.items.slice(0, 40).map((item) => (
-                            <div key={item.item_id} className="obs-job-item-row">
-                              <span
-                                className={`status-pill ${
-                                  item.status === "saved" || item.status === "duplicate"
-                                    ? "ok"
-                                    : item.status === "failed"
-                                      ? "error"
-                                      : "paywalled"
-                                }`}
-                              >
-                                {item.status}
-                              </span>
-                              <span className="obs-job-item-title" title={item.title || item.url}>
-                                {item.saved_title || item.title || item.url || item.arxiv_id}
-                              </span>
-                              {item.depth !== undefined && (
-                                <span className="muted-sm">d{item.depth}</span>
-                              )}
-                              {item.message && (
-                                <span className="obs-job-item-msg">{item.message}</span>
-                              )}
-                            </div>
-                          ))}
-                          {job.items.length > 40 && (
-                            <p className="muted-sm">
-                              Showing first 40 of {job.items.length} items.
-                            </p>
-                          )}
-                        </div>
-                      </details>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <ObsJobsPanel
+          jobs={filteredJobs}
+          loading={jobsLoading}
+          cancellingJobId={cancellingJobId}
+          onCancelJob={(id) => void handleCancelJob(id)}
+          onInspectJobTraces={handleInspectJobTraces}
+        />
       ) : subTab === "agents" ? (
         <AgentsOverviewView
           overview={agentsOverview}
@@ -2348,49 +1789,33 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           onSelectTracesForAgent={(agentId) => {
             setAgentFilter(agentId);
             setSubTab("traces");
+            setMobileDetailOpen(false);
           }}
           onRefresh={() => void refreshAgentsOverview(true)}
         />
       ) : subTab === "decisions" ? (
         <div className="decision-feed">
           {filteredDecisionSteps.length === 0 ? (
-            <p className="muted">
-              No Gemini Decision steps recorded yet. Ask a question or ingest a paper/link, then
-              click Refresh.
-            </p>
+            <div className="obs-empty-card">
+              <strong>No automated safety or routing checks match this filter</strong>
+              <p className="muted-sm">
+                Ask a question or import a paper to see prompt-injection screening, skill selection,
+                and PDF claim verification results here.
+              </p>
+            </div>
           ) : (
             filteredDecisionSteps.map((step) => (
-              <div
+              <DecisionStepCard
                 key={step.id}
-                className={`decision-step-card ${step.isFallback ? "fallback" : ""}`}
-              >
-                <div className="decision-step-head">
-                  <span className="layer-pill decision">
-                    {String(step.details.model_id ?? summaryDecisionModel)}
-                  </span>
-                  <code className="event-name">{step.stepName}</code>
-                  <span className="action-tag">{step.traceAction}</span>
-                  <span className={`status-pill ${step.traceStatus}`}>{step.traceStatus}</span>
-                  {step.latencyMs !== null && (
-                    <span className="muted-sm">{step.latencyMs} ms</span>
-                  )}
-                  <span className="muted-sm">{formatTime(step.startedAtMs)}</span>
-                  <button
-                    type="button"
-                    className="link-inline-btn"
-                    onClick={() => {
-                      setSelectedTraceId(step.traceId);
-                      setSubTab("traces");
-                    }}
-                  >
-                    Open trace {step.traceId.slice(0, 8)} →
-                  </button>
-                </div>
-                <div className="decision-step-input">
-                  <strong>Input:</strong> {step.traceInput || "(empty)"}
-                </div>
-                <DecisionStepBody step={step} />
-              </div>
+                step={step}
+                showTraceContext
+                onOpenTrace={(traceId) => {
+                  setSelectedTraceId(traceId);
+                  setSubTab("traces");
+                  setTraceDetailTab("story");
+                  setMobileDetailOpen(true);
+                }}
+              />
             ))
           )}
         </div>
@@ -2398,9 +1823,9 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
         <div className="api-log-list">
           <div className="obs-api-scope-note" role="note">
             <div>
-              <strong>Client-Session HTTP Log</strong> — Tracks requests initiated by this browser
-              tab in memory (clears on page reload). For persistent server-side execution logs,
-              worker runs, and CloudWatch events, inspect Agent Traces.
+              <strong>Browser Network Log</strong> — Shows requests made by this browser tab only
+              (clears when you refresh the page). For full AI execution traces and server logs, open
+              Activity &amp; Traces.
             </div>
             <button
               type="button"
@@ -2410,11 +1835,11 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                 setSubTab("traces");
               }}
             >
-              Open Server Traces &amp; CloudWatch →
+              Open Server Logs →
             </button>
           </div>
           {filteredApiLogs.length === 0 ? (
-            <p className="muted">No API calls captured in this browser session yet.</p>
+            <p className="muted">No API requests recorded in this browser session yet.</p>
           ) : (
             filteredApiLogs.map((log) => (
               <details key={log.id} className={`api-log-row ${log.ok ? "" : "api-log-err"}`}>
@@ -2422,8 +1847,8 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
                   <span className={`status-pill ${log.ok ? "ok" : "error"}`}>{log.status}</span>
                   <strong className="api-method">{log.method}</strong>
                   <code className="api-path">{log.path}</code>
-                  <span className="muted-sm">{log.durationMs} ms</span>
-                  <span className="muted-sm">{formatTime(log.timestampMs)}</span>
+                  <span className="muted-sm">{formatDurationHuman(log.durationMs)}</span>
+                  <span className="muted-sm">{formatTimeShort(log.timestampMs)}</span>
                   {log.error && <span className="api-err-inline">{log.error}</span>}
                 </summary>
                 <div className="api-log-body">
@@ -2445,6 +1870,36 @@ export function ObservabilityDashboard({ accessToken, cognitoReady }: Props) {
           )}
         </div>
       )}
+
+      {/* Utility Footer Drawer: Runtime & Infrastructure Config (keeps top clean & above-the-fold!) */}
+      <details className="infra-config-panel obs-config-footer">
+        <summary className="infra-config-summary">
+          <span className="infra-config-title">
+            System &amp; Runtime Settings ({totalVarCount} variables)
+          </span>
+          <span className="infra-config-pills">
+            <span className="layer-pill">Region: {summaryRegion}</span>
+            <span className="layer-pill tool">Provider: {summaryProvider}</span>
+            <span className="layer-pill middleware">Main Model: {summaryModel}</span>
+            <span className="layer-pill decision">Decision Model: {summaryDecisionModel}</span>
+          </span>
+        </summary>
+        <div className="infra-config-grid">
+          {Object.entries(combinedInfraConfig).map(([sectionKey, entries]) => (
+            <div key={sectionKey} className="infra-config-group">
+              <h4>{formatSectionLabel(sectionKey)}</h4>
+              <dl className="infra-kv-list">
+                {Object.entries(entries).map(([k, v]) => (
+                  <div key={k} className="infra-kv-row">
+                    <dt>{k}</dt>
+                    <dd>{typeof v === "object" ? JSON.stringify(v) : String(v)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          ))}
+        </div>
+      </details>
     </div>
   );
 }
