@@ -185,6 +185,14 @@ class AgentCoreStack(Stack):
             )
             self.nemotron_api_key_secret.grant_read(self.execution_role)
 
+        if config.search_engine_secret_name:
+            self.search_engine_api_key_secret = secretsmanager.Secret.from_secret_name_v2(
+                self,
+                "SearchEngineApiKeySecret",
+                config.search_engine_secret_name,
+            )
+            self.search_engine_api_key_secret.grant_read(self.execution_role)
+
         if config.nemotron_sagemaker_endpoint:
             self.execution_role.add_to_policy(
                 iam.PolicyStatement(
@@ -281,6 +289,8 @@ class AgentCoreStack(Stack):
             runtime_env["RERANKER_FALLBACK_EMBED_MODEL"] = config.reranker_fallback_embed_model
         if resolved_search_engine_url:
             runtime_env["SEARCH_ENGINE_URL"] = resolved_search_engine_url
+        if config.search_engine_secret_name:
+            runtime_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] = config.search_engine_secret_name
         if config.nemotron_secret_name:
             runtime_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
@@ -338,6 +348,10 @@ class AgentCoreStack(Stack):
         CfnOutput(self, "GeminiApiKeySecretArn", value=self.gemini_api_key_secret.secret_arn)
         if config.nemotron_secret_name:
             CfnOutput(self, "NemotronApiKeySecretName", value=config.nemotron_secret_name)
+        if config.search_engine_secret_name:
+            CfnOutput(
+                self, "SearchEngineApiKeySecretName", value=config.search_engine_secret_name
+            )
 
         self.memory: bedrockagentcore.CfnMemory | None = None
         if config.enable_agentcore_memory:

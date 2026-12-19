@@ -713,3 +713,38 @@ def test_admin_group_and_bff_admin_and_sqs_policies(prod_templates: dict[str, Te
     assert "INGESTION_DLQ_URL" in bff_env
 
 
+def test_qdrant_backend_and_secret_wiring() -> None:
+    """Qdrant backend omits OpenSearch, wires secret ARN, and stays within AgentCore 50-env limit."""
+    qdrant_url = "https://example.eu-central-1-0.aws.cloud.qdrant.io"
+    app = build_app(
+        context={
+            "project_name": "paper-qa",
+            "environment": "prod",
+            "search_engine_backend": "qdrant",
+            "search_engine_url": qdrant_url,
+            "search_engine_secret_name": "prod_qdrant_api_key_research_papers",
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+        },
+        env=TEST_ENV,
+    )
+    stacks = {s.stack_name: Template.from_stack(s) for s in app.node.children}
+    stacks["paper-qa-prod-data"].resource_count_is("AWS::OpenSearchService::Domain", 0)
+
+    agent_tpl = stacks["paper-qa-prod-agentcore"]
+    runtimes = agent_tpl.find_resources("AWS::BedrockAgentCore::Runtime")
+    rt_env = next(iter(runtimes.values()))["Properties"]["EnvironmentVariables"]
+    assert rt_env["SEARCH_ENGINE_BACKEND"] == "qdrant"
+    assert rt_env["SEARCH_ENGINE_URL"] == qdrant_url
+    assert rt_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] == "prod_qdrant_api_key_research_papers"
+    assert len(rt_env) <= 50
+
+    edge_tpl = stacks["paper-qa-prod-edge"]
+    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
+    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
+    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    assert bff_env["SEARCH_ENGINE_BACKEND"] == "qdrant"
+    assert bff_env["SEARCH_ENGINE_URL"] == qdrant_url
+    assert bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] == "prod_qdrant_api_key_research_papers"
+
+

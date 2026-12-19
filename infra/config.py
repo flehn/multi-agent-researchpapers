@@ -87,6 +87,7 @@ class PlatformConfig:
     search_engine_backend: str = "opensearch"
     search_engine_url: str = ""
     search_engine_collection: str = "paper_chunks"
+    search_engine_secret_name: str = ""
     enable_opensearch: bool = True
     opensearch_instance_type: str = "t3.medium.search"
     opensearch_volume_size_gb: int = 30
@@ -297,6 +298,9 @@ class PlatformConfig:
             search_engine_collection=str(
                 scope.node.try_get_context("search_engine_collection") or "paper_chunks"
             ),
+            search_engine_secret_name=str(
+                scope.node.try_get_context("search_engine_secret_name") or ""
+            ).strip(),
             enable_opensearch=enable_opensearch,
             opensearch_instance_type=str(
                 scope.node.try_get_context("opensearch_instance_type") or "t3.medium.search"

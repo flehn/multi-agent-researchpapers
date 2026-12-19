@@ -199,6 +199,13 @@ class EdgeStack(Stack):
                 config.nemotron_secret_name,
             )
             nemotron_secret.grant_read(task_def.task_role)
+        if config.search_engine_secret_name:
+            search_engine_secret = secretsmanager.Secret.from_secret_name_v2(
+                self,
+                "BffSearchEngineApiKeySecret",
+                config.search_engine_secret_name,
+            )
+            search_engine_secret.grant_read(task_def.task_role)
         if config.nemotron_sagemaker_endpoint:
             task_def.task_role.add_to_policy(
                 iam.PolicyStatement(
@@ -315,6 +322,8 @@ class EdgeStack(Stack):
             bff_env["RERANKER_FALLBACK_EMBED_MODEL"] = config.reranker_fallback_embed_model
         if resolved_search_engine_url:
             bff_env["SEARCH_ENGINE_URL"] = resolved_search_engine_url
+        if config.search_engine_secret_name:
+            bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] = config.search_engine_secret_name
         if config.origin_verify_secret:
             bff_env["ORIGIN_VERIFY_SECRET"] = config.origin_verify_secret
         if ingestion_queue is not None:

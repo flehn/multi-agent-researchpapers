@@ -351,6 +351,7 @@ jobs:
             -c nemotron_embed_model=nvidia/nemotron-3.5-embed-1b \
             -c nemotron_secret_name=prod_openrouter_api_key_research_papers \
             -c search_engine_backend=opensearch \
+            -c search_engine_secret_name=prod_qdrant_api_key_research_papers \
             -c reranker_provider=openrouter \
             -c reranker_model_id=nvidia/nemotron-3.5-rerank-8b \
             -c reranker_budget_ms=2000 \
@@ -494,6 +495,33 @@ jobs:
               synced += 1
           print(f"Synced {synced} bootstrap admin account(s) silently.")
           PY
+
+      - name: Sync QDRANT_API_KEY to AWS Secrets Manager (if provided)
+        if: steps.plan.outputs.run_cdk == 'true' && (env.DEPLOY_INFRA == 'true' || env.DEPLOY_AGENT == 'true' || env.DEPLOY_BFF == 'true')
+        env:
+          QDRANT_API_KEY: ${{ secrets.QDRANT_API_KEY }}
+        run: |
+          if [ -n "${QDRANT_API_KEY}" ]; then
+            SECRET_ID=""
+            if [ -f infra/cdk-outputs.json ]; then
+              SECRET_ID=$(jq -r ".[\"paper-qa-${DEPLOY_ENV}-agentcore\"].SearchEngineApiKeySecretName // empty" infra/cdk-outputs.json)
+            fi
+            if [ -z "${SECRET_ID}" ]; then
+              SECRET_ID="prod_qdrant_api_key_research_papers"
+            fi
+            if aws secretsmanager describe-secret --secret-id "${SECRET_ID}" >/dev/null 2>&1; then
+              aws secretsmanager put-secret-value \
+                --secret-id "${SECRET_ID}" \
+                --secret-string "${QDRANT_API_KEY}" >/dev/null
+            else
+              aws secretsmanager create-secret \
+                --name "${SECRET_ID}" \
+                --secret-string "${QDRANT_API_KEY}" >/dev/null
+            fi
+            echo "Synced QDRANT_API_KEY into AWS Secrets Manager."
+          else
+            echo "QDRANT_API_KEY GitHub secret not set; using existing AWS Secrets Manager value."
+          fi
 
       - name: Build & Sync Frontend to S3 (when enabled and needed)
         if: steps.plan.outputs.run_frontend == 'true'
