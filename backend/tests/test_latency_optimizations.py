@@ -25,7 +25,8 @@ def test_latency_config_defaults() -> None:
     cfg = Settings(paper_store_backend="local")
     assert cfg.context_compression_threshold == 0.85
     assert cfg.context_compaction_advisory_threshold == 0.70
-    assert cfg.max_total_tokens == 320000
+    assert cfg.max_total_tokens == 1_000_000
+    assert cfg.model_context_window_limit == 1_048_576
     assert not hasattr(cfg, "reranker_provider")
 
 

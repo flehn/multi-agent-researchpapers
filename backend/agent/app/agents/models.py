@@ -7,6 +7,7 @@ from typing import Any, Literal
 from paper_core.models import (
     ModelProviderName,
     canonicalize_model_id,
+    get_model_context_window_limit,
     infer_provider_for_model_id,
 )
 from paper_core.secrets import PLACEHOLDER_KEY, resolve_api_key
@@ -106,9 +107,18 @@ class ModelProviderFactory:
         )
         return provider != "openrouter"
 
-    def _resolve_context_window_limit(self) -> int:
-        """Return explicit context window limit so Strands proactive compression does not warn or fall back to 200k."""
-        return int(self.settings.model_context_window_limit)
+    def resolve_context_window_limit(self, model_id: str | None = None) -> int:
+        """Return the active model's native context window limit unless explicitly overridden in Settings."""
+        if "model_context_window_limit" in self.settings.model_fields_set:
+            return int(self.settings.model_context_window_limit)
+        return get_model_context_window_limit(
+            model_id,
+            fallback=int(self.settings.model_context_window_limit),
+        )
+
+    def _resolve_context_window_limit(self, model_id: str | None = None) -> int:
+        """Return explicit context window limit so Strands proactive compression does not warn or fall back."""
+        return self.resolve_context_window_limit(model_id)
 
     def _build_openrouter_model(
         self,
@@ -143,7 +153,7 @@ class ModelProviderFactory:
                 },
             },
             model_id=model_id,
-            context_window_limit=self._resolve_context_window_limit(),
+            context_window_limit=self._resolve_context_window_limit(model_id),
             params=params,
         )
 
@@ -231,7 +241,7 @@ class ModelProviderFactory:
             kwargs: dict[str, Any] = {
                 "client_args": {"api_key": api_key},
                 "model_id": effective_model_id,
-                "context_window_limit": self._resolve_context_window_limit(),
+                "context_window_limit": self._resolve_context_window_limit(effective_model_id),
                 "params": params,
             }
             if use_search:
@@ -246,7 +256,7 @@ class ModelProviderFactory:
             model_id=effective_model_id,
             region_name=self.settings.aws_region,
             temperature=temperature,
-            context_window_limit=self._resolve_context_window_limit(),
+            context_window_limit=self._resolve_context_window_limit(effective_model_id),
         )
 
 

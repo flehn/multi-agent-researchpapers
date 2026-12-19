@@ -27,6 +27,10 @@ NEMOTRON_ULTRA_MODEL_ID = NEMOTRON_SUPER_VL_MODEL_ID  # backward-compatible alia
 GEMINI_NEON_MODEL_ID = "gemini-4-neon"
 
 
+DEFAULT_CONTEXT_WINDOW_LIMIT = 1_048_576
+BEDROCK_CLAUDE_CONTEXT_WINDOW_LIMIT = 200_000
+
+
 class SelectableModelOption(BaseModel):
     """User-selectable main LLM option exposed in the UI and /api/config."""
 
@@ -35,6 +39,7 @@ class SelectableModelOption(BaseModel):
     provider: ModelProviderName
     badge: str = ""
     description: str = ""
+    context_window_limit: int = DEFAULT_CONTEXT_WINDOW_LIMIT
     is_default: bool = False
 
 
@@ -45,6 +50,7 @@ AVAILABLE_MAIN_MODELS: tuple[SelectableModelOption, ...] = (
         provider="openrouter",
         badge="OpenRouter",
         description="Default fast OpenRouter model for paper Q&A and synthesis.",
+        context_window_limit=1_048_576,
         is_default=True,
     ),
     SelectableModelOption(
@@ -55,6 +61,7 @@ AVAILABLE_MAIN_MODELS: tuple[SelectableModelOption, ...] = (
         description=(
             "NVIDIA Nemotron 3.5 Super VL (120B-A12B) multimodal reasoning model via OpenRouter."
         ),
+        context_window_limit=1_048_576,
     ),
     SelectableModelOption(
         id=GEMINI_NEON_MODEL_ID,
@@ -62,6 +69,7 @@ AVAILABLE_MAIN_MODELS: tuple[SelectableModelOption, ...] = (
         provider="gemini",
         badge="Google Gemini · Multimodal PDF",
         description="Multimodal Gemini 4 Neon with native PDF inspection and Google Search.",
+        context_window_limit=1_048_576,
     ),
 )
 
@@ -106,6 +114,26 @@ def normalize_selectable_model_id(raw: str | None) -> str | None:
         return cleaned
     allowed = ", ".join(AVAILABLE_MAIN_MODEL_MAP)
     raise ValueError(f"Unsupported model_id '{cleaned}'. Allowed models: {allowed}.")
+
+
+def get_model_context_window_limit(
+    model_id: str | None,
+    *,
+    fallback: int = DEFAULT_CONTEXT_WINDOW_LIMIT,
+) -> int:
+    """Return the native context window limit (in tokens) for a model ID."""
+    canonical = canonicalize_model_id(model_id)
+    if not canonical:
+        return int(fallback)
+    option = AVAILABLE_MAIN_MODEL_MAP.get(canonical)
+    if option is not None:
+        return int(option.context_window_limit)
+    lower = canonical.lower()
+    if lower.startswith("gemini") or "muse-ember" in lower or "nemotron-3.5-super" in lower or "inkling-2" in lower:
+        return DEFAULT_CONTEXT_WINDOW_LIMIT
+    if "claude" in lower:
+        return BEDROCK_CLAUDE_CONTEXT_WINDOW_LIMIT
+    return int(fallback)
 
 
 def infer_provider_for_model_id(

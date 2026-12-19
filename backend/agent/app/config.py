@@ -154,10 +154,11 @@ class Settings(BaseSettings):
 
     # Agent loop limits, context budget injection & Strands auto-summary context compaction
     orchestrator_max_turns: int = Field(default=8, ge=1, le=200)
-    max_total_tokens: int = Field(default=320000, ge=256)
+    max_total_tokens: int = Field(default=1_000_000, ge=256)
+    max_token_budget_continuations: int = Field(default=2, ge=0, le=5)
     max_tool_calls_per_invocation: int = Field(default=200, ge=1, le=1000)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
-    model_context_window_limit: int = Field(default=128000, ge=4096, le=2000000)
+    model_context_window_limit: int = Field(default=1_048_576, ge=4096, le=2_000_000)
     context_compression_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
     context_compaction_advisory_threshold: float = Field(default=0.70, gt=0.0, le=1.0)
     summary_preserve_recent_messages: int = Field(default=6, ge=2, le=50)
@@ -168,7 +169,7 @@ class Settings(BaseSettings):
     goal_completion_min_accomplished_prob: float = Field(default=0.45, ge=0.0, le=1.0)
     goal_completion_min_remaining_seconds: float = Field(default=60.0, ge=0.0, le=600.0)
     deep_mode_max_turns: int = Field(default=80, ge=10, le=200)
-    deep_mode_max_total_tokens: int = Field(default=1200000, ge=10000)
+    deep_mode_max_total_tokens: int = Field(default=2_500_000, ge=10000)
     deep_mode_max_tool_calls: int = Field(default=400, ge=20, le=1000)
     deep_mode_request_timeout_seconds: float = Field(default=280.0, gt=1.0)
     deep_mode_goal_max_attempts: int = Field(default=8, ge=1, le=30)
