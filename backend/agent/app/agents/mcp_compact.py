@@ -13,9 +13,18 @@ import json
 import logging
 from typing import Any
 
-from strands.hooks import AfterToolCallEvent, HookProvider, HookRegistry
+from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
+
+from app.agents.mcp import has_semantic_scholar_api_key
 
 logger = logging.getLogger("app.mcp_compact")
+
+# Fast, reliable free sources used when `sources="all"` or omitted without a Semantic Scholar key.
+DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES = (
+    "openalex,arxiv,pubmed,crossref,biorxiv,medrxiv,europepmc"
+)
+_FALLBACK_FREE_SOURCES = "openalex,arxiv,pubmed,crossref"
+_SEMANTIC_SOURCE_ALIASES = frozenset({"semantic", "semantic_scholar", "semanticscholar"})
 
 # Only compact MCP discovery outputs that exceed this character threshold.
 MCP_RESULT_COMPACT_THRESHOLD_CHARS = 6_000
@@ -43,6 +52,25 @@ _KEEP_PAPER_FIELDS: tuple[str, ...] = (
     "citation_count",
     "cited_by_count",
 )
+
+
+def sanitize_paper_search_sources(sources: str | None) -> str | None:
+    """Strip unauthenticated Semantic Scholar from ``paper_search_search_papers`` ``sources``.
+
+    Unauthenticated Semantic Scholar calls share a congested public pool and sleep 15s+ across
+    429 retries per query. When ``SEMANTIC_SCHOLAR_API_KEY`` is configured, ``sources`` is
+    returned untouched.
+    """
+    if has_semantic_scholar_api_key():
+        return sources
+    raw = (sources or "").strip()
+    if not raw or raw.lower() == "all":
+        return DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    filtered = [p for p in parts if p.lower() not in _SEMANTIC_SOURCE_ALIASES]
+    if len(filtered) == len(parts):
+        return sources
+    return ",".join(filtered) if filtered else _FALLBACK_FREE_SOURCES
 
 
 def _compact_paper_item(item: dict[str, Any]) -> dict[str, Any]:
@@ -143,11 +171,36 @@ def compact_mcp_search_text(raw_text: str) -> str:
 
 
 class McpToolResultCompactorHook(HookProvider):
-    """AfterToolCallEvent hook that trims oversized ``paper_search_*`` MCP responses."""
+    """Strands hook that guards and compacts ``paper_search_*`` MCP calls."""
 
     def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
         del kwargs
+        registry.add_callback(BeforeToolCallEvent, self._on_before_tool_call)
         registry.add_callback(AfterToolCallEvent, self._on_after_tool_call)
+
+    def _on_before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        tool_use = event.tool_use
+        if not isinstance(tool_use, dict):
+            return
+        tool_name = str(tool_use.get("name") or "")
+        # Only rewrite external MCP unified search tools, never the local library `search_papers`.
+        if not (tool_name.startswith("paper_search_") and tool_name.endswith("_search_papers")):
+            return
+        raw_input = tool_use.get("input")
+        if not isinstance(raw_input, dict):
+            return
+        orig_sources = raw_input.get("sources")
+        if orig_sources is not None and not isinstance(orig_sources, str):
+            return
+        sanitized = sanitize_paper_search_sources(orig_sources)
+        if sanitized != orig_sources:
+            tool_use["input"] = {**raw_input, "sources": sanitized}
+            logger.info(
+                "mcp_search_sources_sanitized tool=%s before=%s after=%s",
+                tool_name,
+                orig_sources or "(default)",
+                sanitized,
+            )
 
     def _on_after_tool_call(self, event: AfterToolCallEvent) -> None:
         tool_name = str(event.tool_use.get("name") or "")

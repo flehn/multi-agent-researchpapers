@@ -392,6 +392,67 @@ def test_mcp_tool_result_compactor_trims_oversized_search_payloads() -> None:
     assert len(ev_other.result["content"][0]["text"]) == len(raw_json)
 
 
+def test_unauthenticated_semantic_scholar_filtered_and_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip unauthenticated Semantic Scholar to prevent 429 stalls unless an API key is configured."""
+    from app.agents.mcp import build_paper_search_tool_filters
+    from app.agents.mcp_compact import (
+        DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES,
+        sanitize_paper_search_sources,
+    )
+    from strands.hooks import BeforeToolCallEvent
+
+    monkeypatch.delenv("SEMANTIC_SCHOLAR_API_KEY", raising=False)
+
+    # 1. Tool filter excludes search_semantic without key
+    filters_no_key = build_paper_search_tool_filters(["search_papers", "search_semantic", "search_openalex"])
+    assert "search_semantic" in filters_no_key["rejected"]
+    assert "search_semantic" not in filters_no_key["allowed"]
+    assert "search_openalex" in filters_no_key["allowed"]
+
+    # 2. Source sanitizer strips semantic and expands "all"/empty
+    assert sanitize_paper_search_sources("arxiv,semantic,crossref,openalex") == "arxiv,crossref,openalex"
+    assert sanitize_paper_search_sources("semantic") == "openalex,arxiv,pubmed,crossref"
+    assert sanitize_paper_search_sources("all") == DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES
+    assert sanitize_paper_search_sources(None) == DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES
+
+    # 3. BeforeToolCallEvent rewrites paper_search_search_papers but never local search_papers
+    hook = McpToolResultCompactorHook()
+    ev_mcp = BeforeToolCallEvent(
+        agent=None,  # type: ignore[arg-type]
+        selected_tool=None,
+        tool_use={
+            "name": "paper_search_search_papers",
+            "toolUseId": "t-mcp",
+            "input": {"query": "behavioural science", "sources": "arxiv,semantic,openalex"},
+        },
+        invocation_state={},
+    )
+    hook._on_before_tool_call(ev_mcp)
+    assert ev_mcp.tool_use["input"]["sources"] == "arxiv,openalex"
+
+    ev_local = BeforeToolCallEvent(
+        agent=None,  # type: ignore[arg-type]
+        selected_tool=None,
+        tool_use={
+            "name": "search_papers",
+            "toolUseId": "t-local",
+            "input": {"query": "behavioural science", "mode": "semantic"},
+        },
+        invocation_state={},
+    )
+    hook._on_before_tool_call(ev_local)
+    assert ev_local.tool_use["input"] == {"query": "behavioural science", "mode": "semantic"}
+
+    # 4. With SEMANTIC_SCHOLAR_API_KEY set, both search_semantic and sources="semantic" remain intact
+    monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "test-s2-key")
+    filters_with_key = build_paper_search_tool_filters(["search_papers", "search_semantic"])
+    assert "search_semantic" not in filters_with_key["rejected"]
+    assert "search_semantic" in filters_with_key["allowed"]
+    assert sanitize_paper_search_sources("arxiv,semantic,openalex") == "arxiv,semantic,openalex"
+
+
 @pytest.mark.asyncio
 async def test_limit_total_tokens_emits_clear_fallback_in_invoke_and_stream(tmp_path: Path) -> None:
     """When a turn terminates on limit_total_tokens with empty text, invoke() and invoke_stream() emit a helpful summary."""

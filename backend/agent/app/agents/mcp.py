@@ -169,15 +169,32 @@ class AnnotatedMCPClient(MCPClient):
         return tools
 
 
-def build_paper_search_tool_filters(allowed_tools: list[str] | None) -> ToolFilters:
+def has_semantic_scholar_api_key() -> bool:
+    """Return True when a dedicated Semantic Scholar API key is configured in the environment."""
+    return bool(os.environ.get("SEMANTIC_SCHOLAR_API_KEY", "").strip())
+
+
+def build_paper_search_tool_filters(
+    allowed_tools: list[str] | None,
+    *,
+    allow_unauthenticated_semantic: bool = False,
+) -> ToolFilters:
     """Build Strands ToolFilters for paper-search-mcp.
 
     When ``allowed_tools`` is non-empty and does not contain ``"*"``, only those
-    tools are exposed. Paywall-bypassing tools are always rejected.
+    tools are exposed. Paywall-bypassing tools are always rejected, and
+    ``search_semantic`` is excluded unless ``SEMANTIC_SCHOLAR_API_KEY`` is set
+    because unauthenticated Semantic Scholar calls stall on shared 429 rate limits.
     """
-    filters: ToolFilters = {"rejected": list(ALWAYS_REJECTED_PAPER_SEARCH_TOOLS)}
+    rejected = list(ALWAYS_REJECTED_PAPER_SEARCH_TOOLS)
+    skip_semantic = (not allow_unauthenticated_semantic) and (not has_semantic_scholar_api_key())
+    if skip_semantic and "search_semantic" not in rejected:
+        rejected.append("search_semantic")
+    filters: ToolFilters = {"rejected": rejected}
     if allowed_tools and "*" not in allowed_tools:
-        filters["allowed"] = list(allowed_tools)
+        filters["allowed"] = [
+            t for t in allowed_tools if not (skip_semantic and t == "search_semantic")
+        ]
     return filters
 
 
