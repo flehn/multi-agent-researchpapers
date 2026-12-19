@@ -1731,88 +1731,92 @@ export function App() {
               )}
             </div>
 
-            <div className="chat-list">
-              {chatsLoading && chats.length === 0 ? (
-                <div className="sidebar-empty">
-                  <p className="muted">Loading your chats...</p>
-                </div>
-              ) : chats.length === 0 ? (
-                <div className="sidebar-empty">
-                  <p className="muted">
-                    No previous chats yet. Ask a question to start your first private conversation.
-                  </p>
-                </div>
-              ) : filteredChats.length === 0 ? (
-                <div className="sidebar-empty">
-                  <p className="muted">No chats match "{chatSearch.trim()}".</p>
-                  <button
-                    type="button"
-                    className="text-toggle-btn"
-                    onClick={() => setChatSearch("")}
-                  >
-                    Clear filter
-                  </button>
-                </div>
-              ) : (
-                filteredChats.map((chat) => {
-                  const isActive = chat.session_id === sessionId;
-                  const isLoadingThis = loadingChatId === chat.session_id;
-                  const isConfirmingDelete = confirmDeleteChatId === chat.session_id;
-                  return (
-                    <div
-                      key={chat.session_id}
-                      className={isActive ? "chat-item active" : "chat-item"}
+            <div className="chat-list-stage">
+              <div className="chat-list-backdrop" aria-hidden="true" />
+              <div className="chat-list-glass" aria-hidden="true" />
+              <div className="chat-list">
+                {chatsLoading && chats.length === 0 ? (
+                  <div className="sidebar-empty">
+                    <p className="muted">Loading your chats...</p>
+                  </div>
+                ) : chats.length === 0 ? (
+                  <div className="sidebar-empty">
+                    <p className="muted">
+                      No previous chats yet. Ask a question to start your first private conversation.
+                    </p>
+                  </div>
+                ) : filteredChats.length === 0 ? (
+                  <div className="sidebar-empty">
+                    <p className="muted">No chats match "{chatSearch.trim()}".</p>
+                    <button
+                      type="button"
+                      className="text-toggle-btn"
+                      onClick={() => setChatSearch("")}
                     >
-                      <button
-                        type="button"
-                        className="chat-item-btn"
-                        disabled={isLoadingThis}
-                        onClick={() => void handleSelectChat(chat.session_id)}
-                        title={chat.title}
+                      Clear filter
+                    </button>
+                  </div>
+                ) : (
+                  filteredChats.map((chat) => {
+                    const isActive = chat.session_id === sessionId;
+                    const isLoadingThis = loadingChatId === chat.session_id;
+                    const isConfirmingDelete = confirmDeleteChatId === chat.session_id;
+                    return (
+                      <div
+                        key={chat.session_id}
+                        className={isActive ? "chat-item active" : "chat-item"}
                       >
-                        <span className="chat-item-title">
-                          {isLoadingThis ? "Loading..." : chat.title}
-                        </span>
-                        <span className="chat-item-meta">
-                          <span>{formatChatTime(chat.updated_at_ms)}</span>
-                          <span>
-                            {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
-                            {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
-                          </span>
-                        </span>
-                      </button>
-                      {isConfirmingDelete ? (
-                        <div className="chat-confirm-inline" role="alert">
-                          <button
-                            type="button"
-                            className="chat-confirm-btn danger"
-                            onClick={() => void handleDeleteChat(chat.session_id)}
-                          >
-                            Delete
-                          </button>
-                          <button
-                            type="button"
-                            className="chat-confirm-btn"
-                            onClick={() => setConfirmDeleteChatId(null)}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
                         <button
                           type="button"
-                          className="icon-btn chat-delete-btn"
-                          onClick={() => setConfirmDeleteChatId(chat.session_id)}
-                          title="Delete chat"
-                          aria-label={`Delete chat ${chat.title}`}
+                          className="chat-item-btn"
+                          disabled={isLoadingThis}
+                          onClick={() => void handleSelectChat(chat.session_id)}
+                          title={chat.title}
                         >
-                          ×
+                          <span className="chat-item-title">
+                            {isLoadingThis ? "Loading..." : chat.title}
+                          </span>
+                          <span className="chat-item-meta">
+                            <span>{formatChatTime(chat.updated_at_ms)}</span>
+                            <span>
+                              {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
+                              {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
+                            </span>
+                          </span>
                         </button>
-                      )}
-                    </div>
-                  );
-                })
-              )}
+                        {isConfirmingDelete ? (
+                          <div className="chat-confirm-inline" role="alert">
+                            <button
+                              type="button"
+                              className="chat-confirm-btn danger"
+                              onClick={() => void handleDeleteChat(chat.session_id)}
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-confirm-btn"
+                              onClick={() => setConfirmDeleteChatId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="icon-btn chat-delete-btn"
+                            onClick={() => setConfirmDeleteChatId(chat.session_id)}
+                            title="Delete chat"
+                            aria-label={`Delete chat ${chat.title}`}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             </div>
 
             <div className="sidebar-library-footer">
@@ -2373,80 +2377,84 @@ export function App() {
                 </button>
               )}
             </div>
-            <div className="chat-list mobile-drawer-chat-list">
-              {chatsLoading && chats.length === 0 ? (
-                <div className="sidebar-empty">
-                  <p className="muted">Loading your chats...</p>
-                </div>
-              ) : filteredChats.length === 0 ? (
-                <div className="sidebar-empty">
-                  <p className="muted">
-                    {chats.length === 0
-                      ? "No previous chats yet."
-                      : `No chats match "${chatSearch.trim()}".`}
-                  </p>
-                </div>
-              ) : (
-                filteredChats.map((chat) => {
-                  const isActive = chat.session_id === sessionId;
-                  const isLoadingThis = loadingChatId === chat.session_id;
-                  const isConfirmingDelete = confirmDeleteChatId === chat.session_id;
-                  return (
-                    <div
-                      key={chat.session_id}
-                      className={isActive ? "chat-item active" : "chat-item"}
-                    >
-                      <button
-                        type="button"
-                        className="chat-item-btn"
-                        disabled={isLoadingThis}
-                        onClick={() => {
-                          setMobileDrawerOpen(false);
-                          void handleSelectChat(chat.session_id);
-                        }}
+            <div className="chat-list-stage">
+              <div className="chat-list-backdrop" aria-hidden="true" />
+              <div className="chat-list-glass" aria-hidden="true" />
+              <div className="chat-list mobile-drawer-chat-list">
+                {chatsLoading && chats.length === 0 ? (
+                  <div className="sidebar-empty">
+                    <p className="muted">Loading your chats...</p>
+                  </div>
+                ) : filteredChats.length === 0 ? (
+                  <div className="sidebar-empty">
+                    <p className="muted">
+                      {chats.length === 0
+                        ? "No previous chats yet."
+                        : `No chats match "${chatSearch.trim()}".`}
+                    </p>
+                  </div>
+                ) : (
+                  filteredChats.map((chat) => {
+                    const isActive = chat.session_id === sessionId;
+                    const isLoadingThis = loadingChatId === chat.session_id;
+                    const isConfirmingDelete = confirmDeleteChatId === chat.session_id;
+                    return (
+                      <div
+                        key={chat.session_id}
+                        className={isActive ? "chat-item active" : "chat-item"}
                       >
-                        <span className="chat-item-title">
-                          {isLoadingThis ? "Loading..." : chat.title}
-                        </span>
-                        <span className="chat-item-meta">
-                          <span>{formatChatTime(chat.updated_at_ms)}</span>
-                          <span>
-                            {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
-                            {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
-                          </span>
-                        </span>
-                      </button>
-                      {isConfirmingDelete ? (
-                        <div className="chat-confirm-inline" role="alert">
-                          <button
-                            type="button"
-                            className="chat-confirm-btn danger"
-                            onClick={() => void handleDeleteChat(chat.session_id)}
-                          >
-                            Delete
-                          </button>
-                          <button
-                            type="button"
-                            className="chat-confirm-btn"
-                            onClick={() => setConfirmDeleteChatId(null)}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
                         <button
                           type="button"
-                          className="icon-btn chat-delete-btn"
-                          onClick={() => setConfirmDeleteChatId(chat.session_id)}
-                          aria-label={`Delete chat ${chat.title}`}
+                          className="chat-item-btn"
+                          disabled={isLoadingThis}
+                          onClick={() => {
+                            setMobileDrawerOpen(false);
+                            void handleSelectChat(chat.session_id);
+                          }}
                         >
-                          ×
+                          <span className="chat-item-title">
+                            {isLoadingThis ? "Loading..." : chat.title}
+                          </span>
+                          <span className="chat-item-meta">
+                            <span>{formatChatTime(chat.updated_at_ms)}</span>
+                            <span>
+                              {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
+                              {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
+                            </span>
+                          </span>
                         </button>
-                      )}
-                    </div>
-                  );
-                })
-              )}
+                        {isConfirmingDelete ? (
+                          <div className="chat-confirm-inline" role="alert">
+                            <button
+                              type="button"
+                              className="chat-confirm-btn danger"
+                              onClick={() => void handleDeleteChat(chat.session_id)}
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-confirm-btn"
+                              onClick={() => setConfirmDeleteChatId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="icon-btn chat-delete-btn"
+                            onClick={() => setConfirmDeleteChatId(chat.session_id)}
+                            aria-label={`Delete chat ${chat.title}`}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             </div>
           </div>
         )}
