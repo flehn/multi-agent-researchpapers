@@ -366,7 +366,6 @@ jobs:
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \
             -c enable_alb="${ENABLE_ALB}" \
-            -c admin_emails="${{ vars.ADMIN_EMAILS }}" \
             --outputs-file cdk-outputs.json
 
       - name: Sync GEMINI_API_KEY to AWS Secrets Manager (if provided)
@@ -414,6 +413,87 @@ jobs:
           else
             echo "OPENROUTER_API_KEY GitHub secret not set; using existing AWS Secrets Manager value."
           fi
+
+      - name: Sync ADMIN_EMAILS secret to Cognito admin group & role store (if provided)
+        env:
+          ADMIN_EMAILS_SECRET: ${{ secrets.ADMIN_EMAILS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ADMIN_EMAILS_SECRET}" ]; then
+            echo "ADMIN_EMAILS GitHub secret not set; skipping bootstrap admin sync."
+            exit 0
+          fi
+          AUTH_STACK="paper-qa-${DEPLOY_ENV}-auth"
+          DATA_STACK="paper-qa-${DEPLOY_ENV}-data"
+          USER_POOL_ID=$(aws cloudformation describe-stacks \
+            --stack-name "${AUTH_STACK}" \
+            --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue | [0]" \
+            --output text 2>/dev/null || true)
+          SESSIONS_TABLE=$(aws cloudformation describe-stacks \
+            --stack-name "${DATA_STACK}" \
+            --query "Stacks[0].Outputs[?OutputKey=='SessionsTableName'].OutputValue | [0]" \
+            --output text 2>/dev/null || true)
+          export USER_POOL_ID SESSIONS_TABLE
+          python3 - <<'PY'
+          import json, os, subprocess, time
+          raw = os.environ.get("ADMIN_EMAILS_SECRET", "")
+          pool_id = os.environ.get("USER_POOL_ID", "").strip()
+          table = os.environ.get("SESSIONS_TABLE", "").strip()
+          emails = [e.strip().lower() for e in raw.split(",") if e.strip()]
+          synced = 0
+          now_ms = int(time.time() * 1000)
+          for em in emails:
+              uid = ""
+              if pool_id and pool_id != "None":
+                  res = subprocess.run(
+                      ["aws", "cognito-idp", "list-users", "--user-pool-id", pool_id, "--filter", f'email = "{em}"'],
+                      capture_output=True, text=True, check=False,
+                  )
+                  if res.returncode == 0 and res.stdout.strip():
+                      users = json.loads(res.stdout).get("Users") or []
+                      for u in users:
+                          uname = u.get("Username") or ""
+                          for a in u.get("Attributes") or []:
+                              if a.get("Name") == "sub":
+                                  uid = a.get("Value") or ""
+                          if uname:
+                              subprocess.run(
+                                  ["aws", "cognito-idp", "admin-add-user-to-group", "--user-pool-id", pool_id, "--username", uname, "--group-name", "admin"],
+                                  capture_output=True, text=True, check=False,
+                              )
+              if table and table != "None":
+                  item = {
+                      "PK": {"S": f"ADMIN_EMAIL#{em}"},
+                      "SK": {"S": "META"},
+                      "GSI1PK": {"S": "ADMIN_EMAILS"},
+                      "GSI1SK": {"S": f"EMAIL#{em}"},
+                      "user_id": {"S": uid},
+                      "email": {"S": em},
+                      "granted_by": {"S": "ci_bootstrap"},
+                      "granted_at_ms": {"N": str(now_ms)},
+                  }
+                  subprocess.run(
+                      ["aws", "dynamodb", "put-item", "--table-name", table, "--item", json.dumps(item)],
+                      capture_output=True, text=True, check=False,
+                  )
+                  if uid:
+                      id_item = {
+                          "PK": {"S": f"ADMIN_ROLE#{uid}"},
+                          "SK": {"S": "META"},
+                          "GSI1PK": {"S": "ADMIN_ROLES"},
+                          "GSI1SK": {"S": f"USER#{uid}"},
+                          "user_id": {"S": uid},
+                          "email": {"S": em},
+                          "granted_by": {"S": "ci_bootstrap"},
+                          "granted_at_ms": {"N": str(now_ms)},
+                      }
+                      subprocess.run(
+                          ["aws", "dynamodb", "put-item", "--table-name", table, "--item", json.dumps(id_item)],
+                          capture_output=True, text=True, check=False,
+                      )
+              synced += 1
+          print(f"Synced {synced} bootstrap admin account(s) silently.")
+          PY
 
       - name: Build & Sync Frontend to S3 (when enabled and needed)
         if: steps.plan.outputs.run_frontend == 'true'
