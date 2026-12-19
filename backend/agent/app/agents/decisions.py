@@ -1084,6 +1084,7 @@ class GeminiDecisionService:
         todos: list[dict[str, Any]] | None = None,
         ctx_archive_index: dict[str, str] | None = None,
         background_jobs: list[dict[str, Any]] | None = None,
+        completed_actions: list[str] | None = None,
         deep_mode: bool = False,
         attempt: int = 1,
     ) -> GoalCompletionDecision | None:
@@ -1121,9 +1122,15 @@ class GeminiDecisionService:
             q_cnt = int(job.get("queued_count") or 0)
             tot = int(job.get("total_items") or q_cnt)
             st = str(job.get("status") or "queued")
-            lbl = str(job.get("source_label") or "").strip()
+            lbl = str(job.get("source_label") or job.get("filename") or "").strip()
             suffix = f", label={lbl}" if lbl else ""
             bg_job_lines.append(f"- job_id={jid} (queued={q_cnt}/{tot}, status={st}{suffix})")
+
+        action_lines = [
+            f"- {str(act).strip()[:240]}"
+            for act in (completed_actions or [])[:15]
+            if str(act).strip()
+        ]
 
         context_sections = [
             f"User request / overall goal:\n{cleaned_prompt or '(empty)'}",
@@ -1136,8 +1143,13 @@ class GeminiDecisionService:
         if bg_job_lines:
             context_sections.append(
                 "Active asynchronous background SQS batch job(s) queued this turn "
-                "(these execute outside this turn and cannot finish before this turn ends):\n"
+                "(these execute outside this turn and fulfill bulk download requests without "
+                "blocking this turn):\n"
                 + "\n".join(bg_job_lines)
+            )
+        if action_lines:
+            context_sections.append(
+                "Verified tool actions completed during this turn:\n" + "\n".join(action_lines)
             )
         if archive_lines:
             context_sections.append("Outsourced ctx state archive:\n" + "\n".join(archive_lines))
@@ -1199,19 +1211,21 @@ class GeminiDecisionService:
             if done_prob < 0.70:
                 open_tasks.append(f"[{status}] {label}")
 
+        min_acc_prob = float(getattr(self.settings, "goal_completion_min_accomplished_prob", 0.45))
         reasons: list[str] = []
         if open_tasks:
             reasons.append(f"{len(open_tasks)} open goal task(s) remain incomplete")
-        if acc_prob < 0.65:
+        if acc_prob < min_acc_prob:
             reasons.append(
-                f"overall goal accomplishment probability is low ({acc_prob:.2f} < 0.65)"
+                f"overall goal accomplishment probability is low "
+                f"({acc_prob:.2f} < {min_acc_prob:.2f})"
             )
         if unaddr_prob >= 0.70 and unaddr_conf >= 0.60:
             reasons.append(
                 f"unaddressed work detected (p={unaddr_prob:.2f}, conf={unaddr_conf:.2f})"
             )
 
-        accomplished = not open_tasks and acc_prob >= 0.65 and not (
+        accomplished = not open_tasks and acc_prob >= min_acc_prob and not (
             unaddr_prob >= 0.70 and unaddr_conf >= 0.60
         )
         reason = (

@@ -649,3 +649,210 @@ async def test_goal_loop_and_decision_service_handle_async_background_jobs() -> 
     assert "background SQS batch job" in svc.captured_questions["todo_done_0"]["instructions"]
     assert "background SQS batch job" in svc.captured_questions["has_unaddressed_work"]["instructions"]
 
+
+@pytest.mark.asyncio
+async def test_evaluate_goal_completion_passes_064_with_no_open_tasks_and_includes_actions() -> None:
+    """Reproduces the 0.6409 < 0.65 behavioural-science false-negative and verifies completed_actions."""
+    from types import SimpleNamespace
+
+    from app.agents.goal_loop import build_decision_goal_loop
+    from app.loop.working_memory import SharedWorkingMemory
+
+    cfg = Settings(
+        paper_store_backend="local",
+        enable_decision_model=True,
+        gemini_api_key="test-key",
+    )
+
+    class _StubDecision(GeminiDecisionService):
+        def __init__(self, settings: Settings, acc_noul: float) -> None:
+            self.settings = settings
+            self.acc_noul = acc_noul
+            self.captured_input: Any = None
+
+        def _is_enabled(self) -> bool:
+            return True
+
+        async def _create_decision(
+            self,
+            *,
+            input_payload: Any,
+            questions: dict[str, dict[str, Any]],
+            timeout_s: float | None = None,
+        ) -> tuple[dict[str, Any], int]:
+            del questions, timeout_s
+            self.captured_input = input_payload
+            return (
+                {
+                    "goals_accomplished": SimpleNamespace(noul=self.acc_noul, confidence=self.acc_noul),
+                    "has_unaddressed_work": SimpleNamespace(noul=0.2345, confidence=0.7655),
+                },
+                42,
+            )
+
+    wm = SharedWorkingMemory()
+    wm.put(
+        "enqueued_batch_jobs",
+        [
+            {
+                "job_id": "a8c6a57b467d",
+                "status": "queued",
+                "queued_count": 50,
+                "total_items": 50,
+                "filename": "Chat: Behavioural Science Papers (50+)",
+            }
+        ],
+        author="paper_agent",
+    )
+    wm.put("saved_paper_ids", ["paper111", "paper222"], author="paper_agent")
+
+    class _StubState:
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "todos":
+                return [{"content": "Enqueue 50 behavioural science papers", "status": "completed"}]
+            return default
+
+    fake_agent = SimpleNamespace(state=_StubState())
+    response_msg = {
+        "role": "assistant",
+        "content": [{"text": "Queued 50 behavioural science papers in job a8c6a57b467d."}],
+    }
+
+    # With default goal_completion_min_accomplished_prob=0.45, 0.6409 passes cleanly.
+    svc_pass = _StubDecision(cfg, acc_noul=0.6409)
+    loop_pass = build_decision_goal_loop(
+        user_prompt="Find 50 behavioural science papers and download them",
+        decision_service=svc_pass,
+        working_memory=wm,
+        deep_mode=True,
+    )
+    outcome_pass = await loop_pass._validator(response_msg, fake_agent)  # type: ignore[attr-defined]
+    assert outcome_pass.passed is True
+    rendered = svc_pass.captured_input[0]["text"]
+    assert "Chat: Behavioural Science Papers (50+)" in rendered
+    assert "Saved 2 paper(s) to the Knowledge Base" in rendered
+
+    # Truly low score (< 0.45) still triggers resume with no-inline-redownload note.
+    svc_fail = _StubDecision(cfg, acc_noul=0.35)
+    loop_fail = build_decision_goal_loop(
+        user_prompt="Find 50 behavioural science papers and download them",
+        decision_service=svc_fail,
+        working_memory=wm,
+        deep_mode=True,
+    )
+    outcome_fail = await loop_fail._validator(response_msg, fake_agent)  # type: ignore[attr-defined]
+    assert outcome_fail.passed is False
+    assert "do NOT call `acquire_paper` inline" in (outcome_fail.feedback or "")
+
+
+@pytest.mark.asyncio
+async def test_goal_loop_skips_resume_when_watchdog_time_remaining_is_low() -> None:
+    """When remaining request time is below min_resume_remaining_seconds, accept the finished answer."""
+    from types import SimpleNamespace
+
+    from app.agents.goal_loop import build_decision_goal_loop, build_goal_completion_summary
+    from app.loop.working_memory import SharedWorkingMemory
+
+    fake_dec = _FakeGoalDecisionService()
+    wm = SharedWorkingMemory()
+    decisions_seen: list[bool] = []
+
+    goal_loop = build_decision_goal_loop(
+        user_prompt="Deep multi-step synthesis",
+        decision_service=fake_dec,
+        working_memory=wm,
+        deep_mode=True,
+        max_attempts=5,
+        remaining_seconds_fn=lambda: 35.0,
+        min_resume_remaining_seconds=60.0,
+        on_decision=lambda _d, will_resume: decisions_seen.append(will_resume),
+    )
+
+    class _StubState:
+        def get(self, key: str, default: Any = None) -> Any:
+            if key == "todos":
+                return [{"content": "Step 2", "status": "pending"}]
+            return default
+
+    outcome = await goal_loop._validator(  # type: ignore[attr-defined]
+        {"role": "assistant", "content": [{"text": "Partial summary so far."}]},
+        SimpleNamespace(state=_StubState()),
+    )
+    assert outcome.passed is True
+    assert decisions_seen == [False]
+    summary = build_goal_completion_summary(wm)
+    assert summary is not None
+    assert summary["resumes_triggered"] == 0
+    assert summary["checks"][0]["resume_skipped_reason"] == "insufficient_time_remaining"
+
+
+@pytest.mark.asyncio
+async def test_timeout_persists_chat_turn_with_background_jobs_in_invoke_and_stream(
+    tmp_path: Path,
+) -> None:
+    """Both invoke() and invoke_stream() persist a fallback chat turn on TimeoutError."""
+    from paper_core.chats import LocalChatStore
+    from paper_core.traces import LocalTraceStore
+
+    store = create_local_dynamodb_paper_store(tmp_path / "store", dimensions=64)
+    traces = LocalTraceStore(tmp_path / "traces")
+    chats = LocalChatStore(tmp_path / "chats")
+
+    def timeout_responder(_messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
+        raise TimeoutError("Agent invocation timed out.")
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+        enable_paper_search_mcp=False,
+        enable_scihub_mcp=False,
+        enable_image_agent=False,
+        enable_goal_completion_check=False,
+    )
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=traces,
+        chat_store=chats,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=timeout_responder),
+        paper_search_mcp_client=None,
+        scihub_mcp_client=None,
+    )
+
+    # 1. Non-streaming invoke() raises TimeoutError AND persists the chat turn
+    with pytest.raises(TimeoutError):
+        await system.invoke(
+            "Find 50 papers on behavioural science",
+            user_id="u-timeout",
+            session_id="sess-timeout-invoke",
+            deep_mode=False,
+        )
+    saved_invoke = chats.get_chat("u-timeout", "sess-timeout-invoke")
+    assert saved_invoke is not None
+    assert len(saved_invoke.messages) == 2
+    assert "behavioural science" in saved_invoke.messages[0].content
+    assert "timed out" in saved_invoke.messages[1].content.lower()
+
+    # 2. Streaming invoke_stream() emits error event AND persists the chat turn
+    events = [
+        ev
+        async for ev in system.invoke_stream(
+            "Stream 50 papers on behavioural science",
+            user_id="u-timeout",
+            session_id="sess-timeout-stream",
+            deep_mode=False,
+        )
+    ]
+    assert any(
+        ev.get("type") == "error" and "timed out" in str(ev.get("error", "")).lower()
+        for ev in events
+    )
+    saved_stream = chats.get_chat("u-timeout", "sess-timeout-stream")
+    assert saved_stream is not None
+    assert len(saved_stream.messages) == 2
+    assert "behavioural science" in saved_stream.messages[0].content
+    assert "timed out" in saved_stream.messages[1].content.lower()
+
+
+

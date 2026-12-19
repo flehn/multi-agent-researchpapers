@@ -511,6 +511,44 @@ def _build_limit_stop_fallback_answer(
     return " ".join(parts)
 
 
+def _build_error_fallback_answer(
+    wm: SharedWorkingMemory,
+    *,
+    err_msg: str,
+    is_timeout: bool,
+) -> str:
+    """Build a persisted assistant message on timeout/error preserving any background work done."""
+    if is_timeout:
+        parts: list[str] = [
+            "This request timed out before I could finish writing the final summary."
+        ]
+    else:
+        parts = [f"This request encountered an error before finishing: {err_msg}"]
+
+    enqueued_jobs = [
+        j for j in (wm.get("enqueued_batch_jobs") or []) if isinstance(j, dict) and j.get("job_id")
+    ]
+    if enqueued_jobs:
+        job_summaries = [
+            f"job `{j.get('job_id', '')}` ({j.get('queued_count', j.get('total_items', 0))} queued)"
+            for j in enqueued_jobs
+        ]
+        parts.append(
+            "Background downloads were already queued and continue running in the background: "
+            + ", ".join(job_summaries)
+            + ". Track live progress in **Papers -> Ingestion Jobs**."
+        )
+
+    saved_ids = [str(pid) for pid in (wm.get("saved_paper_ids") or []) if str(pid).strip()]
+    if saved_ids:
+        parts.append(
+            f"Saved {len(saved_ids)} paper(s) to your library (`{', '.join(saved_ids[:8])}`)."
+        )
+
+    parts.append("Send a follow-up message if you want me to check results or continue from here.")
+    return " ".join(parts)
+
+
 class AgentSystemFactory:
     """Single-agent factory: unified Strands VLM agent + strands-dynamodb-storage retrieval."""
 
@@ -1716,6 +1754,49 @@ class AgentSystemFactory:
                 stash=stash,
             )
 
+    def _save_error_chat_turn(
+        self,
+        *,
+        wm: SharedWorkingMemory,
+        user_id: str,
+        session_id: str,
+        user_text: str,
+        err_msg: str,
+        is_timeout: bool,
+        started_at_ms: int,
+        model_id: str | None = None,
+    ) -> None:
+        """Persist a chat turn on timeout/error so the session and queued background jobs stay visible."""
+        if self.chat_store is None or not session_id:
+            return
+        assistant_text = _build_error_fallback_answer(
+            wm,
+            err_msg=err_msg,
+            is_timeout=is_timeout,
+        )
+        notebooks_snapshot = _sanitize_json_safe(wm.get_notebooks())
+        session_state_snapshot = _sanitize_json_safe(wm.get_session_state())
+        stash_snapshot = {
+            k: _sanitize_json_safe(v)
+            for k, v in wm.snapshot().items()
+            if not k.startswith("_")
+        }
+        goal_summary = build_goal_completion_summary(wm)
+        decisions_payload = {"goal_completion": goal_summary} if goal_summary is not None else None
+        self._save_chat_turn(
+            user_id=user_id,
+            session_id=session_id,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            started_at_ms=started_at_ms,
+            model_id=model_id,
+            decisions=decisions_payload,
+            trace_count=len(wm.get_trace()),
+            notebooks=notebooks_snapshot,
+            session_state=session_state_snapshot,
+            stash=stash_snapshot,
+        )
+
     def _resolve_preactivated_skills(self, skill_names: list[str] | None) -> list[Skill]:
         """Look up preloaded Skill objects by name for upfront injection before model calls."""
         if not skill_names:
@@ -1758,6 +1839,7 @@ class AgentSystemFactory:
         deep_mode: bool = False,
         goal_user_prompt: str | None = None,
         goal_timeout_seconds: float | None = None,
+        goal_remaining_seconds_fn: Callable[[], float] | None = None,
         on_goal_decision: Callable[[GoalCompletionDecision, bool], None] | None = None,
         on_context_budget: Callable[[dict[str, Any]], None] | None = None,
         stash_workspace: StashWorkspace | None = None,
@@ -1886,6 +1968,8 @@ class AgentSystemFactory:
                             else self.settings.request_timeout_seconds
                         )
                     ),
+                    remaining_seconds_fn=goal_remaining_seconds_fn,
+                    min_resume_remaining_seconds=self.settings.goal_completion_min_remaining_seconds,
                     on_decision=on_goal_decision,
                 )
             )
@@ -5089,6 +5173,7 @@ class AgentSystemFactory:
                     deep_mode=deep_mode,
                     goal_user_prompt=prompt,
                     goal_timeout_seconds=effective_timeout_s,
+                    goal_remaining_seconds_fn=lambda: request_watchdog.remaining,
                     model_id_override=model_id,
                 )
 
@@ -5320,9 +5405,15 @@ class AgentSystemFactory:
                 model_id=effective_model_id,
             )
         except Exception as exc:
+            is_timeout = isinstance(exc, TimeoutError)
+            err_msg = (
+                "Agent invocation timed out."
+                if is_timeout
+                else f"{type(exc).__name__}: {exc}"
+            )
             err_metrics: dict[str, Any] = {
                 "model_id": effective_model_id,
-                "stop_reason": "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__,
+                "stop_reason": "timeout" if is_timeout else type(exc).__name__,
             }
             self._save_trace(
                 self._build_trace_record(
@@ -5334,13 +5425,19 @@ class AgentSystemFactory:
                     session_id=session_id,
                     user_id=user_id,
                     input_summary=prompt,
-                    error=(
-                        "Agent invocation timed out."
-                        if isinstance(exc, TimeoutError)
-                        else f"{type(exc).__name__}: {exc}"
-                    ),
+                    error=err_msg,
                     metrics=err_metrics,
                 )
+            )
+            self._save_error_chat_turn(
+                wm=wm,
+                user_id=user_id,
+                session_id=session_id,
+                user_text=f"{prompt} (+{len(images)} image(s))" if images else prompt,
+                err_msg=err_msg,
+                is_timeout=is_timeout,
+                started_at_ms=started_ms,
+                model_id=effective_model_id,
             )
             raise
         finally:
@@ -5667,6 +5764,7 @@ class AgentSystemFactory:
                     deep_mode=deep_mode,
                     goal_user_prompt=prompt,
                     goal_timeout_seconds=effective_timeout_s,
+                    goal_remaining_seconds_fn=lambda: request_watchdog.remaining,
                     on_goal_decision=_on_goal_decision,
                     on_context_budget=_on_context_budget,
                     model_id_override=model_id,
@@ -6088,14 +6186,15 @@ class AgentSystemFactory:
                 "timestamp_ms": int(time.time() * 1000),
             }
         except Exception as exc:
+            is_timeout = isinstance(exc, TimeoutError)
             err_msg = (
                 "Agent invocation timed out."
-                if isinstance(exc, TimeoutError)
+                if is_timeout
                 else f"Agent invocation failed ({type(exc).__name__}): {exc}"
             )
             err_metrics: dict[str, Any] = {
                 "model_id": effective_model_id,
-                "stop_reason": "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__,
+                "stop_reason": "timeout" if is_timeout else type(exc).__name__,
             }
             self._save_trace(
                 self._build_trace_record(
@@ -6110,6 +6209,16 @@ class AgentSystemFactory:
                     error=err_msg,
                     metrics=err_metrics,
                 )
+            )
+            self._save_error_chat_turn(
+                wm=wm,
+                user_id=user_id,
+                session_id=session_id,
+                user_text=f"{prompt} (+{len(images)} image(s))" if images else prompt,
+                err_msg=err_msg,
+                is_timeout=is_timeout,
+                started_at_ms=started_ms,
+                model_id=effective_model_id,
             )
             yield {
                 "type": "error",

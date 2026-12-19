@@ -10,6 +10,7 @@ listing the exact remaining tasks.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -85,16 +86,55 @@ def _read_background_jobs(working_memory: SharedWorkingMemory) -> list[dict[str,
         queued_count = int(item.get("queued_count") or 0)
         status = str(item.get("status") or "").strip().lower()
         if queued_count > 0 or status in {"queued", "running", "in_progress"}:
+            label = str(item.get("source_label") or item.get("filename") or "").strip()
             jobs.append(
                 {
                     "job_id": job_id,
                     "status": status or "queued",
                     "queued_count": queued_count,
                     "total_items": int(item.get("total_items") or queued_count),
-                    "source_label": str(item.get("source_label") or "")[:120],
+                    "source_label": label[:120],
                 }
             )
     return jobs
+
+
+def _read_completed_actions(working_memory: SharedWorkingMemory) -> list[str]:
+    """Summarize verified tool actions completed during this turn for the decision model."""
+    actions: list[str] = []
+    saved_ids = [
+        str(pid).strip() for pid in (working_memory.get("saved_paper_ids") or []) if str(pid).strip()
+    ]
+    if saved_ids:
+        preview = ", ".join(saved_ids[:8])
+        suffix = f" (+{len(saved_ids) - 8} more)" if len(saved_ids) > 8 else ""
+        actions.append(f"Saved {len(saved_ids)} paper(s) to the Knowledge Base: {preview}{suffix}")
+
+    visuals = [v for v in (working_memory.get("generated_visuals") or []) if isinstance(v, dict)]
+    if visuals:
+        actions.append(f"Generated {len(visuals)} visual(s)/chart(s) for the answer")
+
+    read_ids = [
+        str(pid).strip() for pid in (working_memory.get("read_paper_ids") or []) if str(pid).strip()
+    ]
+    if read_ids:
+        actions.append(f"Read {len(read_ids)} paper(s) from the Knowledge Base")
+
+    if isinstance(working_memory.get("structured_answer"), dict):
+        actions.append("Built structured answer UI card via present_answer")
+
+    return actions
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
 
 
 def format_goal_resume_prompt(feedback: str | None) -> str:
@@ -126,7 +166,9 @@ def build_goal_completion_summary(wm: SharedWorkingMemory) -> dict[str, Any] | N
     return {
         "attempts": len(raw),
         "final_accomplished": bool(last.get("accomplished")),
-        "resumes_triggered": sum(1 for item in raw if not item.get("accomplished")),
+        "resumes_triggered": sum(
+            1 for item in raw if bool(item.get("will_resume", not item.get("accomplished")))
+        ),
         "total_latency_ms": sum(int(item.get("latency_ms") or 0) for item in raw),
         "checks": raw,
     }
@@ -140,6 +182,8 @@ def build_decision_goal_loop(
     deep_mode: bool = False,
     max_attempts: int = 3,
     timeout_seconds: float = 120.0,
+    remaining_seconds_fn: Callable[[], float] | None = None,
+    min_resume_remaining_seconds: float = 60.0,
     on_decision: Callable[[GoalCompletionDecision, bool], None] | None = None,
 ) -> GoalLoop:
     """Build a Strands ``GoalLoop`` plugin backed by the Gemini Decision model."""
@@ -175,6 +219,7 @@ def build_decision_goal_loop(
 
         archive_index = _read_archive_index(agent)
         background_jobs = _read_background_jobs(working_memory)
+        completed_actions = _read_completed_actions(working_memory)
 
         try:
             eval_kwargs: dict[str, Any] = {
@@ -185,8 +230,10 @@ def build_decision_goal_loop(
                 "deep_mode": deep_mode,
                 "attempt": attempt,
             }
-            if background_jobs:
+            if background_jobs and _accepts_kwarg(evaluate_fn, "background_jobs"):
                 eval_kwargs["background_jobs"] = background_jobs
+            if completed_actions and _accepts_kwarg(evaluate_fn, "completed_actions"):
+                eval_kwargs["completed_actions"] = completed_actions
             decision: GoalCompletionDecision | None = await evaluate_fn(**eval_kwargs)
         except Exception as exc:
             logger.warning("Goal completion decision check failed (fail-open): %s", exc)
@@ -212,31 +259,65 @@ def build_decision_goal_loop(
             )
             return ValidationOutcome(passed=True)
 
+        remaining_s: float | None = None
+        if remaining_seconds_fn is not None:
+            with contextlib.suppress(Exception):
+                remaining_s = float(remaining_seconds_fn())
+
+        insufficient_time = (
+            (not decision.accomplished)
+            and remaining_s is not None
+            and min_resume_remaining_seconds > 0.0
+            and remaining_s < min_resume_remaining_seconds
+        )
+        will_resume = (
+            (not decision.accomplished)
+            and (attempt < max_attempts)
+            and (not insufficient_time)
+        )
+
         # Record check in working memory & trace board
+        check_record = decision.to_dict()
+        check_record["will_resume"] = will_resume
+        if insufficient_time and remaining_s is not None:
+            check_record["resume_skipped_reason"] = "insufficient_time_remaining"
+            check_record["remaining_seconds"] = round(remaining_s, 1)
         checks = list(working_memory.get(GOAL_COMPLETION_CHECKS_WM_KEY) or [])
-        checks.append(decision.to_dict())
+        checks.append(check_record)
         working_memory.put(GOAL_COMPLETION_CHECKS_WM_KEY, checks, author="decision_model")
-        will_resume = (not decision.accomplished) and (attempt < max_attempts)
+        trace_extra: dict[str, Any] = {
+            "will_resume": will_resume,
+            "deep_mode": deep_mode,
+        }
+        if remaining_s is not None:
+            trace_extra["remaining_seconds"] = round(remaining_s, 1)
+        if insufficient_time:
+            trace_extra["resume_skipped_reason"] = "insufficient_time_remaining"
         working_memory.record_trace(
             "decision_model",
             "middleware",
             "GoalCompletionDecision",
             **decision.to_dict(),
-            will_resume=will_resume,
-            deep_mode=deep_mode,
+            **trace_extra,
         )
 
         if on_decision is not None:
             with contextlib.suppress(Exception):
                 on_decision(decision, will_resume)
 
-        if decision.accomplished:
+        if decision.accomplished or insufficient_time:
             return ValidationOutcome(passed=True)
 
         feedback_lines = [decision.reason]
         if decision.open_tasks:
             feedback_lines.append("Open / uncompleted tasks:")
             feedback_lines.extend(f"- {task}" for task in decision.open_tasks)
+        if background_jobs:
+            job_ids = ", ".join(j["job_id"] for j in background_jobs)
+            feedback_lines.append(
+                f"Note: Background SQS batch job(s) ({job_ids}) are already queued; "
+                "do NOT call `acquire_paper` inline to re-download papers already queued in those jobs."
+            )
         feedback = "\n".join(feedback_lines)
 
         # Pre-screen our trusted orchestrator continuation message so ModelInputSafetyGuardHook

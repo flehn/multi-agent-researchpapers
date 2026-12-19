@@ -160,6 +160,8 @@ class Settings(BaseSettings):
     # Post-model-call decision-model goal completion loop & Deep / Long-Running mode budgets
     enable_goal_completion_check: bool = True
     goal_completion_max_attempts: int = Field(default=3, ge=1, le=20)
+    goal_completion_min_accomplished_prob: float = Field(default=0.45, ge=0.0, le=1.0)
+    goal_completion_min_remaining_seconds: float = Field(default=60.0, ge=0.0, le=600.0)
     deep_mode_max_turns: int = Field(default=80, ge=10, le=200)
     deep_mode_max_total_tokens: int = Field(default=1200000, ge=10000)
     deep_mode_max_tool_calls: int = Field(default=400, ge=20, le=1000)
@@ -413,6 +415,8 @@ class Settings(BaseSettings):
                 "request_timeout_seconds": self.request_timeout_seconds,
                 "enable_goal_completion_check": self.enable_goal_completion_check,
                 "goal_completion_max_attempts": self.goal_completion_max_attempts,
+                "goal_completion_min_accomplished_prob": self.goal_completion_min_accomplished_prob,
+                "goal_completion_min_remaining_seconds": self.goal_completion_min_remaining_seconds,
                 "deep_mode_max_turns": self.deep_mode_max_turns,
                 "deep_mode_max_total_tokens": self.deep_mode_max_total_tokens,
                 "deep_mode_max_tool_calls": self.deep_mode_max_tool_calls,
