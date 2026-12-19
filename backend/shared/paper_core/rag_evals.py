@@ -34,6 +34,8 @@ class RagSearchLatency(BaseModel):
     """Per-stage retrieval latency breakdown in milliseconds."""
 
     vector_ms: float = 0.0
+    embed_ms: float = 0.0
+    dense_ms: float = 0.0
     bm25_ms: float = 0.0
     bm25_index_load_ms: float = 0.0
     bm25_score_ms: float = 0.0

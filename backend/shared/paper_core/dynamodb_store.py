@@ -39,7 +39,13 @@ from strands.memory import (
 )
 from strands_dynamodb_storage import DynamoDBMemoryStore, DynamoDBStorage, Embedder
 
-from paper_core.bm25 import BM25Index, LexicalDocument, reciprocal_rank_fusion, tokenize
+from paper_core.bm25 import (
+    BM25Index,
+    LexicalDocument,
+    reciprocal_rank_fusion,
+    tokenize,
+    tokenize_detailed,
+)
 from paper_core.chunker import (
     DEFAULT_CHUNK_CHARS,
     DEFAULT_CHUNK_OVERLAP_CHARS,
@@ -548,6 +554,196 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             )
         return results
 
+    async def _search_via_engine_stages(
+        self,
+        query: str,
+        target: int,
+        telemetry: RetrievalTelemetry,
+    ) -> tuple[
+        list[MemoryEntry],
+        list[MemoryEntry],
+        list[tuple[LexicalDocument, float, dict[str, Any]]],
+        dict[str, Any],
+        float,
+    ]:
+        assert self._search_engine is not None
+        engine = self._search_engine
+        telemetry.backend = engine.backend_name
+
+        search_vector_fn = getattr(engine, "search_vector", None)
+        search_bm25_fn = getattr(engine, "search_bm25", None)
+        if callable(search_vector_fn) and callable(search_bm25_fn):
+            wants_refs = self._wants_references(query)
+            wants_visuals = self._wants_visuals(query)
+            bm25_target = max(target, self._bm25_candidates)
+
+            def _hit_to_vector_entry(hit: Any) -> MemoryEntry:
+                meta = dict(hit.metadata or {})
+                raw_score = round(float(hit.score), 6)
+                meta["_key"] = hit.key
+                meta["_score"] = raw_score
+                meta["_vector_score"] = raw_score
+                meta["_retrieval_sources"] = ["vector"]
+                return MemoryEntry(content=hit.content, store_name=self.name, metadata=meta)
+
+            def _hit_to_lexical(hit: Any) -> tuple[LexicalDocument, float, dict[str, Any]]:
+                meta = dict(hit.metadata or {})
+                meta["_key"] = hit.key
+                return (
+                    LexicalDocument(key=hit.key, content=hit.content, metadata=meta),
+                    float(hit.score),
+                    {},
+                )
+
+            def _query_tokens_summary() -> dict[str, Any]:
+                details = tokenize_detailed(query)
+                return {
+                    "raw_query": query,
+                    "tokens": details["tokens"],
+                    "unique_tokens": details["unique_tokens"],
+                    "removed_stopwords": details["removed_stopwords"],
+                    "expanded_sub_tokens": details["expanded_sub_tokens"],
+                }
+
+            async def _run_vector_branch() -> list[MemoryEntry]:
+                if self._embedder is None:
+                    return []
+                t_emb = time.perf_counter()
+                qvec = await self._embedder.embed(query, purpose="query")
+                telemetry.embed_ms = (time.perf_counter() - t_emb) * 1000.0
+                telemetry.embed_cache_hit = bool(getattr(self._embedder, "last_cache_hit", False))
+                vec_hits, knn_ms = await search_vector_fn(
+                    query_vector=qvec,
+                    top_k=target,
+                    allowed_paper_ids=self._allowed_list,
+                    excluded_paper_ids=self._excluded_list,
+                    tenant_id=self._tenant_id,
+                )
+                telemetry.dense_ms = knn_ms
+                return [_hit_to_vector_entry(h) for h in vec_hits]
+
+            async def _run_bm25_branch() -> list[tuple[LexicalDocument, float, dict[str, Any]]]:
+                bm25_hits, bm25_ms = await search_bm25_fn(
+                    query=query,
+                    top_k=bm25_target,
+                    allowed_paper_ids=self._allowed_list,
+                    excluded_paper_ids=self._excluded_list,
+                    tenant_id=self._tenant_id,
+                )
+                telemetry.sparse_ms = bm25_ms
+                return [_hit_to_lexical(h) for h in bm25_hits]
+
+            if self.mode == "keyword":
+                lexical_hits = await _run_bm25_branch()
+                t_fuse = time.perf_counter()
+                candidates = self._fuse([], lexical_hits, query=query)
+                telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
+                return (
+                    candidates,
+                    [],
+                    lexical_hits,
+                    _query_tokens_summary(),
+                    round(telemetry.sparse_ms, 2),
+                )
+
+            if self.mode == "semantic":
+                vector_entries = await _run_vector_branch()
+                scored_entries: list[tuple[float, MemoryEntry]] = []
+                for entry in vector_entries:
+                    meta = dict(entry.metadata or {})
+                    raw_score = float(meta.get("_vector_score", meta.get("_score")) or 0.0)
+                    boosted_score = self._apply_ranking_modifiers(
+                        raw_score,
+                        meta,
+                        wants_refs=wants_refs,
+                        wants_visuals=wants_visuals,
+                    )
+                    meta["_pre_boost_rrf_score"] = round(raw_score, 6)
+                    meta["_rrf_score"] = round(boosted_score, 6)
+                    scored_entries.append(
+                        (
+                            boosted_score,
+                            MemoryEntry(content=entry.content, store_name=entry.store_name, metadata=meta),
+                        )
+                    )
+                scored_entries.sort(key=lambda pair: pair[0], reverse=True)
+                candidates = [entry for _, entry in scored_entries]
+                return candidates, vector_entries, [], {}, 0.0
+
+            # Hybrid mode: run query embedding + k-NN concurrently with Lucene BM25.
+            vec_res, bm25_res = await asyncio.gather(
+                _run_vector_branch(),
+                _run_bm25_branch(),
+                return_exceptions=True,
+            )
+            if isinstance(vec_res, BaseException) and isinstance(bm25_res, BaseException):
+                raise vec_res
+            if isinstance(vec_res, BaseException):
+                logger.warning(
+                    "Search engine vector branch failed (%s); degrading gracefully to BM25 hits.",
+                    vec_res,
+                )
+                vector_entries = []
+            else:
+                vector_entries = vec_res
+            if isinstance(bm25_res, BaseException):
+                logger.warning(
+                    "Search engine BM25 branch failed (%s); degrading gracefully to vector hits.",
+                    bm25_res,
+                )
+                lexical_hits = []
+            else:
+                lexical_hits = bm25_res
+
+            t_fuse = time.perf_counter()
+            candidates = self._fuse(vector_entries, lexical_hits, query=query)
+            telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
+            return (
+                candidates,
+                vector_entries,
+                lexical_hits,
+                _query_tokens_summary(),
+                round(telemetry.sparse_ms, 2),
+            )
+
+        # Fallback for engines implementing only single-RPC ``search()`` (e.g. Qdrant / mocks).
+        candidates = await self._search_via_engine(query, target, telemetry)
+        if self.mode == "keyword":
+            lexical_hits = [
+                (
+                    LexicalDocument(
+                        key=_entry_key(entry),
+                        content=entry.content,
+                        metadata=dict(entry.metadata or {}),
+                    ),
+                    float((entry.metadata or {}).get("_score") or 0.0),
+                    {},
+                )
+                for entry in candidates
+            ]
+            return candidates, [], lexical_hits, {}, round(telemetry.sparse_ms, 2)
+        if self.mode == "semantic":
+            return candidates, list(candidates), [], {}, 0.0
+        vec_entries = [
+            entry
+            for entry in candidates
+            if "vector" in ((entry.metadata or {}).get("_retrieval_sources") or ["vector"])
+        ]
+        lex_hits = [
+            (
+                LexicalDocument(
+                    key=_entry_key(entry),
+                    content=entry.content,
+                    metadata=dict(entry.metadata or {}),
+                ),
+                float((entry.metadata or {}).get("_bm25_score", (entry.metadata or {}).get("_score")) or 0.0),
+                {},
+            )
+            for entry in candidates
+            if "bm25" in ((entry.metadata or {}).get("_retrieval_sources") or [])
+        ]
+        return candidates, vec_entries, lex_hits, {}, round(telemetry.sparse_ms, 2)
+
     async def _search_via_engine(
         self,
         query: str,
@@ -591,6 +787,10 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             )
             meta["_key"] = hit.key
             meta["_score"] = round(raw_score, 6)
+            if self.mode == "keyword":
+                meta["_bm25_score"] = round(raw_score, 6)
+            else:
+                meta["_vector_score"] = round(raw_score, 6)
             meta["_pre_boost_rrf_score"] = round(raw_score, 6)
             meta["_rrf_score"] = round(boosted_score, 6)
             meta["_retrieval_sources"] = list(hit.retrieval_sources)
@@ -690,8 +890,13 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         bm25_score_ms = 0.0
 
         if self._search_engine is not None:
-            candidates = await self._search_via_engine(query, vector_target, telemetry)
-            vector_entries = list(candidates)
+            (
+                candidates,
+                vector_entries,
+                lexical_hits,
+                bm25_query_analysis,
+                bm25_score_ms,
+            ) = await self._search_via_engine_stages(query, vector_target, telemetry)
         elif mode == "hybrid":
             (vector_entries, dense_ms), (
                 bm25_query_analysis,
@@ -868,7 +1073,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             bm25_rank_by_key[doc.key] = rank_idx
             rounded_score = round(float(score), 6)
             bm25_score_by_key[doc.key] = rounded_score
-            bm25_exp_by_key[doc.key] = explanation
+            norm_exp = explanation if explanation else None
+            bm25_exp_by_key[doc.key] = norm_exp
             meta = doc.metadata or {}
             bm25_hits_out.append(
                 RagSearchHit(
@@ -883,7 +1089,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     char_count=len(doc.content),
                     metadata=_public_metadata(meta),
                     bm25_score=rounded_score,
-                    bm25_explanation=explanation,
+                    bm25_explanation=norm_exp,
                     retrieval_sources=["bm25"],
                     bm25_rank=rank_idx,
                 )
@@ -895,11 +1101,15 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             key = _entry_key(entry)
             rrf_rank_by_key[key] = rank_idx
             meta = entry.metadata or {}
-            raw_vec_score = _opt_float(meta.get("_vector_score", meta.get("_score")))
-            if raw_vec_score is None:
+            raw_vec_score = _opt_float(meta.get("_vector_score"))
+            if raw_vec_score is None and key in vector_rank_by_key:
                 raw_vec_score = vector_dist_by_key.get(key)
             vec_dist = None if is_engine_score else raw_vec_score
-            vec_sim = raw_vec_score if is_engine_score else _cosine_similarity_from_distance(raw_vec_score)
+            vec_sim = (
+                raw_vec_score
+                if is_engine_score
+                else _cosine_similarity_from_distance(raw_vec_score)
+            )
             rrf_hits_out.append(
                 RagSearchHit(
                     rank=rank_idx,
@@ -931,11 +1141,15 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         for rank_idx, entry in enumerate(final_entries, start=1):
             key = _entry_key(entry)
             meta = entry.metadata or {}
-            raw_vec_score = _opt_float(meta.get("_vector_score", meta.get("_score")))
-            if raw_vec_score is None:
+            raw_vec_score = _opt_float(meta.get("_vector_score"))
+            if raw_vec_score is None and key in vector_rank_by_key:
                 raw_vec_score = vector_dist_by_key.get(key)
             vec_dist = None if is_engine_score else raw_vec_score
-            vec_sim = raw_vec_score if is_engine_score else _cosine_similarity_from_distance(raw_vec_score)
+            vec_sim = (
+                raw_vec_score
+                if is_engine_score
+                else _cosine_similarity_from_distance(raw_vec_score)
+            )
             prev_rrf = rrf_rank_by_key.get(key)
             reranked_hits_out.append(
                 RagSearchHit(
@@ -997,6 +1211,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             bm25_query_analysis=bm25_query_analysis,
             latency=RagSearchLatency(
                 vector_ms=round(telemetry.embed_ms + telemetry.dense_ms, 2),
+                embed_ms=round(telemetry.embed_ms, 2),
+                dense_ms=round(telemetry.dense_ms, 2),
                 bm25_ms=round(telemetry.sparse_ms, 2),
                 bm25_index_load_ms=bm25_load_ms,
                 bm25_score_ms=bm25_score_ms,

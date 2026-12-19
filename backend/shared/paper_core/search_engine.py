@@ -445,6 +445,22 @@ class QdrantHybridSearchEngine:
         return hits, elapsed_ms
 
 
+def _faiss_innerproduct_to_cosine(score: float) -> float:
+    """Convert OpenSearch FAISS ``innerproduct`` ``_score`` back to true cosine similarity.
+
+    For unit-normalized vectors with dot product ``d`` in ``[-1, 1]``, OpenSearch FAISS
+    ``innerproduct`` reports ``1 + d`` when ``d >= 0`` (range ``[1.0, 2.0]``) and
+    ``1 / (1 - d)`` when ``d < 0`` (range ``(0, 1)``).
+    """
+    if not math.isfinite(score):
+        return 0.0
+    if score >= 1.0:
+        return round(min(1.0, score - 1.0), 6)
+    if score > 0.0:
+        return round(max(-1.0, 1.0 - (1.0 / score)), 6)
+    return 0.0
+
+
 class OpenSearchHybridSearchEngine:
     """In-VPC Amazon OpenSearch Service hybrid search engine (FAISS HNSW + Lucene BM25 + SigV4).
 
@@ -454,8 +470,8 @@ class OpenSearchHybridSearchEngine:
       support for local dev and unit tests.
     - Idempotent ``ensure_index()`` creating a FAISS HNSW cosine ``knn_vector`` index, English
       Lucene BM25 analyzer, keyword pre-filter fields, and ``paper-qa-hybrid-rrf`` search pipeline.
-    - Clean client-side parallel BM25 + k-NN RRF fallback when the cluster does not support the
-      hybrid search pipeline.
+    - Dedicated ``search_vector`` and ``search_bm25`` methods for parallel FAISS k-NN + Lucene
+      BM25 retrieval with client-side RRF fusion and complete per-stage RAG trace attribution.
     - Batched ``_bulk`` upserts (100 docs/batch) with per-item error checking, ``delete_paper``,
       ``delete_keys``, ``count_documents``, and ``index_stats``.
     """
@@ -473,7 +489,7 @@ class OpenSearchHybridSearchEngine:
         aws_service: str = "",
         use_sigv4: bool | None = None,
         hybrid_pipeline_name: str = DEFAULT_OPENSEARCH_HYBRID_PIPELINE,
-        timeout_seconds: float = 10.0,
+        timeout_seconds: float = 15.0,
         http_client: httpx.AsyncClient | None = None,
         credentials: Any | None = None,
     ) -> None:
@@ -578,6 +594,7 @@ class OpenSearchHybridSearchEngine:
         json_body: Any | None = None,
         raw_body: bytes | None = None,
         content_type: str = "application/json",
+        retry_on_timeout: bool = False,
     ) -> httpx.Response:
         client = self._get_client()
         full_url = f"{self.url}{path}" if path.startswith("/") else f"{self.url}/{path}"
@@ -589,18 +606,32 @@ class OpenSearchHybridSearchEngine:
         else:
             body_bytes = None
 
-        headers = self._sign_headers(
-            method,
-            full_url,
-            body=body_bytes,
-            content_type=content_type,
-        )
-        return await client.request(
-            method.upper(),
-            full_url,
-            content=body_bytes,
-            headers=headers,
-        )
+        max_attempts = 2 if retry_on_timeout else 1
+        for attempt in range(1, max_attempts + 1):
+            headers = self._sign_headers(
+                method,
+                full_url,
+                body=body_bytes,
+                content_type=content_type,
+            )
+            try:
+                return await client.request(
+                    method.upper(),
+                    full_url,
+                    content=body_bytes,
+                    headers=headers,
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt >= max_attempts:
+                    raise
+                logger.warning(
+                    "OpenSearch %s %s failed (%s); retrying once.",
+                    method.upper(),
+                    path,
+                    type(exc).__name__,
+                )
+                await asyncio.sleep(0.25)
+        raise RuntimeError("Unreachable OpenSearch request retry loop.")
 
     async def aclose(self) -> None:
         if self._client is not None and not self._external_client:
@@ -898,18 +929,29 @@ class OpenSearchHybridSearchEngine:
         return {"bool": bool_q} if bool_q else {"match_all": {}}
 
     @staticmethod
-    def _parse_hits(data: dict[str, Any], sources: list[str]) -> list[SearchHit]:
+    def _parse_hits(
+        data: dict[str, Any],
+        sources: list[str],
+        *,
+        normalize_knn_score: bool = False,
+    ) -> list[SearchHit]:
         raw_hits = data.get("hits", {}).get("hits", [])
         hits: list[SearchHit] = []
         for item in raw_hits:
             src = dict(item.get("_source") or {})
             content = str(src.pop("content", "") or "")
             key = str(src.get("_key") or item.get("_id") or "")
+            raw_score = float(item.get("_score") or 0.0)
+            score = (
+                _faiss_innerproduct_to_cosine(raw_score)
+                if normalize_knn_score
+                else raw_score
+            )
             hits.append(
                 SearchHit(
                     key=key,
                     content=content,
-                    score=float(item.get("_score") or 0.0),
+                    score=score,
                     metadata=src,
                     retrieval_sources=list(sources),
                 )
@@ -917,7 +959,17 @@ class OpenSearchHybridSearchEngine:
         return hits
 
     def _build_keyword_dsl(self, query: str, limit: int, pre_filter: dict[str, Any]) -> dict[str, Any]:
-        bool_body: dict[str, Any] = {"must": [{"match": {"content": {"query": query}}}]}
+        bool_body: dict[str, Any] = {
+            "must": [
+                {
+                    "multi_match": {
+                        "query": query,
+                        "fields": ["title^2.0", "content"],
+                        "type": "best_fields",
+                    }
+                }
+            ]
+        }
         if pre_filter != {"match_all": {}}:
             bool_body["filter"] = [pre_filter]
         return {
@@ -944,6 +996,67 @@ class OpenSearchHybridSearchEngine:
             "query": {"knn": {"vector": knn_spec}},
         }
 
+    async def search_vector(
+        self,
+        *,
+        query_vector: list[float],
+        top_k: int,
+        allowed_paper_ids: list[str] | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+    ) -> tuple[list[SearchHit], float]:
+        """Run FAISS HNSW k-NN vector search and return cosine-normalized hits with latency."""
+        await self.ensure_index()
+        t0 = time.perf_counter()
+        limit = max(1, int(top_k))
+        pre_filter = self._build_bool_filter(
+            allowed_paper_ids=allowed_paper_ids,
+            excluded_paper_ids=excluded_paper_ids,
+            tenant_id=tenant_id,
+        )
+        dsl = self._build_knn_dsl(query_vector, limit, pre_filter)
+        resp = await self._request(
+            "POST",
+            f"/{self.index_name}/_search",
+            json_body=dsl,
+            retry_on_timeout=True,
+        )
+        resp.raise_for_status()
+        hits = self._parse_hits(resp.json(), ["vector"], normalize_knn_score=True)
+        return hits, (time.perf_counter() - t0) * 1000.0
+
+    async def search_bm25(
+        self,
+        *,
+        query: str,
+        top_k: int,
+        allowed_paper_ids: list[str] | None = None,
+        excluded_paper_ids: list[str] | None = None,
+        tenant_id: str | None = None,
+    ) -> tuple[list[SearchHit], float]:
+        """Run Lucene BM25 lexical search over ``title^2.0`` and ``content`` with latency."""
+        await self.ensure_index()
+        t0 = time.perf_counter()
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return [], (time.perf_counter() - t0) * 1000.0
+        limit = max(1, int(top_k))
+        pre_filter = self._build_bool_filter(
+            allowed_paper_ids=allowed_paper_ids,
+            excluded_paper_ids=excluded_paper_ids,
+            tenant_id=tenant_id,
+        )
+        dsl = self._build_keyword_dsl(cleaned, limit, pre_filter)
+        resp = await self._request(
+            "POST",
+            f"/{self.index_name}/_search",
+            json_body=dsl,
+            retry_on_timeout=True,
+        )
+        resp.raise_for_status()
+        hits = self._parse_hits(resp.json(), ["bm25"])
+        return hits, (time.perf_counter() - t0) * 1000.0
+
     async def _search_client_side_rrf(
         self,
         *,
@@ -955,17 +1068,27 @@ class OpenSearchHybridSearchEngine:
         fetch_k = max(limit * 2, 20)
         bm25_dsl = self._build_keyword_dsl(query, fetch_k, pre_filter)
 
-        async def _run_single(dsl: dict[str, Any], sources: list[str]) -> list[SearchHit]:
-            resp = await self._request("POST", f"/{self.index_name}/_search", json_body=dsl)
+        async def _run_single(
+            dsl: dict[str, Any],
+            sources: list[str],
+            *,
+            normalize_knn: bool = False,
+        ) -> list[SearchHit]:
+            resp = await self._request(
+                "POST",
+                f"/{self.index_name}/_search",
+                json_body=dsl,
+                retry_on_timeout=True,
+            )
             resp.raise_for_status()
-            return self._parse_hits(resp.json(), sources)
+            return self._parse_hits(resp.json(), sources, normalize_knn_score=normalize_knn)
 
         if query_vector is None:
             return (await _run_single(bm25_dsl, ["bm25"]))[:limit]
 
         knn_dsl = self._build_knn_dsl(query_vector, fetch_k, pre_filter)
         vec_hits, bm25_hits = await asyncio.gather(
-            _run_single(knn_dsl, ["vector"]),
+            _run_single(knn_dsl, ["vector"], normalize_knn=True),
             _run_single(bm25_dsl, ["bm25"]),
         )
 
@@ -1024,31 +1147,47 @@ class OpenSearchHybridSearchEngine:
         )
 
         if mode == "keyword":
-            dsl = self._build_keyword_dsl(query, limit, pre_filter)
-            resp = await self._request("POST", f"/{self.index_name}/_search", json_body=dsl)
-            resp.raise_for_status()
-            hits = self._parse_hits(resp.json(), ["bm25"])
-            return hits, (time.perf_counter() - t0) * 1000.0
+            return await self.search_bm25(
+                query=query,
+                top_k=limit,
+                allowed_paper_ids=allowed_paper_ids,
+                excluded_paper_ids=excluded_paper_ids,
+                tenant_id=tenant_id,
+            )
 
         if mode == "semantic":
             if query_vector is None:
                 return [], (time.perf_counter() - t0) * 1000.0
-            dsl = self._build_knn_dsl(query_vector, limit, pre_filter)
-            resp = await self._request("POST", f"/{self.index_name}/_search", json_body=dsl)
-            resp.raise_for_status()
-            hits = self._parse_hits(resp.json(), ["vector"])
-            return hits, (time.perf_counter() - t0) * 1000.0
+            return await self.search_vector(
+                query_vector=query_vector,
+                top_k=limit,
+                allowed_paper_ids=allowed_paper_ids,
+                excluded_paper_ids=excluded_paper_ids,
+                tenant_id=tenant_id,
+            )
 
         # Hybrid mode
         if query_vector is None:
-            dsl = self._build_keyword_dsl(query, limit, pre_filter)
-            resp = await self._request("POST", f"/{self.index_name}/_search", json_body=dsl)
-            resp.raise_for_status()
-            hits = self._parse_hits(resp.json(), ["bm25"])
-            return hits, (time.perf_counter() - t0) * 1000.0
+            return await self.search_bm25(
+                query=query,
+                top_k=limit,
+                allowed_paper_ids=allowed_paper_ids,
+                excluded_paper_ids=excluded_paper_ids,
+                tenant_id=tenant_id,
+            )
 
         if self._hybrid_pipeline_ready:
-            bm25_sub: dict[str, Any] = {"must": [{"match": {"content": {"query": query}}}]}
+            bm25_sub: dict[str, Any] = {
+                "must": [
+                    {
+                        "multi_match": {
+                            "query": query,
+                            "fields": ["title^2.0", "content"],
+                            "type": "best_fields",
+                        }
+                    }
+                ]
+            }
             if pre_filter != {"match_all": {}}:
                 bm25_sub["filter"] = [pre_filter]
             knn_sub: dict[str, Any] = {
@@ -1073,6 +1212,7 @@ class OpenSearchHybridSearchEngine:
                 "POST",
                 f"/{self.index_name}/_search?search_pipeline={self.hybrid_pipeline_name}",
                 json_body=dsl,
+                retry_on_timeout=True,
             )
             if resp.status_code < 400:
                 hits = self._parse_hits(resp.json(), ["vector", "bm25"])
@@ -1104,7 +1244,7 @@ def build_search_engine(
     api_key: str = "",
     aws_region: str = "",
     use_sigv4: bool | None = None,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = 15.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> HybridSearchEngine | None:
     """Instantiate a production in-VPC hybrid search engine (or ``None`` to use DynamoDB)."""

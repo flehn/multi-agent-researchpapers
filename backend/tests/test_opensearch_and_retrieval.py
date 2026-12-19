@@ -895,3 +895,240 @@ async def test_openrouter_nemotron_reranker_and_opensearch_trace_scores(
     # vector_ms must include embed_ms (250ms) + dense_ms (12.5ms) = 262.5ms
     assert trace.latency.vector_ms == pytest.approx(262.5, abs=0.1)
 
+
+@pytest.mark.asyncio
+async def test_opensearch_parallel_vector_bm25_rrf_trace_and_modes(tmp_path: Path) -> None:
+    """Verify real OpenSearch engine populates separate vector & BM25 lists, true cosine scores,
+    RRF overlap/ranks, multi_match title+content BM25, and strict keyword/semantic mode isolation.
+    """
+    seen_queries: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200)
+        if request.method == "PUT" and "/_search/pipeline/" in request.url.path:
+            return httpx.Response(200, json={"acknowledged": True})
+        if request.method == "POST" and request.url.path.endswith("/_search"):
+            body = json.loads(request.content.decode("utf-8"))
+            seen_queries.append(body)
+            if "knn" in body["query"]:
+                return httpx.Response(
+                    200,
+                    json={
+                        "hits": {
+                            "hits": [
+                                {
+                                    "_id": "k_vec_only",
+                                    "_score": 1.62,  # FAISS innerproduct 1 + 0.62 -> cosine 0.62
+                                    "_source": {
+                                        "_key": "k_vec_only",
+                                        "paper_id": "p1",
+                                        "title": "Vector-Only Paper",
+                                        "content": "Semantic match without exact keyword.",
+                                    },
+                                },
+                                {
+                                    "_id": "k_both",
+                                    "_score": 1.48,  # FAISS innerproduct 1 + 0.48 -> cosine 0.48
+                                    "_source": {
+                                        "_key": "k_both",
+                                        "paper_id": "p2",
+                                        "title": "Self-Induced Livelock in Agent Loops",
+                                        "content": "Agent loop detection and termination guarantees.",
+                                    },
+                                },
+                            ]
+                        }
+                    },
+                )
+            # Lucene BM25 branch
+            return httpx.Response(
+                200,
+                json={
+                    "hits": {
+                        "hits": [
+                            {
+                                "_id": "k_both",
+                                "_score": 14.25,
+                                "_source": {
+                                    "_key": "k_both",
+                                    "paper_id": "p2",
+                                    "title": "Self-Induced Livelock in Agent Loops",
+                                    "content": "Agent loop detection and termination guarantees.",
+                                },
+                            },
+                            {
+                                "_id": "k_bm25_only",
+                                "_score": 9.75,
+                                "_source": {
+                                    "_key": "k_bm25_only",
+                                    "paper_id": "p3",
+                                    "title": "Agent Loop Benchmark",
+                                    "content": "Exact lexical hit on agent loop timeout.",
+                                },
+                            },
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        engine = OpenSearchHybridSearchEngine(
+            url="http://opensearch.local:9200",
+            index_name="paper_chunks",
+            dimensions=8,
+            http_client=client,
+        )
+        store = create_local_dynamodb_paper_store(
+            tmp_path / "os_parallel",
+            embedder=LocalHashEmbedder(dimensions=8),
+            dimensions=8,
+            search_engine=engine,
+        )
+
+        # 1. Hybrid mode runs BOTH vector + BM25 branches in parallel and fuses via RRF
+        _, hybrid_trace = await store.asearch_memory_with_trace(
+            "agent loop",
+            max_search_results=5,
+            mode="hybrid",
+            trace_source="rag_eval_playground",
+        )
+        assert hybrid_trace.counts["vector_hits"] == 2
+        assert hybrid_trace.counts["bm25_hits"] == 2
+        assert hybrid_trace.counts["overlap_count"] == 1
+        assert hybrid_trace.counts["vector_only_count"] == 1
+        assert hybrid_trace.counts["bm25_only_count"] == 1
+        assert len(hybrid_trace.vector_results) == 2
+        assert len(hybrid_trace.bm25_results) == 2
+        # FAISS innerproduct 1.62 -> true cosine 0.62 (NOT 1.62!)
+        assert hybrid_trace.vector_results[0].vector_similarity == pytest.approx(0.62, abs=1e-4)
+        assert hybrid_trace.bm25_results[0].bm25_score == pytest.approx(14.25, abs=1e-4)
+        # Overlap hit k_both wins RRF #1 with both sources & ranks attributed
+        assert hybrid_trace.rrf_results[0].key == "k_both"
+        assert set(hybrid_trace.rrf_results[0].retrieval_sources) == {"vector", "bm25"}
+        assert hybrid_trace.rrf_results[0].vector_rank == 2
+        assert hybrid_trace.rrf_results[0].bm25_rank == 1
+        # BM25-only hit must NOT leak BM25 score into vector_similarity
+        bm25_only_rrf = next(h for h in hybrid_trace.rrf_results if h.key == "k_bm25_only")
+        assert bm25_only_rrf.vector_similarity is None
+        assert bm25_only_rrf.bm25_score == pytest.approx(9.75, abs=1e-4)
+        assert hybrid_trace.latency.bm25_ms >= 0.0
+        assert hybrid_trace.latency.bm25_score_ms >= 0.0
+        # Verify BM25 DSL uses multi_match over title^2.0 and content
+        bm25_dsl = next(q for q in seen_queries if "bool" in q["query"])
+        mm = bm25_dsl["query"]["bool"]["must"][0]["multi_match"]
+        assert "title^2.0" in mm["fields"] and "content" in mm["fields"]
+
+        # 2. Keyword mode populates ONLY bm25_results (vector_results MUST be empty!)
+        seen_queries.clear()
+        _, kw_trace = await store.asearch_memory_with_trace(
+            "agent loop",
+            max_search_results=5,
+            mode="keyword",
+            trace_source="rag_eval_playground",
+        )
+        assert len(seen_queries) == 1
+        assert kw_trace.counts["vector_hits"] == 0
+        assert kw_trace.counts["bm25_hits"] == 2
+        assert kw_trace.vector_results == []
+        assert len(kw_trace.bm25_results) == 2
+        assert kw_trace.rrf_results[0].vector_similarity is None
+        assert kw_trace.rrf_results[0].bm25_score == pytest.approx(14.25, abs=1e-4)
+        assert kw_trace.latency.vector_ms == 0.0
+
+        # 3. Semantic mode populates ONLY vector_results (bm25_results MUST be empty!)
+        seen_queries.clear()
+        _, sem_trace = await store.asearch_memory_with_trace(
+            "agent loop",
+            max_search_results=5,
+            mode="semantic",
+            trace_source="rag_eval_playground",
+        )
+        assert len(seen_queries) == 1
+        assert sem_trace.counts["vector_hits"] == 2
+        assert sem_trace.counts["bm25_hits"] == 0
+        assert sem_trace.bm25_results == []
+        assert sem_trace.latency.bm25_ms == 0.0
+
+
+@pytest.mark.asyncio
+async def test_opensearch_transient_timeout_retry_and_hybrid_branch_degradation(
+    tmp_path: Path,
+) -> None:
+    """Verify transient ReadTimeout retries once and persistent vector failure degrades to BM25."""
+    knn_attempts = 0
+    bm25_attempts = 0
+    fail_knn_always = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal knn_attempts, bm25_attempts
+        if request.method == "HEAD":
+            return httpx.Response(200)
+        if request.method == "PUT" and "/_search/pipeline/" in request.url.path:
+            return httpx.Response(200, json={"acknowledged": True})
+        if request.method == "POST" and request.url.path.endswith("/_search"):
+            body = json.loads(request.content.decode("utf-8"))
+            if "knn" in body["query"]:
+                knn_attempts += 1
+                if fail_knn_always or knn_attempts == 1:
+                    raise httpx.ReadTimeout("simulated OpenSearch kNN timeout")
+                return httpx.Response(
+                    200,
+                    json={
+                        "hits": {
+                            "hits": [
+                                {
+                                    "_id": "k_v",
+                                    "_score": 1.5,
+                                    "_source": {"_key": "k_v", "paper_id": "p1", "content": "vec"},
+                                }
+                            ]
+                        }
+                    },
+                )
+            bm25_attempts += 1
+            return httpx.Response(
+                200,
+                json={
+                    "hits": {
+                        "hits": [
+                            {
+                                "_id": "k_b",
+                                "_score": 8.0,
+                                "_source": {"_key": "k_b", "paper_id": "p2", "content": "bm25"},
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        engine = OpenSearchHybridSearchEngine(
+            url="http://opensearch.local:9200",
+            index_name="paper_chunks",
+            dimensions=8,
+            http_client=client,
+        )
+        store = create_local_dynamodb_paper_store(
+            tmp_path / "os_retry",
+            embedder=LocalHashEmbedder(dimensions=8),
+            dimensions=8,
+            search_engine=engine,
+        )
+
+        # 1. Transient ReadTimeout on first kNN call retries once and returns both branches
+        _, t1 = await store.asearch_memory_with_trace("retry test", mode="hybrid", record_trace=False)
+        assert knn_attempts == 2
+        assert t1.counts["vector_hits"] == 1
+        assert t1.counts["bm25_hits"] == 1
+
+        # 2. Persistent kNN failure degrades gracefully to BM25 hits without raising 500
+        fail_knn_always = True
+        _, t2 = await store.asearch_memory_with_trace("degrade test", mode="hybrid", record_trace=False)
+        assert t2.counts["vector_hits"] == 0
+        assert t2.counts["bm25_hits"] == 1
+        assert t2.rrf_results[0].key == "k_b"
+
+
