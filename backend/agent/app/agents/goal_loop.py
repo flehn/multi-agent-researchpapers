@@ -70,23 +70,50 @@ def _read_archive_index(agent: Any) -> dict[str, str]:
     return build_ctx_archive_index(raw)
 
 
+def _read_background_jobs(working_memory: SharedWorkingMemory) -> list[dict[str, Any]]:
+    """Extract active asynchronous SQS batch jobs queued during this turn."""
+    raw = working_memory.get("enqueued_batch_jobs")
+    if not isinstance(raw, list):
+        return []
+    jobs: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        job_id = str(item.get("job_id") or "").strip()
+        if not job_id:
+            continue
+        queued_count = int(item.get("queued_count") or 0)
+        status = str(item.get("status") or "").strip().lower()
+        if queued_count > 0 or status in {"queued", "running", "in_progress"}:
+            jobs.append(
+                {
+                    "job_id": job_id,
+                    "status": status or "queued",
+                    "queued_count": queued_count,
+                    "total_items": int(item.get("total_items") or queued_count),
+                    "source_label": str(item.get("source_label") or "")[:120],
+                }
+            )
+    return jobs
+
+
 def format_goal_resume_prompt(feedback: str | None) -> str:
     """Build the clear user-role continuation directive injected by ``GoalLoop`` on resume."""
     detail = (feedback or "").strip()
     if not detail:
         return (
             "You are not done yet. Review your goal task list and the user's request, "
-            "complete all remaining tasks, update `todo_write` as you finish each item, "
-            "and provide a complete final response."
+            "complete all remaining tasks, update `todo_write` (never `notebook`) as you finish "
+            "each item, and provide a complete final response."
         )
     return (
         "You are not done yet. The decision model verified that the current goals are not "
         f"sufficiently accomplished:\n\n{detail}\n\n"
         "Continue working now:\n"
-        "1. Complete every remaining open task listed above (do not stop or defer work).\n"
-        "2. Update your goal task list with `todo_write` as you finish each item.\n"
+        "1. Complete every remaining open task listed above (do not stop or defer synchronous work).\n"
+        "2. Update your goal task list with `todo_write` (never `notebook`) as you finish each item.\n"
         f"3. Check `<context_budget>` and call `{COMPACT_CONTEXT_TOOL}` if context usage is high.\n"
-        "4. Once all goals are truly finished, present the complete final answer."
+        "4. Once all in-turn goals are truly finished, present the complete final answer."
     )
 
 
@@ -147,16 +174,20 @@ def build_decision_goal_loop(
                 candidate_text = str(raw_sa.get("short_answer") or "").strip()
 
         archive_index = _read_archive_index(agent)
+        background_jobs = _read_background_jobs(working_memory)
 
         try:
-            decision: GoalCompletionDecision | None = await evaluate_fn(
-                user_prompt=user_prompt,
-                candidate_response=candidate_text,
-                todos=todos,
-                ctx_archive_index=archive_index,
-                deep_mode=deep_mode,
-                attempt=attempt,
-            )
+            eval_kwargs: dict[str, Any] = {
+                "user_prompt": user_prompt,
+                "candidate_response": candidate_text,
+                "todos": todos,
+                "ctx_archive_index": archive_index,
+                "deep_mode": deep_mode,
+                "attempt": attempt,
+            }
+            if background_jobs:
+                eval_kwargs["background_jobs"] = background_jobs
+            decision: GoalCompletionDecision | None = await evaluate_fn(**eval_kwargs)
         except Exception as exc:
             logger.warning("Goal completion decision check failed (fail-open): %s", exc)
             working_memory.record_trace(

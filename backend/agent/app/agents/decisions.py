@@ -1083,6 +1083,7 @@ class GeminiDecisionService:
         candidate_response: str,
         todos: list[dict[str, Any]] | None = None,
         ctx_archive_index: dict[str, str] | None = None,
+        background_jobs: list[dict[str, Any]] | None = None,
         deep_mode: bool = False,
         attempt: int = 1,
     ) -> GoalCompletionDecision | None:
@@ -1110,6 +1111,20 @@ class GeminiDecisionService:
             for k, preview in list(ctx_archive_index.items())[:15]:
                 archive_lines.append(f"- {k}: {preview}")
 
+        bg_job_lines: list[str] = []
+        for job in (background_jobs or [])[:10]:
+            if not isinstance(job, dict):
+                continue
+            jid = str(job.get("job_id") or "").strip()
+            if not jid:
+                continue
+            q_cnt = int(job.get("queued_count") or 0)
+            tot = int(job.get("total_items") or q_cnt)
+            st = str(job.get("status") or "queued")
+            lbl = str(job.get("source_label") or "").strip()
+            suffix = f", label={lbl}" if lbl else ""
+            bg_job_lines.append(f"- job_id={jid} (queued={q_cnt}/{tot}, status={st}{suffix})")
+
         context_sections = [
             f"User request / overall goal:\n{cleaned_prompt or '(empty)'}",
             f"Execution mode: {'deep_long_running' if deep_mode else 'standard'} (attempt {attempt})",
@@ -1118,6 +1133,12 @@ class GeminiDecisionService:
             context_sections.append("Current goal task list (`todo_write`):\n" + "\n".join(todo_lines))
         else:
             context_sections.append("Current goal task list (`todo_write`): (none recorded)")
+        if bg_job_lines:
+            context_sections.append(
+                "Active asynchronous background SQS batch job(s) queued this turn "
+                "(these execute outside this turn and cannot finish before this turn ends):\n"
+                + "\n".join(bg_job_lines)
+            )
         if archive_lines:
             context_sections.append("Outsourced ctx state archive:\n" + "\n".join(archive_lines))
         context_sections.append(
@@ -1132,15 +1153,20 @@ class GeminiDecisionService:
                 "type": "noul",
                 "instructions": (
                     "Has the assistant sufficiently accomplished all explicit goals and requirements "
-                    "of the user's request with concrete findings/answers rather than stopping early "
-                    "or leaving requested tasks incomplete?"
+                    "of the user's request that can be completed in this turn (including properly "
+                    "queuing asynchronous background SQS batch downloads and reporting the job_id "
+                    "when external downloads run outside this turn), rather than stopping early or "
+                    "leaving synchronous tasks incomplete?"
                 ),
             },
             "has_unaddressed_work": {
                 "type": "noul",
                 "instructions": (
-                    "Did the assistant stop prematurely, defer required steps, or leave requested "
-                    "analyses, comparisons, papers, or checklist items unfinished?"
+                    "Did the assistant stop prematurely, defer required synchronous steps, or leave "
+                    "requested analyses, comparisons, papers, or checklist items unfinished? "
+                    "Do NOT flag a step as unfinished solely because it legitimately waits on an "
+                    "already-queued asynchronous background SQS batch job whose job_id was "
+                    "reported to the user."
                 ),
             },
         }
@@ -1149,7 +1175,9 @@ class GeminiDecisionService:
                 "type": "noul",
                 "instructions": (
                     f"Has the following currently '{status}' task been fully completed and addressed "
-                    f"in the assistant's response? Task: {label}"
+                    "in the assistant's response — OR is it legitimately paused waiting on an "
+                    "already-queued asynchronous background SQS batch job (with job_id reported "
+                    f"to the user) that runs outside this turn? Task: {label}"
                 ),
             }
 

@@ -267,8 +267,10 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "You are the Main Agent (multimodal VLM) for a research paper knowledge base.\n\n"
     "Core principles:\n"
     "- Write clear plain English, define jargon/acronyms on first use, and cite only verified papers.\n"
-    "- Use `todo_write` for multi-step goal checklists, `notebook` for study/notes, `skills` to "
-    "activate workflows, and `compact_context`/`read_context_state` when `<context_budget>` is high.\n"
+    "- Crucial, understand the user intend and then store goals, plans, or checklists with "
+    "`todo_write` (never store goals, plans, or todo checklists in `notebook`; reserve `notebook` "
+    "strictly for study notes, tables, or derivations). Use `skills` to activate workflows, and "
+    "`compact_context`/`read_context_state` when `<context_budget>` is high.\n"
     "- Library RAG is tool-driven: call `search_papers` then `read_paper`, `paper_search_*` MCP "
     "for online discovery, `acquire_paper`/`enqueue_paper_downloads` for downloads, and "
     "`present_answer` for UI cards.\n"
@@ -1702,14 +1704,15 @@ class AgentSystemFactory:
             effective_turns_note = max_turns or self.settings.deep_mode_max_turns
             system_prompt += (
                 f"\n\nDeep / Long-Running Mode is ACTIVE (turn budget: {effective_turns_note} turns):\n"
-                "- First create a clear goal task list with `todo_write` covering every part of the "
-                "user's request, and update task statuses (`in_progress` -> `completed`) as you work.\n"
+                "- Crucial, understand the user intend and then store goals, plans, or checklists "
+                "with `todo_write` (never in `notebook`), and update task statuses "
+                "(`in_progress` -> `completed`) as you work.\n"
                 "- Watch `<context_budget>` on every turn. Before context usage reaches the safety net "
                 "(recommended around 70%), call `compact_context` with structured `state_entries`, "
                 "`summary_notes`, and `open_items` so findings survive in ctx state, then use "
                 "`read_context_state` whenever you need them back.\n"
                 "- Be thorough and do not stop early; after you finish, the Decision Model checks "
-                "your goal task list and will continue the loop if tasks remain open."
+                "your goal task list and will continue the loop if synchronous tasks remain open."
             )
 
         if stash_workspace is not None:

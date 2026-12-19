@@ -288,6 +288,11 @@ def format_context_budget_block(budget: dict[str, Any]) -> str:
             f"{todos_summary['in_progress']} in_progress, "
             f"{todos_summary['pending']} pending"
         )
+    else:
+        lines.append(
+            "goal_tasks: none recorded yet (use `todo_write` for goals, plans, or checklists; "
+            "never use `notebook` for todos)"
+        )
 
     lines.append("</context_budget>")
     return "\n".join(lines)

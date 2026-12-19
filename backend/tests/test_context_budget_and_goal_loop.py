@@ -500,3 +500,152 @@ async def test_gemini_decision_service_evaluate_goal_completion_parses_open_todo
     assert decision.accomplished is False
     assert decision.open_tasks == ["[pending] Read paper C"]
     assert decision.latency_ms == 55
+
+
+def test_format_context_budget_block_surfaces_todo_write_hint_when_empty() -> None:
+    block = format_context_budget_block(
+        {
+            "tokens_used": 4_200,
+            "context_window_limit": 128_000,
+            "utilization_pct": 3.3,
+            "remaining_tokens": 123_800,
+            "turn": 1,
+            "max_turns": 8,
+            "deep_mode": False,
+            "advisory_threshold_pct": 70.0,
+            "auto_compaction_threshold_pct": 85.0,
+            "ctx_archive_index": {},
+            "notebooks": [],
+            "todos_summary": {"total": 0, "completed": 0, "in_progress": 0, "pending": 0},
+        }
+    )
+    assert "goal_tasks: none recorded yet" in block
+    assert "todo_write" in block
+    assert "never use `notebook` for todos" in block
+
+
+def test_system_prompt_and_ingestion_skill_enforce_todo_write_over_notebook() -> None:
+    from app.agents.orchestrator import PAPER_AGENT_SYSTEM_PROMPT
+
+    assert (
+        "Crucial, understand the user intend and then store goals, plans, or checklists with "
+        "`todo_write`"
+    ) in PAPER_AGENT_SYSTEM_PROMPT
+    assert "never store goals, plans, or todo checklists in `notebook`" in PAPER_AGENT_SYSTEM_PROMPT
+
+    skill_path = (
+        Path(__file__).resolve().parents[1]
+        / "agent"
+        / "skills"
+        / "paper-ingestion"
+        / "SKILL.md"
+    )
+    skill_text = skill_path.read_text(encoding="utf-8")
+    assert "Crucial, understand the user intend and then store goals, plans, or checklists with `todo_write`" in skill_text
+    assert "job_id" in skill_text
+
+
+@pytest.mark.asyncio
+async def test_goal_loop_and_decision_service_handle_async_background_jobs() -> None:
+    from types import SimpleNamespace
+
+    from app.agents.goal_loop import build_decision_goal_loop
+    from app.loop.working_memory import SharedWorkingMemory
+
+    cfg = Settings(
+        paper_store_backend="local",
+        enable_decision_model=True,
+        gemini_api_key="test-key",
+    )
+
+    class _StubAsyncBgDecision(GeminiDecisionService):
+        def __init__(self, settings: Settings) -> None:
+            self.settings = settings
+            self.captured_input: Any = None
+            self.captured_questions: dict[str, Any] = {}
+
+        def _is_enabled(self) -> bool:
+            return True
+
+        async def _create_decision(
+            self,
+            *,
+            input_payload: Any,
+            questions: dict[str, dict[str, Any]],
+            timeout_s: float | None = None,
+        ) -> tuple[dict[str, Any], int]:
+            self.captured_input = input_payload
+            self.captured_questions = questions
+            return (
+                {
+                    "goals_accomplished": SimpleNamespace(noul=0.92, confidence=0.90),
+                    "has_unaddressed_work": SimpleNamespace(noul=0.08, confidence=0.91),
+                    "todo_done_0": SimpleNamespace(noul=0.88, confidence=0.90),
+                },
+                33,
+            )
+
+    svc = _StubAsyncBgDecision(cfg)
+    wm = SharedWorkingMemory()
+    wm.put(
+        "enqueued_batch_jobs",
+        [
+            {
+                "job_id": "1fc7b8168aa",
+                "status": "queued",
+                "queued_count": 7,
+                "total_items": 9,
+                "source_label": "ADHD papers",
+            }
+        ],
+        author="paper_agent",
+    )
+    goal_loop = build_decision_goal_loop(
+        user_prompt="Find ADHD papers and download them to the library.",
+        decision_service=svc,
+        working_memory=wm,
+        deep_mode=False,
+    )
+
+    class _StubState:
+        def __init__(self, data: dict[str, Any]) -> None:
+            self._data = data
+
+        def get(self, key: str, default: Any = None) -> Any:
+            return self._data.get(key, default)
+
+    fake_agent = SimpleNamespace(
+        state=_StubState(
+            {
+                "todos": [
+                    {"content": "Search ADHD papers", "status": "completed"},
+                    {
+                        "content": "Verify saved papers once background job 1fc7b8168aa finishes",
+                        "status": "in_progress",
+                    },
+                ]
+            }
+        )
+    )
+    response_msg = {
+        "role": "assistant",
+        "content": [
+            {
+                "text": (
+                    "Queued 7 ADHD papers in background job 1fc7b8168aa (2 already saved). "
+                    "Ask me to check status once downloads finish."
+                )
+            }
+        ],
+    }
+
+    assert goal_loop._validator is not None  # type: ignore[attr-defined]
+    outcome = await goal_loop._validator(response_msg, fake_agent)  # type: ignore[attr-defined]
+    assert outcome.passed is True
+    assert svc.captured_input is not None
+    rendered_context = svc.captured_input[0]["text"]
+    assert "job_id=1fc7b8168aa" in rendered_context
+    assert "queued=7/9" in rendered_context
+    assert "background SQS batch job" in svc.captured_questions["todo_done_0"]["instructions"]
+    assert "background SQS batch job" in svc.captured_questions["has_unaddressed_work"]["instructions"]
+
