@@ -1,0 +1,188 @@
+"""Strands hook that compacts oversized ``paper_search_*`` MCP tool results before they enter chat history.
+
+External academic search MCP servers often return 15k+ tokens of full abstracts and verbose
+JSON fields per search call, which permanently bloats multi-turn chat sessions and accelerates
+token-budget exhaustion. This hook trims only oversized ``paper_search_*`` text payloads while
+preserving every actionable field needed for citation or delegation to ``paper_download_agent``
+(title, authors, year, DOI, arXiv/paper ID, PDF/landing URL, and a short abstract snippet).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from strands.hooks import AfterToolCallEvent, HookProvider, HookRegistry
+
+logger = logging.getLogger("app.mcp_compact")
+
+# Only compact MCP discovery outputs that exceed this character threshold.
+MCP_RESULT_COMPACT_THRESHOLD_CHARS = 6_000
+# Hard cap for compacted MCP search text added to conversation history.
+MCP_RESULT_MAX_COMPACT_CHARS = 6_500
+MCP_MAX_COMPACT_PAPERS = 15
+MCP_ABSTRACT_SNIPPET_CHARS = 240
+
+_KEEP_PAPER_FIELDS: tuple[str, ...] = (
+    "title",
+    "authors",
+    "published",
+    "published_date",
+    "year",
+    "publication_year",
+    "doi",
+    "arxiv_id",
+    "paper_id",
+    "id",
+    "pdf_url",
+    "url",
+    "source",
+    "venue",
+    "journal",
+    "citation_count",
+    "cited_by_count",
+)
+
+
+def _compact_paper_item(item: dict[str, Any]) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for key in _KEEP_PAPER_FIELDS:
+        val = item.get(key)
+        if val is None or val == "" or val == []:
+            continue
+        if key == "authors" and isinstance(val, list) and len(val) > 5:
+            compact[key] = [*val[:5], f"+{len(val) - 5} more"]
+        elif isinstance(val, str) and len(val) > 260:
+            compact[key] = val[:257].rstrip() + "..."
+        else:
+            compact[key] = val
+    abstract = item.get("abstract") or item.get("summary")
+    if isinstance(abstract, str) and abstract.strip():
+        cleaned = " ".join(abstract.split())
+        if len(cleaned) > MCP_ABSTRACT_SNIPPET_CHARS:
+            cleaned = cleaned[: MCP_ABSTRACT_SNIPPET_CHARS - 3].rstrip() + "..."
+        compact["abstract"] = cleaned
+    return compact or {k: str(v)[:160] for k, v in list(item.items())[:8]}
+
+
+def compact_mcp_search_text(raw_text: str) -> str:
+    """Compact an oversized ``paper_search_*`` text payload while preserving key paper fields."""
+    if len(raw_text) <= MCP_RESULT_COMPACT_THRESHOLD_CHARS:
+        return raw_text
+
+    try:
+        parsed = json.loads(raw_text)
+    except Exception:
+        # Handle concatenated JSON objects or plain-text listings cleanly.
+        trimmed = raw_text[: MCP_RESULT_MAX_COMPACT_CHARS - 120].rstrip()
+        return (
+            f"{trimmed}\n\n"
+            f"[Compacted from {len(raw_text)} chars to save context tokens. "
+            "Use `acquire_paper` (1 paper) or `enqueue_paper_downloads` (2+ papers) to download.]"
+        )
+
+    compacted_obj: Any
+    if isinstance(parsed, list):
+        total = len(parsed)
+        papers = [
+            _compact_paper_item(x) if isinstance(x, dict) else str(x)[:200]
+            for x in parsed[:MCP_MAX_COMPACT_PAPERS]
+        ]
+        compacted_obj = {
+            "total_returned": total,
+            "shown": len(papers),
+            "compacted": True,
+            "papers": papers,
+        }
+    elif isinstance(parsed, dict):
+        compacted_obj = {}
+        for k, v in parsed.items():
+            if isinstance(v, list) and v and all(isinstance(x, dict) for x in v[:3]):
+                compacted_obj[k] = [
+                    _compact_paper_item(x) if isinstance(x, dict) else str(x)[:200]
+                    for x in v[:MCP_MAX_COMPACT_PAPERS]
+                ]
+                if len(v) > MCP_MAX_COMPACT_PAPERS:
+                    compacted_obj[f"{k}_truncated_from"] = len(v)
+            elif isinstance(v, str) and len(v) > 400:
+                compacted_obj[k] = v[:397].rstrip() + "..."
+            else:
+                compacted_obj[k] = v
+        compacted_obj["compacted"] = True
+    else:
+        return raw_text[:MCP_RESULT_MAX_COMPACT_CHARS]
+
+    serialized = json.dumps(compacted_obj, ensure_ascii=False)
+    if len(serialized) > MCP_RESULT_MAX_COMPACT_CHARS and isinstance(compacted_obj, dict):
+        # Trim list entries cleanly so output remains valid JSON within budget.
+        list_keys = [
+            k for k, v in compacted_obj.items() if isinstance(v, list) and len(v) > 1
+        ]
+        while len(serialized) > MCP_RESULT_MAX_COMPACT_CHARS and list_keys:
+            trimmed_any = False
+            for k in list_keys:
+                lst = compacted_obj[k]
+                if isinstance(lst, list) and len(lst) > 1:
+                    lst.pop()
+                    compacted_obj["shown"] = len(lst)
+                    trimmed_any = True
+            if not trimmed_any:
+                break
+            serialized = json.dumps(compacted_obj, ensure_ascii=False)
+    if len(serialized) > MCP_RESULT_MAX_COMPACT_CHARS:
+        return json.dumps(
+            {
+                "compacted": True,
+                "truncated_from_chars": len(raw_text),
+                "preview": serialized[: MCP_RESULT_MAX_COMPACT_CHARS - 120],
+            },
+            ensure_ascii=False,
+        )
+    return serialized
+
+
+class McpToolResultCompactorHook(HookProvider):
+    """AfterToolCallEvent hook that trims oversized ``paper_search_*`` MCP responses."""
+
+    def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
+        del kwargs
+        registry.add_callback(AfterToolCallEvent, self._on_after_tool_call)
+
+    def _on_after_tool_call(self, event: AfterToolCallEvent) -> None:
+        tool_name = str(event.tool_use.get("name") or "")
+        if not tool_name.startswith("paper_search_"):
+            return
+        result = event.result
+        if not isinstance(result, dict):
+            return
+        content = result.get("content")
+        if not isinstance(content, list):
+            return
+
+        changed = False
+        new_blocks: list[dict[str, Any]] = []
+        original_chars = 0
+        compacted_chars = 0
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                text = block["text"]
+                original_chars += len(text)
+                compacted = compact_mcp_search_text(text)
+                compacted_chars += len(compacted)
+                if compacted != text:
+                    changed = True
+                    new_blocks.append({**block, "text": compacted})
+                else:
+                    new_blocks.append(block)
+            else:
+                new_blocks.append(block)
+
+        if changed:
+            event.result = {**result, "content": new_blocks}
+            logger.info(
+                "mcp_tool_result_compacted tool=%s before_chars=%d after_chars=%d",
+                tool_name,
+                original_chars,
+                compacted_chars,
+            )

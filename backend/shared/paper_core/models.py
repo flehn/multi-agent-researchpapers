@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -417,9 +417,10 @@ class PaperDocument(BaseModel):
 class IngestionResult(BaseModel):
     """Structured outcome returned by the unified Paper Ingestion Agent."""
 
-    status: Literal["ingested", "rejected", "paywalled", "failed"]
+    status: Literal["ingested", "queued", "rejected", "paywalled", "failed"]
     paper: PaperMetadata | None = None
     papers: list[PaperMetadata] = Field(default_factory=list)
+    batch_job: dict[str, Any] | None = None
     resolved_url: str | None = None
     method: str = ""
     message: str = ""

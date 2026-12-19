@@ -102,9 +102,21 @@ def _single_agent_responder(messages: Any, tool_specs: list[Any], _sys: str) -> 
             }
         return {"text": "Uploaded paper verified and saved."}
 
-    # Direct Q&A uses only search_papers + read_paper (never list_papers / legacy grep tools)
-    assert {"search_papers", "read_paper", "web_fetch", "inspect_webpage"} <= tool_names
-    assert not ({"list_papers", "get_paper_overview", "read_paper_pages", "grep_paper"} & tool_names)
+    # Direct Q&A uses search_papers + read_paper + download delegation tools (never direct download_and_preview_paper/save_paper)
+    assert {"search_papers", "read_paper", "web_fetch", "acquire_paper", "enqueue_paper_downloads"} <= tool_names
+    assert not (
+        {
+            "list_papers",
+            "get_paper_overview",
+            "read_paper_pages",
+            "grep_paper",
+            "download_and_preview_paper",
+            "inspect_webpage",
+            "lookup_open_access_pdf",
+            "save_paper",
+        }
+        & tool_names
+    )
     if "search_papers" not in results:
         return {"tool_calls": [{"name": "search_papers", "input": {"query": "FlashAttention SRAM tiling"}}]}
     pid = extract_paper_id_from_search_result(results["search_papers"][-1])

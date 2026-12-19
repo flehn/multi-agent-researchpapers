@@ -22,7 +22,12 @@ from paper_core.agents_catalog import (
     AgentsOverviewResponse,
     extract_agents_from_trace_fields,
 )
-from paper_core.batch_jobs import build_cross_paper_synthesis_payload_for_sqs
+from paper_core.batch_jobs import (
+    BatchJobStore,
+    DynamoDBBatchJobStore,
+    LocalBatchJobStore,
+    build_cross_paper_synthesis_payload_for_sqs,
+)
 from paper_core.chats import ChatMessageRecord, ChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore
 from paper_core.feed import (
@@ -68,6 +73,7 @@ from strands.vended_tools.notebook import make_notebook
 from strands.vended_tools.python_repl import make_python_repl
 from strands.vended_tools.web_fetch import make_web_fetch
 
+from app.agents.batch_download_tool import build_enqueue_paper_downloads_tool
 from app.agents.decisions import (
     DecisionService,
     GeminiDecisionService,
@@ -95,6 +101,7 @@ from app.agents.image_agent import (
     run_with_resettable_deadline,
 )
 from app.agents.mcp import create_paper_search_mcp_client, create_scihub_mcp_client
+from app.agents.mcp_compact import McpToolResultCompactorHook
 from app.agents.models import ModelProviderFactory
 from app.agents.reference_crawler_agent import (
     REFERENCE_CRAWLER_AGENT_NAME,
@@ -254,13 +261,13 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "You are the Paper Research Agent (multimodal VLM) for a research paper knowledge base.\n\n"
     "Core principles:\n"
     "- Use `todo_write` only for multi-step ingestion/comparison and `notebook` only for "
-    "multi-turn study/quiz or explicit note requests.\n"
-    "- Activate matching skills via `skills` and follow any pre-activated instructions below.\n"
-    "- Library RAG is tool-driven (nothing is pre-injected). Reason over conversation context "
-    "first; call `search_papers` with a self-contained, context-augmented query (topic, goal, "
-    "key concepts; never bare follow-ups) then `read_paper`. Use `paper_search_*` MCP tools "
-    "for online discovery (distinguish stored vs. external), `scihub_*` only on paywalls, and "
-    "`present_answer` for UI cards.\n"
+    "study/quiz or note requests. Activate matching skills via `skills` and follow pre-activated "
+    "instructions below.\n"
+    "- Library RAG is tool-driven (nothing pre-injected). Reason over context first; call "
+    "`search_papers` with a self-contained query (topic, goal, key concepts) then `read_paper`. "
+    "Use `paper_search_*` MCP for online discovery (distinguish stored vs. external), "
+    "`acquire_paper` for 1 download (`paper_download_agent`), `enqueue_paper_downloads` for 2+ "
+    "background downloads, and `present_answer` for UI cards.\n"
     "- Use `generate_image` for artwork; restrict `python_repl` to research math/plots (<= 50 MB) "
     "and refuse shell (`!`), OS/env probing, or dummy files."
 )
@@ -447,6 +454,54 @@ def _build_partial_stop_warning(
     return None
 
 
+def _build_limit_stop_fallback_answer(
+    wm: SharedWorkingMemory,
+    *,
+    stop_reason: str | None,
+) -> str:
+    """Return a clear user-facing summary when an invocation stops on a token/turn limit with empty text."""
+    sr = (stop_reason or "").strip()
+    if not (sr in _LIMIT_STOP_REASONS or sr.startswith("limit_")):
+        return ""
+
+    reason_labels = {
+        "limit_total_tokens": "the per-turn token budget",
+        "limit_turns": "the per-turn step limit",
+        "limit_max_turns": "the per-turn step limit",
+        "max_tokens": "the output token limit",
+        "tool_quota_exceeded": "the tool call quota",
+    }
+    reason_text = reason_labels.get(sr, f"execution limit ({sr})")
+    parts: list[str] = [f"I reached {reason_text} before finishing my final summary."]
+
+    saved_ids = [str(pid) for pid in (wm.get("saved_paper_ids") or []) if str(pid).strip()]
+    if saved_ids:
+        parts.append(
+            f"Saved {len(saved_ids)} paper(s) to your library (`{', '.join(saved_ids[:8])}`)."
+        )
+
+    enqueued_jobs = [
+        j for j in (wm.get("enqueued_batch_jobs") or []) if isinstance(j, dict)
+    ]
+    if enqueued_jobs:
+        job_summaries = [
+            f"job `{j.get('job_id', '')}` ({j.get('total_items', 0)} paper(s))"
+            for j in enqueued_jobs
+        ]
+        parts.append(
+            "Queued background downloads via `paper_download_agent`: "
+            + ", ".join(job_summaries)
+            + ". Track live progress in **Papers -> Ingestion Jobs**."
+        )
+
+    visuals = list(wm.get("generated_visuals") or [])
+    if visuals:
+        parts.append(f"Generated {len(visuals)} visual(s) attached below.")
+
+    parts.append("Send a follow-up message if you want me to continue from here.")
+    return " ".join(parts)
+
+
 class AgentSystemFactory:
     """Single-agent factory: unified Strands VLM agent + strands-dynamodb-storage retrieval."""
 
@@ -460,6 +515,7 @@ class AgentSystemFactory:
         fact_store: FactStore | None = None,
         interest_store: InterestStore | None = None,
         image_store: GeneratedImageStore | None = None,
+        batch_job_store: BatchJobStore | None = None,
         session_storage: Storage[Any, Any] | None = None,
         model_factory: ModelProviderFactory | None = None,
         decision_service: DecisionService | None = None,
@@ -486,6 +542,15 @@ class AgentSystemFactory:
             s3_bucket=settings.papers_s3_bucket,
             region_name=settings.aws_region,
         )
+        if batch_job_store is not None:
+            self.batch_job_store: BatchJobStore = batch_job_store
+        elif settings.paper_store_backend == "aws" and (settings.dynamodb_table_name or "").strip():
+            self.batch_job_store = DynamoDBBatchJobStore(
+                table_name=settings.dynamodb_table_name,
+                region_name=settings.aws_region,
+            )
+        else:
+            self.batch_job_store = LocalBatchJobStore(settings.data_dir)
         self.session_storage = session_storage or create_session_storage(settings, paper_store)
         self.model_factory = model_factory or ModelProviderFactory(settings)
         self.decision_service: DecisionService = decision_service or GeminiDecisionService(
@@ -591,6 +656,10 @@ class AgentSystemFactory:
                 exc,
             )
             return False
+
+    def _track_background_task(self, task: asyncio.Task[Any]) -> None:
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def drain_background_tasks(self, *, timeout: float = 30.0) -> None:
         """Await any locally scheduled background tasks (used by tests and graceful shutdown)."""
@@ -1345,13 +1414,33 @@ class AgentSystemFactory:
                 inline_pdf_bytes=inline_pdf_bytes,
             ),
             *build_answer_tools(),
-            *build_ingestion_tools(
-                self.paper_store,
-                original_url="",
-                http_client=http_client,
-                inline_pdf_preview=inline_pdf_bytes,
-            ),
         ]
+        if self.settings.enable_download_agent:
+            tools.append(
+                build_acquire_paper_tool(
+                    settings=self.settings,
+                    model_factory=self.model_factory,
+                    paper_store=self.paper_store,
+                    stash_workspace=None,
+                    http_client=http_client,
+                    scihub_mcp_client=self._scihub_mcp_client,
+                    decision_service=self.decision_service,
+                )
+            )
+            tools.append(
+                build_enqueue_paper_downloads_tool(
+                    settings=self.settings,
+                    model_factory=self.model_factory,
+                    paper_store=self.paper_store,
+                    batch_job_store=self.batch_job_store,
+                    get_sqs_client=self._get_sqs_client,
+                    track_background_task=self._track_background_task,
+                    http_client=http_client,
+                    scihub_mcp_client=self._scihub_mcp_client,
+                    decision_service=self.decision_service,
+                    default_source_label="Chat paper batch",
+                )
+            )
         if self.settings.enable_web_fetch:
             tools.append(
                 make_web_fetch(
@@ -1378,8 +1467,6 @@ class AgentSystemFactory:
             )
         if include_paper_search_mcp and self._paper_search_mcp_client is not None:
             tools.append(self._paper_search_mcp_client)
-        if include_paper_search_mcp and self._scihub_mcp_client is not None:
-            tools.append(self._scihub_mcp_client)
         # Strict isolation guard: only attach python_repl when backed by a real isolated Sandbox
         if (
             self.settings.enable_python_repl
@@ -1683,6 +1770,7 @@ class AgentSystemFactory:
                     agent_name="paper_agent",
                     max_tool_calls=effective_tool_quota,
                 ),
+                McpToolResultCompactorHook(),
                 *(
                     [
                         PythonReplGuardHook(
@@ -2406,13 +2494,13 @@ class AgentSystemFactory:
                     staged_doc=doc,
                     staged_raw=raw_bytes,
                     staged_filename=filename,
-                    allow_url_tools=enable_multi_paper,
+                    allow_url_tools=enable_multi_paper and not self.settings.enable_download_agent,
                     http_client=http_client,
                     added_by_user_id=user_id,
                     stash_workspace=stash_workspace,
                 )
             )
-            if enable_multi_paper and self.settings.enable_download_agent and stash_workspace is not None:
+            if enable_multi_paper and self.settings.enable_download_agent:
                 tools = [
                     *tools,
                     build_acquire_paper_tool(
@@ -2424,6 +2512,19 @@ class AgentSystemFactory:
                         added_by_user_id=user_id,
                         scihub_mcp_client=self._scihub_mcp_client,
                         decision_service=self.decision_service,
+                    ),
+                    build_enqueue_paper_downloads_tool(
+                        settings=self.settings,
+                        model_factory=self.model_factory,
+                        paper_store=self.paper_store,
+                        batch_job_store=self.batch_job_store,
+                        get_sqs_client=self._get_sqs_client,
+                        track_background_task=self._track_background_task,
+                        http_client=http_client,
+                        added_by_user_id=user_id,
+                        scihub_mcp_client=self._scihub_mcp_client,
+                        decision_service=self.decision_service,
+                        default_source_label=filename or "Uploaded paper batch",
                     ),
                 ]
             agent = self._build_paper_agent(
@@ -2498,8 +2599,9 @@ class AgentSystemFactory:
                 prompt_input = (
                     f"Evaluate this uploaded reading list (filename: {filename}) using your "
                     "`paper-ingestion` skill. Do NOT reject it for being a reading list — "
-                    "record all distinct research papers with `todo_write` and acquire them "
-                    f"concurrently via `acquire_paper`.\n\n{excerpt}"
+                    "extract all distinct research papers and queue them via "
+                    "`enqueue_paper_downloads` (or `acquire_paper` if there is only 1 paper).\n\n"
+                    f"{excerpt}"
                 )
             else:
                 excerpt = doc.full_text[:48000]
@@ -2543,12 +2645,17 @@ class AgentSystemFactory:
             if last_saved_id and str(last_saved_id) not in saved_ids:
                 saved_ids.append(str(last_saved_id))
 
+            enqueued_jobs = [
+                j for j in (wm.get("enqueued_batch_jobs") or []) if isinstance(j, dict)
+            ]
+            primary_batch_job = enqueued_jobs[-1] if enqueued_jobs else None
+
             saved_papers: list[PaperMetadata] = []
             for sid in saved_ids:
                 loaded = await self.paper_store.aget(str(sid))
                 if loaded is not None:
                     saved_papers.append(loaded.metadata)
-            if saved_papers:
+            if saved_papers and primary_batch_job is None:
                 primary = saved_papers[0]
                 summary_text = (
                     f"Saved {len(saved_papers)} papers: "
@@ -2582,6 +2689,37 @@ class AgentSystemFactory:
                     papers=saved_papers,
                     resolved_url=None,
                     method="image" if is_image else "upload",
+                    message=message or summary_text,
+                    warnings=list(wm.get("indexing_warnings") or []),
+                )
+            if primary_batch_job is not None:
+                total_items = int(primary_batch_job.get("total_items") or 0)
+                queued_cnt = int(primary_batch_job.get("queued_count") or 0)
+                dup_cnt = int(primary_batch_job.get("duplicate_count") or 0)
+                summary_text = (
+                    f"Queued {queued_cnt} of {total_items} paper(s) for background download via "
+                    f"paper_download_agent (job {primary_batch_job.get('job_id', '')}, "
+                    f"{dup_cnt} already in library)."
+                )
+                self._save_trace(
+                    self._build_trace_record(
+                        wm,
+                        trace_id=trace_id,
+                        action="ingest_upload",
+                        status="ok",
+                        started_at_ms=started_ms,
+                        input_summary=filename,
+                        output_summary=summary_text,
+                        metrics=metrics_summary,
+                    )
+                )
+                return IngestionResult(
+                    status="queued" if queued_cnt > 0 or not saved_papers else "ingested",
+                    paper=saved_papers[0] if saved_papers else None,
+                    papers=saved_papers,
+                    batch_job=primary_batch_job,
+                    resolved_url=None,
+                    method="batch_queue",
                     message=message or summary_text,
                     warnings=list(wm.get("indexing_warnings") or []),
                 )
@@ -3062,14 +3200,14 @@ class AgentSystemFactory:
                     staged_doc=doc,
                     staged_raw=raw_bytes,
                     staged_filename=filename,
-                    allow_url_tools=enable_multi_paper,
+                    allow_url_tools=enable_multi_paper and not self.settings.enable_download_agent,
                     http_client=http_client,
                     on_progress=_on_progress,
                     added_by_user_id=user_id,
                     stash_workspace=stash_workspace,
                 )
             )
-            if enable_multi_paper and self.settings.enable_download_agent and stash_workspace is not None:
+            if enable_multi_paper and self.settings.enable_download_agent:
                 tools = [
                     *tools,
                     build_acquire_paper_tool(
@@ -3082,6 +3220,19 @@ class AgentSystemFactory:
                         added_by_user_id=user_id,
                         scihub_mcp_client=self._scihub_mcp_client,
                         decision_service=self.decision_service,
+                    ),
+                    build_enqueue_paper_downloads_tool(
+                        settings=self.settings,
+                        model_factory=self.model_factory,
+                        paper_store=self.paper_store,
+                        batch_job_store=self.batch_job_store,
+                        get_sqs_client=self._get_sqs_client,
+                        track_background_task=self._track_background_task,
+                        http_client=http_client,
+                        added_by_user_id=user_id,
+                        scihub_mcp_client=self._scihub_mcp_client,
+                        decision_service=self.decision_service,
+                        default_source_label=filename or "Uploaded paper batch",
                     ),
                 ]
             agent = self._build_paper_agent(
@@ -3156,8 +3307,9 @@ class AgentSystemFactory:
                 prompt_input = (
                     f"Evaluate this uploaded reading list (filename: {filename}) using your "
                     "`paper-ingestion` skill. Do NOT reject it for being a reading list — "
-                    "record all distinct research papers with `todo_write` and acquire them "
-                    f"concurrently via `acquire_paper`.\n\n{excerpt}"
+                    "extract all distinct research papers and queue them via "
+                    "`enqueue_paper_downloads` (or `acquire_paper` if there is only 1 paper).\n\n"
+                    f"{excerpt}"
                 )
             else:
                 excerpt = doc.full_text[:48000]
@@ -3247,7 +3399,12 @@ class AgentSystemFactory:
                     "timestamp_ms": int(time.time() * 1000),
                 }
 
-            if saved_papers:
+            enqueued_jobs = [
+                j for j in (wm.get("enqueued_batch_jobs") or []) if isinstance(j, dict)
+            ]
+            primary_batch_job = enqueued_jobs[-1] if enqueued_jobs else None
+
+            if saved_papers and primary_batch_job is None:
                 primary = saved_papers[0]
                 summary_text = (
                     f"Saved {len(saved_papers)} papers: "
@@ -3303,6 +3460,63 @@ class AgentSystemFactory:
                     "papers": [sanitize_paper_for_user(p, user_id).model_dump() for p in saved_papers],
                     "resolved_url": None,
                     "method": "image" if is_image else "upload",
+                    "message": message or summary_text,
+                    "warnings": warnings,
+                    "stop_reason": stop_reason,
+                    "partial": bool(partial_warning),
+                    "duration_ms": int(time.time() * 1000) - started_ms,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                return
+
+            if primary_batch_job is not None:
+                total_items = int(primary_batch_job.get("total_items") or 0)
+                queued_cnt = int(primary_batch_job.get("queued_count") or 0)
+                dup_cnt = int(primary_batch_job.get("duplicate_count") or 0)
+                summary_text = (
+                    f"Queued {queued_cnt} of {total_items} paper(s) for background download via "
+                    f"paper_download_agent (job {primary_batch_job.get('job_id', '')}, "
+                    f"{dup_cnt} already in library)."
+                )
+                self._save_trace(
+                    self._build_trace_record(
+                        wm,
+                        trace_id=trace_id,
+                        action="ingest_upload",
+                        status="ok",
+                        started_at_ms=started_ms,
+                        user_id=user_id or "anonymous",
+                        input_summary=filename,
+                        output_summary=summary_text,
+                        metrics=metrics_summary,
+                    )
+                )
+                yield {
+                    "type": "batch_job_created",
+                    "job": primary_batch_job,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                yield {
+                    "type": "stage",
+                    "stage": "complete",
+                    "progress": 100,
+                    "message": summary_text,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                yield {
+                    "type": "done",
+                    "status": "queued" if queued_cnt > 0 or not saved_papers else "ingested",
+                    "paper": (
+                        sanitize_paper_for_user(saved_papers[0], user_id).model_dump()
+                        if saved_papers
+                        else None
+                    ),
+                    "papers": [
+                        sanitize_paper_for_user(p, user_id).model_dump() for p in saved_papers
+                    ],
+                    "batch_job": primary_batch_job,
+                    "resolved_url": None,
+                    "method": "batch_queue",
                     "message": message or summary_text,
                     "warnings": warnings,
                     "stop_reason": stop_reason,
@@ -4785,9 +4999,12 @@ class AgentSystemFactory:
             if structured_answer is not None:
                 structured_answer = structured_answer.model_copy(update={"visuals": visuals})
 
+            stop_reason = str(getattr(result, "stop_reason", "") or "")
             answer = str(result).strip()
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
+            if not answer:
+                answer = _build_limit_stop_fallback_answer(wm, stop_reason=stop_reason)
 
             cited_paper_ids, sources_payload = await self._collect_cited_paper_ids_and_sources(
                 wm,
@@ -4942,6 +5159,7 @@ class AgentSystemFactory:
             "todo_write": "Updating ingestion checklist",
             "read": "Inspecting staged paper file",
             "acquire_paper": "Downloading & verifying paper via paper_download_agent",
+            "enqueue_paper_downloads": "Queueing background downloads via paper_download_agent",
             "generate_image": "Generating & visually critiquing image via image_generation_agent",
             "python_repl": "Running Python in isolated sandbox",
             "skills": "Loading agent skill",
@@ -4959,6 +5177,13 @@ class AgentSystemFactory:
             url = str(tool_input.get("url") or "").strip()
             target = title or url
             return f"Acquiring '{target[:90]}'" if target else "Acquiring paper"
+        if tool_name == "enqueue_paper_downloads":
+            papers = tool_input.get("papers")
+            count = len(papers) if isinstance(papers, list) else 0
+            label = str(tool_input.get("source_label") or "").strip()
+            if count:
+                return f"Queueing {count} paper(s)" + (f" ({label[:50]})" if label else "")
+            return "Queueing papers for background download"
         if tool_name == "generate_image":
             req = str(tool_input.get("request") or "").strip()
             style = str(tool_input.get("style") or "auto").strip()
@@ -5395,9 +5620,12 @@ class AgentSystemFactory:
             if structured_answer is not None:
                 structured_answer = structured_answer.model_copy(update={"visuals": visuals})
 
+            stop_reason = str(getattr(final_result, "stop_reason", "") or "")
             answer = str(final_result).strip() if final_result is not None else ""
             if not answer and structured_answer is not None:
                 answer = structured_answer.short_answer
+            if not answer:
+                answer = _build_limit_stop_fallback_answer(wm, stop_reason=stop_reason)
 
             cited_paper_ids, sources_payload = await self._collect_cited_paper_ids_and_sources(
                 wm,
@@ -5499,6 +5727,12 @@ class AgentSystemFactory:
                     parent_trace_id=trace_id,
                     trigger="ask",
                 )
+            if answer and not emitted_any_text:
+                yield {
+                    "type": "text_delta",
+                    "delta": answer,
+                    "timestamp_ms": int(time.time() * 1000),
+                }
             yield {
                 "type": "done",
                 "response": answer,

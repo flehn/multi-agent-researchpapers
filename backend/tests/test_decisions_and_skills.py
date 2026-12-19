@@ -375,6 +375,18 @@ def test_image_upload_multi_paper_skill_activation_and_chat_image_attachments(tm
     def responder(messages: Any, tool_specs: list[Any], sys_prompt: str) -> dict[str, Any]:
         prompt, results = latest_turn_prompt_and_results(messages)
         tool_names = {s["name"] for s in tool_specs}
+
+        # Subagent: dedicated paper_download_agent handles one paper at a time
+        if "Paper Download Specialist Agent" in sys_prompt:
+            assert {"download_and_preview_paper", "save_paper"} <= tool_names
+            url = "https://papers.example/p1.pdf" if "p1.pdf" in prompt else "https://papers.example/p2.pdf"
+            title = "Screenshot Paper One" if "p1.pdf" in prompt else "Screenshot Paper Two"
+            if "download_and_preview_paper" not in results:
+                return {"tool_calls": [{"name": "download_and_preview_paper", "input": {"url": url}}]}
+            if "save_paper" not in results:
+                return {"tool_calls": [{"name": "save_paper", "input": {"title": title, "summary": "Verified."}}]}
+            return {"text": f"Saved {title}."}
+
         has_image_block = any(
             isinstance(b, dict) and "image" in b and isinstance(b["image"].get("source", {}).get("bytes"), bytes)
             for msg in messages
@@ -385,17 +397,17 @@ def test_image_upload_multi_paper_skill_activation_and_chat_image_attachments(tm
         if prompt.startswith("Evaluate this uploaded image"):
             captured_ingest_prompt["sp"] = sys_prompt
             captured_ingest_prompt["tools"] = tool_names
-            dl_count = len(results.get("download_and_preview_paper", []))
-            saved_count = len(results.get("save_paper", []))
-            if dl_count == 0:
-                return {"tool_calls": [{"name": "download_and_preview_paper", "input": {"url": "https://papers.example/p1.pdf"}}]}
-            if saved_count == 0:
-                return {"tool_calls": [{"name": "save_paper", "input": {"title": "Screenshot Paper One", "summary": "First."}}]}
-            if dl_count == 1:
-                return {"tool_calls": [{"name": "download_and_preview_paper", "input": {"url": "https://papers.example/p2.pdf"}}]}
-            if saved_count == 1:
-                return {"tool_calls": [{"name": "save_paper", "input": {"title": "Screenshot Paper Two", "summary": "Second."}}]}
-            return {"text": "Saved both papers."}
+            assert "download_and_preview_paper" not in tool_names
+            assert {"acquire_paper", "enqueue_paper_downloads", "save_paper"} <= tool_names
+            acq_count = len(results.get("acquire_paper", []))
+            if acq_count == 0:
+                return {
+                    "tool_calls": [
+                        {"name": "acquire_paper", "input": {"url": "https://papers.example/p1.pdf", "title": "Screenshot Paper One"}},
+                        {"name": "acquire_paper", "input": {"url": "https://papers.example/p2.pdf", "title": "Screenshot Paper Two"}},
+                    ]
+                }
+            return {"text": "Saved both papers via paper_download_agent."}
 
         return {"text": "Analyzed attached JPEG chart."}
 

@@ -53,8 +53,9 @@ PAPER_DOWNLOAD_AGENT_NAME = "paper_download_agent"
 _UNSET: Any = object()
 
 PAPER_DOWNLOAD_SYSTEM_PROMPT = (
-    "You are the Paper Download Specialist Agent. Your sole job is to locate, download, "
-    "verify, and save genuine research/technical papers into the knowledge base.\n\n"
+    "You are the Paper Download Specialist Agent — the sole agent responsible for downloading "
+    "papers, handling **exactly one paper per invocation**. Your job is to locate, download, "
+    "verify, and save that single genuine research/technical paper into the knowledge base.\n\n"
     "Workflow:\n"
     "1. **Find the actual full paper PDF (open-access first)**:\n"
     "   - If the prompt already provides a direct PDF URL or open-access PDF candidate, call "
@@ -594,7 +595,7 @@ def build_acquire_paper_tool(
     settings: Settings,
     model_factory: ModelProviderFactory,
     paper_store: DynamoDBPaperStore,
-    stash_workspace: StashWorkspace,
+    stash_workspace: StashWorkspace | None = None,
     http_client: httpx.AsyncClient | None = None,
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     added_by_user_id: str | None = None,
@@ -612,13 +613,12 @@ def build_acquire_paper_tool(
         doi: str = "",
         notes: str = "",
     ) -> str:
-        """Delegate finding, downloading (to Stash), verifying Page 1, and saving ONE paper to the dedicated paper_download_agent.
+        """Delegate finding, downloading, verifying Page 1, and saving ONE paper to `paper_download_agent`.
 
-        Call this tool **concurrently** for multiple papers (e.g., all 9 papers from a
-        conference schedule or reading list). Each invocation runs in its own isolated
-        context window on the dedicated download agent, downloads the full PDF into
-        Stash, verifies Page 1 (reading deeper only if Page 1 looks off), saves it to
-        the Knowledge Base, and returns a compact status summary.
+        `paper_download_agent` is the sole agent responsible for downloading papers (one paper
+        per isolated invocation). Use this tool when downloading **1 paper** (or at most 2); for
+        **2+ / batch papers** from online search or reading lists, use `enqueue_paper_downloads`
+        instead so each paper runs in its own background `paper_download_agent` worker.
         """
         parent_wm = get_or_create_working_memory(tool_context.invocation_state)
         owner = (

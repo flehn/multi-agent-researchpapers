@@ -199,37 +199,12 @@ def build_agents_overview(
             source="app.agents.tools.build_answer_tools",
         ),
         AgentToolSpec(
-            name="inspect_webpage",
-            category="ingestion",
-            description=(
-                "Inspect a webpage URL for paper metadata, direct open-access PDF links, "
-                "or paywall indicators."
-            ),
-            source="app.agents.tools.build_ingestion_tools",
-        ),
-        AgentToolSpec(
-            name="lookup_open_access_pdf",
-            category="ingestion",
-            description=(
-                "Search arXiv and OpenAlex for an open-access PDF URL given a paper title or DOI."
-            ),
-            source="app.agents.tools.build_ingestion_tools",
-        ),
-        AgentToolSpec(
-            name="download_and_preview_paper",
-            category="ingestion",
-            description=(
-                "Download a paper PDF/text into an ephemeral local staging directory outside context "
-                "and return Page 1 preview plus `paper_key` and `stash_full_text_path`."
-            ),
-            source="app.agents.tools.build_ingestion_tools",
-        ),
-        AgentToolSpec(
             name="save_paper",
             category="ingestion",
             description=(
-                "Persist a verified paper (full PDF, extracted chunks, multimodal embeddings, "
-                "figures, and metadata) into DynamoDBStorage and S3."
+                "Persist an already-uploaded complete PDF, text paper, or standalone scientific "
+                "figure directly into DynamoDBStorage and S3 (external downloads delegate to "
+                "`paper_download_agent`)."
             ),
             source="app.agents.tools.build_ingestion_tools",
         ),
@@ -240,10 +215,22 @@ def build_agents_overview(
             disabled_reason="" if settings.enable_download_agent else "ENABLE_DOWNLOAD_AGENT=false",
             delegates_to_agent=PAPER_DOWNLOAD_AGENT_NAME,
             description=(
-                "Delegate finding, downloading into local staging, verifying Page 1, and saving one paper "
-                "in parallel to the isolated `paper_download_agent` specialist."
+                "Delegate finding, downloading, verifying Page 1, and saving ONE paper to the "
+                "isolated `paper_download_agent` specialist."
             ),
             source="app.agents.download_agent.build_acquire_paper_tool",
+        ),
+        AgentToolSpec(
+            name="enqueue_paper_downloads",
+            category="subagent",
+            enabled=settings.enable_download_agent,
+            disabled_reason="" if settings.enable_download_agent else "ENABLE_DOWNLOAD_AGENT=false",
+            delegates_to_agent=PAPER_DOWNLOAD_AGENT_NAME,
+            description=(
+                "Queue 2+ papers as a tracked BatchIngestionJob and fan out one isolated "
+                "`paper_download_agent` task per paper via SQS (or bounded local background tasks)."
+            ),
+            source="app.agents.batch_download_tool.build_enqueue_paper_downloads_tool",
         ),
         AgentToolSpec(
             name="generate_image",
@@ -351,11 +338,10 @@ def build_agents_overview(
                 source="openags/paper-search-mcp",
             )
         )
-    paper_agent_tools.extend(scihub_tool_specs)
-
     paper_agent_plugins = [
         "AgentLoopTracerPlugin",
         "ToolQuotaHook",
+        "McpToolResultCompactorHook",
         "SummarizingConversationManager",
         "SnapshotSessionManager",
     ]
@@ -470,7 +456,7 @@ def build_agents_overview(
         ),
         actions=["ingest_link", "acquire_paper"],
         invoked_by=[
-            "paper_agent (via acquire_paper tool)",
+            "paper_agent (via acquire_paper & enqueue_paper_downloads)",
             "POST /api/papers/link",
             "SQS batch & crawl worker",
         ],
