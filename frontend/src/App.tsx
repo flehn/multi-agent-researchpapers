@@ -342,7 +342,14 @@ function resolveViewFromLocation(): AppView {
   if (path === "/papers" || hash === "papers" || queryPage === "papers") {
     return "papers";
   }
-  if (path === "/rag_evals" || hash === "rag_evals" || queryPage === "rag_evals") {
+  if (
+    path === "/rag_evals" ||
+    path === "/rag-evals" ||
+    hash === "rag_evals" ||
+    hash === "rag-evals" ||
+    queryPage === "rag_evals" ||
+    queryPage === "rag-evals"
+  ) {
     return "rag_evals";
   }
   if (path === "/observability" || hash === "observability" || queryPage === "observability") {

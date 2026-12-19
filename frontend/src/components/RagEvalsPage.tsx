@@ -67,30 +67,53 @@ function LatencyWaterfall({ trace }: { trace: RagSearchTrace }) {
     0.01
   );
 
+  const hasEmbedDenseSplit =
+    typeof latency.embed_ms === "number" &&
+    typeof latency.dense_ms === "number" &&
+    (latency.embed_ms > 0 || latency.dense_ms > 0);
+  const vectorSub = hasEmbedDenseSplit
+    ? `embed ${formatMs(latency.embed_ms)} · kNN ${formatMs(latency.dense_ms)}`
+    : trace.embedding_model || "vector_index";
+
+  const bm25Sub =
+    latency.bm25_index_load_ms > 0
+      ? `load ${formatMs(latency.bm25_index_load_ms)} · score ${formatMs(latency.bm25_score_ms)}`
+      : latency.bm25_score_ms > 0
+        ? `Lucene BM25 · ${formatMs(latency.bm25_score_ms)}`
+        : trace.mode === "semantic"
+          ? "skipped (semantic mode)"
+          : "Lucene BM25";
+
+  const rerankSub = trace.reranker_used
+    ? trace.reranker_model || "active"
+    : trace.mode === "keyword"
+      ? "skipped (keyword mode)"
+      : "skipped / disabled";
+
   const stages = [
     {
       label: "Embedding + Vector Search",
       ms: latency.vector_ms,
       tone: "vector",
-      sub: trace.embedding_model || "vector_index",
+      sub: vectorSub,
     },
     {
       label: "BM25 Lexical Search",
       ms: latency.bm25_ms,
       tone: "bm25",
-      sub: `load ${formatMs(latency.bm25_index_load_ms)} · score ${formatMs(latency.bm25_score_ms)}`,
+      sub: bm25Sub,
     },
     {
       label: "RRF Fusion",
       ms: latency.rrf_ms,
       tone: "rrf",
-      sub: `k=${trace.rrf_k}`,
+      sub: `k=${trace.rrf_k} · overlap ${trace.counts.overlap_count ?? 0}`,
     },
     {
       label: "Reranker",
       ms: latency.rerank_ms,
       tone: "rerank",
-      sub: trace.reranker_used ? trace.reranker_model || "active" : "skipped / disabled",
+      sub: rerankSub,
     },
   ];
 
@@ -143,7 +166,7 @@ function SearchHitCard({
           {column === "vector" && (
             <>
               {hit.vector_similarity !== null && hit.vector_similarity !== undefined && (
-                <span className="rag-score-pill vector" title="Cosine similarity = 1 - distance">
+                <span className="rag-score-pill vector" title="Cosine similarity">
                   sim {formatNum(hit.vector_similarity, 4)}
                 </span>
               )}
@@ -156,7 +179,12 @@ function SearchHitCard({
             <span className="rag-score-pill bm25">BM25 {formatNum(hit.bm25_score, 4)}</span>
           )}
           {column === "rrf" && (
-            <span className="rag-score-pill rrf">RRF {formatNum(hit.rrf_score, 5)}</span>
+            <>
+              <span className="rag-score-pill rrf">RRF {formatNum(hit.rrf_score, 5)}</span>
+              {hit.bm25_score !== null && hit.bm25_score !== undefined && (
+                <span className="muted-sm">BM25 {formatNum(hit.bm25_score, 2)}</span>
+              )}
+            </>
           )}
           {column === "rerank" && (
             <>
@@ -164,6 +192,10 @@ function SearchHitCard({
                 <span className="rag-score-pill rerank">
                   rerank {formatNum(hit.rerank_score, 4)}
                 </span>
+              ) : hit.bm25_score !== null &&
+                hit.bm25_score !== undefined &&
+                hit.vector_rank === null ? (
+                <span className="rag-score-pill bm25">BM25 {formatNum(hit.bm25_score, 4)}</span>
               ) : (
                 <span className="rag-score-pill rrf">RRF {formatNum(hit.rrf_score, 5)}</span>
               )}
@@ -444,9 +476,13 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
   const [chunksLoading, setChunksLoading] = useState(false);
   const [loadedChunkScope, setLoadedChunkScope] = useState<string | null>(null);
 
+  // Documents tab state
+  const [docSearch, setDocSearch] = useState("");
+  const [docSyncFilter, setDocSyncFilter] = useState<"all" | "synced" | "missing">("all");
+
   // BM25 tab state
   const [vocabFilter, setVocabFilter] = useState("");
-  const [tokInput, setTokInput] = useState("BRCA1 covid-19 randomized trial p<0.05");
+  const [tokInput, setTokInput] = useState("agent loop BRCA1 covid-19 randomized trial");
   const [tokResult, setTokResult] = useState<Bm25QueryAnalysis | null>(null);
   const [tokLoading, setTokLoading] = useState(false);
 
@@ -498,6 +534,14 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                   chunkPaperFilter === "all"
                     ? (data.total_chunks ?? data.chunks.length)
                     : (prev.total_chunks ?? data.total_chunks ?? data.chunks.length),
+                total_vector_chunks:
+                  chunkPaperFilter === "all"
+                    ? (data.total_vector_chunks ?? prev.total_vector_chunks)
+                    : prev.total_vector_chunks,
+                total_lexical_chunks:
+                  chunkPaperFilter === "all"
+                    ? (data.total_lexical_chunks ?? prev.total_lexical_chunks)
+                    : prev.total_lexical_chunks,
               }
             : data
         );
@@ -554,6 +598,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
   async function handleTestTokenizer(event?: FormEvent) {
     event?.preventDefault();
     setTokLoading(true);
+    setError(null);
     try {
       const res = await tokenizeBm25Query(tokInput, accessToken);
       setTokResult(res);
@@ -601,14 +646,34 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
   }, [overview, vocabFilter]);
 
   const docs: RagEvalDocument[] = overview?.documents ?? [];
-  const totalVectorChunks = useMemo(
-    () => (overview?.chunks ?? []).filter((c) => c.vector_indexed).length,
-    [overview]
-  );
-  const totalLexicalChunks = useMemo(
-    () => (overview?.chunks ?? []).filter((c) => c.lexical_indexed).length,
-    [overview]
-  );
+  const filteredDocs = useMemo(() => {
+    const q = docSearch.trim().toLowerCase();
+    return docs.filter((d) => {
+      if (docSyncFilter === "synced" && !d.in_sync) return false;
+      if (docSyncFilter === "missing" && d.in_sync) return false;
+      if (q) {
+        const topics = (d.analysis?.topics ?? []).join(" ");
+        const hay = `${d.title} ${d.paper_id} ${d.source_ref} ${topics}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [docs, docSearch, docSyncFilter]);
+
+  const isOpenSearchBackend =
+    overview?.bm25_index.managed_by === "opensearch" ||
+    overview?.database_structure.retrieval_pipeline.backend === "opensearch";
+
+  const totalVectorChunks = useMemo(() => {
+    if (typeof overview?.total_vector_chunks === "number") return overview.total_vector_chunks;
+    return (overview?.chunks ?? []).filter((c) => c.vector_indexed).length;
+  }, [overview]);
+
+  const totalLexicalChunks = useMemo(() => {
+    if (typeof overview?.total_lexical_chunks === "number") return overview.total_lexical_chunks;
+    return (overview?.chunks ?? []).filter((c) => c.lexical_indexed).length;
+  }, [overview]);
+
   const syncedDocsCount = docs.filter((d) => d.in_sync).length;
 
   function jumpToPaperChunks(paperId: string) {
@@ -623,11 +688,11 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
         <div className="kpi-card">
           <span className="kpi-label">Documents in DB</span>
           <strong className="kpi-value">
-            {docs.length}
+            {docs.length.toLocaleString()}
             {docs.length > 0 && (
               <span className="kpi-sub">
                 {" "}
-                · {syncedDocsCount}/{docs.length} synced
+                · {syncedDocsCount}/{docs.length} indexed
               </span>
             )}
           </strong>
@@ -636,22 +701,37 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
         <div className="kpi-card">
           <span className="kpi-label">Embedding / BM25 Chunks</span>
           <strong className="kpi-value">
-            {overview?.total_chunks ?? overview?.chunks.length ?? 0}
+            {(overview?.total_chunks ?? overview?.chunks.length ?? 0).toLocaleString()}
             <span className="kpi-sub">
               {" "}
-              · V:{totalVectorChunks} · B:{totalLexicalChunks}
+              · V:{totalVectorChunks.toLocaleString()} · B:{totalLexicalChunks.toLocaleString()}
             </span>
           </strong>
         </div>
 
         <div className="kpi-card">
-          <span className="kpi-label">BM25 Vocabulary</span>
+          <span className="kpi-label">
+            {isOpenSearchBackend ? "BM25 Engine" : "BM25 Vocabulary"}
+          </span>
           <strong className="kpi-value">
-            {(overview?.bm25_index.corpus_stats.vocab_size ?? 0).toLocaleString()}
-            <span className="kpi-sub">
-              {" "}
-              · avg {overview?.bm25_index.corpus_stats.avg_doc_len ?? 0} tok
-            </span>
+            {isOpenSearchBackend ? (
+              <>
+                Lucene
+                <span className="kpi-sub">
+                  {" "}
+                  · {formatBytes(overview?.bm25_index.corpus_stats.store_size_bytes)} ·{" "}
+                  {overview?.bm25_index.parameters?.analyzer ?? "english"}
+                </span>
+              </>
+            ) : (
+              <>
+                {(overview?.bm25_index.corpus_stats.vocab_size ?? 0).toLocaleString()}
+                <span className="kpi-sub">
+                  {" "}
+                  · avg {overview?.bm25_index.corpus_stats.avg_doc_len ?? 0} tok
+                </span>
+              </>
+            )}
           </strong>
         </div>
 
@@ -671,9 +751,11 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
         <div className="kpi-card">
           <span className="kpi-label">Stage Avg (Vec / BM25 / Rerank)</span>
           <strong className="kpi-value rag-kpi-compact">
-            {formatMs(overview?.search_latency_summary.avg_vector_ms)} /{" "}
-            {formatMs(overview?.search_latency_summary.avg_bm25_ms)} /{" "}
-            {formatMs(overview?.search_latency_summary.avg_rerank_ms)}
+            <span>{formatMs(overview?.search_latency_summary.avg_vector_ms)}</span>
+            <span className="kpi-sub"> / </span>
+            <span>{formatMs(overview?.search_latency_summary.avg_bm25_ms)}</span>
+            <span className="kpi-sub"> / </span>
+            <span>{formatMs(overview?.search_latency_summary.avg_rerank_ms)}</span>
           </strong>
         </div>
 
@@ -682,7 +764,7 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
           <strong className="kpi-value">
             {formatMs(overview?.latency_ms.total_ms)}
             {overview && (
-              <span className="kpi-sub"> · BM25 {formatMs(overview.latency_ms.bm25_load_ms)}</span>
+              <span className="kpi-sub"> · Index {formatMs(overview.latency_ms.bm25_load_ms)}</span>
             )}
           </strong>
         </div>
@@ -705,7 +787,8 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
             className={subTab === "chunks" ? "seg-btn active" : "seg-btn"}
             onClick={() => setSubTab("chunks")}
           >
-            Embedding Chunks &amp; Metadata ({overview?.total_chunks ?? overview?.chunks.length ?? 0})
+            Embedding Chunks &amp; Metadata (
+            {(overview?.total_chunks ?? overview?.chunks.length ?? 0).toLocaleString()})
           </button>
           <button
             id="rag-tab-database"
@@ -728,6 +811,9 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
         <div className="obs-filters">
           {overview && (
             <span className="layer-pill tool">
+              {overview.database_structure.retrieval_pipeline.backend
+                ? `${overview.database_structure.retrieval_pipeline.backend} · `
+                : ""}
               {overview.database_structure.retrieval_pipeline.retrieval_mode} ·{" "}
               {overview.database_structure.retrieval_pipeline.embedder.model_id}
             </span>
@@ -895,9 +981,10 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                   {selectedSearch.bm25_query_analysis &&
                     (selectedSearch.bm25_query_analysis.matched_terms?.length ||
                       selectedSearch.bm25_query_analysis.oov_terms?.length ||
+                      selectedSearch.bm25_query_analysis.unique_tokens?.length ||
                       selectedSearch.bm25_query_analysis.removed_stopwords?.length) && (
                       <div className="rag-query-tokens-box">
-                        <span className="muted-sm">BM25 Query Analysis:</span>
+                        <span className="muted-sm">BM25 Query Terms:</span>
                         {(selectedSearch.bm25_query_analysis.matched_terms ?? []).map((t) => (
                           <span
                             key={t.term}
@@ -907,6 +994,12 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                             <strong>{t.term}</strong> idf={t.idf} (df={t.df})
                           </span>
                         ))}
+                        {(selectedSearch.bm25_query_analysis.matched_terms ?? []).length === 0 &&
+                          (selectedSearch.bm25_query_analysis.unique_tokens ?? []).map((tok) => (
+                            <span key={tok} className="rag-term-chip">
+                              <strong>{tok}</strong>
+                            </span>
+                          ))}
                         {(selectedSearch.bm25_query_analysis.oov_terms ?? []).map((term) => (
                           <span key={term} className="rag-term-chip oov" title="Not in BM25 index">
                             {term} (OOV)
@@ -962,11 +1055,17 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                             {formatMs(selectedSearch.latency.bm25_ms)}
                           </span>
                         </div>
-                        <span className="layer-pill">Okapi BM25</span>
+                        <span className="layer-pill">
+                          {isOpenSearchBackend ? "Lucene BM25" : "Okapi BM25"}
+                        </span>
                       </div>
                       <div className="rag-col-body">
                         {selectedSearch.bm25_results.length === 0 ? (
-                          <p className="muted">No BM25 lexical hits for this query.</p>
+                          <p className="muted">
+                            {selectedSearch.mode === "semantic"
+                              ? "Skipped (mode=semantic)."
+                              : "No BM25 lexical hits for this query."}
+                          </p>
                         ) : (
                           selectedSearch.bm25_results.map((hit) => (
                             <SearchHitCard
@@ -985,7 +1084,11 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                       <div className="rag-col-header rerank">
                         <div>
                           <h4>
-                            {rightColMode === "rerank" ? "Reranked Final List" : "RRF Fused Pool"}
+                            {rightColMode === "rerank"
+                              ? selectedSearch.reranker_used
+                                ? "Reranked Final List"
+                                : "Final Ranked List"
+                              : "RRF Fused Pool"}
                           </h4>
                           <span className="muted-sm">
                             {rightColMode === "rerank"
@@ -1112,17 +1215,39 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
         <div className="rag-scroll-panel">
           <div className="rag-section-card">
             <div className="rag-section-head">
-              <h3>Documents in Database ({docs.length})</h3>
+              <h3>
+                Documents in Database ({filteredDocs.length}
+                {filteredDocs.length !== docs.length ? ` / ${docs.length}` : ""})
+              </h3>
               <span className="muted-sm">
-                Catalog query: {formatMs(overview.latency_ms.catalog_list_ms)} · Memory partition
-                inspect: {formatMs(overview.latency_ms.memory_inspect_ms)}
+                Catalog query: {formatMs(overview.latency_ms.catalog_list_ms)} · Index counts:{" "}
+                {formatMs(overview.latency_ms.memory_inspect_ms)}
               </span>
             </div>
-            {docs.length === 0 ? (
-              <p className="muted">No documents stored in the database yet.</p>
+            <div className="rag-filter-bar rag-doc-filter-bar">
+              <input
+                type="search"
+                placeholder="Filter documents by title, paper ID, URL, or topic..."
+                value={docSearch}
+                onChange={(e) => setDocSearch(e.target.value)}
+              />
+              <select
+                aria-label="Filter by index sync status"
+                value={docSyncFilter}
+                onChange={(e) =>
+                  setDocSyncFilter(e.target.value as "all" | "synced" | "missing")
+                }
+              >
+                <option value="all">All ({docs.length})</option>
+                <option value="synced">Indexed ({syncedDocsCount})</option>
+                <option value="missing">Not indexed ({docs.length - syncedDocsCount})</option>
+              </select>
+            </div>
+            {filteredDocs.length === 0 ? (
+              <p className="muted">No documents match the current filter.</p>
             ) : (
               <div className="rag-table-wrap">
-                <table className="rag-table">
+                <table className="rag-table rag-docs-table">
                   <thead>
                     <tr>
                       <th>Document</th>
@@ -1135,11 +1260,11 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                     </tr>
                   </thead>
                   <tbody>
-                    {docs.map((doc) => (
+                    {filteredDocs.map((doc) => (
                       <tr key={doc.paper_id}>
-                        <td>
+                        <td className="rag-doc-cell">
                           <div className="rag-doc-title">{doc.title}</div>
-                          <div className="muted-sm">
+                          <div className="muted-sm rag-doc-source">
                             <code>{doc.paper_id}</code> · {doc.source_type}: {doc.source_ref}
                           </div>
                           {doc.analysis?.topics && doc.analysis.topics.length > 0 && (
@@ -1152,32 +1277,36 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
                             </div>
                           )}
                         </td>
-                        <td>
+                        <td className="rag-nowrap-cell">
                           <code>{doc.content_type}</code>
                           <div className="muted-sm">{formatBytes(doc.raw_size_bytes)}</div>
                         </td>
-                        <td>
+                        <td className="rag-nowrap-cell">
                           {doc.page_count} pages
                           <div className="muted-sm">
-                            {doc.char_count.toLocaleString()} parsed ·{" "}
-                            {doc.total_chunk_chars.toLocaleString()} indexed
+                            {doc.char_count.toLocaleString()} parsed
+                            {doc.total_chunk_chars > 0
+                              ? ` · ${doc.total_chunk_chars.toLocaleString()} indexed`
+                              : ""}
                           </div>
                         </td>
-                        <td>
-                          <strong>{doc.vector_chunk_count}</strong> vector ·{" "}
+                        <td className="rag-nowrap-cell">
+                          <strong>{doc.vector_chunk_count}</strong> vec ·{" "}
                           <strong>{doc.lexical_chunk_count}</strong> BM25
                         </td>
-                        <td>
+                        <td className="rag-nowrap-cell">
                           <span className={`status-pill ${doc.in_sync ? "ok" : "rejected"}`}>
-                            {doc.in_sync ? "In Sync" : "Drift"}
+                            {doc.in_sync ? "In Sync" : "Missing"}
                           </span>
                         </td>
-                        <td>
-                          <span className={`status-pill ${doc.status === "processed" ? "ok" : "rejected"}`}>
+                        <td className="rag-nowrap-cell">
+                          <span
+                            className={`status-pill ${doc.status === "processed" ? "ok" : "rejected"}`}
+                          >
                             {doc.status}
                           </span>
                         </td>
-                        <td>
+                        <td className="rag-nowrap-cell">
                           <div className="rag-row-actions">
                             <button
                               type="button"
@@ -1376,221 +1505,312 @@ export function RagEvalsPage({ accessToken, cognitoReady, onOpenPaper }: Props) 
       )}
 
       {/* TAB 4: BM25 INDEX & TOKENIZER EXPLORER */}
-      {subTab === "bm25" && overview && (
-        <div className="rag-scroll-panel">
-          <div className="rag-section-card">
-            <div className="rag-section-head">
-              <h3>{overview.bm25_index.algorithm}</h3>
-              <span className="muted-sm">
-                Cache version: <code>{overview.bm25_index.lexical_version}</code> · Load:{" "}
-                {formatMs(overview.bm25_index.load_latency_ms)}
-              </span>
-            </div>
-
-            <div className="infra-config-grid rag-db-grid">
-              <div className="infra-config-group">
-                <h4>Scoring Parameters &amp; Formulas</h4>
-                <dl className="infra-kv-list">
-                  <div className="infra-kv-row">
-                    <dt>k1 (TF saturation)</dt>
-                    <dd>{overview.bm25_index.parameters.k1}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>b (length norm)</dt>
-                    <dd>{overview.bm25_index.parameters.b}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>IDF formula</dt>
-                    <dd>{overview.bm25_index.parameters.idf_formula}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>BM25 score</dt>
-                    <dd>{overview.bm25_index.parameters.score_formula}</dd>
-                  </div>
-                </dl>
+      {subTab === "bm25" && overview && (() => {
+        const bm25Params = overview.bm25_index.parameters ?? {};
+        const bm25Stats = overview.bm25_index.corpus_stats;
+        const stopwordsSample = Array.isArray(bm25Params.stopwords_sample)
+          ? bm25Params.stopwords_sample
+          : [];
+        return (
+          <div className="rag-scroll-panel">
+            <div className="rag-section-card">
+              <div className="rag-section-head">
+                <h3>{overview.bm25_index.algorithm}</h3>
+                <span className="muted-sm">
+                  Version: <code>{overview.bm25_index.lexical_version}</code> · Stats:{" "}
+                  {formatMs(overview.bm25_index.load_latency_ms)}
+                </span>
               </div>
 
-              <div className="infra-config-group">
-                <h4>Tokenizer &amp; Stopwords</h4>
-                <dl className="infra-kv-list">
-                  <div className="infra-kv-row">
-                    <dt>regex</dt>
-                    <dd>{overview.bm25_index.parameters.tokenizer_regex}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>compound splitting</dt>
-                    <dd>{overview.bm25_index.parameters.sub_token_splitting}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>stopword count</dt>
-                    <dd>{overview.bm25_index.parameters.stopword_count}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>stopwords sample</dt>
-                    <dd>{overview.bm25_index.parameters.stopwords_sample.join(", ")} ...</dd>
-                  </div>
-                </dl>
-              </div>
-
-              <div className="infra-config-group">
-                <h4>Corpus Statistics</h4>
-                <dl className="infra-kv-list">
-                  <div className="infra-kv-row">
-                    <dt>indexed passages (N)</dt>
-                    <dd>{overview.bm25_index.corpus_stats.doc_count}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>unique vocabulary</dt>
-                    <dd>{overview.bm25_index.corpus_stats.vocab_size.toLocaleString()}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>total indexed tokens</dt>
-                    <dd>{overview.bm25_index.corpus_stats.total_tokens.toLocaleString()}</dd>
-                  </div>
-                  <div className="infra-kv-row">
-                    <dt>avg / min / max len</dt>
-                    <dd>
-                      {overview.bm25_index.corpus_stats.avg_doc_len} /{" "}
-                      {overview.bm25_index.corpus_stats.min_doc_len} /{" "}
-                      {overview.bm25_index.corpus_stats.max_doc_len} tokens
-                    </dd>
-                  </div>
-                </dl>
-              </div>
-            </div>
-          </div>
-
-          {/* Live BM25 Tokenizer Playground */}
-          <div className="rag-section-card">
-            <div className="rag-section-head">
-              <h3>Live BM25 Tokenizer &amp; IDF Inspector</h3>
-              <span className="muted-sm">
-                See exactly how BM25 splits compounds, drops stopwords, and weights terms against
-                your database
-              </span>
-            </div>
-            <form className="rag-runner-bar" onSubmit={handleTestTokenizer}>
-              <input
-                id="input-bm25-tokenize"
-                type="text"
-                value={tokInput}
-                onChange={(e) => setTokInput(e.target.value)}
-                placeholder="Type any query or passage snippet to inspect BM25 tokenization..."
-              />
-              <button
-                id="btn-bm25-tokenize"
-                type="submit"
-                className="btn primary"
-                disabled={tokLoading}
-              >
-                {tokLoading ? "Tokenizing..." : "Inspect Tokens"}
-              </button>
-            </form>
-
-            {tokResult && (
-              <div className="rag-tok-result">
-                <div className="rag-tok-row">
-                  <strong>Kept Tokens ({tokResult.tokens?.length ?? 0}):</strong>
-                  <div className="rag-token-stream">
-                    {(tokResult.tokens ?? []).map((tok, i) => (
-                      <code key={`${tok}-${i}`} className="rag-tok">
-                        {tok}
-                      </code>
-                    ))}
-                  </div>
+              <div className="infra-config-grid rag-db-grid">
+                <div className="infra-config-group">
+                  <h4>Scoring Parameters &amp; Formulas</h4>
+                  <dl className="infra-kv-list">
+                    <div className="infra-kv-row">
+                      <dt>k1 (TF saturation)</dt>
+                      <dd>{bm25Params.k1 ?? 1.2}</dd>
+                    </div>
+                    <div className="infra-kv-row">
+                      <dt>b (length norm)</dt>
+                      <dd>{bm25Params.b ?? 0.75}</dd>
+                    </div>
+                    {bm25Params.fields && (
+                      <div className="infra-kv-row">
+                        <dt>searched fields</dt>
+                        <dd>{bm25Params.fields}</dd>
+                      </div>
+                    )}
+                    {bm25Params.hybrid_mode && (
+                      <div className="infra-kv-row">
+                        <dt>hybrid execution</dt>
+                        <dd>{bm25Params.hybrid_mode}</dd>
+                      </div>
+                    )}
+                    <div className="infra-kv-row">
+                      <dt>IDF formula</dt>
+                      <dd>{bm25Params.idf_formula ?? "ln(1 + (N - df + 0.5) / (df + 0.5))"}</dd>
+                    </div>
+                    <div className="infra-kv-row">
+                      <dt>BM25 score</dt>
+                      <dd>
+                        {bm25Params.score_formula ??
+                          "sum(IDF(t) * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl)))"}
+                      </dd>
+                    </div>
+                  </dl>
                 </div>
-                {(tokResult.expanded_sub_tokens ?? []).length > 0 && (
+
+                <div className="infra-config-group">
+                  <h4>Tokenizer &amp; Stopwords</h4>
+                  <dl className="infra-kv-list">
+                    {bm25Params.analyzer && (
+                      <div className="infra-kv-row">
+                        <dt>analyzer</dt>
+                        <dd>{bm25Params.analyzer}</dd>
+                      </div>
+                    )}
+                    <div className="infra-kv-row">
+                      <dt>tokenizer</dt>
+                      <dd>{bm25Params.tokenizer_regex ?? "Lucene StandardTokenizer (UAX #29)"}</dd>
+                    </div>
+                    <div className="infra-kv-row">
+                      <dt>processing</dt>
+                      <dd>{bm25Params.sub_token_splitting ?? "Lowercase + English stopwords + stemming"}</dd>
+                    </div>
+                    <div className="infra-kv-row">
+                      <dt>stopword count</dt>
+                      <dd>{bm25Params.stopword_count ?? stopwordsSample.length}</dd>
+                    </div>
+                    {stopwordsSample.length > 0 && (
+                      <div className="infra-kv-row">
+                        <dt>stopwords sample</dt>
+                        <dd>{stopwordsSample.slice(0, 18).join(", ")} ...</dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
+
+                <div className="infra-config-group">
+                  <h4>Corpus Statistics</h4>
+                  <dl className="infra-kv-list">
+                    <div className="infra-kv-row">
+                      <dt>indexed passages (N)</dt>
+                      <dd>{(bm25Stats.doc_count ?? 0).toLocaleString()}</dd>
+                    </div>
+                    {isOpenSearchBackend ? (
+                      <>
+                        <div className="infra-kv-row">
+                          <dt>indexed papers</dt>
+                          <dd>
+                            {(bm25Stats.indexed_papers ?? syncedDocsCount).toLocaleString()} /{" "}
+                            {docs.length.toLocaleString()}
+                          </dd>
+                        </div>
+                        <div className="infra-kv-row">
+                          <dt>index store size</dt>
+                          <dd>{formatBytes(bm25Stats.store_size_bytes)}</dd>
+                        </div>
+                        <div className="infra-kv-row">
+                          <dt>pending deleted docs</dt>
+                          <dd>{(bm25Stats.deleted_count ?? 0).toLocaleString()}</dd>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="infra-kv-row">
+                          <dt>unique vocabulary</dt>
+                          <dd>{(bm25Stats.vocab_size ?? 0).toLocaleString()}</dd>
+                        </div>
+                        <div className="infra-kv-row">
+                          <dt>total indexed tokens</dt>
+                          <dd>{(bm25Stats.total_tokens ?? 0).toLocaleString()}</dd>
+                        </div>
+                        <div className="infra-kv-row">
+                          <dt>avg / min / max len</dt>
+                          <dd>
+                            {bm25Stats.avg_doc_len ?? 0} / {bm25Stats.min_doc_len ?? 0} /{" "}
+                            {bm25Stats.max_doc_len ?? 0} tokens
+                          </dd>
+                        </div>
+                      </>
+                    )}
+                  </dl>
+                </div>
+              </div>
+            </div>
+
+            {/* Live BM25 Tokenizer Playground */}
+            <div className="rag-section-card">
+              <div className="rag-section-head">
+                <h3>Live BM25 Tokenizer &amp; IDF Inspector</h3>
+                <span className="muted-sm">
+                  {isOpenSearchBackend
+                    ? "Runs live OpenSearch _analyze (english) + _msearch document frequency & IDF lookup"
+                    : "See exactly how BM25 splits compounds, drops stopwords, and weights terms against your database"}
+                </span>
+              </div>
+              <form className="rag-runner-bar" onSubmit={handleTestTokenizer}>
+                <input
+                  id="input-bm25-tokenize"
+                  type="text"
+                  value={tokInput}
+                  onChange={(e) => setTokInput(e.target.value)}
+                  placeholder="Type any query or passage snippet to inspect BM25 tokenization..."
+                />
+                <button
+                  id="btn-bm25-tokenize"
+                  type="submit"
+                  className="btn primary"
+                  disabled={tokLoading}
+                >
+                  {tokLoading ? "Inspecting..." : "Inspect Tokens"}
+                </button>
+              </form>
+
+              {tokResult && (
+                <div className="rag-tok-result">
+                  <div className="rag-tok-meta muted-sm">
+                    {tokResult.backend && (
+                      <span>
+                        Backend: <code>{tokResult.backend}</code>
+                      </span>
+                    )}
+                    {tokResult.analyzer && (
+                      <span>
+                        Analyzer: <code>{tokResult.analyzer}</code>
+                      </span>
+                    )}
+                    {typeof tokResult.corpus_doc_count === "number" && (
+                      <span>
+                        Corpus: <strong>{tokResult.corpus_doc_count.toLocaleString()}</strong>{" "}
+                        passages
+                      </span>
+                    )}
+                    {typeof tokResult.load_ms === "number" &&
+                      typeof tokResult.analyze_ms === "number" && (
+                        <span>
+                          Latency: {formatMs(tokResult.load_ms + tokResult.analyze_ms)}
+                        </span>
+                      )}
+                  </div>
                   <div className="rag-tok-row">
-                    <strong>Expanded Compound Sub-tokens:</strong>
+                    <strong>Indexed Tokens ({tokResult.tokens?.length ?? 0}):</strong>
                     <div className="rag-token-stream">
-                      {(tokResult.expanded_sub_tokens ?? []).map((tok, i) => (
-                        <code key={`sub-${tok}-${i}`} className="rag-tok sub">
+                      {(tokResult.tokens ?? []).map((tok, i) => (
+                        <code key={`${tok}-${i}`} className="rag-tok">
                           {tok}
                         </code>
                       ))}
                     </div>
                   </div>
-                )}
-                {(tokResult.removed_stopwords ?? []).length > 0 && (
+                  {(tokResult.expanded_sub_tokens ?? []).length > 0 && (
+                    <div className="rag-tok-row">
+                      <strong>Expanded Compound Sub-tokens:</strong>
+                      <div className="rag-token-stream">
+                        {(tokResult.expanded_sub_tokens ?? []).map((tok, i) => (
+                          <code key={`sub-${tok}-${i}`} className="rag-tok sub">
+                            {tok}
+                          </code>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {(tokResult.removed_stopwords ?? []).length > 0 && (
+                    <div className="rag-tok-row">
+                      <strong>Dropped Stopwords:</strong>
+                      <span className="muted-sm">{tokResult.removed_stopwords?.join(", ")}</span>
+                    </div>
+                  )}
                   <div className="rag-tok-row">
-                    <strong>Dropped Stopwords:</strong>
-                    <span className="muted-sm">{tokResult.removed_stopwords?.join(", ")}</span>
-                  </div>
-                )}
-                <div className="rag-tok-row">
-                  <strong>Corpus Matches &amp; Live IDF:</strong>
-                  <div className="rag-bm25-terms-strip">
-                    {(tokResult.matched_terms ?? []).map((m) => (
-                      <span key={m.term} className="rag-term-chip">
-                        <strong>{m.term}</strong> idf={m.idf} · df={m.df} · tf={m.corpus_tf}
-                      </span>
-                    ))}
-                    {(tokResult.oov_terms ?? []).map((oov) => (
-                      <span key={oov} className="rag-term-chip oov">
-                        {oov} (not in corpus)
-                      </span>
-                    ))}
+                    <strong>Corpus Matches &amp; Live IDF:</strong>
+                    <div className="rag-bm25-terms-strip">
+                      {(tokResult.matched_terms ?? []).map((m) => (
+                        <span key={m.term} className="rag-term-chip">
+                          <strong>{m.term}</strong> idf={m.idf} · df={m.df.toLocaleString()}
+                          {m.corpus_tf > 0 ? ` · tf=${m.corpus_tf.toLocaleString()}` : ""}
+                        </span>
+                      ))}
+                      {(tokResult.oov_terms ?? []).map((oov) => (
+                        <span key={oov} className="rag-term-chip oov">
+                          {oov} (not in corpus)
+                        </span>
+                      ))}
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
-          </div>
-
-          {/* Searchable Corpus Vocabulary Table */}
-          <div className="rag-section-card">
-            <div className="rag-section-head">
-              <h3>Indexed Vocabulary (Top {overview.bm25_index.top_terms.length} Terms)</h3>
-              <input
-                type="search"
-                className="rag-inline-search"
-                placeholder="Filter vocabulary terms..."
-                value={vocabFilter}
-                onChange={(e) => setVocabFilter(e.target.value)}
-              />
+              )}
             </div>
-            {filteredVocab.length === 0 ? (
-              <p className="muted">No vocabulary terms indexed yet.</p>
-            ) : (
-              <div className="rag-table-wrap">
-                <table className="rag-table">
-                  <thead>
-                    <tr>
-                      <th>Term</th>
-                      <th>DF (Chunks)</th>
-                      <th>% of Chunks</th>
-                      <th>Corpus TF</th>
-                      <th>IDF Score</th>
-                      <th>Papers</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredVocab.map((row) => (
-                      <tr key={row.term}>
-                        <td>
-                          <code>{row.term}</code>
-                        </td>
-                        <td>{row.df}</td>
-                        <td>{row.doc_pct}%</td>
-                        <td>{row.corpus_tf}</td>
-                        <td>
-                          <strong>{row.idf.toFixed(4)}</strong>
-                        </td>
-                        <td className="muted-sm">
-                          {row.paper_ids.map((pid) => (
-                            <code key={pid} className="rag-pid-pill">
-                              {pid}
-                            </code>
-                          ))}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+
+            {/* Searchable Corpus Vocabulary Table */}
+            <div className="rag-section-card">
+              <div className="rag-section-head">
+                <h3>
+                  {isOpenSearchBackend
+                    ? "OpenSearch Lucene Inverted Index"
+                    : `Indexed Vocabulary (Top ${overview.bm25_index.top_terms.length} Terms)`}
+                </h3>
+                {!isOpenSearchBackend && (
+                  <input
+                    type="search"
+                    className="rag-inline-search"
+                    placeholder="Filter vocabulary terms..."
+                    value={vocabFilter}
+                    onChange={(e) => setVocabFilter(e.target.value)}
+                  />
+                )}
               </div>
-            )}
+              {filteredVocab.length === 0 ? (
+                <p className="muted">
+                  {isOpenSearchBackend
+                    ? `Inverted index is managed natively by Amazon OpenSearch (${(
+                        bm25Stats.doc_count ?? 0
+                      ).toLocaleString()} chunks, ${formatBytes(
+                        bm25Stats.store_size_bytes
+                      )}). Use the Live BM25 Tokenizer & IDF Inspector above to check exact Lucene stemming, document frequency (DF), and IDF weights for any query terms.`
+                    : "No vocabulary terms indexed yet."}
+                </p>
+              ) : (
+                <div className="rag-table-wrap">
+                  <table className="rag-table">
+                    <thead>
+                      <tr>
+                        <th>Term</th>
+                        <th>DF (Chunks)</th>
+                        <th>% of Chunks</th>
+                        <th>Corpus TF</th>
+                        <th>IDF Score</th>
+                        <th>Papers</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredVocab.map((row) => (
+                        <tr key={row.term}>
+                          <td>
+                            <code>{row.term}</code>
+                          </td>
+                          <td>{row.df}</td>
+                          <td>{row.doc_pct}%</td>
+                          <td>{row.corpus_tf}</td>
+                          <td>
+                            <strong>{row.idf.toFixed(4)}</strong>
+                          </td>
+                          <td className="muted-sm">
+                            {row.paper_ids.map((pid) => (
+                              <code key={pid} className="rag-pid-pill">
+                                {pid}
+                              </code>
+                            ))}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

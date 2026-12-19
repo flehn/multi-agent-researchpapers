@@ -2170,6 +2170,8 @@ export async function getAgentsOverview(
 
 export interface RagSearchLatency {
   vector_ms: number;
+  embed_ms?: number;
+  dense_ms?: number;
   bm25_ms: number;
   bm25_index_load_ms: number;
   bm25_score_ms: number;
@@ -2219,6 +2221,8 @@ export interface RagSearchHit {
 
 export interface Bm25QueryAnalysis {
   raw_query?: string;
+  analyzer?: string;
+  backend?: string;
   tokens?: string[];
   unique_tokens?: string[];
   removed_stopwords?: string[];
@@ -2336,6 +2340,7 @@ export interface RagEvalDatabaseStructure {
     compression: string;
   };
   retrieval_pipeline: {
+    backend?: string;
     retrieval_mode: string;
     default_search_results: number;
     rerank_candidates: number;
@@ -2367,24 +2372,35 @@ export interface RagEvalDatabaseStructure {
     item_count: number;
     sample_keys: string[];
   }[];
+  search_engine?: Record<string, unknown>;
 }
 
 export interface RagEvalBm25Index {
   algorithm: string;
+  managed_by?: string;
   lexical_version: string;
   load_latency_ms: number;
+  opensearch_stats?: Record<string, unknown>;
   parameters: {
-    k1: number;
-    b: number;
-    idf_formula: string;
-    score_formula: string;
-    tokenizer_regex: string;
-    sub_token_splitting: string;
-    stopword_count: number;
-    stopwords_sample: string[];
+    k1?: number;
+    b?: number;
+    idf_formula?: string;
+    score_formula?: string;
+    analyzer?: string;
+    fields?: string;
+    hybrid_mode?: string;
+    hybrid_pipeline?: string;
+    hybrid_pipeline_active?: boolean;
+    tokenizer_regex?: string;
+    sub_token_splitting?: string;
+    stopword_count?: number;
+    stopwords_sample?: string[];
   };
   corpus_stats: {
     doc_count: number;
+    deleted_count?: number;
+    store_size_bytes?: number;
+    indexed_papers?: number;
     vocab_size: number;
     total_tokens: number;
     avg_doc_len: number;
@@ -2414,6 +2430,8 @@ export interface RagEvalOverview {
   database_structure: RagEvalDatabaseStructure;
   documents: RagEvalDocument[];
   total_chunks?: number;
+  total_vector_chunks?: number;
+  total_lexical_chunks?: number;
   chunks_truncated?: boolean;
   chunks: RagEvalChunk[];
   bm25_index: RagEvalBm25Index;

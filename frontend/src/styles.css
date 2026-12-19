@@ -4573,7 +4573,11 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 }
 
 .rag-kpi-compact {
-  font-size: 0.96rem;
+  font-size: 0.94rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem;
 }
 
 .rag-searches-view {
@@ -4613,6 +4617,8 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   font-size: 0.8rem;
   background: var(--panel);
   color: var(--text);
+  max-width: 260px;
+  min-width: 0;
 }
 
 .rag-search-split {
@@ -5022,8 +5028,20 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   color: var(--text);
 }
 
+.rag-filter-bar select {
+  max-width: 320px;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.rag-doc-filter-bar {
+  padding: 0.5rem 0.65rem;
+  border-radius: 9px;
+}
+
 .rag-filter-bar input[type="search"] {
   flex: 1 1 240px;
+  min-width: 180px;
 }
 
 .rag-chunks-stack {
@@ -5195,6 +5213,27 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 .rag-doc-title {
   font-weight: 600;
   color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.rag-docs-table {
+  table-layout: auto;
+}
+
+.rag-doc-cell {
+  max-width: 440px;
+  min-width: 240px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.rag-doc-source {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.rag-nowrap-cell {
+  white-space: nowrap;
 }
 
 .rag-inline-tags {
@@ -5225,6 +5264,14 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   border: 1px solid var(--border);
   border-radius: 9px;
   font-size: 0.8rem;
+}
+
+.rag-tok-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border);
 }
 
 .rag-tok-row {
