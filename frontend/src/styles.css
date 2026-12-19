@@ -1436,6 +1436,67 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   margin: 0.85rem 0;
 }
 
+.md-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0.75rem 0 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface, var(--panel));
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  text-align: left;
+}
+
+.md-table th,
+.md-table td {
+  padding: 0.55rem 0.8rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.md-table thead th {
+  background: var(--surface-soft);
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table tbody tr:nth-child(even) td {
+  background: rgba(127, 127, 127, 0.035);
+}
+
+.md-math-inline {
+  display: inline;
+  font-size: 1em;
+}
+
+.md-math-inline .katex {
+  font-size: 1.02em;
+}
+
+.md-math-block {
+  margin: 0.75rem 0 0.9rem;
+  padding: 0.45rem 0.6rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+
+.md-math-block .katex-display {
+  margin: 0;
+}
+
 /* Loading Card */
 .loading-card {
   width: 100%;
