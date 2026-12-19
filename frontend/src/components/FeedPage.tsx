@@ -263,6 +263,10 @@ export function FeedPage({
     if (isGuest && savedOnly) setSavedOnly(false);
   }, [isGuest, savedOnly]);
 
+  const accessTokenRef = useRef(accessToken);
+  accessTokenRef.current = accessToken;
+  const authStateKey = accessToken ? "authenticated" : "guest";
+
   useEffect(() => {
     const trimmed = factQuery.trim();
     if (!trimmed) {
@@ -279,7 +283,7 @@ export function FeedPage({
     setLoadingMore(false);
     setError(null);
     try {
-      const data = await getFeed(accessToken, {
+      const data = await getFeed(accessTokenRef.current, {
         topic: activeTopic,
         query: debouncedFactQuery || null,
         savedOnly: isGuest ? false : savedOnly,
@@ -293,7 +297,7 @@ export function FeedPage({
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [accessToken, isGuest, activeTopic, debouncedFactQuery, savedOnly]);
+  }, [authStateKey, isGuest, activeTopic, debouncedFactQuery, savedOnly]);
 
   const loadMoreFacts = useCallback(async () => {
     const cursor = feed?.next_cursor;

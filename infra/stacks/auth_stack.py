@@ -63,7 +63,7 @@ class AuthStack(Stack):
             ),
             access_token_validity=Duration.hours(1),
             id_token_validity=Duration.hours(1),
-            refresh_token_validity=Duration.days(30),
+            refresh_token_validity=Duration.days(7),
             prevent_user_existence_errors=True,
         )
 

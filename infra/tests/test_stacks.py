@@ -451,6 +451,11 @@ def test_cdk_json_preserves_prod_cloudfront_auth_and_cors_origins(
             "CallbackURLs": Match.array_with(["https://d2ul6zs0y8ad0a.cloudfront.net"]),
             "LogoutURLs": Match.array_with(["https://d2ul6zs0y8ad0a.cloudfront.net"]),
             "AllowedOAuthScopes": Match.array_with(["aws.cognito.signin.user.admin"]),
+            "ExplicitAuthFlows": Match.array_with(
+                ["ALLOW_USER_SRP_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"]
+            ),
+            "RefreshTokenValidity": 7 * 24 * 60,
+            "TokenValidityUnits": Match.object_like({"RefreshToken": "minutes"}),
         },
     )
     prod_templates["paper-qa-prod-data"].has_resource_properties(

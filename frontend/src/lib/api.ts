@@ -1,4 +1,9 @@
-import { expireSession } from "./auth";
+import {
+  expireSession,
+  getStoredAccessToken,
+  hasValidRefreshSession,
+  refreshAccessToken,
+} from "./auth";
 
 export type EvidenceLevel = "strong" | "moderate" | "preliminary" | "mixed" | "insufficient";
 
@@ -682,10 +687,38 @@ function recordApiLog(entry: ApiCallLog): void {
 
 function authHeaders(token: string | null, extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { ...(extra ?? {}) };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  // Prefer the latest refreshed access token in storage if a React callback held a rotated token.
+  const activeToken = token ? (getStoredAccessToken() ?? token) : null;
+  if (activeToken) {
+    headers.Authorization = `Bearer ${activeToken}`;
   }
   return headers;
+}
+
+async function fetchWithAutoRefresh(url: string, init: RequestInit): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const hadAuth = headers.has("Authorization");
+
+  if (hadAuth && !getStoredAccessToken() && hasValidRefreshSession()) {
+    const fresh = await refreshAccessToken();
+    if (fresh) {
+      headers.set("Authorization", `Bearer ${fresh}`);
+    }
+  }
+
+  const res = await fetch(url, { ...init, headers });
+  if (res.status !== 401 || !hadAuth) {
+    return res;
+  }
+
+  const refreshed = await refreshAccessToken();
+  if (!refreshed) {
+    return res;
+  }
+
+  const retryHeaders = new Headers(headers);
+  retryHeaders.set("Authorization", `Bearer ${refreshed}`);
+  return fetch(url, { ...init, headers: retryHeaders });
 }
 
 export class UnauthorizedError extends Error {
@@ -736,7 +769,7 @@ async function tracedFetchWithHeaders<T>(
   const timestampMs = Date.now();
 
   try {
-    const res = await fetch(`${API_BASE}${path}`, init);
+    const res = await fetchWithAutoRefresh(`${API_BASE}${path}`, init);
     const rawText = await res.text();
     const durationMs = Math.round(performance.now() - started);
 
@@ -1309,7 +1342,7 @@ export async function uploadPaperStream(params: {
 
   // 1. Try direct S3 presigned upload (AWS mode)
   const presignStarted = performance.now();
-  const presignRes = await fetch(`${API_BASE}/papers/upload-url`, {
+  const presignRes = await fetchWithAutoRefresh(`${API_BASE}/papers/upload-url`, {
     method: "POST",
     headers: authHeaders(token, { "Content-Type": "application/json" }),
     body: JSON.stringify({ filename: file.name, content_type: contentType }),
@@ -1421,7 +1454,7 @@ export async function uploadPaperStream(params: {
     const streamPath = "/papers/ingest-staged/stream";
     const started = performance.now();
     const timestampMs = Date.now();
-    const streamRes = await fetch(`${API_BASE}${streamPath}`, {
+    const streamRes = await fetchWithAutoRefresh(`${API_BASE}${streamPath}`, {
       method: "POST",
       headers: authHeaders(token, {
         "Content-Type": "application/json",
@@ -1517,7 +1550,7 @@ export async function uploadPaperStream(params: {
   const started = performance.now();
   const timestampMs = Date.now();
   const reqPreview = `file=${file.name} (${file.size} bytes)`;
-  const streamRes = await fetch(`${API_BASE}${streamPath}`, {
+  const streamRes = await fetchWithAutoRefresh(`${API_BASE}${streamPath}`, {
     method: "POST",
     headers: authHeaders(token, { Accept: "text/event-stream" }),
     body: form,
@@ -1601,7 +1634,7 @@ export async function addPaperLinkStream(params: {
     timestamp_ms: Date.now(),
   });
 
-  const streamRes = await fetch(`${API_BASE}${streamPath}`, {
+  const streamRes = await fetchWithAutoRefresh(`${API_BASE}${streamPath}`, {
     method: "POST",
     headers: authHeaders(token, {
       "Content-Type": "application/json",
@@ -1891,7 +1924,7 @@ export async function fetchPaperFileBlob(
 ): Promise<{ blob: Blob; contentType: string }> {
   const path = `/papers/${encodeURIComponent(paperId)}/file`;
   const started = performance.now();
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetchWithAutoRefresh(`${API_BASE}${path}`, {
     headers: authHeaders(token),
   });
   const durationMs = Math.round(performance.now() - started);
@@ -1934,7 +1967,7 @@ export async function fetchVisualAssetBlobUrl(
     : imageUrl.startsWith("/api/")
       ? `${API_BASE}${imageUrl.slice(4)}`
       : `${API_BASE}${imageUrl.startsWith("/") ? imageUrl : `/${imageUrl}`}`;
-  const res = await fetch(normalizedUrl, {
+  const res = await fetchWithAutoRefresh(normalizedUrl, {
     headers: authHeaders(token),
   });
   if (!res.ok) {
@@ -2027,7 +2060,7 @@ export async function askPapersStream(params: {
 
   const started = performance.now();
   const timestampMs = Date.now();
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetchWithAutoRefresh(`${API_BASE}${path}`, {
     method: "POST",
     headers: authHeaders(params.token, {
       "Content-Type": "application/json",

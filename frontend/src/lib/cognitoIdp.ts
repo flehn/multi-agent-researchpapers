@@ -6,7 +6,7 @@
  * where ALLOW_USER_SRP_AUTH, self sign-up, and email account recovery are enabled.
  */
 
-import { AuthConfig } from "./auth";
+import type { AuthConfig } from "./auth";
 
 // RFC 5054 3072-bit safe prime used by Amazon Cognito SRP-6a
 const COGNITO_N_HEX =
@@ -506,6 +506,27 @@ export async function cognitoConfirmForgotPassword(
     ConfirmationCode: confirmationCode.trim(),
     Password: newPassword,
   });
+}
+
+export async function cognitoRefreshSession(
+  cfg: AuthConfig,
+  refreshToken: string
+): Promise<{ accessToken: string; idToken?: string }> {
+  const res = await cognitoRequest<AuthResponsePayload>(cfg, "InitiateAuth", {
+    AuthFlow: "REFRESH_TOKEN_AUTH",
+    ClientId: cfg.clientId,
+    AuthParameters: {
+      REFRESH_TOKEN: refreshToken,
+    },
+  });
+  const accessToken = res.AuthenticationResult?.AccessToken;
+  if (!accessToken) {
+    throw new CognitoError("NotAuthorizedException", "Cognito did not return a refreshed access token.");
+  }
+  return {
+    accessToken,
+    idToken: res.AuthenticationResult?.IdToken,
+  };
 }
 
 export async function cognitoGlobalSignOut(

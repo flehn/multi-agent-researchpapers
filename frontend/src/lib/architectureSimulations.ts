@@ -181,7 +181,7 @@ export const ARCH_NODES: ArchNode[] = [
       "Single-page React 19 + Vite workspace served via Amazon CloudFront (with SPA rewrite CloudFront Function) and S3 OAC. Manages Cognito PKCE sessions, direct S3 presigned uploads, and SSE streaming.",
     techStack: ["React 19", "TypeScript", "CloudFront Function", "S3 OAC", "Web Crypto API"],
     endpointsOrTools: ["Feed", "Chat", "Papers", "Lab / Ops (Observability, RAG Evals, Architecture)"],
-    securityNote: "Stores short-lived JWT in sessionStorage; auto-logs out on exp timer, tab focus, or HTTP 401.",
+    securityNote: "Stores 7-day persistent session in localStorage; silently refreshes short-lived 1h JWTs via Cognito REFRESH_TOKEN_AUTH and auto-logs out only when refresh expires or is revoked.",
   },
   {
     id: "cognito",

@@ -120,7 +120,7 @@ export function AuthView({
     try {
       const result = await cognitoSignInSrp(cfg, email, password);
       if (result.status === "authenticated") {
-        storeAccessToken(result.accessToken);
+        storeAccessToken(result.accessToken, result.refreshToken);
         onAuthenticated(result.accessToken);
         return;
       }
@@ -173,7 +173,7 @@ export function AuthView({
       if (res.userConfirmed) {
         const signIn = await cognitoSignInSrp(cfg, email, password);
         if (signIn.status === "authenticated") {
-          storeAccessToken(signIn.accessToken);
+          storeAccessToken(signIn.accessToken, signIn.refreshToken);
           onAuthenticated(signIn.accessToken);
           return;
         }
@@ -207,7 +207,7 @@ export function AuthView({
         try {
           const signIn = await cognitoSignInSrp(cfg, email, password);
           if (signIn.status === "authenticated") {
-            storeAccessToken(signIn.accessToken);
+            storeAccessToken(signIn.accessToken, signIn.refreshToken);
             onAuthenticated(signIn.accessToken);
             return;
           }
@@ -305,7 +305,7 @@ export function AuthView({
     try {
       const result = await cognitoRespondMfa(cfg, challengeUsername, challengeSession, code);
       if (result.status === "authenticated") {
-        storeAccessToken(result.accessToken);
+        storeAccessToken(result.accessToken, result.refreshToken);
         onAuthenticated(result.accessToken);
       }
     } catch (err) {
@@ -336,7 +336,7 @@ export function AuthView({
         password
       );
       if (result.status === "authenticated") {
-        storeAccessToken(result.accessToken);
+        storeAccessToken(result.accessToken, result.refreshToken);
         onAuthenticated(result.accessToken);
       }
     } catch (err) {

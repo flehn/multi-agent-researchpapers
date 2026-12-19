@@ -66,11 +66,15 @@ import {
   expireSession,
   getAuthConfig,
   getStoredAccessToken,
+  getTokenSubject,
   handleOAuthCallback,
+  hasValidRefreshSession,
   isCognitoConfigured,
   isDirectCognitoConfigured,
   scheduleTokenExpiration,
   subscribeSessionExpired,
+  subscribeSessionStorageSync,
+  subscribeTokenRefreshed,
 } from "./lib/auth";
 import { cognitoGlobalSignOut } from "./lib/cognitoIdp";
 
@@ -800,7 +804,7 @@ export function App() {
   );
 
   useEffect(() => {
-    return subscribeSessionExpired((reason) => {
+    const unsubExpired = subscribeSessionExpired((reason) => {
       streamAbortRef.current?.abort();
       ingestionAbortRef.current?.abort();
       setAccessToken(null);
@@ -815,13 +819,35 @@ export function App() {
       setLoading(false);
       setError(reason);
     });
+    const unsubRefreshed = subscribeTokenRefreshed((freshToken) => {
+      setAccessToken(freshToken);
+    });
+    const unsubStorage = subscribeSessionStorageSync((syncedToken) => {
+      if (!syncedToken && !hasValidRefreshSession()) {
+        setAccessToken(null);
+      } else if (syncedToken) {
+        setAccessToken(syncedToken);
+      }
+    });
+    return () => {
+      unsubExpired();
+      unsubRefreshed();
+      unsubStorage();
+    };
   }, []);
 
   useEffect(() => {
     if (!accessToken) return;
-    return scheduleTokenExpiration(accessToken, () => {
-      expireSession("Your session has expired. Please sign in again.");
-    });
+    return scheduleTokenExpiration(
+      accessToken,
+      () => {
+        expireSession("Your session has expired. Please sign in again.");
+      },
+      undefined,
+      (freshToken) => {
+        setAccessToken(freshToken);
+      }
+    );
   }, [accessToken]);
 
   const workspaceHydratedRef = useRef<string | null>(null);
@@ -849,7 +875,9 @@ export function App() {
     }
     // Defer 400+ paper pagination and chat history fetches while on the Feed view so Feed loads immediately.
     if (view === "feed" && !viewingPaperId) return;
-    const tokenKey = accessToken ?? "__public__";
+    const tokenKey = accessToken
+      ? `user:${getTokenSubject(accessToken) ?? "authenticated"}`
+      : "__public__";
     if (workspaceHydratedRef.current === tokenKey) return;
     workspaceHydratedRef.current = tokenKey;
     void refreshPapers(accessToken);
@@ -1402,7 +1430,7 @@ export function App() {
   }
 
   const authAvailable = cognitoReady || isDirectCognitoConfigured();
-  const isGuest = authAvailable && !accessToken;
+  const isGuest = authAvailable && !accessToken && (authReady || !hasValidRefreshSession());
 
   return (
     <div className="shell">
