@@ -285,7 +285,7 @@
   border-radius: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
-  padding: 0.52rem 0.15rem 0.48rem 0;
+  padding: 0.52rem 0.45rem 0.48rem;
   font-size: 0.93rem;
   font-weight: 400;
   color: #111110;
@@ -297,9 +297,11 @@
   font-weight: 300;
 }
 
-.profile-line-input:focus {
-  border-bottom: 1.5px solid #000000 !important;
-  outline: none;
+.profile-line-input:focus,
+.profile-line-input:focus-visible {
+  border-bottom: 1px solid var(--ink, #141413) !important;
+  outline: 2px solid var(--ink, #141413);
+  outline-offset: -2px;
 }
 
 .profile-line-input:disabled {

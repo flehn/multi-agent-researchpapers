@@ -137,16 +137,6 @@
   font-weight: 500;
 }
 
-.auth-menu-item.active::after {
-  content: "";
-  position: absolute;
-  left: 0.85rem;
-  right: 0.85rem;
-  bottom: 0;
-  height: 1.5px;
-  background: #faf9f7;
-}
-
 .auth-ghost-btn {
   appearance: none;
   background: rgba(255, 255, 255, 0.1);
@@ -442,7 +432,7 @@
   border-radius: 0 !important;
   background: transparent !important;
   box-shadow: none !important;
-  padding: 0.56rem 0.15rem 0.52rem 0;
+  padding: 0.56rem 0.45rem 0.52rem;
   font-size: 0.94rem;
   font-weight: 400;
   color: #111110;
@@ -451,7 +441,7 @@
 }
 
 .auth-password-wrap .auth-line-input {
-  padding-right: 3.1rem;
+  padding-right: 3.4rem;
 }
 
 .auth-line-input::placeholder {
@@ -459,15 +449,13 @@
   font-weight: 300;
 }
 
-.auth-line-input:focus {
-  border-bottom: 1.5px solid #000000 !important;
+.auth-line-input:focus,
+.auth-line-input:focus-visible {
+  border-bottom: 1px solid var(--ink, #141413) !important;
   background: transparent !important;
   box-shadow: none !important;
-}
-
-.auth-line-input:focus-visible {
   outline: 2px solid var(--ink, #141413);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .auth-code-input {
@@ -479,7 +467,7 @@
 
 .auth-reveal-btn {
   position: absolute;
-  right: 0;
+  right: 0.35rem;
   border: none;
   background: transparent;
   padding: 0.25rem 0.15rem;
