@@ -353,11 +353,26 @@ def test_bff_rag_evals_endpoints_and_auth(tmp_path: Path) -> None:
     doc.metadata.status = "processed"
     store.save(doc)
 
+    class _RoleVerifier:
+        verifies_cryptographically = True
+
+        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
+            if authorization == "Bearer admin-jwt":
+                return AuthenticatedUser(user_id="admin-1", email="admin@example.com")
+            if authorization == "Bearer user-jwt":
+                return AuthenticatedUser(user_id="user-1", email="user@example.com")
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    from fastapi import HTTPException
+    from paper_core.auth import AuthenticatedUser
+
     bff_client = TestClient(
         create_bff_app(
             aws_region="eu-north-1",
             agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
             require_auth=True,
+            jwt_verifier=_RoleVerifier(),  # type: ignore[arg-type]
+            bootstrap_admin_user_ids={"admin-1"},
             agentcore_client=type("D", (), {"invoke_agent_runtime": lambda self, **kw: {"response": b"{}"}})(),
             paper_store=store,
             trace_store=LocalTraceStore(tmp_path),
@@ -369,7 +384,12 @@ def test_bff_rag_evals_endpoints_and_auth(tmp_path: Path) -> None:
     assert bff_client.post("/api/rag-evals/search", json={"query": "CRISPR"}).status_code == 401
     assert bff_client.post("/api/rag-evals/bm25/tokenize", json={"text": "CRISPR"}).status_code == 401
 
-    headers = {"Authorization": "Bearer test-jwt"}
+    # Regular signed-in user receives 404 (admin endpoints stay invisible)
+    user_headers = {"Authorization": "Bearer user-jwt"}
+    assert bff_client.get("/api/rag-evals/overview", headers=user_headers).status_code == 404
+    assert bff_client.post("/api/rag-evals/bm25/tokenize", headers=user_headers, json={"text": "CRISPR"}).status_code == 404
+
+    headers = {"Authorization": "Bearer admin-jwt"}
     tok = bff_client.post("/api/rag-evals/bm25/tokenize", headers=headers, json={"text": "CRISPR-Cas9 in cells"}).json()
     assert "crispr-cas9" in tok["tokens"] and "in" in tok["removed_stopwords"]
 
@@ -521,18 +541,34 @@ def test_agents_overview_catalog_and_trace_agent_filtering(tmp_path: Path) -> No
                 ).encode("utf-8")
             }
 
+    from fastapi import HTTPException
+    from paper_core.auth import AuthenticatedUser
+
+    class _AgentsRoleVerifier:
+        verifies_cryptographically = True
+
+        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
+            if authorization == "Bearer admin-jwt":
+                return AuthenticatedUser(user_id="admin-1", email="admin@example.com")
+            if authorization == "Bearer user-jwt":
+                return AuthenticatedUser(user_id="user-1", email="user@example.com")
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
     bff_client = TestClient(
         create_bff_app(
             aws_region="eu-north-1",
             agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
             require_auth=True,
+            jwt_verifier=_AgentsRoleVerifier(),  # type: ignore[arg-type]
+            bootstrap_admin_user_ids={"admin-1"},
             agentcore_client=_AgentsFakeRuntime(),
             paper_store=store,
             trace_store=trace_store,
         )
     )
     assert bff_client.get("/api/agents").status_code == 401
-    headers = {"Authorization": "Bearer test-jwt"}
+    assert bff_client.get("/api/agents", headers={"Authorization": "Bearer user-jwt"}).status_code == 404
+    headers = {"Authorization": "Bearer admin-jwt"}
 
     first = bff_client.get("/api/agents", headers=headers)
     assert first.status_code == 200

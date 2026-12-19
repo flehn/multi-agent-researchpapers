@@ -74,6 +74,7 @@ def _make_bff_client(
         chat_store=LocalChatStore(tmp_path / "chats"),
         fact_store=LocalFactStore(tmp_path / "facts"),
         interest_store=LocalInterestStore(tmp_path / "interests"),
+        bootstrap_admin_user_ids={"signed-in-user-1"},
         unauth_rate_limit_per_min=unauth_limit,
         trusted_proxy_hops=trusted_proxy_hops,
     )

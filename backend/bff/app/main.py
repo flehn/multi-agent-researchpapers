@@ -22,6 +22,13 @@ import httpx
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import RedirectResponse, StreamingResponse
+from paper_core.admins import (
+    DEFAULT_ADMIN_GROUP_NAME,
+    AdminService,
+    AdminStore,
+    DynamoDBAdminStore,
+    LocalAdminStore,
+)
 from paper_core.agents_catalog import AgentsOverviewResponse
 from paper_core.auth import AuthenticatedUser, CognitoJwtVerifier, verify_origin_secret
 from paper_core.batch_jobs import (
@@ -402,6 +409,11 @@ def create_app(
     fact_store: FactStore | None = None,
     interest_store: InterestStore | None = None,
     image_store: GeneratedImageStore | None = None,
+    admin_store: AdminStore | None = None,
+    admin_service: AdminService | None = None,
+    cognito_client: Any | None = None,
+    bootstrap_admin_emails: set[str] | None = None,
+    bootstrap_admin_user_ids: set[str] | None = None,
     sqs_client: Any | None = None,
     logs_client: Any | None = None,
     auto_crawl_references: bool | None = None,
@@ -634,6 +646,28 @@ def create_app(
     else:
         interests = LocalInterestStore(os.getenv("DATA_DIR", "./data"))
 
+    if admin_store is not None:
+        admins_store: AdminStore = admin_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        admins_store = DynamoDBAdminStore(
+            table_name=os.environ["DYNAMODB_TABLE_NAME"],
+            region_name=region,
+        )
+    else:
+        admins_store = LocalAdminStore(os.getenv("DATA_DIR", "./data"))
+
+    admins_svc = admin_service or AdminService(
+        store=admins_store,
+        enforce_auth=enforce_auth,
+        cognito_user_pool_id=str(getattr(verifier, "user_pool_id", "") or ""),
+        admin_group_name=os.getenv("ADMIN_GROUP_NAME", DEFAULT_ADMIN_GROUP_NAME),
+        bootstrap_admin_emails=bootstrap_admin_emails,
+        bootstrap_admin_user_ids=bootstrap_admin_user_ids,
+        cognito_client=cognito_client,
+        region_name=region,
+    )
+    ingestion_dlq_url = os.getenv("INGESTION_DLQ_URL", "").strip()
+
     batch_max_concurrency = max(
         1, min(50, int(os.getenv("ASYNC_INGESTION_MAX_CONCURRENCY", "10")))
     )
@@ -776,6 +810,16 @@ def create_app(
         if not authorization or not authorization.strip():
             return None
         return verifier.authenticate(authorization)
+
+    def _require_admin(
+        authorization: str | None,
+        x_origin_verify: str | None = None,
+    ) -> AuthenticatedUser:
+        """Enforce admin access; returns 404 to non-admins so internal ops routes stay invisible."""
+        user = _authenticate(authorization, x_origin_verify)
+        if not admins_svc.is_admin(user):
+            raise HTTPException(status_code=404, detail="Not found.")
+        return user
 
     def _invoke_runtime(payload_dict: dict[str, Any], session_id: str | None = None) -> dict[str, Any]:
         runtime_session_id = _normalize_runtime_session_id(session_id)
@@ -2856,7 +2900,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> AgentsOverviewResponse:
         """Return live catalog of registered agents, tools, system prompts, and skills from AgentCore Runtime."""
-        user = _authenticate(authorization, x_origin_verify)
+        user = _require_admin(authorization, x_origin_verify)
         now = time.monotonic()
         cached = agents_overview_cache.get("data")
         if not refresh and isinstance(cached, AgentsOverviewResponse) and now < float(
@@ -2885,45 +2929,6 @@ def create_app(
         agents_overview_cache["expires_at"] = now + 60.0
         return overview
 
-    def _owned_job_ids_for_user(user_id: str) -> set[str]:
-        try:
-            jobs_for_user = batch_jobs.list_jobs(
-                **_filter_supported_kwargs(
-                    batch_jobs.list_jobs,
-                    {"user_id": user_id, "limit": 50, "include_anonymous": False},
-                )
-            )
-            return {j.job_id for j in jobs_for_user if j.job_id and j.user_id == user_id}
-        except Exception:
-            return set()
-
-    def _user_can_access_trace(
-        record: ExecutionTraceRecord,
-        user: AuthenticatedUser,
-        owned_job_ids: set[str] | None = None,
-    ) -> bool:
-        if not enforce_auth:
-            return True
-        rec_user = (record.user_id or "").strip()
-        if rec_user == user.user_id:
-            return True
-        if not rec_user or rec_user == "anonymous":
-            trace_job_id = _extract_trace_job_id(record)
-            if not trace_job_id:
-                return False
-            if owned_job_ids is not None:
-                return trace_job_id in owned_job_ids
-            job = batch_jobs.get_job(trace_job_id, include_items=False)
-            return job is not None and (job.user_id or "").strip() == user.user_id
-        return False
-
-    def _assert_trace_owner(record: ExecutionTraceRecord, user: AuthenticatedUser) -> None:
-        if not _user_can_access_trace(record, user):
-            raise HTTPException(
-                status_code=403,
-                detail="Forbidden: you do not have access to this execution trace.",
-            )
-
     @app.get("/api/traces", response_model=list[ExecutionTraceRecord])
     @app.get("/traces", response_model=list[ExecutionTraceRecord])
     def list_traces(
@@ -2932,10 +2937,11 @@ def create_app(
         action: str | None = None,
         status: str | None = None,
         job_id: str | None = None,
+        user_id: str | None = None,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[ExecutionTraceRecord]:
-        user = _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         capped = max(1, min(limit, 100))
         cleaned_agent = (agent or "").strip()
         if cleaned_agent.lower() == "all":
@@ -2947,22 +2953,18 @@ def create_app(
         if cleaned_status.lower() == "all":
             cleaned_status = ""
         cleaned_job_id = (job_id or "").strip()
+        cleaned_user_id = (user_id or "").strip()
+        if cleaned_user_id.lower() == "all":
+            cleaned_user_id = ""
 
-        if cleaned_job_id and enforce_auth:
-            target_job = batch_jobs.get_job(cleaned_job_id, include_items=False)
-            if target_job is not None:
-                _assert_job_owner(target_job, user)
-
-        owned_job_ids = _owned_job_ids_for_user(user.user_id) if enforce_auth else None
         raw_kwargs: dict[str, Any] = {
             "limit": capped,
             "agent": cleaned_agent or None,
             "action": cleaned_action or None,
             "status": cleaned_status or None,
             "job_id": cleaned_job_id or None,
+            "user_id": cleaned_user_id or None,
         }
-        if enforce_auth and not cleaned_job_id and not owned_job_ids:
-            raw_kwargs["user_id"] = user.user_id
 
         supported_kwargs = _filter_supported_kwargs(traces.list_traces, raw_kwargs)
         needs_post_filter = (
@@ -2970,7 +2972,7 @@ def create_app(
             or (bool(cleaned_action) and "action" not in supported_kwargs)
             or (bool(cleaned_status) and "status" not in supported_kwargs)
             or (bool(cleaned_job_id) and "job_id" not in supported_kwargs)
-            or (enforce_auth and "user_id" not in supported_kwargs)
+            or (bool(cleaned_user_id) and "user_id" not in supported_kwargs)
         )
         if needs_post_filter:
             supported_kwargs["limit"] = max(capped * 2, 100)
@@ -2978,12 +2980,11 @@ def create_app(
         items = traces.list_traces(**supported_kwargs)
         filtered: list[ExecutionTraceRecord] = []
         for record in items:
-            if not _user_can_access_trace(record, user, owned_job_ids):
-                continue
             if not record.matches_filters(
                 action=cleaned_action or None,
                 agent=cleaned_agent or None,
                 status=cleaned_status or None,
+                user_id=cleaned_user_id or None,
             ):
                 continue
             if cleaned_job_id and not (
@@ -3003,11 +3004,10 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> ExecutionTraceRecord:
-        user = _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         record = traces.get(trace_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
-        _assert_trace_owner(record, user)
         return record
 
     @app.get("/api/traces/{trace_id}/timeline", response_model=TraceTimelineResponse)
@@ -3018,11 +3018,10 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> TraceTimelineResponse:
-        user = _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         record = traces.get(trace_id)
         if record is None:
             raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
-        _assert_trace_owner(record, user)
         timeline_kwargs = _filter_supported_kwargs(
             build_trace_timeline,
             {
@@ -3063,7 +3062,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
-        _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
         return await ddb_store.abuild_rag_evals_overview(
@@ -3083,7 +3082,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> list[RagSearchTrace]:
         """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
-        _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         return await ddb_store.alist_rag_searches(limit=max(1, min(limit, 100)))
 
@@ -3095,7 +3094,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> RagSearchTrace:
         """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
-        _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         cleaned = payload.query.strip()
         if not cleaned:
@@ -3130,7 +3129,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
-        _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         return await ddb_store.aanalyze_bm25_query(payload.text)
 
@@ -3151,7 +3150,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Idempotently backfill existing DynamoDB library/papers vectors into in-VPC OpenSearch."""
-        _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         engine = getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
         if engine is None or getattr(engine, "backend_name", "") != "opensearch":
@@ -3208,7 +3207,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Return OpenSearch backfill task status and live OpenSearch index document count."""
-        _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         engine = getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
         doc_count: int | None = None
@@ -3233,7 +3232,7 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, dict[str, Any]]:
         """Return all non-secret infrastructure and runtime variables for observability."""
-        _authenticate(authorization, x_origin_verify)
+        _require_admin(authorization, x_origin_verify)
         provider = os.getenv("MODEL_PROVIDER", "openrouter").lower()
         openrouter_model = canonicalize_model_id(
             os.getenv("OPENROUTER_MODEL_ID", DEFAULT_MAIN_MODEL_ID)
@@ -3377,6 +3376,7 @@ def create_app(
 
     try:
         from .account_routes import register_account_routes
+        from .admin_routes import register_admin_routes
     except ImportError:
         import sys as _sys
 
@@ -3384,12 +3384,27 @@ def create_app(
         if _bff_dir not in _sys.path:
             _sys.path.insert(0, _bff_dir)
         from account_routes import register_account_routes  # type: ignore[no-redef]
+        from admin_routes import register_admin_routes  # type: ignore[no-redef]
 
     register_account_routes(
         app,
         authenticate=_authenticate,
         chats=chats,
         interests=interests,
+    )
+    register_admin_routes(
+        app,
+        authenticate=_authenticate,
+        require_admin=_require_admin,
+        admin_service=admins_svc,
+        traces=traces,
+        batch_jobs=batch_jobs,
+        sqs_client=sqs,
+        environment=os.getenv("ENVIRONMENT", "dev"),
+        aws_region=region,
+        ingestion_queue_url=ingestion_queue_url,
+        ingestion_dlq_url=ingestion_dlq_url,
+        max_concurrency=batch_max_concurrency,
     )
 
     return app

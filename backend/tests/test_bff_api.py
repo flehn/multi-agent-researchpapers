@@ -190,7 +190,8 @@ def test_bff_auth_endpoints_and_session_id_padding(tmp_path: Path) -> None:
         sse_text = "".join(sse_res.iter_text())
     assert '"type":"thinking"' in sse_text and "Streamed: Stream this!" in sse_text
     assert len(client.get("/api/papers", headers=headers).json()) == 1
-    assert len(client.get("/api/traces", headers=headers).json()) == 1
+    # Non-admin / anonymous bearer tokens cannot see admin-only traces (returns 404 stealthily)
+    assert client.get("/api/traces", headers=headers).status_code == 404
 
 
 def test_bff_unbuffered_sse_and_streaming_ingestion_forwarding(tmp_path: Path) -> None:
@@ -625,22 +626,15 @@ def test_bff_idor_protection_jobs_delete_and_traces(tmp_path: Path) -> None:
     assert del_own.status_code == 200 and del_own.json()["deleted"] is True
     assert store.get("paper-alice") is None
 
-    # 3. Trace list, detail, timeline, and job_id filter IDOR protection
-    alice_traces = client.get("/api/traces", headers=alice_h)
-    assert alice_traces.status_code == 200
-    assert {t["trace_id"] for t in alice_traces.json()} == {"tr-alice", "tr-crawl-alice"}
-
-    assert client.get("/api/traces/tr-bob", headers=alice_h).status_code == 403
-    assert client.get("/api/traces/tr-bob/timeline?include_cloudwatch=false", headers=alice_h).status_code == 403
-    assert client.get("/api/traces/tr-crawl-bob", headers=alice_h).status_code == 403
-    assert client.get("/api/traces/tr-anon-orphan", headers=alice_h).status_code == 403
-    assert client.get(f"/api/traces?job_id={job_bob.job_id}", headers=alice_h).status_code == 403
-
-    assert client.get("/api/traces/tr-crawl-alice", headers=alice_h).status_code == 200
-    assert client.get("/api/traces/tr-crawl-alice/timeline?include_cloudwatch=false", headers=alice_h).status_code == 200
-    by_job = client.get(f"/api/traces?job_id={job_alice.job_id}", headers=alice_h)
-    assert by_job.status_code == 200
-    assert [t["trace_id"] for t in by_job.json()] == ["tr-crawl-alice"]
+    # 3. Trace list, detail, timeline, and job_id filter are admin-only (stealth 404 for normal users)
+    assert client.get("/api/traces", headers=alice_h).status_code == 404
+    assert client.get("/api/traces/tr-bob", headers=alice_h).status_code == 404
+    assert client.get("/api/traces/tr-bob/timeline?include_cloudwatch=false", headers=alice_h).status_code == 404
+    assert client.get("/api/traces/tr-crawl-bob", headers=alice_h).status_code == 404
+    assert client.get("/api/traces/tr-anon-orphan", headers=alice_h).status_code == 404
+    assert client.get(f"/api/traces?job_id={job_bob.job_id}", headers=alice_h).status_code == 404
+    assert client.get("/api/traces/tr-crawl-alice", headers=alice_h).status_code == 404
+    assert client.get("/api/traces/tr-crawl-alice/timeline?include_cloudwatch=false", headers=alice_h).status_code == 404
 
 
 def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_path: Path) -> None:
