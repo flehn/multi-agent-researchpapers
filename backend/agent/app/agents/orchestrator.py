@@ -87,6 +87,7 @@ from app.agents.decisions import (
     GoalCompletionDecision,
     IngestionGateDecision,
     QueryRoutingDecision,
+    SearchFollowUpMode,
     extract_verifiable_claims_from_structured_answer,
 )
 from app.agents.download_agent import (
@@ -128,6 +129,7 @@ from app.agents.tools import (
     build_paper_reader_tools,
     build_paper_search_tools,
 )
+from app.agents.web_search_tool import build_web_search_tool
 from app.config import Settings
 from app.loop.hooks import (
     AgentLoopTracerPlugin,
@@ -186,12 +188,15 @@ def _should_attach_paper_search_mcp(
     *,
     routing: QueryRoutingDecision | None = None,
     images: list[dict[str, Any]] | None = None,
+    search_mode: SearchFollowUpMode | None = None,
 ) -> bool:
     """Only attach the 18-tool paper-search MCP server when external discovery/ingestion is needed.
 
     Avoids both the 7-22s cold-start stdio subprocess spawn and ~9k extra tool-schema tokens on
     standard paper-library Q&A and chat turns.
     """
+    if search_mode == "academic":
+        return True
     if images:
         return True
     if routing is not None:
@@ -1518,6 +1523,7 @@ class AgentSystemFactory:
         active_sandbox: Sandbox | None,
         inline_pdf_bytes: bool = True,
         include_paper_search_mcp: bool = True,
+        include_web_search_tool: bool = False,
     ) -> list[Any]:
         """Assemble Q&A tools including Strands notebook and strictly sandboxed python_repl."""
         tools: list[Any] = [
@@ -1558,6 +1564,13 @@ class AgentSystemFactory:
                     scihub_mcp_client=self._scihub_mcp_client,
                     decision_service=self.decision_service,
                     default_source_label="Chat paper batch",
+                )
+            )
+        if include_web_search_tool and self.settings.enable_web_search:
+            tools.append(
+                build_web_search_tool(
+                    settings=self.settings,
+                    model_factory=self.model_factory,
                 )
             )
         if self.settings.enable_web_fetch:
@@ -4799,6 +4812,128 @@ class AgentSystemFactory:
             )
             return None
 
+    def _detect_external_search_usage(
+        self,
+        wm: SharedWorkingMemory,
+        search_mode: SearchFollowUpMode | None = None,
+    ) -> tuple[bool, bool]:
+        """Return ``(used_web_search, used_external_academic_search)`` for the current turn."""
+        used_web = search_mode == "web"
+        used_academic = search_mode == "academic"
+        mcp_prefix = f"{self.settings.paper_search_mcp_prefix.strip() or 'paper_search'}_"
+        scihub_prefix = f"{self.settings.scihub_mcp_prefix.strip() or 'scihub'}_"
+        for entry in wm.get_trace():
+            if entry.event_name != "BeforeToolsEvent":
+                continue
+            raw_tools = entry.details.get("tools") if isinstance(entry.details, dict) else None
+            if not isinstance(raw_tools, list):
+                continue
+            for raw_name in raw_tools:
+                name = str(raw_name or "").strip()
+                if not name:
+                    continue
+                if name in {"search_web", "web_fetch", "google_search"}:
+                    used_web = True
+                if name.startswith((mcp_prefix, scihub_prefix)):
+                    used_academic = True
+        return used_web, used_academic
+
+    async def _run_answer_sufficiency_bounded(
+        self,
+        wm: SharedWorkingMemory,
+        *,
+        prompt: str,
+        answer: str,
+        cited_paper_ids: list[str],
+        structured_answer: StructuredAnswer | None,
+        search_mode: SearchFollowUpMode | None = None,
+    ) -> dict[str, Any] | None:
+        """Fail-open, timeout-bounded answer sufficiency & suggested follow-up action check."""
+        if (
+            not self.settings.enable_decision_model
+            or not self.settings.enable_answer_sufficiency_check
+            or _is_trivial_non_rag_prompt(prompt)
+        ):
+            return None
+
+        evaluate_fn = getattr(self.decision_service, "evaluate_answer_sufficiency", None)
+        if not callable(evaluate_fn):
+            return None
+
+        parts: list[str] = []
+        confidence_level: str | None = None
+        if structured_answer is not None:
+            confidence_level = str(structured_answer.confidence_level or "") or None
+            if structured_answer.short_answer.strip():
+                parts.append(structured_answer.short_answer.strip())
+            if structured_answer.confidence_summary.strip():
+                parts.append(f"Evidence check: {structured_answer.confidence_summary.strip()}")
+            if structured_answer.caveats:
+                parts.append("Caveats: " + "; ".join(structured_answer.caveats[:4]))
+        cleaned_answer = (answer or "").strip()
+        if cleaned_answer and (not parts or cleaned_answer not in parts[0]):
+            parts.append(cleaned_answer)
+        combined_answer = "\n\n".join(parts).strip()
+        if not combined_answer:
+            return None
+
+        used_web, used_academic = self._detect_external_search_usage(wm, search_mode=search_mode)
+        web_available = bool(self.settings.enable_web_search)
+        academic_available = bool(
+            self.settings.enable_paper_search_mcp
+            and (
+                self._paper_search_mcp_client is not None
+                or self.settings.paper_search_mcp_transport == "stdio"
+                or bool(self.settings.paper_search_mcp_url.strip())
+            )
+        )
+
+        try:
+            decision = await asyncio.wait_for(
+                evaluate_fn(
+                    user_prompt=prompt,
+                    answer_text=combined_answer,
+                    confidence_level=confidence_level,
+                    cited_paper_count=len(cited_paper_ids),
+                    used_external_academic_search=used_academic,
+                    used_web_search=used_web,
+                    web_search_available=web_available,
+                    academic_search_available=academic_available,
+                ),
+                timeout=self.settings.answer_sufficiency_timeout_seconds,
+            )
+        except TimeoutError:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "AnswerSufficiencyFallback",
+                error=(
+                    f"Answer sufficiency check exceeded "
+                    f"{self.settings.answer_sufficiency_timeout_seconds:.1f}s timeout."
+                ),
+            )
+            return None
+        except Exception as exc:
+            wm.record_trace(
+                "decision_model",
+                "middleware",
+                "AnswerSufficiencyFallback",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return None
+
+        if decision is None:
+            return None
+
+        payload = decision.to_dict()
+        wm.record_trace(
+            "decision_model",
+            "middleware",
+            "AnswerSufficiencyDecision",
+            **payload,
+        )
+        return payload
+
     def _make_memory_sinks(
         self,
         wm: SharedWorkingMemory,
@@ -5000,9 +5135,27 @@ class AgentSystemFactory:
         *,
         routing: QueryRoutingDecision | None,
         paper_ids: list[str] | None,
+        search_mode: SearchFollowUpMode | None = None,
     ) -> str:
         effective = prompt
-        if routing is not None and routing.route == "web_research":
+        if search_mode == "web":
+            effective = (
+                f"{effective}\n\n"
+                "[Requested follow-up action (search_mode=web): The user clicked 'Search Internet'. "
+                "Search the live internet using `search_web` (or your built-in Google Search grounding) "
+                "and `web_fetch(url)` if needed to answer their question thoroughly. Clearly distinguish "
+                "external web findings from the user's paper library and cite source URLs.]"
+            )
+        elif search_mode == "academic":
+            effective = (
+                f"{effective}\n\n"
+                "[Requested follow-up action (search_mode=academic): The user clicked 'Search Academic Papers'. "
+                "Use your external `paper_search_*` MCP tools (arXiv, PubMed, Semantic Scholar, OpenAlex, "
+                "Crossref, etc.) to search external academic databases for relevant papers on this topic. "
+                "Summarize the most relevant findings with titles, years, authors, and DOIs/URLs, and note "
+                "which papers can be ingested into their library.]"
+            )
+        elif routing is not None and routing.route == "web_research":
             effective = (
                 f"{effective}\n\n"
                 "[Context from Gemini Decision 1 Router (route=web_research): "
@@ -5057,6 +5210,7 @@ class AgentSystemFactory:
         images: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
         deep_mode: bool = False,
+        search_mode: SearchFollowUpMode | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -5088,7 +5242,7 @@ class AgentSystemFactory:
             else self.settings.request_timeout_seconds
         )
         active_sandbox: Sandbox | None = None
-        _, effective_model_id = self.model_factory.resolve_effective_model(
+        effective_provider, effective_model_id = self.model_factory.resolve_effective_model(
             role="orchestrator",
             model_id_override=model_id,
         )
@@ -5133,6 +5287,7 @@ class AgentSystemFactory:
                 prompt,
                 routing=routing,
                 paper_ids=paper_ids,
+                search_mode=search_mode,
             )
             if routing is not None:
                 record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
@@ -5142,6 +5297,12 @@ class AgentSystemFactory:
                 prompt,
                 routing=routing,
                 images=images,
+                search_mode=search_mode,
+            )
+            include_web_search_tool = (
+                search_mode == "web"
+                and self.settings.enable_web_search
+                and effective_provider != "gemini"
             )
             tools = self._build_qa_tools(
                 paper_ids=paper_ids,
@@ -5149,6 +5310,7 @@ class AgentSystemFactory:
                 active_sandbox=active_sandbox,
                 inline_pdf_bytes=inline_pdf_bytes,
                 include_paper_search_mcp=include_mcp,
+                include_web_search_tool=include_web_search_tool,
             )
             preactivated: list[str] | None = None
             if routing is not None:
@@ -5303,18 +5465,29 @@ class AgentSystemFactory:
             if goal_summary is not None:
                 decisions_payload["goal_completion"] = goal_summary
             safety_blocked_reason = wm.get("safety_blocked_reason")
-            claim_verif = (
-                None
-                if safety_blocked_reason
-                else await self._run_claim_verification_bounded(
-                    wm,
-                    answer=answer,
-                    cited_paper_ids=cited_paper_ids,
-                    structured_answer=structured_answer,
+            if safety_blocked_reason:
+                claim_verif, answer_sufficiency = None, None
+            else:
+                claim_verif, answer_sufficiency = await asyncio.gather(
+                    self._run_claim_verification_bounded(
+                        wm,
+                        answer=answer,
+                        cited_paper_ids=cited_paper_ids,
+                        structured_answer=structured_answer,
+                    ),
+                    self._run_answer_sufficiency_bounded(
+                        wm,
+                        prompt=prompt,
+                        answer=answer,
+                        cited_paper_ids=cited_paper_ids,
+                        structured_answer=structured_answer,
+                        search_mode=search_mode,
+                    ),
                 )
-            )
             if claim_verif is not None:
                 decisions_payload["claim_verification"] = claim_verif
+            if answer_sufficiency is not None:
+                decisions_payload["answer_sufficiency"] = answer_sufficiency
             if decisions_payload:
                 metrics_summary["decisions"] = decisions_payload
 
@@ -5452,6 +5625,7 @@ class AgentSystemFactory:
             "lookup_open_access_pdf": "Searching open-access PDFs",
             "download_and_preview_paper": "Downloading & previewing paper",
             "save_paper": "Saving & indexing paper + figures in DynamoDBStorage",
+            "search_web": "Searching the internet (Google Search)",
             "web_fetch": "Fetching web research page",
             "notebook": "Updating research notebook",
             "todo_write": "Updating goal task checklist",
@@ -5545,6 +5719,9 @@ class AgentSystemFactory:
         if tool_name == "save_paper":
             title = str(tool_input.get("title") or "").strip()
             return f"Saving '{title[:90]}'" if title else "Saving extracted paper"
+        if tool_name == "search_web":
+            query = str(tool_input.get("query") or "").strip()
+            return f"Searching web: {query[:90]}" if query else "Searching the internet"
         if tool_name == "lookup_open_access_pdf":
             query = str(tool_input.get("query") or tool_input.get("doi") or "").strip()
             return f"Searching OA PDF: {query[:90]}" if query else "Searching open-access PDFs"
@@ -5560,6 +5737,7 @@ class AgentSystemFactory:
         images: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
         deep_mode: bool = False,
+        search_mode: SearchFollowUpMode | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -5590,7 +5768,7 @@ class AgentSystemFactory:
             if deep_mode
             else self.settings.request_timeout_seconds
         )
-        _, effective_model_id = self.model_factory.resolve_effective_model(
+        effective_provider, effective_model_id = self.model_factory.resolve_effective_model(
             role="orchestrator",
             model_id_override=model_id,
         )
@@ -5711,6 +5889,7 @@ class AgentSystemFactory:
                 prompt,
                 routing=routing,
                 paper_ids=paper_ids,
+                search_mode=search_mode,
             )
             if routing is not None:
                 record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
@@ -5733,6 +5912,12 @@ class AgentSystemFactory:
                 prompt,
                 routing=routing,
                 images=images,
+                search_mode=search_mode,
+            )
+            include_web_search_tool = (
+                search_mode == "web"
+                and self.settings.enable_web_search
+                and effective_provider != "gemini"
             )
             tools = self._build_qa_tools(
                 paper_ids=paper_ids,
@@ -5740,6 +5925,7 @@ class AgentSystemFactory:
                 active_sandbox=active_sandbox,
                 inline_pdf_bytes=inline_pdf_bytes,
                 include_paper_search_mcp=include_mcp,
+                include_web_search_tool=include_web_search_tool,
             )
             preactivated: list[str] | None = None
             if routing is not None:
@@ -6071,18 +6257,29 @@ class AgentSystemFactory:
             if goal_summary is not None:
                 decisions_payload["goal_completion"] = goal_summary
             safety_blocked_reason = wm.get("safety_blocked_reason")
-            claim_verif = (
-                None
-                if safety_blocked_reason
-                else await self._run_claim_verification_bounded(
-                    wm,
-                    answer=answer,
-                    cited_paper_ids=cited_paper_ids,
-                    structured_answer=structured_answer,
+            if safety_blocked_reason:
+                claim_verif, answer_sufficiency = None, None
+            else:
+                claim_verif, answer_sufficiency = await asyncio.gather(
+                    self._run_claim_verification_bounded(
+                        wm,
+                        answer=answer,
+                        cited_paper_ids=cited_paper_ids,
+                        structured_answer=structured_answer,
+                    ),
+                    self._run_answer_sufficiency_bounded(
+                        wm,
+                        prompt=prompt,
+                        answer=answer,
+                        cited_paper_ids=cited_paper_ids,
+                        structured_answer=structured_answer,
+                        search_mode=search_mode,
+                    ),
                 )
-            )
             if claim_verif is not None:
                 decisions_payload["claim_verification"] = claim_verif
+            if answer_sufficiency is not None:
+                decisions_payload["answer_sufficiency"] = answer_sufficiency
             if decisions_payload:
                 metrics_summary["decisions"] = decisions_payload
 

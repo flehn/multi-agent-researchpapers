@@ -439,6 +439,7 @@ def create_app(
         images: list[dict[str, Any]] | None = None,
         model_id: str | None = None,
         deep_mode: bool = False,
+        search_mode: Literal["web", "academic"] | None = None,
     ) -> StreamingResponse:
         return _sse_from_event_stream(
             system.invoke_stream(
@@ -449,6 +450,7 @@ def create_app(
                 images=images,
                 model_id=model_id,
                 deep_mode=deep_mode,
+                search_mode=search_mode,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -864,6 +866,10 @@ def create_app(
         _, resolved_model_id = cfg.resolve_model(selected_model_id)
 
         deep_mode = bool(payload.deep_mode or payload.metadata.get("deep_mode"))
+        raw_search_mode = str(payload.metadata.get("search_mode") or "").strip().lower()
+        search_mode: Literal["web", "academic"] | None = (
+            raw_search_mode if raw_search_mode in {"web", "academic"} else None
+        )
         if wants_stream:
             return _sse_stream_response(
                 prompt=prompt,
@@ -873,6 +879,7 @@ def create_app(
                 images=decoded_images or None,
                 model_id=selected_model_id,
                 deep_mode=deep_mode,
+                search_mode=search_mode,
             )
 
         try:
@@ -884,6 +891,7 @@ def create_app(
                 images=decoded_images or None,
                 model_id=selected_model_id,
                 deep_mode=deep_mode,
+                search_mode=search_mode,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -950,6 +958,10 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         deep_mode = bool(payload.deep_mode or payload.metadata.get("deep_mode"))
+        raw_search_mode = str(payload.metadata.get("search_mode") or "").strip().lower()
+        search_mode: Literal["web", "academic"] | None = (
+            raw_search_mode if raw_search_mode in {"web", "academic"} else None
+        )
         return _sse_stream_response(
             prompt=prompt,
             user_id=user_id,
@@ -958,6 +970,7 @@ def create_app(
             images=decoded_images or None,
             model_id=selected_model_id,
             deep_mode=deep_mode,
+            search_mode=search_mode,
         )
 
     @app.get("/config")

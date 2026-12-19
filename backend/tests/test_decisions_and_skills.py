@@ -542,3 +542,315 @@ def test_ci_system_prompt_budget_with_github_actions_paths(tmp_path: Path) -> No
     estimated_ci_len = len(sp) + sp.count(local_root) * extra_per_skill
     assert estimated_ci_len < 3500, f"CI system prompt budget exceeded: {estimated_ci_len} >= 3500"
 
+
+@pytest.mark.asyncio
+async def test_evaluate_answer_sufficiency_proposes_both_search_actions_when_missing_from_library() -> None:
+    """When the library lacks a topic, Gemini Decision proposes both Search Internet and Search Academic Papers."""
+    captured_questions: list[dict[str, Any]] = []
+
+    async def fake_create(*, model: str, input: Any, questions: dict[str, Any]) -> Any:
+        captured_questions.append(questions)
+        return SimpleNamespace(
+            answers={
+                "query_sufficiently_answered": SimpleNamespace(type="noul", noul=0.22, confidence=0.84),
+                "missing_from_library": SimpleNamespace(type="noul", noul=0.94, confidence=0.94),
+                "suggest_web_search": SimpleNamespace(type="noul", noul=0.88, confidence=0.88),
+                "suggest_academic_search": SimpleNamespace(type="noul", noul=0.91, confidence=0.91),
+            }
+        )
+
+    cfg = Settings(model_provider="gemini", gemini_api_key="test-key")
+    svc = GeminiDecisionService(cfg, ModelProviderFactory(cfg))
+    svc._client = SimpleNamespace(aio=SimpleNamespace(decisions=SimpleNamespace(create=fake_create)))
+
+    decision = await svc.evaluate_answer_sufficiency(
+        user_prompt="Do we have any papers on quantum error correction in our database?",
+        answer_text="No, your paper library does not currently contain any papers on quantum error correction.",
+        confidence_level="insufficient",
+        cited_paper_count=0,
+    )
+    assert decision is not None
+    assert decision.sufficient is False
+    assert decision.missing_from_library is True
+    assert decision.suggest_web_search is True
+    assert decision.suggest_academic_search is True
+    assert [a.kind for a in decision.suggested_actions] == [
+        "search_internet",
+        "search_academic_papers",
+    ]
+    assert decision.suggested_actions[0].label == "Search Internet"
+    assert decision.suggested_actions[0].search_mode == "web"
+    assert "quantum error correction" in decision.suggested_actions[0].prompt.lower()
+    assert decision.suggested_actions[1].label == "Search Academic Papers"
+    assert decision.suggested_actions[1].search_mode == "academic"
+    assert captured_questions and set(captured_questions[0]) == {
+        "query_sufficiently_answered",
+        "missing_from_library",
+        "suggest_web_search",
+        "suggest_academic_search",
+    }
+
+
+@pytest.mark.asyncio
+async def test_evaluate_answer_sufficiency_suppresses_used_search_and_sufficient_answers() -> None:
+    """Already-used search modes and fully answered library questions do not emit redundant buttons."""
+
+    async def fake_create_high(*, model: str, input: Any, questions: dict[str, Any]) -> Any:
+        return SimpleNamespace(
+            answers={
+                "query_sufficiently_answered": SimpleNamespace(type="noul", noul=0.35, confidence=0.75),
+                "missing_from_library": SimpleNamespace(type="noul", noul=0.85, confidence=0.85),
+                "suggest_web_search": SimpleNamespace(type="noul", noul=0.90, confidence=0.90),
+                "suggest_academic_search": SimpleNamespace(type="noul", noul=0.86, confidence=0.86),
+            }
+        )
+
+    cfg = Settings(model_provider="gemini", gemini_api_key="test-key")
+    svc = GeminiDecisionService(cfg, ModelProviderFactory(cfg))
+    svc._client = SimpleNamespace(aio=SimpleNamespace(decisions=SimpleNamespace(create=fake_create_high)))
+
+    # If web search already ran, only Search Academic Papers should be proposed
+    after_web = await svc.evaluate_answer_sufficiency(
+        user_prompt="Search the internet for: quantum error correction",
+        answer_text="Web summary found, though no papers are in your local library yet.",
+        used_web_search=True,
+        used_external_academic_search=False,
+    )
+    assert after_web is not None
+    assert [a.kind for a in after_web.suggested_actions] == ["search_academic_papers"]
+    # Follow-up prompt strips previous prefix cleanly
+    assert not after_web.suggested_actions[0].prompt.lower().startswith(
+        "search external academic databases (arxiv, pubmed, semantic scholar, openalex) for papers on: search the internet"
+    )
+
+    # If both already ran or capabilities are disabled, emit no buttons
+    disabled = await svc.evaluate_answer_sufficiency(
+        user_prompt="Quantum error correction?",
+        answer_text="Not in library.",
+        web_search_available=False,
+        academic_search_available=False,
+    )
+    assert disabled is not None
+    assert disabled.suggested_actions == []
+
+    # Sufficient library answer produces no buttons
+    async def fake_create_sufficient(*, model: str, input: Any, questions: dict[str, Any]) -> Any:
+        return SimpleNamespace(
+            answers={
+                "query_sufficiently_answered": SimpleNamespace(type="noul", noul=0.95, confidence=0.95),
+                "missing_from_library": SimpleNamespace(type="noul", noul=0.04, confidence=0.96),
+                "suggest_web_search": SimpleNamespace(type="noul", noul=0.08, confidence=0.92),
+                "suggest_academic_search": SimpleNamespace(type="noul", noul=0.10, confidence=0.90),
+            }
+        )
+
+    svc._client = SimpleNamespace(aio=SimpleNamespace(decisions=SimpleNamespace(create=fake_create_sufficient)))
+    ok = await svc.evaluate_answer_sufficiency(
+        user_prompt="Summarize the LoRA paper in my library.",
+        answer_text="LoRA freezes pretrained weights and injects low-rank matrices.",
+        confidence_level="strong",
+        cited_paper_count=1,
+    )
+    assert ok is not None
+    assert ok.sufficient is True
+    assert ok.missing_from_library is False
+    assert ok.suggested_actions == []
+
+
+def test_answer_sufficiency_and_search_mode_parity_in_endpoints(tmp_path: Path) -> None:
+    """Both /invocations and /invocations/stream return answer_sufficiency and honor search_mode metadata."""
+    from app.agents.decisions import (
+        AnswerSufficiencyDecision,
+        SuggestedAction,
+        build_follow_up_action_prompt,
+    )
+
+    class SufficiencyStubDecision(StubDecisionService):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sufficiency_calls: list[dict[str, Any]] = []
+
+        async def evaluate_answer_sufficiency(
+            self,
+            *,
+            user_prompt: str,
+            answer_text: str,
+            confidence_level: str | None = None,
+            cited_paper_count: int = 0,
+            used_external_academic_search: bool = False,
+            used_web_search: bool = False,
+            web_search_available: bool = True,
+            academic_search_available: bool = True,
+        ) -> AnswerSufficiencyDecision | None:
+            self.sufficiency_calls.append(
+                {
+                    "user_prompt": user_prompt,
+                    "used_web_search": used_web_search,
+                    "used_external_academic_search": used_external_academic_search,
+                }
+            )
+            actions: list[SuggestedAction] = []
+            if web_search_available and not used_web_search:
+                actions.append(
+                    SuggestedAction(
+                        action_id="search_internet",
+                        kind="search_internet",
+                        label="Search Internet",
+                        description="Look up live web results via Google Search",
+                        prompt=build_follow_up_action_prompt(user_prompt, "search_internet"),
+                        search_mode="web",
+                        probability=0.91,
+                        confidence=0.90,
+                    )
+                )
+            if academic_search_available and not used_external_academic_search:
+                actions.append(
+                    SuggestedAction(
+                        action_id="search_academic_papers",
+                        kind="search_academic_papers",
+                        label="Search Academic Papers",
+                        description="Search arXiv, PubMed, Semantic Scholar & OpenAlex",
+                        prompt=build_follow_up_action_prompt(user_prompt, "search_academic_papers"),
+                        search_mode="academic",
+                        probability=0.89,
+                        confidence=0.88,
+                    )
+                )
+            return AnswerSufficiencyDecision(
+                sufficient=False,
+                sufficient_prob=0.20,
+                sufficient_confidence=0.85,
+                missing_from_library=True,
+                missing_from_library_prob=0.95,
+                missing_from_library_confidence=0.95,
+                suggest_web_search=bool(not used_web_search),
+                suggest_web_search_prob=0.91,
+                suggest_web_search_confidence=0.90,
+                suggest_academic_search=bool(not used_external_academic_search),
+                suggest_academic_search_prob=0.89,
+                suggest_academic_search_confidence=0.88,
+                suggested_actions=actions,
+                reason="Library lacked coverage for this question; proposing external search follow-up.",
+                latency_ms=140,
+            )
+
+    cfg = Settings(
+        data_dir=str(tmp_path),
+        model_provider="openrouter",
+        openrouter_api_key="or-test-key",
+        enable_decision_model=True,
+        enable_web_search=True,
+        enable_paper_search_mcp=True,
+    )
+    store = create_local_dynamodb_paper_store(tmp_path)
+    traces = LocalTraceStore(tmp_path)
+    seen_tools_by_call: list[list[str]] = []
+    seen_prompts: list[str] = []
+
+    def responder(messages: Any, tool_specs: list[Any], sys_prompt: str) -> dict[str, Any]:
+        seen_tools_by_call.append([str(t.get("name", "")) for t in tool_specs])
+        prompt_text, _ = latest_turn_prompt_and_results(messages)
+        seen_prompts.append(prompt_text)
+        return {"text": "We do not have any papers about cold fusion in your library."}
+
+    decision_stub = SufficiencyStubDecision()
+    system = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        trace_store=traces,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
+        decision_service=decision_stub,
+        paper_search_mcp_client=None,
+        scihub_mcp_client=None,
+    )
+    client = TestClient(create_app(settings=cfg, paper_store=store, trace_store=traces, agent_system=system))
+
+    # 1. Non-streaming invocation returns answer_sufficiency with both suggested actions
+    res = client.post(
+        "/invocations",
+        json={"prompt": "Do we have any papers on cold fusion?", "session_id": "sess-suff-1", "user_id": "u1"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    suff = body["decisions"]["answer_sufficiency"]
+    assert suff["missing_from_library"] is True
+    assert [a["kind"] for a in suff["suggested_actions"]] == [
+        "search_internet",
+        "search_academic_papers",
+    ]
+    assert "search_web" not in seen_tools_by_call[-1]
+    assert any(ev["event_name"] == "AnswerSufficiencyDecision" for ev in body["loop_trace"])
+
+    # 2. Streaming follow-up with metadata={"search_mode": "web"} attaches search_web on OpenRouter
+    #    and suppresses duplicate Search Internet button
+    with client.stream(
+        "POST",
+        "/invocations/stream",
+        json={
+            "prompt": "Search the internet for: Do we have any papers on cold fusion?",
+            "session_id": "sess-suff-1",
+            "user_id": "u1",
+            "metadata": {"search_mode": "web"},
+        },
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        done_payload: dict[str, Any] | None = None
+        for line in stream_resp.iter_lines():
+            if line.startswith("data: "):
+                ev = json.loads(line[6:])
+                if ev.get("type") == "done":
+                    done_payload = ev
+        assert done_payload is not None
+        stream_suff = done_payload["decisions"]["answer_sufficiency"]
+        assert [a["kind"] for a in stream_suff["suggested_actions"]] == ["search_academic_papers"]
+    assert "search_web" in seen_tools_by_call[-1]
+    assert "search_mode=web" in seen_prompts[-1]
+    assert decision_stub.sufficiency_calls[-1]["used_web_search"] is True
+
+    # 3. Academic search follow-up passes search_mode=academic directive and suppresses academic button
+    res_acad = client.post(
+        "/invocations",
+        json={
+            "prompt": "Search external academic databases for papers on: cold fusion",
+            "session_id": "sess-suff-1",
+            "user_id": "u1",
+            "metadata": {"search_mode": "academic"},
+        },
+    )
+    assert res_acad.status_code == 200
+    acad_suff = res_acad.json()["decisions"]["answer_sufficiency"]
+    assert [a["kind"] for a in acad_suff["suggested_actions"]] == ["search_internet"]
+    assert "search_mode=academic" in seen_prompts[-1]
+    assert decision_stub.sufficiency_calls[-1]["used_external_academic_search"] is True
+
+
+@pytest.mark.asyncio
+async def test_web_search_tool_extracts_grounding_and_fails_cleanly_without_key() -> None:
+    """search_web extracts grounded sources and returns a clear error when no Gemini key is available."""
+    from app.agents.web_search_tool import _extract_grounding_payload, build_web_search_tool
+
+    fake_resp = SimpleNamespace(
+        text="Recent results show progress in surface-code error correction.",
+        candidates=[
+            SimpleNamespace(
+                grounding_metadata=SimpleNamespace(
+                    web_search_queries=["quantum error correction 2026"],
+                    grounding_chunks=[
+                        SimpleNamespace(web=SimpleNamespace(title="Nature QEC", uri="https://nature.example/qec")),
+                        SimpleNamespace(web=SimpleNamespace(title="Duplicate", uri="https://nature.example/qec")),
+                    ],
+                )
+            )
+        ],
+    )
+    summary, sources, queries = _extract_grounding_payload(fake_resp)
+    assert "surface-code" in summary
+    assert sources == [{"title": "Nature QEC", "url": "https://nature.example/qec"}]
+    assert queries == ["quantum error correction 2026"]
+
+    cfg = Settings(model_provider="openrouter", gemini_api_key="", gemini_api_key_secret_arn="")
+    tool_fn = build_web_search_tool(settings=cfg, model_factory=ModelProviderFactory(cfg))
+    out = json.loads(await tool_fn("quantum error correction"))
+    assert "error" in out and "Gemini API credentials" in out["error"]
+
+
