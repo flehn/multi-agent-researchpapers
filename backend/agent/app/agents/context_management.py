@@ -177,7 +177,7 @@ async def compute_context_budget(
     agent: Any,
     *,
     messages: list[Any] | None = None,
-    default_limit: int = 128_000,
+    default_limit: int = 1_048_576,
     current_turn: int = 0,
     max_turns: int = 8,
     deep_mode: bool = False,
@@ -395,7 +395,7 @@ def _merge_workspace_pointers(
 
 def build_context_management_tools(
     *,
-    default_context_window_limit: int = 128_000,
+    default_context_window_limit: int = 1_048_576,
     compaction_threshold: float = 0.85,
     advisory_threshold: float = 0.70,
 ) -> list[Any]:
@@ -693,3 +693,161 @@ def build_context_management_tools(
         )
 
     return [compact_context, read_context_state]
+
+
+def _sanitize_trailing_unexecuted_tool_use(agent: Any) -> int:
+    """Drop trailing assistant toolUse messages that never received a toolResult before continuation."""
+    msgs = getattr(agent, "messages", None)
+    if not isinstance(msgs, list) or not msgs:
+        return 0
+    dropped = 0
+    while msgs:
+        last = msgs[-1]
+        if not isinstance(last, dict) or last.get("role") != "assistant":
+            break
+        blocks = last.get("content")
+        has_tool_use = isinstance(blocks, list) and any(
+            isinstance(b, dict) and "toolUse" in b for b in blocks
+        )
+        if not has_tool_use:
+            break
+        msgs.pop()
+        dropped += 1
+    return dropped
+
+
+def build_token_budget_continuation_prompt(
+    wm: SharedWorkingMemory,
+    *,
+    continuation_index: int = 1,
+) -> str:
+    """Build a focused prompt that lets the agent continue cleanly after automatic compaction."""
+    completed_notes: list[str] = []
+    batch_jobs = [
+        item
+        for item in (wm.get("enqueued_batch_jobs") or [])
+        if isinstance(item, dict) and item.get("job_id")
+    ]
+    if batch_jobs:
+        summary = ", ".join(
+            f"job {j['job_id']} ({j.get('total_items', '?')} paper(s))" for j in batch_jobs
+        )
+        completed_notes.append(f"Already queued background downloads: {summary} (do NOT re-queue them).")
+    saved_ids = [str(pid) for pid in (wm.get("saved_paper_ids") or []) if pid]
+    if saved_ids:
+        completed_notes.append(
+            f"Already saved {len(saved_ids)} paper(s) ({', '.join(saved_ids[:5])})."
+        )
+    notes_block = ("\n" + "\n".join(f"- {line}" for line in completed_notes)) if completed_notes else ""
+    return (
+        f"[System auto-continuation #{continuation_index}] You hit the per-turn token budget before "
+        "finishing your response, so older context was automatically compacted and workspace pointers "
+        f"were preserved in `ctx_archive` / todos / notebooks.{notes_block}\n"
+        "Continue from your current state without repeating completed tool calls, and provide the "
+        "complete final answer to the user (call `read_context_state` only if you need an archived detail)."
+    )
+
+
+async def auto_compact_agent_context(
+    agent: Any,
+    *,
+    wm: SharedWorkingMemory,
+    invocation_state: dict[str, Any],
+    default_context_window_limit: int = 1_048_576,
+    compaction_threshold: float = 0.85,
+    advisory_threshold: float = 0.70,
+    max_turns: int = 8,
+    deep_mode: bool = False,
+    reason: str = "limit_total_tokens",
+    continuation_index: int = 1,
+) -> dict[str, Any]:
+    """Automatically archive workspace pointers and compact Strands history before continuing."""
+    dropped_dangling = _sanitize_trailing_unexecuted_tool_use(agent)
+    before_budget = await compute_context_budget(
+        agent,
+        default_limit=default_context_window_limit,
+        max_turns=max_turns,
+        deep_mode=deep_mode,
+        compaction_threshold=compaction_threshold,
+        advisory_threshold=advisory_threshold,
+    )
+
+    archive = _read_agent_state_dict(agent, CTX_ARCHIVE_STATE_KEY)
+    compaction_count = int(wm.get("_compaction_count") or 0) + 1
+    wm.put("_compaction_count", compaction_count, author="auto_compact")
+    _merge_workspace_pointers(archive, agent=agent, wm=wm, compaction_index=compaction_count)
+    agent_state = getattr(agent, "state", None)
+    if agent_state is not None and hasattr(agent_state, "set"):
+        agent_state.set(CTX_ARCHIVE_STATE_KEY, archive)
+
+    conv_mgr = getattr(agent, "conversation_manager", None)
+    messages_before = len(getattr(agent, "messages", []) or [])
+    compacted = False
+    note = ""
+
+    if conv_mgr is not None and hasattr(conv_mgr, "reduce_context") and messages_before >= 4:
+        orig_preserve = getattr(conv_mgr, "preserve_recent_messages", None)
+        orig_ratio = getattr(conv_mgr, "summary_ratio", None)
+        try:
+            if isinstance(conv_mgr, SummarizingConversationManager):
+                base_preserve = int(orig_preserve) if orig_preserve is not None else 6
+                conv_mgr.preserve_recent_messages = max(2, min(base_preserve, messages_before - 2))
+                if orig_ratio is not None and float(orig_ratio) < 0.5:
+                    conv_mgr.summary_ratio = 0.5
+            await asyncio.to_thread(conv_mgr.reduce_context, agent, None)
+            messages_after = len(getattr(agent, "messages", []) or [])
+            if messages_after < messages_before:
+                compacted = True
+                note = f"Auto-compacted ({messages_before} -> {messages_after} messages)."
+            else:
+                note = "Conversation manager retained existing messages."
+        except Exception as exc:
+            logger.warning("Auto-compaction on %s failed: %s", reason, exc)
+            note = f"Auto-compaction skipped ({type(exc).__name__}: {exc})."
+        finally:
+            if isinstance(conv_mgr, SummarizingConversationManager):
+                if orig_preserve is not None:
+                    conv_mgr.preserve_recent_messages = orig_preserve
+                if orig_ratio is not None:
+                    conv_mgr.summary_ratio = orig_ratio
+    else:
+        note = f"Too few messages ({messages_before}) to summarize; preserved pointers only."
+
+    after_budget = await compute_context_budget(
+        agent,
+        default_limit=default_context_window_limit,
+        max_turns=max_turns,
+        deep_mode=deep_mode,
+        compaction_threshold=compaction_threshold,
+        advisory_threshold=advisory_threshold,
+    )
+    wm.put("latest_context_budget", after_budget, author="auto_compact")
+    if agent_state is not None and hasattr(agent_state, "set"):
+        with contextlib.suppress(Exception):
+            agent_state.set(CTX_BUDGET_STATE_KEY, after_budget)
+    wm.set_session_state(extract_session_state(agent, invocation_state))
+    wm.record_trace(
+        "paper_agent",
+        "middleware",
+        "TokenBudgetAutoCompact",
+        reason=reason,
+        continuation_index=continuation_index,
+        compacted=compacted,
+        dropped_dangling_tool_use=dropped_dangling,
+        messages_before=messages_before,
+        messages_after=after_budget["message_count"],
+        tokens_before=before_budget["tokens_used"],
+        tokens_after=after_budget["tokens_used"],
+        context_window_limit=after_budget["context_window_limit"],
+        note=note,
+    )
+    return {
+        "compacted": compacted,
+        "messages_before": messages_before,
+        "messages_after": after_budget["message_count"],
+        "tokens_before": before_budget["tokens_used"],
+        "tokens_after": after_budget["tokens_used"],
+        "budget": after_budget,
+        "note": note,
+    }
+

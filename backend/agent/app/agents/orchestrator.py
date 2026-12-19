@@ -78,8 +78,10 @@ from strands.vended_tools.web_fetch import make_web_fetch
 
 from app.agents.batch_download_tool import build_enqueue_paper_downloads_tool
 from app.agents.context_management import (
+    auto_compact_agent_context,
     build_context_budget_injector,
     build_context_management_tools,
+    build_token_budget_continuation_prompt,
 )
 from app.agents.decisions import (
     DecisionService,
@@ -1940,10 +1942,16 @@ class AgentSystemFactory:
             plugins.append(skills_plugin)
         if (enable_todos or deep_mode) and self.settings.enable_todos:
             plugins.append(Todos())
+        resolved_ctx_limit_fn = getattr(self.model_factory, "resolve_context_window_limit", None)
+        resolved_ctx_limit = (
+            int(resolved_ctx_limit_fn(model_id_override or self.settings.active_model_id))
+            if callable(resolved_ctx_limit_fn)
+            else int(self.settings.model_context_window_limit)
+        )
         plugins.append(
             build_context_budget_injector(
                 working_memory=working_memory,
-                default_context_window_limit=self.settings.model_context_window_limit,
+                default_context_window_limit=resolved_ctx_limit,
                 max_turns=effective_max_turns,
                 deep_mode=deep_mode,
                 compaction_threshold=self.settings.context_compression_threshold,
@@ -5392,22 +5400,70 @@ class AgentSystemFactory:
                 if image_blocks:
                     prompt_input = [{"text": effective_prompt}, *image_blocks]
 
-            coro = agent.invoke_async(
-                prompt_input,
-                invocation_state=invocation_state,
-                idempotency_token=request_id,
-                cancel_signal=signal,
-                limits=limits,
+            resolved_ctx_limit_fn = getattr(
+                self.model_factory, "resolve_context_window_limit", None
             )
-            try:
-                result = await run_with_resettable_deadline(
-                    coro,
-                    request_watchdog,
+            resolved_ctx_limit = (
+                int(resolved_ctx_limit_fn(model_id or self.settings.active_model_id))
+                if callable(resolved_ctx_limit_fn)
+                else int(self.settings.model_context_window_limit)
+            )
+            max_continuations = (
+                self.settings.max_token_budget_continuations if effective_max_turns > 1 else 0
+            )
+            continuation_attempt = 0
+            current_prompt_input = prompt_input
+            current_idempotency = request_id
+            while True:
+                coro = agent.invoke_async(
+                    current_prompt_input,
+                    invocation_state=invocation_state,
+                    idempotency_token=current_idempotency,
                     cancel_signal=signal,
+                    limits=limits,
                 )
-            except TimeoutError:
-                signal.set()
-                raise
+                try:
+                    result = await run_with_resettable_deadline(
+                        coro,
+                        request_watchdog,
+                        cancel_signal=signal,
+                    )
+                except TimeoutError:
+                    signal.set()
+                    raise
+
+                pass_stop_reason = str(getattr(result, "stop_reason", "") or "")
+                pass_text = str(result).strip()
+                has_structured = isinstance(wm.get("structured_answer"), dict)
+                if (
+                    pass_stop_reason == "limit_total_tokens"
+                    and not pass_text
+                    and not has_structured
+                    and continuation_attempt < max_continuations
+                    and request_watchdog.remaining > 12.0
+                ):
+                    continuation_attempt += 1
+                    await auto_compact_agent_context(
+                        agent,
+                        wm=wm,
+                        invocation_state=invocation_state,
+                        default_context_window_limit=resolved_ctx_limit,
+                        compaction_threshold=self.settings.context_compression_threshold,
+                        advisory_threshold=self.settings.context_compaction_advisory_threshold,
+                        max_turns=effective_max_turns,
+                        deep_mode=deep_mode,
+                        reason="limit_total_tokens",
+                        continuation_index=continuation_attempt,
+                    )
+                    current_prompt_input = build_token_budget_continuation_prompt(
+                        wm,
+                        continuation_index=continuation_attempt,
+                    )
+                    current_idempotency = (
+                        f"{request_id}-cont-{continuation_attempt}" if request_id else None
+                    )
+                    continue
+                break
 
             metrics_summary = _extract_compact_metrics(result)
             metrics_summary["deep_mode"] = deep_mode
@@ -6009,18 +6065,104 @@ class AgentSystemFactory:
                 if image_blocks:
                     prompt_input = [{"text": effective_prompt}, *image_blocks]
 
-            async for ev in agent.stream_async(
-                prompt_input,
-                invocation_state=invocation_state,
-                idempotency_token=request_id,
-                cancel_signal=signal,
-                limits=limits,
-            ):
+            async def _stream_agent_passes() -> AsyncIterator[Any]:
+                nonlocal final_result
+                resolved_ctx_limit_fn = getattr(
+                    self.model_factory, "resolve_context_window_limit", None
+                )
+                resolved_ctx_limit = (
+                    int(resolved_ctx_limit_fn(model_id or self.settings.active_model_id))
+                    if callable(resolved_ctx_limit_fn)
+                    else int(self.settings.model_context_window_limit)
+                )
+                max_continuations = (
+                    self.settings.max_token_budget_continuations if effective_max_turns > 1 else 0
+                )
+                continuation_attempt = 0
+                current_prompt_input = prompt_input
+                current_idempotency = request_id
+                while True:
+                    pass_result: Any = None
+                    async for raw_item in agent.stream_async(
+                        current_prompt_input,
+                        invocation_state=invocation_state,
+                        idempotency_token=current_idempotency,
+                        cancel_signal=signal,
+                        limits=limits,
+                    ):
+                        if isinstance(raw_item, dict) and "result" in raw_item:
+                            pass_result = raw_item["result"]
+                            final_result = pass_result
+                        yield raw_item
+
+                    pass_stop_reason = str(getattr(pass_result, "stop_reason", "") or "")
+                    pass_text = str(pass_result).strip() if pass_result is not None else ""
+                    has_structured = isinstance(wm.get("structured_answer"), dict)
+                    if (
+                        pass_stop_reason == "limit_total_tokens"
+                        and not pass_text
+                        and not has_structured
+                        and continuation_attempt < max_continuations
+                        and request_watchdog.remaining > 12.0
+                    ):
+                        continuation_attempt += 1
+                        compact_info = await auto_compact_agent_context(
+                            agent,
+                            wm=wm,
+                            invocation_state=invocation_state,
+                            default_context_window_limit=resolved_ctx_limit,
+                            compaction_threshold=self.settings.context_compression_threshold,
+                            advisory_threshold=self.settings.context_compaction_advisory_threshold,
+                            max_turns=effective_max_turns,
+                            deep_mode=deep_mode,
+                            reason="limit_total_tokens",
+                            continuation_index=continuation_attempt,
+                        )
+                        yield {
+                            "_auto_compact_event": True,
+                            "continuation_index": continuation_attempt,
+                            "compact_info": compact_info,
+                        }
+                        current_prompt_input = build_token_budget_continuation_prompt(
+                            wm,
+                            continuation_index=continuation_attempt,
+                        )
+                        current_idempotency = (
+                            f"{request_id}-cont-{continuation_attempt}" if request_id else None
+                        )
+                        continue
+                    break
+
+            async for ev in _stream_agent_passes():
                 if request_watchdog.remaining <= 0.0:
                     signal.set()
                     raise TimeoutError("Agent invocation timed out.")
 
                 if not isinstance(ev, dict):
+                    continue
+
+                if ev.get("_auto_compact_event"):
+                    compact_info = ev.get("compact_info") or {}
+                    budget_after = compact_info.get("budget")
+                    now_ms = int(time.time() * 1000)
+                    yield {
+                        "type": "thinking",
+                        "cycle": cycle_num,
+                        "message": "Token budget reached — compacting context and continuing automatically...",
+                        "timestamp_ms": now_ms,
+                    }
+                    if isinstance(budget_after, dict):
+                        yield {
+                            "type": "context_budget",
+                            **budget_after,
+                            "timestamp_ms": now_ms,
+                        }
+                    yield {
+                        "type": "session_state",
+                        "notebooks": _sanitize_json_safe(wm.get_notebooks()),
+                        "session_state": _sanitize_json_safe(wm.get_session_state()),
+                        "timestamp_ms": now_ms,
+                    }
                     continue
 
                 if ev.get("start_event_loop"):

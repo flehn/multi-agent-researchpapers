@@ -855,4 +855,121 @@ async def test_timeout_persists_chat_turn_with_background_jobs_in_invoke_and_str
     assert "timed out" in saved_stream.messages[1].content.lower()
 
 
+def test_model_aware_1m_context_window_limit_and_explicit_override(tmp_path: Path) -> None:
+    """Gemini 4 Neon, Muse Ember 1.1, and Nemotron 3.5 Super VL expose 1,048,576-token windows by default."""
+    from app.agents.models import ModelProviderFactory
+    from paper_core.models import (
+        DEFAULT_MAIN_MODEL_ID,
+        GEMINI_NEON_MODEL_ID,
+        NEMOTRON_SUPER_VL_MODEL_ID,
+        get_model_context_window_limit,
+    )
+
+    assert get_model_context_window_limit(GEMINI_NEON_MODEL_ID) == 1_048_576
+    assert get_model_context_window_limit(DEFAULT_MAIN_MODEL_ID) == 1_048_576
+    assert get_model_context_window_limit(NEMOTRON_SUPER_VL_MODEL_ID) == 1_048_576
+    assert get_model_context_window_limit("us.anthropic.claude-sonnet-4-6") == 200_000
+
+    cfg_default = Settings(paper_store_backend="local", data_dir=str(tmp_path))
+    assert cfg_default.model_context_window_limit == 1_048_576
+    assert cfg_default.max_total_tokens == 1_000_000
+    assert cfg_default.max_token_budget_continuations == 2
+    factory_default = ModelProviderFactory(cfg_default)
+    assert factory_default.resolve_context_window_limit(GEMINI_NEON_MODEL_ID) == 1_048_576
+    assert factory_default.resolve_context_window_limit("us.anthropic.claude-sonnet-4-6") == 200_000
+
+    # Explicit Settings override is still honored cleanly.
+    cfg_override = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        model_context_window_limit=256_000,
+    )
+    factory_override = ModelProviderFactory(cfg_override)
+    assert factory_override.resolve_context_window_limit(GEMINI_NEON_MODEL_ID) == 256_000
+
+
+@pytest.mark.asyncio
+async def test_token_budget_auto_compact_and_continue_sync_and_stream_parity(tmp_path: Path) -> None:
+    """When hitting limit_total_tokens mid-turn, invoke() and invoke_stream() auto-compact and finish."""
+    store = create_local_dynamodb_paper_store(tmp_path / "store", dimensions=64)
+
+    def _make_responder() -> Any:
+        state = {"continuation_seen": False}
+
+        def _responder(messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
+            all_text = "\n".join(
+                str(block.get("text", ""))
+                for m in messages
+                for block in (m.get("content") or [])
+                if isinstance(block, dict)
+            )
+            if "System auto-continuation" in all_text:
+                state["continuation_seen"] = True
+                return {"text": "Completed final synthesis after automatic compaction."}
+            # Force tool calls on pass 1 so Strands hits the small max_total_tokens budget mid-turn.
+            return {
+                "tool_calls": [
+                    {
+                        "name": "read_context_state",
+                        "input": {},
+                    }
+                ]
+            }
+
+        return _responder, state
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+        enable_paper_search_mcp=False,
+        enable_scihub_mcp=False,
+        max_total_tokens=256,
+        orchestrator_max_turns=10,
+        max_token_budget_continuations=2,
+    )
+
+    responder_sync, state_sync = _make_responder()
+    system_sync = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder_sync),
+        paper_search_mcp_client=None,
+        scihub_mcp_client=None,
+    )
+    out = await system_sync.invoke(
+        "Research creatine cognition studies.",
+        user_id="u-cont",
+        session_id="sess-cont-sync",
+    )
+    assert state_sync["continuation_seen"] is True
+    assert "Completed final synthesis after automatic compaction." in out.answer
+    assert any(e.event_name == "TokenBudgetAutoCompact" for e in out.loop_trace)
+
+    responder_stream, state_stream = _make_responder()
+    system_stream = AgentSystemFactory(
+        cfg,
+        paper_store=store,
+        model_factory=StubModelFactory(cfg, orchestrator_responder=responder_stream),
+        paper_search_mcp_client=None,
+        scihub_mcp_client=None,
+    )
+    events = [
+        ev
+        async for ev in system_stream.invoke_stream(
+            "Research creatine cognition studies.",
+            user_id="u-cont",
+            session_id="sess-cont-stream",
+        )
+    ]
+    assert state_stream["continuation_seen"] is True
+    done_ev = next(ev for ev in events if ev.get("type") == "done")
+    assert "Completed final synthesis after automatic compaction." in done_ev["response"]
+    assert any(
+        ev.get("type") == "thinking"
+        and "compacting context and continuing" in str(ev.get("message", "")).lower()
+        for ev in events
+    )
+
+
 
