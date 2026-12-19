@@ -1,4 +1,5 @@
 import type {
+  AnswerSufficiencyDecision,
   ClaimVerificationSummary,
   ExecutionTraceRecord,
   FactVerificationRecord,
@@ -32,6 +33,7 @@ export interface DecisionStepRecord {
     | "QueryRouter"
     | "ClaimVerification"
     | "FactVerification"
+    | "AnswerSufficiency"
     | "ToolOutputSafety"
     | "ModelInputSafety"
     | "Other";
@@ -45,6 +47,7 @@ export interface DecisionStepRecord {
     routing?: QueryRoutingDecision;
     claimVerification?: ClaimVerificationSummary;
     factVerification?: FactVerificationRecord;
+    answerSufficiency?: AnswerSufficiencyDecision;
     safetyGuard?: SafetyGuardCheckRecord;
   };
 }
@@ -56,6 +59,7 @@ export const DECISION_FILTER_OPTIONS: Array<{ value: string; label: string }> = 
   { value: "ModelInputSafety", label: "Model Input Safety Guard" },
   { value: "IngestionGate", label: "Upload & Link Gatekeeper" },
   { value: "ClaimVerification", label: "Answer Claim Verification" },
+  { value: "AnswerSufficiency", label: "Answer Sufficiency & Actions" },
   { value: "FactVerification", label: "Feed Fact Verification" },
 ];
 
@@ -70,6 +74,7 @@ export function isDecisionEvent(ev: LoopEvent): boolean {
     name.startsWith("QueryRouter") ||
     name.startsWith("ClaimVerification") ||
     name.startsWith("FactVerification") ||
+    name.startsWith("AnswerSufficiency") ||
     name.startsWith("ToolOutputSafety") ||
     name.startsWith("ModelInputSafety") ||
     ev.agent_name === "decision_model"
@@ -81,6 +86,7 @@ function classifyDecisionCategory(stepName: string): DecisionStepRecord["categor
   if (stepName.startsWith("QueryRouter")) return "QueryRouter";
   if (stepName.startsWith("ClaimVerification")) return "ClaimVerification";
   if (stepName.startsWith("FactVerification")) return "FactVerification";
+  if (stepName.startsWith("AnswerSufficiency")) return "AnswerSufficiency";
   if (stepName.startsWith("ToolOutputSafety")) return "ToolOutputSafety";
   if (stepName.startsWith("ModelInputSafety")) return "ModelInputSafety";
   return "Other";
@@ -124,6 +130,9 @@ export function extractDecisionSteps(trace: ExecutionTraceRecord): DecisionStepR
     } else if (stepName === "ClaimVerification") {
       structured.claimVerification =
         decisions.claim_verification ?? (details as unknown as ClaimVerificationSummary);
+    } else if (stepName === "AnswerSufficiencyDecision") {
+      structured.answerSufficiency =
+        decisions.answer_sufficiency ?? (details as unknown as AnswerSufficiencyDecision);
     } else if (stepName === "FactVerification") {
       structured.factVerification = details as unknown as FactVerificationRecord;
     } else if (categoryKey === "ToolOutputSafety" || categoryKey === "ModelInputSafety") {
@@ -135,6 +144,7 @@ export function extractDecisionSteps(trace: ExecutionTraceRecord): DecisionStepR
         structured.ingestionGate?.model_id ??
         structured.routing?.model_id ??
         structured.claimVerification?.model_id ??
+        structured.answerSufficiency?.model_id ??
         structured.factVerification?.model_id ??
         structured.safetyGuard?.model_id ??
         "gemini-decision-2"
@@ -251,6 +261,26 @@ export function extractDecisionSteps(trace: ExecutionTraceRecord): DecisionStepR
         structured: { claimVerification: cv },
       });
     }
+    if (decisions.answer_sufficiency) {
+      const suf = decisions.answer_sufficiency;
+      steps.push({
+        id: `${trace.trace_id}-sufficiency-metric`,
+        traceId: trace.trace_id,
+        traceAction: trace.action,
+        traceStatus: trace.status,
+        traceInput: trace.input_summary,
+        startedAtMs: trace.started_at_ms,
+        offsetMs: trace.duration_ms,
+        stepName: "AnswerSufficiencyDecision",
+        categoryKey: "AnswerSufficiency",
+        isFallback: false,
+        isBlocked: false,
+        latencyMs: suf.latency_ms,
+        modelId: suf.model_id || "gemini-decision-2",
+        details: suf as unknown as Record<string, unknown>,
+        structured: { answerSufficiency: suf },
+      });
+    }
     if (Array.isArray(decisions.fact_verification)) {
       decisions.fact_verification.forEach((fv, idx) => {
         steps.push({
@@ -299,6 +329,7 @@ export function DecisionStepCard({
   const gate = step.structured?.ingestionGate;
   const routing = step.structured?.routing;
   const verify = step.structured?.claimVerification;
+  const sufficiency = step.structured?.answerSufficiency;
   const factVerify = step.structured?.factVerification;
   const safety = step.structured?.safetyGuard;
 
@@ -538,6 +569,36 @@ export function DecisionStepCard({
               <span className="decision-pill">Context: {factVerify.context}</span>
             )}
           </div>
+        </div>
+      ) : sufficiency ? (
+        <div className="decision-card-body">
+          <div className="decision-metrics-row">
+            <span className={`verify-pill ${sufficiency.sufficient ? "ok" : "warn"}`}>
+              Sufficient: {sufficiency.sufficient ? "yes" : "no"} (
+              {formatPct(sufficiency.sufficient_prob)})
+            </span>
+            <span className={`verify-pill ${sufficiency.missing_from_library ? "warn" : "ok"}`}>
+              Missing from library: {sufficiency.missing_from_library ? "yes" : "no"} (
+              {formatPct(sufficiency.missing_from_library_prob)})
+            </span>
+            <span className="decision-pill">
+              Web search: {formatPct(sufficiency.suggest_web_search_prob)}
+            </span>
+            <span className="decision-pill">
+              Academic search: {formatPct(sufficiency.suggest_academic_search_prob)}
+            </span>
+          </div>
+          {Array.isArray(sufficiency.suggested_actions) &&
+            sufficiency.suggested_actions.length > 0 && (
+              <div className="decision-metrics-row">
+                {sufficiency.suggested_actions.map((act) => (
+                  <span key={act.action_id} className="decision-pill">
+                    Action: {act.label} ({formatPct(act.probability)})
+                  </span>
+                ))}
+              </div>
+            )}
+          {sufficiency.reason && <p className="muted-sm">{sufficiency.reason}</p>}
         </div>
       ) : null}
 

@@ -27,6 +27,7 @@ import { PaperViewer } from "./components/PaperViewer";
 import { PapersPage } from "./components/PapersPage";
 import { ProfilePage } from "./components/ProfilePage";
 import { SessionStateDrawer } from "./components/SessionStateDrawer";
+import { SuggestedActionsBar } from "./components/SuggestedActionsBar";
 import { VisualGallery } from "./components/VisualGallery";
 import {
   AVAILABLE_MAIN_MODELS,
@@ -41,6 +42,7 @@ import {
   InvocationDecisions,
   PaperMetadata,
   StructuredAnswer,
+  SuggestedAction,
   VisualEvidence,
   addPaperLinkStream,
   askPapersStream,
@@ -1204,7 +1206,8 @@ export function App() {
   async function submitQuestion(
     questionText: string,
     attachedImages: PendingChatImage[] = [],
-    paperIdsOverride?: string[]
+    paperIdsOverride?: string[],
+    metadata?: Record<string, unknown>
   ) {
     const trimmed = questionText.trim();
     if ((!trimmed && attachedImages.length === 0) || loading) return;
@@ -1258,6 +1261,7 @@ export function App() {
         paperIds: effectivePaperIds,
         modelId: selectedModelId,
         deepMode,
+        metadata,
         images: attachedImages.map(({ filename, content_type, data_b64 }) => ({
           filename,
           content_type,
@@ -2044,6 +2048,18 @@ export function App() {
                             )}
                           </div>
                         ) : null}
+
+                        {!msg.activity?.streaming && (
+                          <SuggestedActionsBar
+                            decision={msg.decisions?.answer_sufficiency}
+                            disabled={loading}
+                            onSelectAction={(action: SuggestedAction) => {
+                              void submitQuestion(action.prompt, [], undefined, {
+                                search_mode: action.search_mode,
+                              });
+                            }}
+                          />
+                        )}
 
                         {verify && verify.claims.length > 0 && (
                           <details className="verification-panel">

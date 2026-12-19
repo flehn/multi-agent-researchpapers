@@ -459,6 +459,39 @@ export interface ModelTodoItem {
   status: "pending" | "in_progress" | "completed" | string;
 }
 
+export type SuggestedActionKind = "search_internet" | "search_academic_papers";
+export type SearchFollowUpMode = "web" | "academic";
+
+export interface SuggestedAction {
+  action_id: string;
+  kind: SuggestedActionKind;
+  label: string;
+  description: string;
+  prompt: string;
+  search_mode: SearchFollowUpMode;
+  probability: number;
+  confidence: number;
+}
+
+export interface AnswerSufficiencyDecision {
+  sufficient: boolean;
+  sufficient_prob: number;
+  sufficient_confidence: number;
+  missing_from_library: boolean;
+  missing_from_library_prob: number;
+  missing_from_library_confidence: number;
+  suggest_web_search: boolean;
+  suggest_web_search_prob: number;
+  suggest_web_search_confidence: number;
+  suggest_academic_search: boolean;
+  suggest_academic_search_prob: number;
+  suggest_academic_search_confidence: number;
+  suggested_actions: SuggestedAction[];
+  reason: string;
+  latency_ms: number;
+  model_id: string;
+}
+
 export interface InvocationDecisions {
   ingestion_gate?: IngestionGateDecision;
   routing?: QueryRoutingDecision;
@@ -466,6 +499,7 @@ export interface InvocationDecisions {
   fact_verification?: FactVerificationRecord[];
   safety_guard?: SafetyGuardSummary;
   goal_completion?: GoalCompletionSummary;
+  answer_sufficiency?: AnswerSufficiencyDecision;
 }
 
 export interface ChatImageAttachment {
@@ -1916,6 +1950,7 @@ export async function askPapers(params: {
   paperIds?: string[];
   modelId?: string;
   deepMode?: boolean;
+  metadata?: Record<string, unknown>;
   images?: ChatImageAttachment[];
   token: string | null;
 }): Promise<InvocationResult> {
@@ -1925,6 +1960,7 @@ export async function askPapers(params: {
     paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
     model_id: params.modelId || undefined,
     deep_mode: Boolean(params.deepMode),
+    metadata: params.metadata && Object.keys(params.metadata).length > 0 ? params.metadata : undefined,
     images: params.images && params.images.length > 0 ? params.images : undefined,
   };
   const body = JSON.stringify(payload);
@@ -1934,6 +1970,7 @@ export async function askPapers(params: {
     paper_ids: payload.paper_ids,
     model_id: payload.model_id,
     deep_mode: payload.deep_mode,
+    metadata: payload.metadata,
     images: params.images?.map((i) => ({
       filename: i.filename,
       content_type: i.content_type,
@@ -1957,6 +1994,7 @@ export async function askPapersStream(params: {
   paperIds?: string[];
   modelId?: string;
   deepMode?: boolean;
+  metadata?: Record<string, unknown>;
   images?: ChatImageAttachment[];
   token: string | null;
   onEvent: (event: AgentStreamEvent) => void;
@@ -1969,6 +2007,7 @@ export async function askPapersStream(params: {
     paper_ids: params.paperIds && params.paperIds.length > 0 ? params.paperIds : undefined,
     model_id: params.modelId || undefined,
     deep_mode: Boolean(params.deepMode),
+    metadata: params.metadata && Object.keys(params.metadata).length > 0 ? params.metadata : undefined,
     images: params.images && params.images.length > 0 ? params.images : undefined,
   };
   const body = JSON.stringify(payload);
@@ -1978,6 +2017,7 @@ export async function askPapersStream(params: {
     paper_ids: payload.paper_ids,
     model_id: payload.model_id,
     deep_mode: payload.deep_mode,
+    metadata: payload.metadata,
     images: params.images?.map((i) => ({
       filename: i.filename,
       content_type: i.content_type,
@@ -2003,6 +2043,8 @@ export async function askPapersStream(params: {
       sessionId: params.sessionId,
       paperIds: params.paperIds,
       modelId: params.modelId,
+      deepMode: params.deepMode,
+      metadata: params.metadata,
       images: params.images,
       token: params.token,
     });

@@ -849,6 +849,41 @@ export function describeTraceEvent(ev: LoopEvent): DescribedEvent {
     };
   }
 
+  if (name === "AnswerSufficiencyDecision") {
+    const actions = Array.isArray(d.suggested_actions) ? d.suggested_actions : [];
+    const sufficient = Boolean(d.sufficient);
+    const missing = Boolean(d.missing_from_library);
+    const labels = actions
+      .map((a) => (a && typeof a === "object" ? String((a as { label?: string }).label ?? "") : ""))
+      .filter(Boolean);
+    const actionText = labels.length > 0 ? ` Suggested: ${labels.join(", ")}.` : "";
+    return {
+      title: "Checked Answer Sufficiency & Follow-Up Actions",
+      summary: `${
+        missing
+          ? "Detected missing library coverage."
+          : sufficient
+            ? "Answer sufficiently addressed the user's question."
+            : "Detected a potential information gap in the answer."
+      }${actionText}`,
+      category: "routing",
+      tone: missing || !sufficient ? "info" : "ok",
+      badgeLabel: labels.length > 0 ? `${labels.length} action${labels.length === 1 ? "" : "s"}` : sufficient ? "Sufficient" : "Checked",
+      isPlumbing: false,
+    };
+  }
+
+  if (name === "AnswerSufficiencyFallback") {
+    return {
+      title: "Answer Sufficiency Check Skipped (Fallback)",
+      summary: `Could not run post-answer sufficiency check (${clipText(d.error, 90) || "unavailable"}).`,
+      category: "routing",
+      tone: "warn",
+      badgeLabel: "Skipped",
+      isPlumbing: false,
+    };
+  }
+
   if (name === "FactVerification") {
     const ver = Number(d.verified_count ?? 0);
     const total = Number(d.total_claims ?? 0);
