@@ -116,9 +116,10 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     "RERANKER_BUDGET_MS": "2000",
                     "RERANKER_SKIP_MARGIN": "0.0",
                     "RETRIEVAL_MODE": "hybrid",
-                    "SEARCH_ENGINE_BACKEND": "opensearch",
+                    "SEARCH_ENGINE_BACKEND": "qdrant",
                     "SEARCH_ENGINE_COLLECTION": "paper_chunks",
                     "SEARCH_ENGINE_URL": Match.any_value(),
+                    "SEARCH_ENGINE_API_KEY_SECRET_ARN": "prod_qdrant_api_key_research_papers",
                     "INGESTION_QUEUE_URL": Match.any_value(),
                     "ASYNC_FACT_EXTRACTION": "true",
                     "SANDBOX_BACKEND": "agentcore",
@@ -149,18 +150,6 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                         Match.object_like(
                             {
                                 "Action": Match.array_with(["sqs:SendMessage"]),
-                            }
-                        ),
-                        Match.object_like(
-                            {
-                                "Sid": "OpenSearchDomainAccess",
-                                "Action": [
-                                    "es:ESHttpGet",
-                                    "es:ESHttpPost",
-                                    "es:ESHttpPut",
-                                    "es:ESHttpDelete",
-                                    "es:ESHttpHead",
-                                ],
                             }
                         ),
                     ]
@@ -328,8 +317,9 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert "RERANKER_FALLBACK_EMBED_MODEL" not in bff_env
     assert bff_env["RERANKER_BUDGET_MS"] == "2000"
     assert bff_env["RERANKER_SKIP_MARGIN"] == "0.0"
-    assert bff_env["SEARCH_ENGINE_BACKEND"] == "opensearch"
+    assert bff_env["SEARCH_ENGINE_BACKEND"] == "qdrant"
     assert "SEARCH_ENGINE_URL" in bff_env
+    assert bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] == "prod_qdrant_api_key_research_papers"
     assert bff_env["BATCH_WORKER_LOG_GROUP_NAME"] == "/aws/lambda/paper-qa-prod-batch-ingestion-worker"
     assert bff_env["AUTO_CRAWL_REFERENCES"] == "true"
     assert bff_env["CRAWL_MAX_DEPTH"] == "1"
@@ -378,6 +368,60 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                                 ),
                             }
                         ),
+                    ]
+                )
+            }
+        },
+    )
+
+
+def test_opensearch_domain_and_vpc_security_groups() -> None:
+    """Verify optional in-VPC OpenSearch domain and least-privilege TCP 443 / 8080 security groups."""
+    cdk_json = json.loads((INFRA_DIR / "cdk.json").read_text(encoding="utf-8"))
+    app = build_app(
+        context={
+            **cdk_json["context"],
+            "project_name": "paper-qa",
+            "environment": "prod",
+            "search_engine_backend": "opensearch",
+            "enable_opensearch": True,
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+        },
+        env=TEST_ENV,
+    )
+    os_templates = {stack.stack_name: Template.from_stack(stack) for stack in app.node.children}
+    data_tpl = os_templates["paper-qa-prod-data"]
+    net_tpl = os_templates["paper-qa-prod-network"]
+    os_templates["paper-qa-prod-agentcore"].has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
+                        Match.object_like(
+                            {
+                                "Sid": "OpenSearchDomainAccess",
+                                "Action": [
+                                    "es:ESHttpGet",
+                                    "es:ESHttpPost",
+                                    "es:ESHttpPut",
+                                    "es:ESHttpDelete",
+                                    "es:ESHttpHead",
+                                ],
+                            }
+                        )
+                    ]
+                )
+            }
+        },
+    )
+    os_templates["paper-qa-prod-edge"].has_resource_properties(
+        "AWS::IAM::Policy",
+        {
+            "PolicyDocument": {
+                "Statement": Match.array_with(
+                    [
                         Match.object_like(
                             {
                                 "Sid": "BffOpenSearchDomainAccess",
@@ -389,17 +433,12 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                                     "es:ESHttpHead",
                                 ],
                             }
-                        ),
+                        )
                     ]
                 )
             }
         },
     )
-
-
-def test_opensearch_domain_and_vpc_security_groups(prod_templates: dict[str, Template]) -> None:
-    """Verify in-VPC OpenSearch domain and least-privilege TCP 443 / 8080 security groups."""
-    data_tpl = prod_templates["paper-qa-prod-data"]
     data_tpl.resource_count_is("AWS::OpenSearchService::Domain", 1)
     data_tpl.has_resource_properties(
         "AWS::OpenSearchService::Domain",
@@ -431,7 +470,6 @@ def test_opensearch_domain_and_vpc_security_groups(prod_templates: dict[str, Tem
     # Single-node OpenSearch requires exactly 1 VPC subnet when zone awareness is disabled.
     assert len(os_domain["Properties"]["VPCOptions"]["SubnetIds"]) == 1
 
-    net_tpl = prod_templates["paper-qa-prod-network"]
     net_tpl.has_resource_properties(
         "AWS::EC2::SecurityGroup",
         {"GroupName": "paper-qa-prod-bff-sg"},

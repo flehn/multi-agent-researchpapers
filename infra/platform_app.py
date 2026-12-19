@@ -43,6 +43,10 @@ def build_app(
         env=resolved_env,
     )
 
+    pass_opensearch = config.search_engine_backend == "opensearch"
+    wired_opensearch_endpoint = data.opensearch_endpoint if pass_opensearch else ""
+    wired_opensearch_arn = data.opensearch_arn if pass_opensearch else ""
+
     agentcore = AgentCoreStack(
         app,
         f"{config.prefix}-agentcore",
@@ -56,8 +60,8 @@ def build_app(
         oidc_discovery_url=auth.oidc_discovery_url,
         allowed_client_ids=[auth.web_client.user_pool_client_id],
         ingestion_queue=data.ingestion_queue,
-        opensearch_endpoint=data.opensearch_endpoint,
-        opensearch_arn=data.opensearch_arn,
+        opensearch_endpoint=wired_opensearch_endpoint,
+        opensearch_arn=wired_opensearch_arn,
         env=resolved_env,
     )
 
@@ -79,8 +83,8 @@ def build_app(
             cognito_client_id=auth.web_client.user_pool_client_id,
             ingestion_queue=data.ingestion_queue,
             ingestion_dlq=data.ingestion_dlq,
-            opensearch_endpoint=data.opensearch_endpoint,
-            opensearch_arn=data.opensearch_arn,
+            opensearch_endpoint=wired_opensearch_endpoint,
+            opensearch_arn=wired_opensearch_arn,
             env=resolved_env,
         )
 
