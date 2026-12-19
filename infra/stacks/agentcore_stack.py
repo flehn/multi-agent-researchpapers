@@ -7,6 +7,8 @@ from aws_cdk import aws_bedrockagentcore as bedrockagentcore
 from aws_cdk import aws_dynamodb as dynamodb
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr_assets as ecr_assets
+from aws_cdk import aws_events as events
+from aws_cdk import aws_events_targets as events_targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_lambda_event_sources as lambda_event_sources
@@ -438,4 +440,52 @@ class AgentCoreStack(Stack):
                 self,
                 "BatchIngestionWorkerArn",
                 value=self.batch_ingestion_worker.function_arn,
+            )
+
+        self.qdrant_keepalive: lambda_.Function | None = None
+        if config.search_engine_backend == "qdrant" and resolved_search_engine_url:
+            keepalive_log_group = logs.LogGroup(
+                self,
+                "QdrantKeepAliveLogGroup",
+                log_group_name=f"/aws/lambda/{config.prefix}-qdrant-keepalive",
+                retention=logs.RetentionDays.ONE_WEEK,
+                removal_policy=RemovalPolicy.DESTROY,
+            )
+            keepalive_env: dict[str, str] = {
+                "SEARCH_ENGINE_URL": resolved_search_engine_url,
+                "SEARCH_ENGINE_COLLECTION": config.search_engine_collection,
+            }
+            if config.search_engine_secret_name:
+                keepalive_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] = config.search_engine_secret_name
+
+            self.qdrant_keepalive = lambda_.Function(
+                self,
+                "QdrantKeepAlive",
+                function_name=f"{config.prefix}-qdrant-keepalive",
+                description=(
+                    f"Scheduled keep-alive ping for Qdrant Cloud Free Tier ({config.prefix})"
+                ),
+                runtime=lambda_.Runtime.PYTHON_3_12,
+                handler="qdrant_keepalive.handler",
+                code=lambda_.Code.from_asset(str(WORKER_CODE_DIR)),
+                memory_size=128,
+                timeout=Duration.seconds(15),
+                environment=keepalive_env,
+                log_group=keepalive_log_group,
+            )
+            if config.search_engine_secret_name and hasattr(self, "search_engine_api_key_secret"):
+                self.search_engine_api_key_secret.grant_read(self.qdrant_keepalive)
+
+            events.Rule(
+                self,
+                "QdrantKeepAliveSchedule",
+                rule_name=f"{config.prefix}-qdrant-keepalive",
+                description="Ping Qdrant Cloud every 3 days so Free Tier cluster never suspends after 7 days idle",
+                schedule=events.Schedule.rate(Duration.days(3)),
+                targets=[events_targets.LambdaFunction(self.qdrant_keepalive)],
+            )
+            CfnOutput(
+                self,
+                "QdrantKeepAliveArn",
+                value=self.qdrant_keepalive.function_arn,
             )

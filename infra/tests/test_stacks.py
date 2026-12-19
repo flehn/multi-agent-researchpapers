@@ -776,6 +776,29 @@ def test_qdrant_backend_and_secret_wiring() -> None:
     assert rt_env["SEARCH_ENGINE_URL"] == qdrant_url
     assert rt_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] == "prod_qdrant_api_key_research_papers"
     assert len(rt_env) <= 50
+    agent_tpl.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "FunctionName": "paper-qa-prod-qdrant-keepalive",
+            "Handler": "qdrant_keepalive.handler",
+            "MemorySize": 128,
+            "Timeout": 15,
+        },
+    )
+    agent_tpl.has_resource_properties(
+        "AWS::Logs::LogGroup",
+        {
+            "LogGroupName": "/aws/lambda/paper-qa-prod-qdrant-keepalive",
+            "RetentionInDays": 7,
+        },
+    )
+    agent_tpl.has_resource_properties(
+        "AWS::Events::Rule",
+        {
+            "Name": "paper-qa-prod-qdrant-keepalive",
+            "ScheduleExpression": "rate(3 days)",
+        },
+    )
 
     edge_tpl = stacks["paper-qa-prod-edge"]
     task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
