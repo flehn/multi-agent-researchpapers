@@ -353,7 +353,7 @@ jobs:
             -c search_engine_backend=qdrant \
             -c search_engine_url=https://da60186f-7275-4617-bc4f-5831499ad162.eu-central-1-0.aws.cloud.qdrant.io \
             -c search_engine_secret_name=prod_qdrant_api_key_research_papers \
-            -c enable_opensearch=true \
+            -c enable_opensearch=false \
             -c reranker_provider=openrouter \
             -c reranker_model_id=nvidia/nemotron-3.5-rerank-8b \
             -c reranker_budget_ms=2000 \

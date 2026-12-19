@@ -236,9 +236,6 @@ class DataStack(Stack):
             )
             self.opensearch_endpoint = f"https://{self.opensearch_domain.domain_endpoint}"
             self.opensearch_arn = self.opensearch_domain.domain_arn
-            # Keep CDK cross-stack exports stable while consumer stacks switch off OpenSearch.
-            self.export_value(self.opensearch_domain.domain_endpoint)
-            self.export_value(self.opensearch_domain.domain_arn)
             CfnOutput(self, "OpenSearchDomainEndpoint", value=self.opensearch_endpoint)
             CfnOutput(self, "OpenSearchDomainArn", value=self.opensearch_arn)
 
