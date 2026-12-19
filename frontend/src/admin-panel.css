@@ -647,22 +647,26 @@
 
 .loop-pill-hook {
   display: inline-block;
-  padding: 3px 10px;
+  padding: 3px 9px;
   border-radius: 999px;
   background: #224d86;
   color: #ffffff;
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   font-weight: 600;
+  max-width: 100%;
+  word-break: break-word;
 }
 
 .loop-pill-middleware {
   display: inline-block;
-  padding: 3px 10px;
+  padding: 3px 9px;
   border-radius: 999px;
   background: #533688;
   color: #ffffff;
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   font-weight: 600;
+  max-width: 100%;
+  word-break: break-word;
 }
 
 .loop-legend-line {
@@ -692,25 +696,25 @@
 .loop-flow-canvas {
   display: flex;
   align-items: stretch;
-  gap: 12px;
+  gap: 10px;
   overflow-x: auto;
-  padding: 8px 4px;
+  padding: 6px 2px;
 }
 
 .loop-col-init {
-  min-width: 185px;
+  flex: 0 0 162px;
   display: flex;
   flex-direction: column;
   justify-content: center;
   gap: 6px;
-  padding: 12px;
+  padding: 10px;
   border-radius: 10px;
   border: 1px solid #e2ddd2;
   background: #faf9f6;
 }
 
 .loop-col-label {
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -719,15 +723,15 @@
 }
 
 .loop-event-box {
-  flex: 1;
-  min-width: 760px;
+  flex: 1 1 0;
+  min-width: 680px;
   border: 1.5px dashed #36495c;
   border-radius: 12px;
-  padding: 12px 14px;
+  padding: 10px 12px;
   background: #fcfbf9;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .loop-event-box-header {
@@ -741,22 +745,23 @@
 .loop-event-stages {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .loop-stage-col {
-  min-width: 165px;
+  flex: 1 1 138px;
+  min-width: 132px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .loop-stage-group {
-  flex: 1;
-  min-width: 185px;
+  flex: 1.15 1 158px;
+  min-width: 152px;
   border: 1px solid #d5cfc2;
   border-radius: 10px;
-  padding: 10px;
+  padding: 8px;
   background: #ffffff;
   display: flex;
   flex-direction: column;
