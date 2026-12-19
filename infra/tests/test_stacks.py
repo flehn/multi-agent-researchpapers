@@ -375,118 +375,18 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     )
 
 
-def test_opensearch_domain_and_vpc_security_groups() -> None:
-    """Verify optional in-VPC OpenSearch domain and least-privilege TCP 443 / 8080 security groups."""
-    cdk_json = json.loads((INFRA_DIR / "cdk.json").read_text(encoding="utf-8"))
-    app = build_app(
-        context={
-            **cdk_json["context"],
-            "project_name": "paper-qa",
-            "environment": "prod",
-            "search_engine_backend": "opensearch",
-            "enable_opensearch": True,
-            "agent_image_uri": TEST_AGENT_IMAGE,
-            "bff_image_uri": TEST_BFF_IMAGE,
-        },
-        env=TEST_ENV,
-    )
-    os_templates = {stack.stack_name: Template.from_stack(stack) for stack in app.node.children}
-    data_tpl = os_templates["paper-qa-prod-data"]
-    net_tpl = os_templates["paper-qa-prod-network"]
-    os_templates["paper-qa-prod-agentcore"].has_resource_properties(
-        "AWS::IAM::Policy",
-        {
-            "PolicyDocument": {
-                "Statement": Match.array_with(
-                    [
-                        Match.object_like(
-                            {
-                                "Sid": "OpenSearchDomainAccess",
-                                "Action": [
-                                    "es:ESHttpGet",
-                                    "es:ESHttpPost",
-                                    "es:ESHttpPut",
-                                    "es:ESHttpDelete",
-                                    "es:ESHttpHead",
-                                ],
-                            }
-                        )
-                    ]
-                )
-            }
-        },
-    )
-    os_templates["paper-qa-prod-edge"].has_resource_properties(
-        "AWS::IAM::Policy",
-        {
-            "PolicyDocument": {
-                "Statement": Match.array_with(
-                    [
-                        Match.object_like(
-                            {
-                                "Sid": "BffOpenSearchDomainAccess",
-                                "Action": [
-                                    "es:ESHttpGet",
-                                    "es:ESHttpPost",
-                                    "es:ESHttpPut",
-                                    "es:ESHttpDelete",
-                                    "es:ESHttpHead",
-                                ],
-                            }
-                        )
-                    ]
-                )
-            }
-        },
-    )
-    data_tpl.resource_count_is("AWS::OpenSearchService::Domain", 1)
-    data_tpl.has_resource_properties(
-        "AWS::OpenSearchService::Domain",
-        {
-            "DomainName": "paper-qa-prod-search",
-            "EngineVersion": "OpenSearch_2.17",
-            "ClusterConfig": {
-                "InstanceType": "t3.medium.search",
-                "InstanceCount": 1,
-                "ZoneAwarenessEnabled": False,
-                "MultiAZWithStandbyEnabled": False,
-            },
-            "EBSOptions": {
-                "EBSEnabled": True,
-                "VolumeSize": 30,
-                "VolumeType": "gp3",
-            },
-            "DomainEndpointOptions": {
-                "EnforceHTTPS": True,
-                "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07",
-            },
-            "EncryptionAtRestOptions": {"Enabled": True},
-            "NodeToNodeEncryptionOptions": {"Enabled": True},
-        },
-    )
-    os_domains = data_tpl.find_resources("AWS::OpenSearchService::Domain")
-    os_domain = next(iter(os_domains.values()))
-    assert os_domain["DeletionPolicy"] == "Retain"
-    # Single-node OpenSearch requires exactly 1 VPC subnet when zone awareness is disabled.
-    assert len(os_domain["Properties"]["VPCOptions"]["SubnetIds"]) == 1
-
+def test_vpc_security_groups_configured_least_privilege(
+    prod_templates: dict[str, Template],
+) -> None:
+    """Verify least-privilege TCP 8080 BFF security group and zero OpenSearch domains."""
+    data_tpl = prod_templates["paper-qa-prod-data"]
+    net_tpl = prod_templates["paper-qa-prod-network"]
+    data_tpl.resource_count_is("AWS::OpenSearchService::Domain", 0)
     net_tpl.has_resource_properties(
         "AWS::EC2::SecurityGroup",
         {"GroupName": "paper-qa-prod-bff-sg"},
     )
-    net_tpl.has_resource_properties(
-        "AWS::EC2::SecurityGroup",
-        {"GroupName": "paper-qa-prod-opensearch-sg"},
-    )
     ingress_rules = net_tpl.find_resources("AWS::EC2::SecurityGroupIngress")
-    os_port_443_rules = [
-        r["Properties"]
-        for r in ingress_rules.values()
-        if r["Properties"].get("FromPort") == 443
-        and r["Properties"].get("ToPort") == 443
-        and "SourceSecurityGroupId" in r["Properties"]
-    ]
-    assert len(os_port_443_rules) == 2
     bff_port_8080_rules = [
         r["Properties"]
         for r in ingress_rules.values()
@@ -521,8 +421,8 @@ def test_cloudfront_spa_function_leaves_api_errors_untouched(
             assert not behavior.get("FunctionAssociations")
 
 
-def test_opensearch_can_be_disabled_cleanly() -> None:
-    """Switching search_engine_backend=dynamodb omits the OpenSearch domain cleanly."""
+def test_dynamodb_search_backend_omits_qdrant_keepalive() -> None:
+    """Switching search_engine_backend=dynamodb omits OpenSearch and Qdrant keep-alive resources."""
     app = build_app(
         context={
             "project_name": "paper-qa",
@@ -535,6 +435,7 @@ def test_opensearch_can_be_disabled_cleanly() -> None:
     )
     stacks = {s.stack_name: Template.from_stack(s) for s in app.node.children}
     stacks["paper-qa-dev-data"].resource_count_is("AWS::OpenSearchService::Domain", 0)
+    stacks["paper-qa-dev-agentcore"].resource_count_is("AWS::Events::Rule", 0)
     stacks["paper-qa-dev-edge"].has_resource_properties(
         "AWS::ECS::Service",
         {"DesiredCount": 1},

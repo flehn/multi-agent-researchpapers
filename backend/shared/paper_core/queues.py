@@ -115,7 +115,7 @@ INGESTION_QUEUE_EVENT_TYPES: list[QueueEventTypeSpec] = [
         display_name="Acquire & Ingest Paper",
         description=(
             "Downloads, verifies Page 1 via Gemini Decision 2, parses PDF/text, chunks & embeds "
-            "into OpenSearch + DynamoDB + S3, and saves a single research paper. Used for single "
+            "into Qdrant Cloud + DynamoDB + S3, and saves a single research paper. Used for single "
             "async uploads/links, reading-list batch items, and recursive citation-crawl hops."
         ),
         producers=[

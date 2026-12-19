@@ -3134,96 +3134,6 @@ def create_app(
         ddb_store = _require_dynamodb_store()
         return await ddb_store.aanalyze_bm25_query(payload.text)
 
-    opensearch_backfill_state: dict[str, Any] = {
-        "status": "idle",
-        "stats": None,
-        "error": None,
-        "task": None,
-    }
-
-    @app.post("/api/rag-evals/opensearch/backfill")
-    @app.post("/rag-evals/opensearch/backfill")
-    async def trigger_opensearch_backfill(
-        skip_references: bool = True,
-        batch_size: int = 50,
-        dry_run: bool = False,
-        authorization: str | None = Header(default=None),
-        x_origin_verify: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        """Idempotently backfill existing DynamoDB library/papers vectors into in-VPC OpenSearch."""
-        _require_admin(authorization, x_origin_verify)
-        ddb_store = _require_dynamodb_store()
-        engine = getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
-        if engine is None or getattr(engine, "backend_name", "") != "opensearch":
-            raise HTTPException(
-                status_code=400,
-                detail="OpenSearch search engine is not active on this deployment.",
-            )
-        existing_task = opensearch_backfill_state.get("task")
-        if existing_task is not None and not existing_task.done():
-            return {
-                "status": "running",
-                "stats": opensearch_backfill_state.get("stats"),
-                "error": None,
-            }
-
-        from paper_core.backfill_opensearch import backfill_opensearch
-
-        table_name = os.getenv("AGENT_STORAGE_TABLE_NAME", "")
-        region = os.getenv("AWS_REGION", "eu-north-1")
-        s3_bucket = os.getenv("PAPERS_S3_BUCKET", "")
-        dimensions = int(os.getenv("EMBEDDING_DIMENSIONS", "2048"))
-
-        async def _run_backfill() -> None:
-            opensearch_backfill_state["status"] = "running"
-            opensearch_backfill_state["error"] = None
-            try:
-                stats = await backfill_opensearch(
-                    table_name=table_name,
-                    region=region,
-                    opensearch_url=engine.url,
-                    index_name=engine.index_name,
-                    dimensions=dimensions,
-                    batch_size=max(10, min(batch_size, 200)),
-                    dry_run=dry_run,
-                    skip_references=skip_references,
-                    s3_bucket=s3_bucket,
-                )
-                opensearch_backfill_state["stats"] = stats.to_dict()
-                opensearch_backfill_state["status"] = (
-                    "completed" if stats.errors == 0 else "completed_with_errors"
-                )
-            except Exception as exc:
-                logger.exception("OpenSearch backfill task failed")
-                opensearch_backfill_state["status"] = "failed"
-                opensearch_backfill_state["error"] = f"{type(exc).__name__}: {exc}"
-
-        opensearch_backfill_state["task"] = asyncio.create_task(_run_backfill())
-        return {"status": "started", "stats": opensearch_backfill_state.get("stats"), "error": None}
-
-    @app.get("/api/rag-evals/opensearch/backfill")
-    @app.get("/rag-evals/opensearch/backfill")
-    async def get_opensearch_backfill_status(
-        authorization: str | None = Header(default=None),
-        x_origin_verify: str | None = Header(default=None),
-    ) -> dict[str, Any]:
-        """Return OpenSearch backfill task status and live OpenSearch index document count."""
-        _require_admin(authorization, x_origin_verify)
-        ddb_store = _require_dynamodb_store()
-        engine = getattr(ddb_store, "search_engine", None) or getattr(ddb_store, "_search_engine", None)
-        doc_count: int | None = None
-        if engine is not None and callable(getattr(engine, "count_documents", None)):
-            try:
-                doc_count = await engine.count_documents()
-            except Exception:
-                doc_count = None
-        return {
-            "status": opensearch_backfill_state.get("status", "idle"),
-            "stats": opensearch_backfill_state.get("stats"),
-            "error": opensearch_backfill_state.get("error"),
-            "live_doc_count": doc_count,
-        }
-
     @app.get("/api/config")
     @app.get("/config")
     @app.get("/api/observability/config")
@@ -3406,7 +3316,6 @@ def create_app(
         ingestion_queue_url=ingestion_queue_url,
         ingestion_dlq_url=ingestion_dlq_url,
         max_concurrency=batch_max_concurrency,
-        get_dynamodb_store=_require_dynamodb_store,
     )
 
     return app

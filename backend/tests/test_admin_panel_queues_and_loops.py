@@ -478,7 +478,7 @@ def test_admin_stealth_and_user_promotion_flow(tmp_path: Path, monkeypatch: Any)
     assert c1["loop_decision"] == "continue_loop"
     assert c2["loop_decision"] == "final_answer"
     assert len(c1["tools_called"]) == 1
-    assert "OpenSearch" in c1["tools_called"][0]["execution_location"]
+    assert "Qdrant" in c1["tools_called"][0]["execution_location"]
     assert len(c1["tools_called"][0]["response_storage"]) >= 2
     mem_ids = {m["memory_id"] for m in pa["memory_options"]}
     assert {"active_context_window", "shared_working_memory", "ctx_archive", "notebooks", "long_term_dynamodb"} <= mem_ids

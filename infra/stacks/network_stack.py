@@ -114,6 +114,8 @@ class NetworkStack(Stack):
             "Allow HTTP 8080 ingress from Application Load Balancer",
         )
 
+        # Intentionally retained until the orphaned paper-qa-prod-search OpenSearch domain
+        # is deleted in the AWS Console (its VPC ENIs still reference this security group).
         self.opensearch_sg = ec2.SecurityGroup(
             self,
             "OpenSearchSecurityGroup",

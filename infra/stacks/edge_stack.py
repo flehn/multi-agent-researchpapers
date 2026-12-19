@@ -45,8 +45,6 @@ class EdgeStack(Stack):
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
         ingestion_dlq: sqs.IQueue | None = None,
-        opensearch_endpoint: str = "",
-        opensearch_arn: str = "",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -73,8 +71,6 @@ class EdgeStack(Stack):
                 cognito_client_id=cognito_client_id,
                 ingestion_queue=ingestion_queue,
                 ingestion_dlq=ingestion_dlq,
-                opensearch_endpoint=opensearch_endpoint,
-                opensearch_arn=opensearch_arn,
             )
 
         if config.enable_frontend:
@@ -97,8 +93,6 @@ class EdgeStack(Stack):
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
         ingestion_dlq: sqs.IQueue | None = None,
-        opensearch_endpoint: str = "",
-        opensearch_arn: str = "",
     ) -> None:
         self.alb = elbv2.ApplicationLoadBalancer(
             self,
@@ -266,7 +260,7 @@ class EdgeStack(Stack):
             removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
         )
 
-        resolved_search_engine_url = config.search_engine_url or opensearch_endpoint
+        resolved_search_engine_url = config.search_engine_url
         bff_env: dict[str, str] = {
             "AWS_REGION": self.region,
             "AGENT_RUNTIME_ARN": agent_runtime_arn,
@@ -339,20 +333,6 @@ class EdgeStack(Stack):
             bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
             bff_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
-        if opensearch_arn:
-            task_def.task_role.add_to_policy(
-                iam.PolicyStatement(
-                    sid="BffOpenSearchDomainAccess",
-                    actions=[
-                        "es:ESHttpGet",
-                        "es:ESHttpPost",
-                        "es:ESHttpPut",
-                        "es:ESHttpDelete",
-                        "es:ESHttpHead",
-                    ],
-                    resources=[f"{opensearch_arn}/*"],
-                )
-            )
         if config.reranker_provider == "bedrock":
             task_def.task_role.add_to_policy(
                 iam.PolicyStatement(

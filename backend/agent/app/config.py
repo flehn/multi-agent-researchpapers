@@ -97,15 +97,15 @@ class Settings(BaseSettings):
     gemini_api_key_secret_arn: str = ""
     bedrock_model_id: str = "us.anthropic.claude-sonnet-4-6"
 
-    # Paper storage & retrieval (DynamoDBStorage + optional in-VPC Qdrant/OpenSearch hybrid engine)
+    # Paper storage & retrieval (DynamoDBStorage + Qdrant Cloud hybrid engine)
     paper_store_backend: Literal["local", "aws"] = "local"
     data_dir: str = "./data"
     agent_storage_table_name: str = "paper-qa-dev-agent-storage"
     dynamodb_table_name: str = "paper-qa-dev-sessions"
     papers_s3_bucket: str = ""
 
-    # Production 100k+ docs / sub-100ms in-VPC hybrid search engine ("dynamodb" | "qdrant" | "opensearch")
-    search_engine_backend: Literal["dynamodb", "qdrant", "opensearch"] = "dynamodb"
+    # Hybrid search engine ("dynamodb" | "qdrant")
+    search_engine_backend: Literal["dynamodb", "qdrant"] = "dynamodb"
     search_engine_url: str = ""
     search_engine_collection: str = "paper_chunks"
     search_engine_api_key: str = ""

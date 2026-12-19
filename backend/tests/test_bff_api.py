@@ -958,8 +958,8 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
     """Verify count_active_jobs, CRAWL_MAX_ACTIVE_JOBS cap with SSE notice, auto_crawl overrides, and /api/config."""
     monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/q")
     monkeypatch.setenv("CRAWL_MAX_ACTIVE_JOBS", "2")
-    monkeypatch.setenv("SEARCH_ENGINE_BACKEND", "opensearch")
-    monkeypatch.setenv("SEARCH_ENGINE_URL", "https://search-prod.eu-north-1.es.amazonaws.com")
+    monkeypatch.setenv("SEARCH_ENGINE_BACKEND", "qdrant")
+    monkeypatch.setenv("SEARCH_ENGINE_URL", "https://example.eu-central-1-0.aws.cloud.qdrant.io")
     monkeypatch.setenv("RERANKER_PROVIDER", "openrouter")
     monkeypatch.setenv("RERANKER_MODEL_ID", "nvidia/nemotron-3.5-rerank-8b")
     monkeypatch.setenv("RERANKER_FALLBACK_EMBED_MODEL", "")
@@ -1087,7 +1087,7 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
             "max_active_jobs_per_user": 2,
             "max_active_jobs_global": 3,
         }
-        assert cfg["storage_and_sessions"]["search_engine_backend"] == "opensearch"
+        assert cfg["storage_and_sessions"]["search_engine_backend"] == "qdrant"
         assert cfg["storage_and_sessions"]["reranker_provider"] == "openrouter"
         assert cfg["storage_and_sessions"]["reranker_model_id"] == "nvidia/nemotron-3.5-rerank-8b"
         assert cfg["storage_and_sessions"]["reranker_fallback_embed_model"] == ""

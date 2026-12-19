@@ -84,14 +84,10 @@ class PlatformConfig:
 
     retrieval_mode: str = "hybrid"
     bm25_candidates: int = 20
-    search_engine_backend: str = "opensearch"
+    search_engine_backend: str = "qdrant"
     search_engine_url: str = ""
     search_engine_collection: str = "paper_chunks"
     search_engine_secret_name: str = ""
-    enable_opensearch: bool = True
-    opensearch_instance_type: str = "t3.medium.search"
-    opensearch_volume_size_gb: int = 30
-    opensearch_data_nodes: int = 1
 
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
@@ -124,12 +120,8 @@ class PlatformConfig:
         is_prod = env_name.lower() == "prod"
 
         search_engine_backend = str(
-            scope.node.try_get_context("search_engine_backend") or "opensearch"
+            scope.node.try_get_context("search_engine_backend") or "qdrant"
         ).lower()
-        enable_opensearch = _as_bool(
-            scope.node.try_get_context("enable_opensearch"),
-            search_engine_backend == "opensearch",
-        )
         raw_fallback_embed = scope.node.try_get_context("reranker_fallback_embed_model")
         reranker_fallback_embed_model = (
             str(raw_fallback_embed).strip()
@@ -301,16 +293,6 @@ class PlatformConfig:
             search_engine_secret_name=str(
                 scope.node.try_get_context("search_engine_secret_name") or ""
             ).strip(),
-            enable_opensearch=enable_opensearch,
-            opensearch_instance_type=str(
-                scope.node.try_get_context("opensearch_instance_type") or "t3.medium.search"
-            ),
-            opensearch_volume_size_gb=max(
-                10, int(scope.node.try_get_context("opensearch_volume_size_gb") or 30)
-            ),
-            opensearch_data_nodes=max(
-                1, int(scope.node.try_get_context("opensearch_data_nodes") or 1)
-            ),
             auth_callback_urls=_as_str_tuple(
                 scope.node.try_get_context("auth_callback_urls"),
                 ("https://localhost:5173",),

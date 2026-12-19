@@ -820,7 +820,7 @@ def test_retrieval_telemetry_reranker_fields_and_agent_feed_pagination(tmp_path:
         "retrieval_telemetry",
         [
             {
-                "backend": "opensearch",
+                "backend": "qdrant",
                 "total_ms": 42.5,
                 "embed_cache_hit": True,
                 "rerank_model": "cohere.rerank-v3-5:0",

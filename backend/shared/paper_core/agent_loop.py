@@ -45,7 +45,7 @@ def describe_tool_lineage(tool_name: str, *, sandbox_name: str | None = None) ->
 
     if lower == "search_papers":
         return ToolLineageInfo(
-            execution_location="AgentCore Runtime -> OpenSearch VPC Domain (kNN + BM25) + OpenRouter Embed & Rerank API",
+            execution_location="AgentCore Runtime -> Qdrant Cloud (INT8 HNSW + IDF Sparse) + OpenRouter Embed API",
             execution_category="search_and_rerank",
             response_storage=[
                 "Conversation Context: returned as toolResult message appended to agent.messages (enters next LLM cycle)",
@@ -78,8 +78,8 @@ def describe_tool_lineage(tool_name: str, *, sandbox_name: str | None = None) ->
             execution_category="agentcore_in_process",
             response_storage=[
                 "Amazon S3 (papers bucket): raw PDF bytes & extracted figure/chart PNG assets",
-                "DynamoDB (agent-storage): paper metadata, text chunks, and vector rows",
-                "OpenSearch VPC Domain: dense + BM25 chunk index documents",
+                "DynamoDB (agent-storage): paper metadata, text chunks, and catalog rows",
+                "Qdrant Cloud: INT8 HNSW dense + IDF sparse chunk index points",
                 "Amazon SQS (ingestion-queue): enqueues async extract_facts message (and optional crawl_references)",
                 "Conversation Context: saved paper_id & citation returned as toolResult in agent.messages",
             ],
@@ -89,7 +89,7 @@ def describe_tool_lineage(tool_name: str, *, sandbox_name: str | None = None) ->
             execution_location="Isolated Sub-Agent Loop: paper_download_agent (fresh Strands Agent inside AgentCore Runtime)",
             execution_category="subagent_isolated_loop",
             response_storage=[
-                "Amazon S3 + DynamoDB + OpenSearch: verified PDF, chunks, embeddings, and metadata saved if valid",
+                "Amazon S3 + DynamoDB + Qdrant Cloud: verified PDF, chunks, embeddings, and metadata saved if valid",
                 "Parent SharedWorkingMemory: child sub-agent trace events & thinking steps merged via merge_child_trace()",
                 "Parent Conversation Context: concise acquisition summary returned as toolResult (sub-agent full context discarded)",
             ],
@@ -478,9 +478,9 @@ def _build_memory_options_for_agent(
         ),
         MemoryOptionStatus(
             memory_id="vector_rag_library",
-            name="Shared Research Library (OpenSearch + S3)",
+            name="Shared Research Library (Qdrant Cloud + S3)",
             tier="external_index",
-            backing_store="OpenSearch VPC (kNN + BM25) + DynamoDB catalog + S3 raw PDFs & figures",
+            backing_store="Qdrant Cloud (INT8 HNSW + IDF Sparse) + DynamoDB catalog + S3 raw PDFs & figures",
             description=(
                 "Shared semantic + lexical paper index queried on-demand via search_papers and "
                 "read_paper (raw multimodal PDF pages & figure PNGs)."

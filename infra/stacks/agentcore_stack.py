@@ -42,8 +42,6 @@ class AgentCoreStack(Stack):
         oidc_discovery_url: str,
         allowed_client_ids: list[str],
         ingestion_queue: sqs.IQueue | None = None,
-        opensearch_endpoint: str = "",
-        opensearch_arn: str = "",
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -244,7 +242,7 @@ class AgentCoreStack(Stack):
             )
         )
 
-        resolved_search_engine_url = config.search_engine_url or opensearch_endpoint
+        resolved_search_engine_url = config.search_engine_url
 
         # AWS::BedrockAgentCore::Runtime enforces a hard maximum of 50 EnvironmentVariables.
         # Only pass dynamic AWS resource references, CDK-configurable overrides, and values
@@ -301,20 +299,6 @@ class AgentCoreStack(Stack):
             ingestion_queue.grant_send_messages(self.execution_role)
             runtime_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
             runtime_env["ASYNC_FACT_EXTRACTION"] = "true"
-        if opensearch_arn:
-            self.execution_role.add_to_policy(
-                iam.PolicyStatement(
-                    sid="OpenSearchDomainAccess",
-                    actions=[
-                        "es:ESHttpGet",
-                        "es:ESHttpPost",
-                        "es:ESHttpPut",
-                        "es:ESHttpDelete",
-                        "es:ESHttpHead",
-                    ],
-                    resources=[f"{opensearch_arn}/*"],
-                )
-            )
         if config.reranker_provider == "bedrock":
             self.execution_role.add_to_policy(
                 iam.PolicyStatement(

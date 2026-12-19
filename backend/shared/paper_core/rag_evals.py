@@ -544,7 +544,7 @@ async def build_rag_evals_overview(
     """Collect live database structure, documents, bounded chunks, index stats, latency, and searches.
 
     Never scans all 25k+ vector items: uses O(papers) manifests for corpus counts, bounds raw
-    chunk hydration to ``chunk_limit`` (default 200), and reports OpenSearch stats directly
+    chunk hydration to ``chunk_limit`` (default 200), and reports Qdrant Cloud stats directly
     without loading an in-memory BM25Index when ``store.search_engine`` is active.
     """
     from paper_core.dynamodb_store import (
@@ -996,17 +996,17 @@ async def build_rag_evals_overview(
                     else PAPERS_MEMORY_NAMESPACE
                 ),
                 "pk": (
-                    f"opensearch:{search_engine_stats.get('index_name', 'paper_chunks')}"
+                    f"qdrant:{search_engine_stats.get('index_name', 'paper_chunks')}"
                     if search_engine_stats is not None
                     else PAPERS_MEMORY_NAMESPACE
                 ),
                 "prefix": (
-                    "FAISS HNSW + Lucene BM25"
+                    "INT8 HNSW + IDF Sparse"
                     if search_engine_stats is not None
                     else f"memory/{PAPERS_MEMORY_STORE_NAME}/"
                 ),
                 "purpose": (
-                    "Active OpenSearch hybrid index storing embedded vectors and Lucene BM25 text chunks"
+                    "Active Qdrant Cloud hybrid collection storing INT8 dense vectors and IDF sparse lexical vectors"
                     if search_engine_stats is not None
                     else "Embedded vector chunks + inline metadata indexed by DynamoDB vector_index"
                 ),
@@ -1021,7 +1021,7 @@ async def build_rag_evals_overview(
                 "namespace": RAG_SEARCHES_NAMESPACE,
                 "pk": RAG_SEARCHES_NAMESPACE,
                 "prefix": RAG_SEARCH_PREFIX,
-                "purpose": "Persisted RAG search evaluation traces (vector, BM25, RRF, rerank, latencies)",
+                "purpose": "Persisted RAG search evaluation traces (dense, sparse, RRF, latencies)",
                 "item_count": len(search_keys),
                 "sample_keys": search_keys[:5],
             },
@@ -1038,30 +1038,20 @@ async def build_rag_evals_overview(
         bm25_payload["load_latency_ms"] = bm25_load_ms
     else:
         assert search_engine_stats is not None
-        lucene_english_stopwords = [
-            "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if",
-            "in", "into", "is", "it", "no", "not", "of", "on", "or", "such",
-            "that", "the", "their", "then", "there", "these", "they", "this",
-            "to", "was", "will", "with",
-        ]
+        from .bm25 import STOPWORDS
+
         bm25_payload = {
-            "algorithm": "Amazon OpenSearch Lucene BM25 + FAISS HNSW",
-            "managed_by": search_engine_stats.get("backend", "opensearch"),
-            "opensearch_stats": search_engine_stats,
+            "algorithm": "Qdrant Cloud IDF Sparse + INT8 HNSW Dense (RRF)",
+            "managed_by": search_engine_stats.get("backend", "qdrant"),
+            "search_engine_stats": search_engine_stats,
             "parameters": {
-                "k1": 1.2,
-                "b": 0.75,
-                "idf_formula": "ln(1 + (N - df + 0.5) / (df + 0.5))",
-                "score_formula": "sum(IDF(t) * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl)))",
-                "analyzer": "english",
-                "fields": "title^2.0, content (multi_match best_fields)",
-                "tokenizer_regex": "Lucene StandardTokenizer (UAX #29)",
-                "sub_token_splitting": "Lucene english analyzer (possessive, lowercase, stopwords, Porter stemmer)",
-                "stopword_count": len(lucene_english_stopwords),
-                "stopwords_sample": lucene_english_stopwords,
-                "hybrid_mode": "Parallel FAISS k-NN + Lucene BM25 -> RRF (k=60)",
-                "hybrid_pipeline": search_engine_stats.get("hybrid_pipeline", ""),
-                "hybrid_pipeline_active": bool(search_engine_stats.get("hybrid_pipeline_active", False)),
+                "idf_formula": "Qdrant server-side IDF modifier on hashed sparse buckets",
+                "score_formula": "Sparse dot-product (TF * IDF) fused with INT8 cosine via RRF (k=60)",
+                "analyzer": "paper_core.bm25.tokenize_detailed -> blake2b hashed sparse indices",
+                "fields": "title + content",
+                "stopword_count": len(STOPWORDS),
+                "stopwords_sample": sorted(STOPWORDS)[:25],
+                "hybrid_mode": "Parallel Qdrant INT8 HNSW Dense + IDF Sparse -> RRF (k=60)",
             },
             "corpus_stats": {
                 "doc_count": int(search_engine_stats.get("doc_count", 0)),
@@ -1075,7 +1065,7 @@ async def build_rag_evals_overview(
                 "max_doc_len": 0,
             },
             "top_terms": [],
-            "lexical_version": f"{search_engine_stats.get('backend', 'opensearch')}-managed",
+            "lexical_version": f"{search_engine_stats.get('backend', 'qdrant')}-managed",
             "load_latency_ms": bm25_load_ms,
         }
 
