@@ -89,30 +89,61 @@ export function PapersPage({
   const scopedPapers = scope === "mine" ? myPapers : papers;
 
   const availableStudyDesigns = useMemo(() => {
-    const counts = new Map<string, number>();
+    const grouped = new Map<string, { label: string; count: number }>();
     for (const p of scopedPapers) {
       const st = (p.analysis?.study_type ?? "").trim();
       if (!st) continue;
-      counts.set(st, (counts.get(st) ?? 0) + 1);
+      const key = st.toLowerCase();
+      const prev = grouped.get(key);
+      if (prev) {
+        prev.count += 1;
+        if (prev.label === prev.label.toLowerCase() && st !== st.toLowerCase()) {
+          prev.label = st;
+        }
+      } else {
+        grouped.set(key, { label: st, count: 1 });
+      }
     }
-    return Array.from(counts.entries())
+    return Array.from(grouped.values())
+      .map((entry): [string, number] => [entry.label, entry.count])
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 24);
   }, [scopedPapers]);
 
   const availableTopics = useMemo(() => {
-    const counts = new Map<string, number>();
+    const grouped = new Map<string, { label: string; count: number }>();
     for (const p of scopedPapers) {
+      const seenForPaper = new Set<string>();
       for (const rawTopic of p.analysis?.topics ?? []) {
         const t = rawTopic.trim();
         if (!t) continue;
-        counts.set(t, (counts.get(t) ?? 0) + 1);
+        const key = t.toLowerCase();
+        if (seenForPaper.has(key)) continue;
+        seenForPaper.add(key);
+        const prev = grouped.get(key);
+        if (prev) {
+          prev.count += 1;
+          if (prev.label === prev.label.toLowerCase() && t !== t.toLowerCase()) {
+            prev.label = t;
+          }
+        } else {
+          grouped.set(key, { label: t, count: 1 });
+        }
       }
     }
-    return Array.from(counts.entries())
+    return Array.from(grouped.values())
+      .map((entry): [string, number] => [entry.label, entry.count])
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, 30);
   }, [scopedPapers]);
+
+  const canonicalTopicByLower = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [label] of availableTopics) {
+      map.set(label.toLowerCase(), label);
+    }
+    return map;
+  }, [availableTopics]);
 
   useEffect(() => {
     setVisibleCount(PAPERS_PAGE_SIZE);
@@ -166,8 +197,9 @@ export function PapersPage({
     }
 
     if (studyDesignFilter !== "all") {
+      const targetDesignLower = studyDesignFilter.toLowerCase();
       base = base.filter(
-        ({ paper }) => (paper.analysis?.study_type ?? "").trim() === studyDesignFilter
+        ({ paper }) => (paper.analysis?.study_type ?? "").trim().toLowerCase() === targetDesignLower
       );
     }
     if (topicFilter !== "all") {
@@ -648,9 +680,16 @@ export function PapersPage({
                                     key={topic}
                                     type="button"
                                     className="topic-tag topic-tag-btn"
-                                    onClick={() =>
-                                      setTopicFilter((curr) => (curr === topic ? "all" : topic))
-                                    }
+                                    onClick={() => {
+                                      const canonical =
+                                        canonicalTopicByLower.get(topic.trim().toLowerCase()) ??
+                                        topic.trim();
+                                      setTopicFilter((curr) =>
+                                        curr.toLowerCase() === canonical.toLowerCase()
+                                          ? "all"
+                                          : canonical
+                                      );
+                                    }}
                                     title={`Filter by topic: ${topic}`}
                                   >
                                     {topic}
