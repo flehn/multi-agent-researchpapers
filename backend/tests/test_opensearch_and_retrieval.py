@@ -1015,10 +1015,18 @@ async def test_opensearch_parallel_vector_bm25_rrf_trace_and_modes(tmp_path: Pat
         assert bm25_only_rrf.bm25_score == pytest.approx(9.75, abs=1e-4)
         assert hybrid_trace.latency.bm25_ms >= 0.0
         assert hybrid_trace.latency.bm25_score_ms >= 0.0
-        # Verify BM25 DSL uses multi_match over title^2.0 and content
+        # Verify BM25 DSL uses multi_match over title^2.0 and content + AND/phrase should-boosts
         bm25_dsl = next(q for q in seen_queries if "bool" in q["query"])
         mm = bm25_dsl["query"]["bool"]["must"][0]["multi_match"]
         assert "title^2.0" in mm["fields"] and "content" in mm["fields"]
+        should_clauses = bm25_dsl["query"]["bool"]["should"]
+        assert any(
+            c.get("multi_match", {}).get("operator") == "and"
+            and c["multi_match"].get("type") == "cross_fields"
+            for c in should_clauses
+        )
+        assert any("match_phrase" in c and "content" in c["match_phrase"] for c in should_clauses)
+        assert any("match_phrase" in c and "title" in c["match_phrase"] for c in should_clauses)
 
         # 2. Keyword mode populates ONLY bm25_results (vector_results MUST be empty!)
         seen_queries.clear()

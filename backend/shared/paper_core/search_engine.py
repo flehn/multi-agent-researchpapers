@@ -1166,7 +1166,28 @@ class OpenSearchHybridSearchEngine:
                         "type": "best_fields",
                     }
                 }
-            ]
+            ],
+            "should": [
+                {
+                    "multi_match": {
+                        "query": query,
+                        "fields": ["title^2.0", "content"],
+                        "type": "cross_fields",
+                        "operator": "and",
+                        "boost": 2.0,
+                    }
+                },
+                {
+                    "match_phrase": {
+                        "content": {"query": query, "slop": 2, "boost": 1.5},
+                    }
+                },
+                {
+                    "match_phrase": {
+                        "title": {"query": query, "slop": 2, "boost": 2.5},
+                    }
+                },
+            ],
         }
         if pre_filter != {"match_all": {}}:
             bool_body["filter"] = [pre_filter]
