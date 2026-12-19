@@ -1,13 +1,13 @@
-"""Paper storage & scalable hybrid retrieval backed by strands-dynamodb-storage + optional Qdrant/OpenSearch.
+"""Paper storage & scalable hybrid retrieval backed by strands-dynamodb-storage + Qdrant Cloud.
 
 Architecture:
 - ``DynamoDBStorage`` (lowercase ``pk`` / ``sk`` + gzip + auto S3 offload >380 KB) stores paper
   catalog metadata, parsed documents, raw files, and Strands ``SnapshotSessionManager`` sessions.
 - Hybrid retrieval supports TWO tiers behind one interface:
-  1. **Production 100k+ docs / sub-100 ms**: Pluggable in-VPC ``HybridSearchEngine`` (Qdrant HNSW
-     INT8 + IDF sparse, or Amazon OpenSearch hybrid) with single-RPC native pre-filtering.
-  2. **Zero-extra-infra / dev**: ``DynamoDBMemoryStore`` (native ``SearchVectors``) + upgraded
-     postings-list inverted-index Okapi ``BM25Index`` (off-event-loop) + RRF + budgeted reranker.
+  1. **Production 100k+ docs / sub-100 ms**: Pluggable ``HybridSearchEngine`` (Qdrant Cloud INT8
+     HNSW dense + IDF sparse hybrid search) with single-RPC native pre-filtering and RRF fusion.
+  2. **Zero-extra-infra / local dev**: ``DynamoDBMemoryStore`` (native ``SearchVectors``) for
+     local semantic retrieval without external infrastructure.
 """
 
 from __future__ import annotations
@@ -15,15 +15,12 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
-import gzip
 import hashlib
 import json
 import logging
 import os
 import re
-import threading
 import time
-import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from pathlib import Path
 from typing import Any
@@ -40,7 +37,6 @@ from strands.memory import (
 from strands_dynamodb_storage import DynamoDBMemoryStore, DynamoDBStorage, Embedder
 
 from paper_core.bm25 import (
-    BM25Index,
     LexicalDocument,
     reciprocal_rank_fusion,
     tokenize,
@@ -73,9 +69,6 @@ from paper_core.store import PaperStore
 logger = logging.getLogger(__name__)
 
 PAPERS_CATALOG_NAMESPACE = "papers/catalog"
-LEXICAL_PREFIX = "lexical/"
-LEXICAL_VERSION_KEY = "lexical_version"
-LEXICAL_SNAPSHOT_KEY = "lexical_snapshot.json.gz"
 HASH_INDEX_PREFIX = "sha256/"
 RETRIEVAL_MODES = ("hybrid", "vector")
 # Per-search modes the agent can pick when refining a query.
@@ -190,18 +183,10 @@ def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
 
 
 # ---------------------------------------------------------------------------
-# Scoped hybrid retriever (in-VPC Qdrant/OpenSearch OR DynamoDBMemoryStore + BM25)
-# with RRF, latency-budgeted reranking, RetrievalTelemetry, and RagSearchTrace.
+# Scoped hybrid retriever (Qdrant Cloud dense + sparse OR DynamoDBMemoryStore)
+# with RRF, RetrievalTelemetry, and RagSearchTrace.
 # ---------------------------------------------------------------------------
 
-LexicalSearchFn = Callable[
-    [str, int, "set[str] | None", "set[str] | None"],
-    Awaitable[list[tuple[LexicalDocument, float]]],
-]
-LexicalSearchExplainedFn = Callable[
-    [str, int, "set[str] | None", "set[str] | None"],
-    Awaitable[tuple[dict[str, Any], list[tuple[LexicalDocument, float, dict[str, Any]]], float, float]],
-]
 ScopedPaperFallbackFn = Callable[
     [str, list[str], int, set[str]],
     Awaitable[list[MemoryEntry]],
@@ -246,7 +231,7 @@ def _cosine_similarity_from_distance(dist: float | None) -> float | None:
 
 
 class ScopedDynamoDBMemoryStore(MemoryStore):
-    """Read-only hybrid retriever with paper/tenant scoping, budgeted reranking, telemetry, and RAG tracing."""
+    """Read-only hybrid retriever with paper/tenant scoping, RRF fusion, telemetry, and RAG tracing."""
 
     def __init__(
         self,
@@ -254,15 +239,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         *,
         allowed_paper_ids: list[str] | None = None,
         max_search_results: int = 5,
-        reranker: Any | None = None,
-        rerank_candidates: int = 20,
-        rerank_budget_ms: float = 0.0,
-        rerank_skip_margin: float = 0.0,
-        lexical_search: LexicalSearchFn | None = None,
-        lexical_search_explained: LexicalSearchExplainedFn | None = None,
         scoped_paper_fallback: ScopedPaperFallbackFn | None = None,
-        include_explanations: bool | None = None,
-        bm25_candidates: int | None = None,
+        bm25_candidates: int = 20,
         rrf_k: int = 60,
         mode: str | None = None,
         excluded_paper_ids: list[str] | None = None,
@@ -287,19 +265,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self._inner = inner
         self._allowed = set(allowed_paper_ids) if allowed_paper_ids else None
         self._allowed_list = list(allowed_paper_ids) if allowed_paper_ids else None
-        self._reranker = reranker
-        self._rerank_candidates = max(1, int(rerank_candidates))
-        self._rerank_budget_ms = max(0.0, float(rerank_budget_ms))
-        self._rerank_skip_margin = max(0.0, float(rerank_skip_margin))
-        self._lexical_search = lexical_search
-        self._lexical_search_explained = lexical_search_explained
         self._scoped_paper_fallback = scoped_paper_fallback
-        self._include_explanations = (
-            bool(include_explanations)
-            if include_explanations is not None
-            else (trace_source == "rag_eval_playground")
-        )
-        self._bm25_candidates = max(1, int(bm25_candidates or rerank_candidates))
+        self._bm25_candidates = max(1, int(bm25_candidates))
         self._rrf_k = rrf_k
         self._excluded = set(excluded_paper_ids) if excluded_paper_ids else None
         self._excluded_list = list(excluded_paper_ids) if excluded_paper_ids else None
@@ -317,11 +284,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self._prefetched_task = prefetched_task
         self.last_telemetry: RetrievalTelemetry | None = None
 
-        has_lexical = (
-            lexical_search is not None
-            or lexical_search_explained is not None
-            or search_engine is not None
-        )
+        has_lexical = search_engine is not None
         default_mode = "hybrid" if has_lexical else "semantic"
         resolved = (mode or default_mode).strip().lower()
         if resolved not in SEARCH_MODES:
@@ -380,66 +343,6 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         except Exception:
             logger.warning("Vector search failed; continuing without dense hits.", exc_info=True)
             return [], round((time.perf_counter() - t0) * 1000.0, 2)
-
-    async def _bm25_search_explained(
-        self, query: str
-    ) -> tuple[dict[str, Any], list[tuple[LexicalDocument, float, dict[str, Any]]], float, float, float]:
-        t0 = time.perf_counter()
-        # Only compute expensive per-term BM25 explanations in rag_eval_playground mode.
-        if self._include_explanations and self._lexical_search_explained is not None:
-            try:
-                query_analysis, hits, load_ms, score_ms = await self._lexical_search_explained(
-                    query,
-                    self._bm25_candidates,
-                    self._allowed,
-                    self._excluded,
-                )
-                filtered = [
-                    (d, sc, exp) for d, sc, exp in hits if self._passes(d.metadata)
-                ][: self._bm25_candidates]
-                return query_analysis, filtered, round((time.perf_counter() - t0) * 1000.0, 2), load_ms, score_ms
-            except Exception:
-                logger.warning("BM25 lexical search failed; continuing with vector results only.", exc_info=True)
-                return {}, [], round((time.perf_counter() - t0) * 1000.0, 2), 0.0, 0.0
-        if self._lexical_search is None:
-            if self._lexical_search_explained is not None:
-                try:
-                    query_analysis, hits, load_ms, score_ms = await self._lexical_search_explained(
-                        query,
-                        self._bm25_candidates,
-                        self._allowed,
-                        self._excluded,
-                    )
-                    filtered = [
-                        (d, sc, exp) for d, sc, exp in hits if self._passes(d.metadata)
-                    ][: self._bm25_candidates]
-                    return query_analysis, filtered, round((time.perf_counter() - t0) * 1000.0, 2), load_ms, score_ms
-                except Exception:
-                    logger.warning("BM25 lexical search failed; continuing with vector results only.", exc_info=True)
-                    return {}, [], round((time.perf_counter() - t0) * 1000.0, 2), 0.0, 0.0
-            return {}, [], 0.0, 0.0, 0.0
-        try:
-            try:
-                hits_simple = await self._lexical_search(
-                    query,
-                    self._bm25_candidates,
-                    self._allowed,
-                    self._excluded,
-                )
-            except TypeError:
-                hits_simple = await self._lexical_search(
-                    query,
-                    self._bm25_candidates,
-                    self._allowed,
-                )
-            filtered_simple = [
-                (d, sc, {}) for d, sc in hits_simple if self._passes(d.metadata)
-            ][: self._bm25_candidates]
-            elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
-            return {}, filtered_simple, elapsed, 0.0, elapsed
-        except Exception:
-            logger.warning("BM25 lexical search failed; continuing with vector results only.", exc_info=True)
-            return {}, [], round((time.perf_counter() - t0) * 1000.0, 2), 0.0, 0.0
 
     @staticmethod
     def _wants_references(query: str) -> bool:
@@ -803,24 +706,6 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         scored_entries.sort(key=lambda pair: pair[0], reverse=True)
         return [entry for _, entry in scored_entries]
 
-    def _should_skip_rerank(self, candidates: list[MemoryEntry]) -> str:
-        if self._reranker is None:
-            return "disabled"
-        if self.mode == "keyword":
-            return "keyword_mode"
-        if self._trace_source == "ui_search":
-            return "ui_search"
-        if len(candidates) <= 1:
-            return "single_candidate"
-        if self._rerank_skip_margin > 0.0 and len(candidates) >= 2:
-            m0 = candidates[0].metadata or {}
-            m1 = candidates[1].metadata or {}
-            s0 = float(m0.get("_pre_boost_rrf_score", m0.get("_rrf_score")) or 0.0)
-            s1 = float(m1.get("_pre_boost_rrf_score", m1.get("_rrf_score")) or 0.0)
-            if s0 > 0.0 and s0 >= s1 and (s0 - s1) / s0 >= self._rerank_skip_margin:
-                return "high_margin"
-        return ""
-
     async def search_with_trace(
         self,
         query: str,
@@ -877,11 +762,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             mode=mode,
         )
 
-        vector_target = (
-            max(requested, self._rerank_candidates)
-            if (mode != "semantic" or self._reranker)
-            else requested
-        )
+        vector_target = max(requested, self._bm25_candidates) if mode != "semantic" else requested
 
         vector_entries: list[MemoryEntry] = []
         lexical_hits: list[tuple[LexicalDocument, float, dict[str, Any]]] = []
@@ -897,117 +778,13 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 bm25_query_analysis,
                 bm25_score_ms,
             ) = await self._search_via_engine_stages(query, vector_target, telemetry)
-        elif mode == "hybrid":
-            (vector_entries, dense_ms), (
-                bm25_query_analysis,
-                lexical_hits,
-                sparse_ms,
-                bm25_load_ms,
-                bm25_score_ms,
-            ) = await asyncio.gather(
-                self._vector_search(query, vector_target),
-                self._bm25_search_explained(query),
-            )
-            telemetry.dense_ms = dense_ms
-            telemetry.sparse_ms = sparse_ms
-            telemetry.embed_cache_hit = bool(getattr(self._embedder, "last_cache_hit", False))
-            t_fuse = time.perf_counter()
-            candidates = self._fuse(vector_entries, lexical_hits, query=query)
-            telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
-        elif mode == "keyword":
-            (
-                bm25_query_analysis,
-                lexical_hits,
-                telemetry.sparse_ms,
-                bm25_load_ms,
-                bm25_score_ms,
-            ) = await self._bm25_search_explained(query)
-            t_fuse = time.perf_counter()
-            candidates = self._fuse([], lexical_hits, query=query)
-            telemetry.fuse_ms = round((time.perf_counter() - t_fuse) * 1000.0, 2)
         else:
             vector_entries, telemetry.dense_ms = await self._vector_search(query, vector_target)
             telemetry.embed_cache_hit = bool(getattr(self._embedder, "last_cache_hit", False))
             candidates = list(vector_entries)
 
         telemetry.candidate_count = len(candidates)
-
-        if self._reranker is not None:
-            telemetry.rerank_model = str(
-                getattr(self._reranker, "model_id", type(self._reranker).__name__) or ""
-            )
-
-        skip_reason = self._should_skip_rerank(candidates)
         final_entries: list[MemoryEntry] = candidates[:requested]
-        reranker_used = False
-        if skip_reason:
-            telemetry.rerank_skipped = True
-            telemetry.rerank_skip_reason = skip_reason
-            telemetry.rerank_active_model = telemetry.rerank_model
-        elif self._reranker is not None:
-            t_rr = time.perf_counter()
-            try:
-                coro = self._reranker.rerank(
-                    query,
-                    [entry.content for entry in candidates],
-                    top_n=requested,
-                )
-                ranked = (
-                    await asyncio.wait_for(coro, timeout=self._rerank_budget_ms / 1000.0)
-                    if self._rerank_budget_ms > 0.0
-                    else await coro
-                )
-                fallback_reason = str(
-                    getattr(self._reranker, "last_fallback_reason", "") or ""
-                ).strip()
-                telemetry.rerank_active_model = str(
-                    getattr(self._reranker, "active_model_id", None)
-                    or telemetry.rerank_model
-                )
-                telemetry.rerank_fallback_used = bool(
-                    getattr(self._reranker, "fallback_used", False)
-                )
-                telemetry.rerank_fallback_reason = fallback_reason
-                if fallback_reason:
-                    telemetry.rerank_skipped = True
-                    telemetry.rerank_skip_reason = fallback_reason
-                else:
-                    reranked_entries: list[MemoryEntry] = []
-                    for idx, score in ranked:
-                        if 0 <= idx < len(candidates):
-                            entry = candidates[idx]
-                            meta = dict(entry.metadata or {})
-                            meta["_rerank_score"] = score
-                            reranked_entries.append(
-                                MemoryEntry(
-                                    content=entry.content,
-                                    store_name=entry.store_name,
-                                    metadata=meta,
-                                )
-                            )
-                    if reranked_entries:
-                        final_entries = reranked_entries[:requested]
-                        reranker_used = True
-            except TimeoutError:
-                telemetry.rerank_skipped = True
-                telemetry.rerank_skip_reason = "budget_timeout"
-                telemetry.rerank_fallback_reason = "budget_timeout"
-                telemetry.rerank_active_model = telemetry.rerank_model
-                logger.warning(
-                    "Reranker exceeded %.1f ms latency budget; falling back to RRF order.",
-                    self._rerank_budget_ms,
-                )
-            except Exception:
-                telemetry.rerank_skipped = True
-                telemetry.rerank_skip_reason = "error"
-                telemetry.rerank_fallback_reason = "error"
-                telemetry.rerank_active_model = telemetry.rerank_model
-                logger.warning(
-                    "Reranker raised an error; falling back to RRF/vector order.",
-                    exc_info=True,
-                )
-            telemetry.rerank_ms = round((time.perf_counter() - t_rr) * 1000.0, 2)
-
         telemetry.result_count = len(final_entries)
         telemetry.total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         self.last_telemetry = telemetry
@@ -1027,9 +804,9 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 ):
                     self._visual_hit_sink(dict(meta))
 
-        # Build RagSearchTrace with per-stage hits and cross-stage rank attribution
-        # DynamoDB SearchVectors returns cosine distance (smaller = closer); external search
-        # engines (OpenSearch / Qdrant) return higher-is-better similarity/hybrid scores.
+        # Build RagSearchTrace with per-stage hits and cross-stage rank attribution.
+        # DynamoDB SearchVectors returns cosine distance (smaller = closer); Qdrant Cloud
+        # returns higher-is-better similarity/hybrid scores.
         is_engine_score = self._search_engine is not None
         vector_rank_by_key: dict[str, int] = {}
         vector_dist_by_key: dict[str, float | None] = {}
@@ -1168,7 +945,6 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     bm25_score=_opt_float(meta.get("_bm25_score")) or bm25_score_by_key.get(key),
                     bm25_explanation=bm25_exp_by_key.get(key),
                     rrf_score=_opt_float(meta.get("_rrf_score")),
-                    rerank_score=_opt_float(meta.get("_rerank_score")),
                     retrieval_sources=list(
                         meta.get("_retrieval_sources")
                         or (["vector"] if key in vector_rank_by_key else [])
@@ -1176,7 +952,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     vector_rank=vector_rank_by_key.get(key),
                     bm25_rank=bm25_rank_by_key.get(key),
                     rrf_rank=prev_rrf,
-                    rank_delta_from_rrf=(prev_rrf - rank_idx) if prev_rrf is not None else None,
+                    rank_delta_from_rrf=0 if prev_rrf is not None else None,
                 )
             )
 
@@ -1198,15 +974,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 getattr(embedder_obj, "model_id", type(embedder_obj).__name__ if embedder_obj else "")
             ),
             embedding_dimensions=_opt_int(getattr(embedder_obj, "dimensions", None)),
-            reranker_model=(
-                str(
-                    getattr(self._reranker, "active_model_id", None)
-                    or getattr(self._reranker, "model_id", type(self._reranker).__name__)
-                )
-                if self._reranker is not None
-                else ""
-            ),
-            reranker_used=reranker_used,
+            reranker_model="",
+            reranker_used=False,
             rrf_k=self._rrf_k,
             bm25_query_analysis=bm25_query_analysis,
             latency=RagSearchLatency(
@@ -1217,7 +986,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 bm25_index_load_ms=bm25_load_ms,
                 bm25_score_ms=bm25_score_ms,
                 rrf_ms=round(telemetry.fuse_ms, 2),
-                rerank_ms=round(telemetry.rerank_ms, 2),
+                rerank_ms=0.0,
                 total_ms=round(telemetry.total_ms, 2),
             ),
             counts={
@@ -1290,13 +1059,13 @@ def _build_paper_profile_text(doc: PaperDocument) -> str:
 
 
 class DynamoDBPaperStore(PaperStore):
-    """Unified PaperStore backed by ``strands-dynamodb-storage`` + optional Qdrant/OpenSearch.
+    """Unified PaperStore backed by ``strands-dynamodb-storage`` + Qdrant Cloud.
 
     - ``DynamoDBStorage`` (with gzip + S3 offload >380 KB) stores paper metadata, parsed documents,
       raw PDF/image bytes, and Strands ``SnapshotSessionManager`` sessions.
-    - When ``search_engine`` is configured (Qdrant or OpenSearch), hybrid dense + sparse retrieval
-      and native pre-filtering execute in a single sub-100 ms in-VPC RPC.
-    - Otherwise, ``DynamoDBMemoryStore`` + inverted-index ``BM25Index`` serve local/small libraries.
+    - When ``search_engine`` is configured (Qdrant Cloud), hybrid INT8 HNSW dense + IDF sparse
+      retrieval and native pre-filtering execute with RRF fusion.
+    - Otherwise, ``DynamoDBMemoryStore`` serves local semantic retrieval without external infra.
     """
 
     def __init__(
@@ -1304,10 +1073,6 @@ class DynamoDBPaperStore(PaperStore):
         *,
         storage: DynamoDBStorage,
         embedder: Embedder | Any,
-        reranker: Any | None = None,
-        rerank_candidates: int = 20,
-        rerank_budget_ms: float = 0.0,
-        rerank_skip_margin: float = 0.0,
         retrieval_mode: str = "hybrid",
         bm25_candidates: int = 20,
         chunk_chars: int = DEFAULT_CHUNK_CHARS,
@@ -1334,17 +1099,11 @@ class DynamoDBPaperStore(PaperStore):
             else _parse_bool_env("SKIP_REFERENCE_EMBEDDINGS", True)
         )
         self.search_engine: HybridSearchEngine | None = search_engine
-        self._bm25_cache: tuple[bytes, BM25Index] | None = None
-        self._bm25_lock = threading.Lock()
         self.base_storage: DynamoDBStorage = storage
         self.catalog_storage: DynamoDBStorage = storage.namespace(PAPERS_CATALOG_NAMESPACE)
         self.memory_storage: DynamoDBStorage = storage.namespace(PAPERS_MEMORY_NAMESPACE)
         self.rag_search_store: RagEvalSearchStore = RagEvalSearchStore(storage)
         self.embedder = embedder
-        self.reranker = reranker
-        self._rerank_candidates = max(1, int(rerank_candidates))
-        self._rerank_budget_ms = max(0.0, float(rerank_budget_ms))
-        self._rerank_skip_margin = max(0.0, float(rerank_skip_margin))
         self.last_telemetry: RetrievalTelemetry | None = None
         self.memory_store: DynamoDBMemoryStore = DynamoDBMemoryStore(
             self.memory_storage,
@@ -1387,7 +1146,6 @@ class DynamoDBPaperStore(PaperStore):
         session_id: str = "",
         trace_id: str = "",
         record_traces: bool = True,
-        include_explanations: bool | None = None,
         prefetched_query: str | None = None,
         prefetched_task: asyncio.Task[tuple[list[MemoryEntry], RetrievalTelemetry, RagSearchTrace]] | None = None,
     ) -> ScopedDynamoDBMemoryStore:
@@ -1396,19 +1154,11 @@ class DynamoDBPaperStore(PaperStore):
             if telemetry_sink is not None:
                 telemetry_sink(tel)
 
-        use_local_lexical = self.retrieval_mode == "hybrid" and self.search_engine is None
         return ScopedDynamoDBMemoryStore(
             self.memory_store,
             allowed_paper_ids=allowed_paper_ids,
             max_search_results=max_search_results,
-            reranker=self.reranker,
-            rerank_candidates=self._rerank_candidates,
-            rerank_budget_ms=self._rerank_budget_ms,
-            rerank_skip_margin=self._rerank_skip_margin,
-            lexical_search=self._lexical_search if use_local_lexical else None,
-            lexical_search_explained=self._lexical_search_explained if use_local_lexical else None,
             scoped_paper_fallback=self._scoped_paper_fallback if self.search_engine is None else None,
-            include_explanations=include_explanations,
             bm25_candidates=self._bm25_candidates,
             mode=mode,
             excluded_paper_ids=excluded_paper_ids,
@@ -1517,10 +1267,6 @@ class DynamoDBPaperStore(PaperStore):
         return f"memkeys/{paper_id}.json"
 
     @staticmethod
-    def _lexical_key(paper_id: str) -> str:
-        return f"{LEXICAL_PREFIX}{paper_id}.json"
-
-    @staticmethod
     def _hash_key(sha256_hex: str) -> str:
         return f"{HASH_INDEX_PREFIX}{sha256_hex}"
 
@@ -1532,8 +1278,6 @@ class DynamoDBPaperStore(PaperStore):
     @staticmethod
     def _arxiv_key(normalized_arxiv_id: str) -> str:
         return f"arxiv/{normalized_arxiv_id}"
-
-    # --- Inverted-index BM25 (used when search_engine is None) ---
 
     def _memory_key_for(self, content: str) -> str:
         return f"memory/{self.memory_store.name}/{_content_hash(content)}"
@@ -1585,227 +1329,6 @@ class DynamoDBPaperStore(PaperStore):
             entries.append((key, chunk.formatted_text, chunk_meta))
         return entries
 
-    def _lexical_documents_for(self, document: PaperDocument) -> list[LexicalDocument]:
-        docs = [
-            LexicalDocument(key=key, content=text, metadata=meta)
-            for key, text, meta in self._build_index_passages(document)
-        ]
-        seen = {d.key for d in docs}
-        base_meta = self._base_memory_metadata(document)
-        for asset in document.visual_assets or []:
-            vtext = self._visual_passage_text(document, asset)
-            vkey = self._memory_key_for(vtext)
-            if vkey in seen:
-                continue
-            seen.add(vkey)
-            docs.append(
-                LexicalDocument(
-                    key=vkey,
-                    content=vtext,
-                    metadata={
-                        **base_meta,
-                        "chunk_type": "visual_figure",
-                        "asset_id": asset.asset_id,
-                        "page_number": asset.page_number,
-                        "visual_kind": asset.kind,
-                        "mime_type": asset.mime_type,
-                        "caption": asset.caption,
-                        "width": asset.width,
-                        "height": asset.height,
-                    },
-                )
-            )
-        return docs
-
-    @staticmethod
-    def _parse_lexical_payload(raw: bytes | None) -> list[LexicalDocument]:
-        if not raw:
-            return []
-        try:
-            items = json.loads(raw.decode("utf-8"))
-        except Exception:
-            return []
-        docs: list[LexicalDocument] = []
-        for item in items if isinstance(items, list) else []:
-            if isinstance(item, dict) and item.get("key") and item.get("content"):
-                docs.append(
-                    LexicalDocument(
-                        key=str(item["key"]),
-                        content=str(item["content"]),
-                        metadata=dict(item.get("metadata") or {}),
-                    )
-                )
-        return docs
-
-    @staticmethod
-    def _encode_lexical_snapshot(version: bytes, docs: list[LexicalDocument]) -> bytes:
-        payload = {
-            "version": version.decode("utf-8", errors="ignore"),
-            "docs": [
-                {"key": d.key, "content": d.content, "metadata": d.metadata}
-                for d in docs
-            ],
-        }
-        return gzip.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"), compresslevel=1)
-
-    @staticmethod
-    def _decode_lexical_snapshot(raw: bytes, expected_version: bytes) -> list[LexicalDocument] | None:
-        try:
-            data = json.loads(gzip.decompress(raw))
-        except Exception:
-            return None
-        if not isinstance(data, dict):
-            return None
-        if str(data.get("version") or "") != expected_version.decode("utf-8", errors="ignore"):
-            return None
-        raw_docs = data.pop("docs", None)
-        data.clear()
-        if not isinstance(raw_docs, list):
-            return None
-        docs: list[LexicalDocument] = []
-        for idx in range(len(raw_docs)):
-            item = raw_docs[idx]
-            raw_docs[idx] = None
-            if isinstance(item, dict) and item.get("key") and item.get("content"):
-                meta = item.get("metadata")
-                docs.append(
-                    LexicalDocument(
-                        key=str(item["key"]),
-                        content=str(item["content"]),
-                        metadata=meta if isinstance(meta, dict) else {},
-                    )
-                )
-        raw_docs.clear()
-        return docs
-
-    async def _persist_lexical_snapshot(self, version: bytes, docs: list[LexicalDocument]) -> None:
-        if not version:
-            return
-        with contextlib.suppress(Exception):
-            encoded = await asyncio.to_thread(self._encode_lexical_snapshot, version, docs)
-            await self.catalog_storage.write(LEXICAL_SNAPSHOT_KEY, encoded)
-
-    async def _write_lexical_documents(self, paper_id: str, docs: list[LexicalDocument]) -> None:
-        payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in docs]
-        await self.catalog_storage.write(self._lexical_key(paper_id), json.dumps(payload).encode("utf-8"))
-        new_version = uuid.uuid4().hex.encode("utf-8")
-        await self.catalog_storage.write(LEXICAL_VERSION_KEY, new_version)
-        # Incrementally update in-process inverted index instead of forcing a full reload.
-        snapshot_docs: list[LexicalDocument] | None = None
-        with self._bm25_lock:
-            if self._bm25_cache is not None:
-                _, idx = self._bm25_cache
-                idx.remove_paper(paper_id)
-                idx.add_documents(docs)
-                self._bm25_cache = (new_version, idx)
-                snapshot_docs = idx.active_documents()
-        if snapshot_docs is not None:
-            await self._persist_lexical_snapshot(new_version, snapshot_docs)
-
-    async def _write_fact_lexical_documents(
-        self, paper_id: str, docs: list[LexicalDocument]
-    ) -> None:
-        payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in docs]
-        await self.catalog_storage.write(
-            self._fact_lexical_key(paper_id),
-            json.dumps(payload).encode("utf-8"),
-        )
-        new_version = uuid.uuid4().hex.encode("utf-8")
-        await self.catalog_storage.write(LEXICAL_VERSION_KEY, new_version)
-        snapshot_docs: list[LexicalDocument] | None = None
-        with self._bm25_lock:
-            if self._bm25_cache is not None:
-                _, idx = self._bm25_cache
-                idx.remove_paper(paper_id, chunk_type="verified_fact")
-                idx.add_documents(docs)
-                self._bm25_cache = (new_version, idx)
-                snapshot_docs = idx.active_documents()
-        if snapshot_docs is not None:
-            await self._persist_lexical_snapshot(new_version, snapshot_docs)
-
-    async def _bump_lexical_version(
-        self,
-        *,
-        removed_paper_id: str | None = None,
-        removed_chunk_type: str | None = None,
-    ) -> None:
-        new_version = uuid.uuid4().hex.encode("utf-8")
-        await self.catalog_storage.write(LEXICAL_VERSION_KEY, new_version)
-        snapshot_docs: list[LexicalDocument] | None = None
-        with self._bm25_lock:
-            if removed_paper_id and self._bm25_cache is not None:
-                _, idx = self._bm25_cache
-                idx.remove_paper(removed_paper_id, chunk_type=removed_chunk_type)
-                self._bm25_cache = (new_version, idx)
-                snapshot_docs = idx.active_documents()
-            else:
-                self._bm25_cache = None
-        if snapshot_docs is not None:
-            await self._persist_lexical_snapshot(new_version, snapshot_docs)
-
-    async def _load_bm25_index(self) -> BM25Index:
-        version = await self.catalog_storage.read(LEXICAL_VERSION_KEY) or b""
-        with self._bm25_lock:
-            cached = self._bm25_cache
-        if cached is not None and cached[0] == version:
-            return cached[1]
-
-        # Fast path: single consolidated gzip snapshot read instead of N per-paper reads + meta scan.
-        if version:
-            snap_raw = await self.catalog_storage.read(LEXICAL_SNAPSHOT_KEY)
-            if snap_raw:
-                snap_docs = await asyncio.to_thread(self._decode_lexical_snapshot, snap_raw, version)
-                if snap_docs is not None:
-                    index = await asyncio.to_thread(BM25Index, snap_docs)
-                    with self._bm25_lock:
-                        self._bm25_cache = (version, index)
-                    return index
-
-        lexical_keys = await self.catalog_storage.list(LEXICAL_PREFIX)
-        indexed_ids = {k[len(LEXICAL_PREFIX) : -len(".json")] for k in lexical_keys if k.endswith(".json")}
-        payloads = await _gather_bounded(
-            (self.catalog_storage.read(k) for k in lexical_keys),
-            limit=DDB_FANOUT_CONCURRENCY,
-        )
-        documents: list[LexicalDocument] = []
-        for raw in payloads:
-            documents.extend(self._parse_lexical_payload(raw))
-
-        # Backfill legacy papers that were vector-indexed before BM25 existed.
-        # Guard against concurrent ingestion races: re-read lexical/{pid}.json before writing so we
-        # NEVER overwrite a concurrently saved lexical file or drop visual_figure chunks.
-        backfilled = False
-        for meta_key in await self.catalog_storage.list("meta/"):
-            paper_id = meta_key[len("meta/") : -len(".json")] if meta_key.endswith(".json") else ""
-            if not paper_id or paper_id in indexed_ids:
-                continue
-            existing_lex = await self.catalog_storage.read(self._lexical_key(paper_id))
-            if existing_lex is not None:
-                documents.extend(self._parse_lexical_payload(existing_lex))
-                continue
-            doc = await self.aget(paper_id)
-            if doc is None:
-                continue
-            new_docs = self._lexical_documents_for(doc)
-            payload = [{"key": d.key, "content": d.content, "metadata": d.metadata} for d in new_docs]
-            # Final race check right before writing backfilled lexical entries.
-            if await self.catalog_storage.read(self._lexical_key(paper_id)) is None:
-                await self.catalog_storage.write(
-                    self._lexical_key(paper_id), json.dumps(payload).encode("utf-8")
-                )
-            documents.extend(new_docs)
-            backfilled = True
-        if backfilled or (documents and not version):
-            version = uuid.uuid4().hex.encode("utf-8")
-            await self.catalog_storage.write(LEXICAL_VERSION_KEY, version)
-
-        index = await asyncio.to_thread(BM25Index, documents)
-        with self._bm25_lock:
-            self._bm25_cache = (version, index)
-        if version:
-            await self._persist_lexical_snapshot(version, documents)
-        return index
-
     async def _scoped_paper_fallback(
         self,
         query: str,
@@ -1822,17 +1345,10 @@ class DynamoDBPaperStore(PaperStore):
         seen = set(existing_keys)
 
         async def _load_paper_chunks(pid: str) -> list[tuple[str, str, dict[str, Any]]]:
-            lex_raw, fact_lex_raw, mem_raw, fact_mem_raw = await asyncio.gather(
-                self.catalog_storage.read(self._lexical_key(pid)),
-                self.catalog_storage.read(self._fact_lexical_key(pid)),
+            mem_raw, fact_mem_raw = await asyncio.gather(
                 self.catalog_storage.read(self._memkeys_key(pid)),
                 self.catalog_storage.read(self._fact_memkeys_key(pid)),
             )
-            by_key: dict[str, tuple[str, dict[str, Any]]] = {}
-            for raw in (lex_raw, fact_lex_raw):
-                for ldoc in self._parse_lexical_payload(raw):
-                    by_key[ldoc.key] = (ldoc.content, dict(ldoc.metadata))
-
             manifest_keys: list[str] = []
             for raw in (mem_raw, fact_mem_raw):
                 if not raw:
@@ -1842,7 +1358,8 @@ class DynamoDBPaperStore(PaperStore):
                     if isinstance(parsed, list):
                         manifest_keys.extend(k for k in parsed if isinstance(k, str) and k)
 
-            missing_keys = [k for k in manifest_keys if k not in by_key and k not in seen][:40]
+            missing_keys = [k for k in manifest_keys if k not in seen][:40]
+            out: list[tuple[str, str, dict[str, Any]]] = []
             if missing_keys:
                 raw_blobs = await _gather_bounded(
                     (self.memory_storage.read(k) for k in missing_keys),
@@ -1850,12 +1367,14 @@ class DynamoDBPaperStore(PaperStore):
                 )
                 for k, blob in zip(missing_keys, raw_blobs, strict=True):
                     if blob:
-                        by_key[k] = (
-                            blob.decode("utf-8", errors="replace"),
-                            {"paper_id": pid, "_key": k, "chunk_type": "page"},
+                        out.append(
+                            (
+                                k,
+                                blob.decode("utf-8", errors="replace"),
+                                {"paper_id": pid, "_key": k, "chunk_type": "page"},
+                            )
                         )
-
-            return [(k, text, meta) for k, (text, meta) in by_key.items()]
+            return out
 
         per_paper = await _gather_bounded(
             (_load_paper_chunks(pid) for pid in paper_ids),
@@ -1887,54 +1406,6 @@ class DynamoDBPaperStore(PaperStore):
 
         candidates.sort(key=lambda pair: pair[0], reverse=True)
         return [entry for _, entry in candidates[:needed]]
-
-    async def _lexical_search(
-        self,
-        query: str,
-        top_k: int,
-        allowed_paper_ids: set[str] | None,
-        excluded_paper_ids: set[str] | None = None,
-    ) -> list[tuple[LexicalDocument, float]]:
-        index = await self._load_bm25_index()
-        return await asyncio.to_thread(
-            index.search,
-            query,
-            top_k=top_k,
-            allowed_paper_ids=allowed_paper_ids,
-            excluded_paper_ids=excluded_paper_ids,
-        )
-
-    async def _lexical_search_explained(
-        self,
-        query: str,
-        top_k: int,
-        allowed_paper_ids: set[str] | None,
-        excluded_paper_ids: set[str] | None = None,
-    ) -> tuple[dict[str, Any], list[tuple[LexicalDocument, float, dict[str, Any]]], float, float]:
-        # Honor monkeypatched `_lexical_search` overrides in tests/callers.
-        if getattr(self._lexical_search, "__func__", None) is not DynamoDBPaperStore._lexical_search:
-            t_score = time.perf_counter()
-            try:
-                hits = await self._lexical_search(query, top_k, allowed_paper_ids, excluded_paper_ids)
-            except TypeError:
-                hits = await self._lexical_search(query, top_k, allowed_paper_ids)
-            score_ms = round((time.perf_counter() - t_score) * 1000, 2)
-            return {}, [(doc, score, {}) for doc, score in hits], 0.0, score_ms
-
-        t_load = time.perf_counter()
-        index = await self._load_bm25_index()
-        load_ms = round((time.perf_counter() - t_load) * 1000, 2)
-
-        t_score = time.perf_counter()
-        query_analysis, explained = await asyncio.to_thread(
-            index.search_explained,
-            query,
-            top_k=top_k,
-            allowed_paper_ids=allowed_paper_ids,
-            excluded_paper_ids=excluded_paper_ids,
-        )
-        score_ms = round((time.perf_counter() - t_score) * 1000, 2)
-        return query_analysis, explained, load_ms, score_ms
 
     @staticmethod
     def _base_memory_metadata(document: PaperDocument) -> dict[str, Any]:
@@ -1970,20 +1441,11 @@ class DynamoDBPaperStore(PaperStore):
                 await _gather_bounded((_del_one(k) for k in valid_keys), limit=DDB_FANOUT_CONCURRENCY)
         with contextlib.suppress(Exception):
             await self.catalog_storage.delete(self._memkeys_key(paper_id))
-        if self.search_engine is None:
-            with contextlib.suppress(Exception):
-                await self.catalog_storage.delete(self._lexical_key(paper_id))
-            with contextlib.suppress(Exception):
-                await self._bump_lexical_version(removed_paper_id=paper_id)
         await self._delete_fact_memories(paper_id)
 
     @staticmethod
     def _fact_memkeys_key(paper_id: str) -> str:
         return f"factmemkeys/{paper_id}.json"
-
-    @staticmethod
-    def _fact_lexical_key(paper_id: str) -> str:
-        return f"{LEXICAL_PREFIX}facts_{paper_id}.json"
 
     async def _delete_fact_memories(self, paper_id: str) -> None:
         raw_keys = await self.catalog_storage.read(self._fact_memkeys_key(paper_id))
@@ -2010,17 +1472,9 @@ class DynamoDBPaperStore(PaperStore):
             await _gather_bounded((_del_one(k) for k in valid_keys), limit=DDB_FANOUT_CONCURRENCY)
         with contextlib.suppress(Exception):
             await self.catalog_storage.delete(self._fact_memkeys_key(paper_id))
-        if self.search_engine is None:
-            with contextlib.suppress(Exception):
-                await self.catalog_storage.delete(self._fact_lexical_key(paper_id))
-            with contextlib.suppress(Exception):
-                await self._bump_lexical_version(
-                    removed_paper_id=paper_id,
-                    removed_chunk_type="verified_fact",
-                )
 
     async def aindex_facts_for_paper(self, paper_id: str, facts: list[Any]) -> int:
-        """Embed active verified/unverified PaperFacts into OpenSearch or DynamoDB + BM25 retrieval.
+        """Embed active verified/unverified PaperFacts into Qdrant Cloud or DynamoDB retrieval.
 
         Indexed as ``chunk_type="verified_fact"`` so general user questions can retrieve
         distilled, citation-backed facts directly alongside source paper chunks.
@@ -2127,9 +1581,8 @@ class DynamoDBPaperStore(PaperStore):
                 return 0
 
         stored_keys: list[str] = []
-        lexical_docs: list[LexicalDocument] = []
 
-        async def _write_fact(item: tuple[tuple[str, str, dict[str, Any]], list[float]]) -> tuple[str, LexicalDocument] | None:
+        async def _write_fact(item: tuple[tuple[str, str, dict[str, Any]], list[float]]) -> str | None:
             (key, text, meta), vec = item
             try:
                 await self.memory_storage.write(
@@ -2138,7 +1591,7 @@ class DynamoDBPaperStore(PaperStore):
                     vector=vec,
                     metadata=meta,
                 )
-                return key, LexicalDocument(key=key, content=text, metadata=meta)
+                return key
             except Exception:
                 logger.warning("Failed writing embedded fact %s for paper %s.", key, paper_id, exc_info=True)
                 return None
@@ -2149,15 +1602,13 @@ class DynamoDBPaperStore(PaperStore):
         )
         for res in written:
             if res is not None:
-                stored_keys.append(res[0])
-                lexical_docs.append(res[1])
+                stored_keys.append(res)
 
         if stored_keys:
             await self.catalog_storage.write(
                 self._fact_memkeys_key(paper_id),
                 json.dumps(stored_keys).encode("utf-8"),
             )
-            await self._write_fact_lexical_documents(paper_id, lexical_docs)
         return len(stored_keys)
 
     async def _embed_passages(self, texts: list[str]) -> list[list[float]]:
@@ -2476,13 +1927,6 @@ class DynamoDBPaperStore(PaperStore):
             await self.catalog_storage.write(
                 self._memkeys_key(meta.paper_id),
                 json.dumps(written_keys).encode("utf-8"),
-            )
-            await self._write_lexical_documents(
-                meta.paper_id,
-                [
-                    LexicalDocument(key=key, content=text, metadata=entry_meta)
-                    for key, text, entry_meta in all_indexed
-                ],
             )
         return written_keys
 
@@ -2947,21 +2391,27 @@ class DynamoDBPaperStore(PaperStore):
         return await self.rag_search_store.alist(limit=limit)
 
     async def aanalyze_bm25_query(self, text: str) -> dict[str, Any]:
-        """Tokenize and score-inspect an arbitrary query against the live BM25 index."""
+        """Tokenize and inspect an arbitrary query using Qdrant sparse hashing or local tokenizer."""
         if self.search_engine is not None:
             analyze_fn = getattr(self.search_engine, "analyze_query", None)
             if callable(analyze_fn):
                 return await analyze_fn(text)
         t0 = time.perf_counter()
-        index = await self._load_bm25_index()
-        load_ms = round((time.perf_counter() - t0) * 1000, 2)
-        t1 = time.perf_counter()
-        analysis = index.analyze_query(text)
-        analyze_ms = round((time.perf_counter() - t1) * 1000, 2)
+        details = tokenize_detailed(text)
+        analyze_ms = round((time.perf_counter() - t0) * 1000, 2)
         return {
-            **analysis,
-            "corpus_doc_count": len(index),
-            "load_ms": load_ms,
+            "raw_query": text,
+            "backend": "local_tokenizer",
+            "analyzer": "paper_core.bm25.tokenize_detailed",
+            "raw_token_count": details["raw_token_count"],
+            "tokens": details["tokens"],
+            "unique_tokens": details["unique_tokens"],
+            "removed_stopwords": details["removed_stopwords"],
+            "expanded_sub_tokens": details["expanded_sub_tokens"],
+            "matched_terms": [],
+            "oov_terms": list(details["unique_tokens"]),
+            "corpus_doc_count": 0,
+            "load_ms": 0.0,
             "analyze_ms": analyze_ms,
         }
 
@@ -2975,7 +2425,7 @@ class DynamoDBPaperStore(PaperStore):
         include_vectors: bool = False,
         compact_searches: bool = False,
     ) -> dict[str, Any]:
-        """Return full live RAG evaluation snapshot (DB structure, docs, chunks, BM25, latencies, searches)."""
+        """Return full live RAG evaluation snapshot (DB structure, docs, chunks, index stats, latencies, searches)."""
         return await build_rag_evals_overview(
             self,
             paper_id=paper_id,
@@ -3042,8 +2492,8 @@ class DynamoDBPaperStore(PaperStore):
                     "retrieval_sources": list(meta_map.get("_retrieval_sources") or ["vector"]),
                     "snippet": snippet,
                     "score": (
-                        meta_map.get("_rerank_score")
-                        if meta_map.get("_rerank_score") is not None
+                        meta_map.get("_rrf_score")
+                        if meta_map.get("_rrf_score") is not None
                         else meta_map.get("_score")
                     ),
                 }
@@ -3222,10 +2672,6 @@ def create_aws_dynamodb_paper_store(
     s3_bucket: str,
     region_name: str = "us-east-1",
     embedder: Embedder | Any,
-    reranker: Any | None = None,
-    rerank_candidates: int = 20,
-    rerank_budget_ms: float = 0.0,
-    rerank_skip_margin: float = 0.0,
     retrieval_mode: str = "hybrid",
     bm25_candidates: int = 20,
     chunk_chars: int = DEFAULT_CHUNK_CHARS,
@@ -3239,7 +2685,7 @@ def create_aws_dynamodb_paper_store(
     dynamodb_client: Any | None = None,
     s3_client: Any | None = None,
 ) -> DynamoDBPaperStore:
-    """Create a production AWS ``DynamoDBPaperStore`` backed by DynamoDB + S3 + optional Qdrant/OpenSearch."""
+    """Create a production AWS ``DynamoDBPaperStore`` backed by DynamoDB + S3 + Qdrant Cloud."""
     resolved_ddb_client = dynamodb_client or boto3.client(
         "dynamodb",
         region_name=region_name,
@@ -3273,10 +2719,6 @@ def create_aws_dynamodb_paper_store(
     return DynamoDBPaperStore(
         storage=storage,
         embedder=embedder,
-        reranker=reranker,
-        rerank_candidates=rerank_candidates,
-        rerank_budget_ms=rerank_budget_ms,
-        rerank_skip_margin=rerank_skip_margin,
         retrieval_mode=retrieval_mode,
         bm25_candidates=bm25_candidates,
         chunk_chars=chunk_chars,
@@ -3296,10 +2738,6 @@ def create_local_dynamodb_paper_store(
     *,
     table_name: str = "paper-qa-local-agent-storage",
     embedder: Embedder | Any | None = None,
-    reranker: Any | None = None,
-    rerank_candidates: int = 20,
-    rerank_budget_ms: float = 0.0,
-    rerank_skip_margin: float = 0.0,
     retrieval_mode: str = "hybrid",
     bm25_candidates: int = 20,
     chunk_chars: int = DEFAULT_CHUNK_CHARS,
@@ -3329,10 +2767,6 @@ def create_local_dynamodb_paper_store(
     return DynamoDBPaperStore(
         storage=storage,
         embedder=resolved_embedder,
-        reranker=reranker,
-        rerank_candidates=rerank_candidates,
-        rerank_budget_ms=rerank_budget_ms,
-        rerank_skip_margin=rerank_skip_margin,
         retrieval_mode=retrieval_mode,
         bm25_candidates=bm25_candidates,
         chunk_chars=chunk_chars,
@@ -3346,8 +2780,6 @@ def create_local_dynamodb_paper_store(
 
 
 __all__ = [
-    "LEXICAL_PREFIX",
-    "LEXICAL_VERSION_KEY",
     "MAX_TEXT_CHUNKS_PER_PAPER",
     "PAPERS_CATALOG_NAMESPACE",
     "PAPERS_MEMORY_NAMESPACE",

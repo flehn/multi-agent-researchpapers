@@ -174,7 +174,7 @@ def build_agents_overview(
             name="search_papers",
             category="library",
             description=(
-                "Hybrid vector + BM25 + reranked search across stored papers in DynamoDBStorage, "
+                "Hybrid dense + IDF sparse (RRF) search across stored papers in Qdrant Cloud, "
                 "returning top text passages and figure/chart asset references."
             ),
             source="app.agents.tools.build_paper_search_tools",

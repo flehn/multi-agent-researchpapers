@@ -16,10 +16,7 @@ from app.agents.orchestrator import (
 )
 from app.config import Settings
 from conftest import StubModelFactory, latest_turn_prompt_and_results
-from paper_core.dynamodb_store import (
-    LEXICAL_SNAPSHOT_KEY,
-    create_local_dynamodb_paper_store,
-)
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
 
@@ -29,8 +26,7 @@ def test_latency_config_defaults() -> None:
     assert cfg.context_compression_threshold == 0.85
     assert cfg.context_compaction_advisory_threshold == 0.70
     assert cfg.max_total_tokens == 320000
-    assert cfg.reranker_budget_ms == 2000.0
-    assert cfg.reranker_skip_margin == 0.0
+    assert not hasattr(cfg, "reranker_provider")
 
 
 def test_mcp_gating_and_trivial_prompt_heuristics() -> None:
@@ -122,7 +118,7 @@ async def test_present_answer_ends_turn_immediately_without_extra_llm_call(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_bm25_consolidated_snapshot_and_prefetch_search(tmp_path: Path) -> None:
+async def test_prefetch_search_consumed_by_scoped_memory_store(tmp_path: Path) -> None:
     store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
     doc = parse_paper_bytes(
         b"LoRA freezes pretrained weights and injects trainable low-rank decomposition matrices.",
@@ -133,27 +129,6 @@ async def test_bm25_consolidated_snapshot_and_prefetch_search(tmp_path: Path) ->
     doc.metadata.title = "LoRA: Low-Rank Adaptation"
     doc.metadata.analysis = PaperAnalysis(title=doc.metadata.title, summary="Low-rank adaptation.")
     await store.asave(doc)
-
-    # First load builds and persists the consolidated gzip snapshot
-    idx1 = await store._load_bm25_index()
-    assert len(idx1.documents) >= 1
-    snap_raw = await store.catalog_storage.read(LEXICAL_SNAPSHOT_KEY)
-    assert snap_raw is not None and len(snap_raw) > 0
-
-    # Clear in-memory cache and spy on catalog_storage.list to prove fast snapshot path skips listing
-    store._bm25_cache = None
-    orig_list = store.catalog_storage.list
-    list_calls = 0
-
-    async def counting_list(prefix: str = "") -> list[str]:
-        nonlocal list_calls
-        list_calls += 1
-        return await orig_list(prefix)
-
-    store.catalog_storage.list = counting_list  # type: ignore[method-assign]
-    idx2 = await store._load_bm25_index()
-    assert list_calls == 0
-    assert len(idx2.documents) == len(idx1.documents)
 
     # Verify speculative prefetch task is consumed cleanly by ScopedDynamoDBMemoryStore
     task = store.start_prefetch_search("LoRA low-rank matrices", max_search_results=3)

@@ -14,9 +14,8 @@ from app.loop.working_memory import SharedWorkingMemory
 from app.main import create_app as create_agent_app
 from conftest import StubModelFactory, latest_turn_prompt_and_results, load_bff_create_app
 from fastapi.testclient import TestClient
-from paper_core.bm25 import BM25Index, LexicalDocument, tokenize_detailed
+from paper_core.bm25 import tokenize_detailed
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
-from paper_core.embedder import LocalHashEmbedder
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
 from paper_core.timeline import _is_noisy_cloudwatch_line, build_trace_timeline
@@ -36,17 +35,6 @@ class _DistractorEmbedder:
         vec = [0.0] * DIMS
         vec[0 if (purpose == "query" or "distractor" in text.lower()) else 1] = 1.0
         return vec
-
-
-class _PromotingReranker:
-    model_id = "test/nemotron-rerank-8b"
-
-    def __init__(self, prefer: str) -> None:
-        self.prefer = prefer
-
-    async def rerank(self, query: str, documents: list[str], *, top_n: int) -> list[tuple[int, float]]:
-        order = sorted(range(len(documents)), key=lambda i: (self.prefer.lower() not in documents[i].lower(), i))
-        return [(idx, round(0.98 - rank * 0.12, 4)) for rank, idx in enumerate(order[:top_n])]
 
 
 class _FakeLogsClient:
@@ -266,34 +254,20 @@ def test_trace_timeline_merges_cloudwatch_filters_noise_and_serves_bff_endpoint(
     assert bff_client.get("/api/traces/nonexistent/timeline").status_code == 404
 
 
-def test_bm25_detailed_tokenization_and_index_inspection() -> None:
+def test_tokenizer_detailed_breakdown() -> None:
     tok = tokenize_detailed("The COVID-19 study showed BRCA1 p<0.05 effects")
     assert "the" in tok["removed_stopwords"] and "covid-19" in tok["tokens"]
     assert {"covid", "19"} <= set(tok["expanded_sub_tokens"])
 
-    index = BM25Index(
-        [
-            LexicalDocument("memory/papers/k1", "BRCA1 mutations raise breast cancer risk.", {"paper_id": "p1"}),
-            LexicalDocument("memory/papers/k2", "Sleep improves declarative memory consolidation.", {"paper_id": "p2"}),
-        ]
-    )
-    summary = index.inspect_index(top_terms_limit=20)
-    assert summary["corpus_stats"]["doc_count"] == 2 and summary["corpus_stats"]["vocab_size"] > 0
-
-    qa, hits = index.search_explained("BRCA1 mutations unknownterm", top_k=5)
-    assert any(t["term"] == "brca1" for t in qa["matched_terms"]) and "unknownterm" in qa["oov_terms"]
-    assert len(hits) == 1 and hits[0][0].key == "memory/papers/k1" and hits[0][1] > 0
-    doc_diag = index.inspect_document("memory/papers/k1")
-    assert doc_diag is not None and any(t["term"] == "brca1" for t in doc_diag["top_terms"])
-
 
 @pytest.mark.asyncio
-async def test_rag_evals_search_trace_lazy_overview_and_reranker_fail_open(tmp_path: Path) -> None:
+async def test_rag_evals_search_trace_and_lazy_overview(tmp_path: Path) -> None:
+    from evals.harnesses.in_memory_qdrant import InMemoryQdrantHybridEngine
+
     store = create_local_dynamodb_paper_store(
         tmp_path / "full",
         embedder=_DistractorEmbedder(),
-        reranker=_PromotingReranker(prefer="BRCA1"),
-        rerank_candidates=4,
+        search_engine=InMemoryQdrantHybridEngine(),
         bm25_candidates=4,
     )
     doc = parse_paper_bytes(b"BRCA1 germline variants predict PARP inhibitor response.", filename="brca1.txt")
@@ -310,7 +284,8 @@ async def test_rag_evals_search_trace_lazy_overview_and_reranker_fail_open(tmp_p
     entries, trace = await store.asearch_memory_with_trace(
         "BRCA1 PARP", max_search_results=3, mode="hybrid", trace_source="rag_eval_playground"
     )
-    assert len(entries) == 3 and trace.reranker_used is True and trace.reranked_results[0].paper_id == brca_id
+    assert len(entries) == 3 and trace.reranker_used is False and trace.latency.rerank_ms == 0.0
+    assert any(r.paper_id == brca_id for r in trace.reranked_results)
     assert len(trace.vector_results) > 0 and len(trace.bm25_results) > 0 and trace.latency.total_ms >= 0
     assert (await store.alist_rag_searches(limit=5))[0].search_id == trace.search_id
 
@@ -322,31 +297,16 @@ async def test_rag_evals_search_trace_lazy_overview_and_reranker_fail_open(tmp_p
     full_ov = await store.abuild_rag_evals_overview()
     brca_doc = next(d for d in full_ov["documents"] if d["paper_id"] == brca_id)
     assert brca_doc["in_sync"] is True and full_ov["database_structure"]["vector_index"]["dimensions"] == DIMS
-
-    # Keyword mode skips reranker completely; semantic/hybrid fail open on reranker crash
-    class _ExplodingReranker:
-        model_id = "broken/reranker"
-        calls = 0
-
-        async def rerank(self, query: str, documents: list[str], *, top_n: int) -> list[tuple[int, float]]:
-            self.calls += 1
-            raise RuntimeError("OpenRouter 503")
-
-    err_rr = _ExplodingReranker()
-    err_store = create_local_dynamodb_paper_store(tmp_path / "err", embedder=LocalHashEmbedder(dimensions=16), reranker=err_rr)
-    await err_store.asave(parse_paper_bytes(b"RAG-Sequence vs RAG-Token retrieval.", filename="rag.txt"))
-
-    _, kw_trace = await err_store.asearch_memory_with_trace("RAG-Sequence", max_search_results=5, mode="keyword", record_trace=False)
-    assert kw_trace.reranker_used is False and err_rr.calls == 0
-    for mode in ("semantic", "hybrid"):
-        res_entries, res_trace = await err_store.asearch_memory_with_trace("RAG-Sequence", max_search_results=5, mode=mode, record_trace=False)
-        assert len(res_entries) >= 1 and res_trace.reranker_used is False
-    assert err_rr.calls == 2
+    assert full_ov["database_structure"]["retrieval_pipeline"]["reranker"]["enabled"] is False
 
 
 def test_bff_rag_evals_endpoints_and_auth(tmp_path: Path) -> None:
+    from evals.harnesses.in_memory_qdrant import InMemoryQdrantHybridEngine
+
     store = create_local_dynamodb_paper_store(
-        tmp_path, embedder=_DistractorEmbedder(), reranker=_PromotingReranker(prefer="CRISPR")
+        tmp_path,
+        embedder=_DistractorEmbedder(),
+        search_engine=InMemoryQdrantHybridEngine(),
     )
     doc = parse_paper_bytes(b"CRISPR-Cas9 base editing achieved 92% efficiency in T cells.", filename="crispr.txt")
     doc.metadata.title = "CRISPR Base Editing"
@@ -395,6 +355,7 @@ def test_bff_rag_evals_endpoints_and_auth(tmp_path: Path) -> None:
 
     run = bff_client.post("/api/rag-evals/search", headers=headers, json={"query": "CRISPR-Cas9", "mode": "hybrid", "top_k": 3}).json()
     assert len(run["vector_results"]) >= 1 and len(run["bm25_results"]) >= 1 and len(run["reranked_results"]) >= 1
+    assert run["reranker_used"] is False and run["latency"]["rerank_ms"] == 0.0
 
     ov = bff_client.get("/api/rag-evals/overview", headers=headers).json()
     assert len(ov["documents"]) == 1 and len(ov["chunks"]) >= 2

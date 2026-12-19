@@ -4710,31 +4710,14 @@ class AgentSystemFactory:
             return None
         totals = [float(c.get("total_ms") or 0.0) for c in calls]
         cache_hits = sum(1 for c in calls if c.get("embed_cache_hit"))
-        reranker_fallback_used = any(bool(c.get("rerank_fallback_used")) for c in calls)
-        reranker_model_id = ""
-        reranker_fallback_reason = ""
-        for c in reversed(calls):
-            candidate_model = str(c.get("rerank_active_model") or c.get("rerank_model") or "").strip()
-            if candidate_model and not reranker_model_id:
-                reranker_model_id = candidate_model
-            candidate_reason = str(c.get("rerank_fallback_reason") or "").strip()
-            if candidate_reason and not reranker_fallback_reason:
-                reranker_fallback_reason = candidate_reason
-            if reranker_model_id and reranker_fallback_reason:
-                break
-        summary: dict[str, Any] = {
+        return {
             "backend": str(calls[-1].get("backend") or "dynamodb"),
             "call_count": len(calls),
             "avg_total_ms": round(sum(totals) / len(totals), 2),
             "max_total_ms": round(max(totals), 2),
             "embed_cache_hits": cache_hits,
-            "reranker_fallback_used": reranker_fallback_used,
-            "reranker_model_id": reranker_model_id,
             "calls": calls,
         }
-        if reranker_fallback_reason:
-            summary["reranker_fallback_reason"] = reranker_fallback_reason
-        return summary
 
     def _collect_answer_visuals(
         self,

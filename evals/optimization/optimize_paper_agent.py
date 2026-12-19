@@ -50,18 +50,15 @@ DEFAULT_SYSTEM_PROMPT_ADDENDUM = (
 @tunable(
     system_prompt_addendum=TextValue(default=DEFAULT_SYSTEM_PROMPT_ADDENDUM),
     memory_top_k=Choice([4, 6, 8], default=6),
-    reranker_budget_ms=Choice([25, 35, 50], default=35),
 )
 def build_tunable_config(
     system_prompt_addendum: str = DEFAULT_SYSTEM_PROMPT_ADDENDUM,
     memory_top_k: int = 6,
-    reranker_budget_ms: int = 35,
 ) -> dict[str, Any]:
     """Return tunable agent & retrieval parameters for strands-evals optimization."""
     return {
         "system_prompt_addendum": system_prompt_addendum,
         "memory_top_k": memory_top_k,
-        "reranker_budget_ms": reranker_budget_ms,
         "dataset_cases": len(json.loads(GOLDEN_CASES_PATH.read_text(encoding="utf-8"))),
     }
 

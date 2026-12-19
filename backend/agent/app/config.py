@@ -128,17 +128,7 @@ class Settings(BaseSettings):
     nemotron_sagemaker_endpoint: str = ""
     memory_top_k: int = Field(default=5, ge=1, le=20)
 
-    # Second-stage post-retrieval reranker (NVIDIA Nemotron 3.5 Rerank 8B via OpenRouter)
-    reranker_provider: Literal["openrouter", "bedrock", "embedding", "none"] = "openrouter"
-    reranker_url: str = "https://openrouter.ai/api/v1/rerank"
-    reranker_model_id: str = "nvidia/nemotron-3.5-rerank-8b"
-    reranker_aws_region: str = ""
-    reranker_fallback_embed_model: str = ""
-    reranker_candidates: int = Field(default=20, ge=2, le=100)
-    reranker_budget_ms: float = Field(default=2000.0, ge=0.0)
-    reranker_skip_margin: float = Field(default=0.0, ge=0.0, le=1.0)
-
-    # Hybrid retrieval: inverted-index BM25 + vector search, merged by RRF and budgeted reranker
+    # Hybrid retrieval: Qdrant Cloud INT8 HNSW dense + IDF sparse search, merged by RRF
     retrieval_mode: Literal["hybrid", "vector"] = "hybrid"
     bm25_candidates: int = Field(default=20, ge=1, le=100)
     max_paper_searches_per_turn: int = Field(default=6, ge=1, le=20)
@@ -444,12 +434,6 @@ class Settings(BaseSettings):
                 else self.embedding_provider,
                 "embedding_dimensions": self.embedding_dimensions,
                 "nemotron_endpoint": self.nemotron_sagemaker_endpoint or self.nemotron_embed_url,
-                "reranker_provider": self.reranker_provider,
-                "reranker_model": self.reranker_model_id if self.reranker_provider != "none" else "disabled",
-                "reranker_aws_region": self.reranker_aws_region or "(auto)",
-                "reranker_fallback_embed_model": self.reranker_fallback_embed_model or "(none)",
-                "reranker_budget_ms": self.reranker_budget_ms,
-                "reranker_skip_margin": self.reranker_skip_margin,
                 "papers_s3_bucket": self.papers_s3_bucket or "(local)",
                 "traces_dynamodb_table_name": self.dynamodb_table_name,
                 "session_storage_backend": self.session_storage_backend,

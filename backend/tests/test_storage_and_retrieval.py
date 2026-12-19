@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import random
@@ -16,12 +15,11 @@ from app.config import Settings
 from app.main import create_app
 from conftest import TINY_PNG_BYTES, build_minimal_pdf
 from fastapi.testclient import TestClient
-from paper_core.bm25 import BM25Index, LexicalDocument, reciprocal_rank_fusion, tokenize
-from paper_core.dynamodb_store import LEXICAL_VERSION_KEY, create_local_dynamodb_paper_store
+from paper_core.bm25 import reciprocal_rank_fusion, tokenize
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.embedder import LocalHashEmbedder, NemotronEmbedder
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
-from paper_core.reranker import OpenRouterReranker
 from strands.types.exceptions import StorageError
 
 DIMS = 2048
@@ -327,32 +325,28 @@ async def test_dynamodb_store_s3_offload_vector_scoping_and_delete(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_hybrid_bm25_vector_rrf_recovery_cache_invalidation_and_fail_open(tmp_path: Path) -> None:
-    # 1. BM25 tokenizer + ranking + scoping + RRF fusion
+async def test_hybrid_qdrant_sparse_dense_rrf_recovery_and_delete(tmp_path: Path) -> None:
+    from evals.harnesses.in_memory_qdrant import InMemoryQdrantHybridEngine
+
+    # 1. Tokenizer + RRF fusion
     assert "covid-19" in tokenize("COVID-19 outcomes")
     assert "the" not in tokenize("the BRCA1 gene")
-    bm25 = BM25Index(
-        [
-            LexicalDocument("k1", "BRCA1 mutations raise breast cancer risk", {"paper_id": "p1"}),
-            LexicalDocument("k2", "Sleep improves memory consolidation", {"paper_id": "p2"}),
-            LexicalDocument("k3", "BRCA1 BRCA1 repair pathways in ovarian tissue", {"paper_id": "p3"}),
-        ]
-    )
-    assert [d.key for d, _ in bm25.search("BRCA1 cancer", top_k=5)][:1] == ["k1"]
-    assert [d.key for d, _ in bm25.search("BRCA1", allowed_paper_ids={"p3"})] == ["k3"]
     fused = reciprocal_rank_fusion([["a", "b"], ["b", "c"]], k=60)
     assert max(fused, key=fused.__getitem__) == "b"
 
-    # 2. Hybrid recovers exact-term hit missed by vector-only search
+    # 2. Hybrid dense+sparse recovers exact-term hit missed by vector-only search
     embedder = _DistractorBiasedEmbedder()
     hybrid = create_local_dynamodb_paper_store(
-        tmp_path / "hybrid", embedder=embedder, dimensions=FAST_DIMS, rerank_candidates=2, bm25_candidates=2
+        tmp_path / "hybrid",
+        embedder=embedder,
+        dimensions=FAST_DIMS,
+        bm25_candidates=2,
+        search_engine=InMemoryQdrantHybridEngine(),
     )
     vector_only = create_local_dynamodb_paper_store(
         tmp_path / "vector",
         embedder=embedder,
         dimensions=FAST_DIMS,
-        rerank_candidates=2,
         bm25_candidates=2,
         retrieval_mode="vector",
     )
@@ -369,113 +363,25 @@ async def test_hybrid_bm25_vector_rrf_recovery_cache_invalidation_and_fail_open(
     assert len(keys) == len(set(keys))
     assert any("bm25" in r["retrieval_sources"] for r in await hybrid.asearch_papers("BRCA1 PARP", max_results=3))
 
-    # 3. Cache invalidation, legacy lexical backfill, delete cleanup, and BM25 fail-open
-    store = create_local_dynamodb_paper_store(tmp_path / "cache", dimensions=FAST_DIMS)
-    first = await _save_text(store, "Transformers use multi-head self-attention.", "Attention")
-    assert await store.asearch_memory("self-attention", max_search_results=3)
+    # 3. Delete cleanup and sparse-branch fail-open
+    q_engine = InMemoryQdrantHybridEngine()
+    store = create_local_dynamodb_paper_store(
+        tmp_path / "delete", dimensions=FAST_DIMS, search_engine=q_engine
+    )
+    await _save_text(store, "Transformers use multi-head self-attention.", "Attention")
     second = await _save_text(store, "Zebrafish fin regeneration depends on Wnt signaling.", "Zebrafish")
     hits2 = await store.asearch_memory("zebrafish Wnt", max_search_results=3)
     assert (hits2[0].metadata or {})["paper_id"] == second
 
-    await store.catalog_storage.delete(store._lexical_key(first))
-    await store.catalog_storage.write(LEXICAL_VERSION_KEY, b"legacy")
-    backfilled = await store.asearch_memory("multi-head self-attention", max_search_results=3)
-    assert any("bm25" in (h.metadata or {})["_retrieval_sources"] for h in backfilled)
-    assert await store.catalog_storage.read(store._lexical_key(first)) is not None
-
     assert await store.adelete(second) is True
-    assert await store.catalog_storage.read(store._lexical_key(second)) is None
+    assert second not in await q_engine.paper_chunk_counts()
 
-    async def broken_lexical(*_args: Any, **_kwargs: Any) -> list[Any]:
-        raise RuntimeError("boom")
+    async def broken_sparse(**_kwargs: Any) -> tuple[list[Any], float]:
+        raise RuntimeError("sparse boom")
 
-    store._lexical_search = broken_lexical  # type: ignore[method-assign]
+    q_engine.search_bm25 = broken_sparse  # type: ignore[method-assign]
     fallback_hits = await store.asearch_memory("self-attention", max_search_results=3)
     assert fallback_hits and all((h.metadata or {})["_retrieval_sources"] == ["vector"] for h in fallback_hits)
-
-
-@pytest.mark.asyncio
-async def test_openrouter_reranker_reorders_union_and_fails_open_on_429_or_budget_timeout(
-    tmp_path: Path,
-) -> None:
-    rerank_requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
-        rerank_requests.append(body)
-        docs: list[str] = body["documents"]
-        target_idx = next((i for i, d in enumerate(docs) if "BRCA1" in d), 0)
-        other_idx = 0 if target_idx != 0 else min(1, len(docs) - 1)
-        return httpx.Response(
-            200,
-            json={
-                "model": body["model"],
-                "results": [
-                    {"index": target_idx, "relevance_score": 0.97},
-                    {"index": other_idx, "relevance_score": 0.12},
-                ],
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        reranker = OpenRouterReranker(
-            model_id="nvidia/nemotron-3.5-rerank-8b:free", api_key="sk-or-v1-test", http_client=client
-        )
-        store = create_local_dynamodb_paper_store(
-            tmp_path / "rerank",
-            embedder=_DistractorBiasedEmbedder(),
-            dimensions=FAST_DIMS,
-            reranker=reranker,
-            rerank_candidates=2,
-            bm25_candidates=2,
-        )
-        await _save_text(store, "BRCA1 germline variants and PARP inhibitor response.", "BRCA1 Study")
-        for i in range(3):
-            await _save_text(store, f"Distractor passage {i} about oncology.", f"Distractor {i}")
-
-        hits = await store.asearch_memory("BRCA1 PARP", max_search_results=2)
-        pool = rerank_requests[0]["documents"]
-        assert any("BRCA1" in d for d in pool) and any("Distractor" in d for d in pool)
-        assert "BRCA1" in hits[0].content
-        assert (hits[0].metadata or {})["_rerank_score"] == pytest.approx(0.97)
-
-    # 429 fail-open preserves original RRF order and surfaces skip telemetry
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _r: httpx.Response(429, text="rate limited"))
-    ) as err_client:
-        failing = OpenRouterReranker(api_key="sk-or-v1-test", fail_open=True, http_client=err_client)
-        assert [idx for idx, _ in await failing.rerank("q", ["d0", "d1", "d2"], top_n=2)] == [0, 1]
-        assert failing.last_fallback_reason == "error"
-
-        err_store = create_local_dynamodb_paper_store(
-            tmp_path / "err_429",
-            dimensions=FAST_DIMS,
-            reranker=failing,
-            retrieval_mode="hybrid",
-        )
-        await _save_text(err_store, "Magnesium L-threonate improves deep sleep duration.", "Magnesium")
-        await _save_text(err_store, "Sleep hygiene and circadian rhythms.", "Hygiene")
-        fb_entries = await err_store.asearch_memory("deep sleep magnesium", max_search_results=2)
-        assert fb_entries and err_store.last_telemetry is not None
-        assert err_store.last_telemetry.rerank_skipped is True
-        assert err_store.last_telemetry.rerank_skip_reason == "error"
-        assert "_rerank_score" not in (fb_entries[0].metadata or {})
-
-    # Latency budget timeout fails open and records telemetry
-    class SlowReranker:
-        async def rerank(self, query: str, documents: list[str], *, top_n: int) -> list[tuple[int, float]]:
-            await asyncio.sleep(0.2)
-            return [(0, 0.99)]
-
-    slow_store = create_local_dynamodb_paper_store(
-        tmp_path / "slow", dimensions=FAST_DIMS, reranker=SlowReranker(), rerank_budget_ms=15.0, retrieval_mode="hybrid"
-    )
-    await _save_text(slow_store, "Magnesium L-threonate improves deep sleep duration.", "Magnesium")
-    await _save_text(slow_store, "Sleep hygiene and circadian rhythms.", "Hygiene")
-    entries = await slow_store.asearch_memory("deep sleep magnesium", max_search_results=2)
-    assert entries and slow_store.last_telemetry is not None
-    assert slow_store.last_telemetry.rerank_skipped is True
-    assert slow_store.last_telemetry.rerank_skip_reason == "budget_timeout"
 
 
 @pytest.mark.asyncio

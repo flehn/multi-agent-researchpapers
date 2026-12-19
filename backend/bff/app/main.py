@@ -93,12 +93,6 @@ from paper_core.reading_list import (
     is_reading_list_document,
     is_text_reading_list_file,
 )
-from paper_core.reranker import (
-    DEFAULT_BEDROCK_RERANK_MODEL,
-    DEFAULT_OPENROUTER_RERANK_MODEL,
-    DEFAULT_OPENROUTER_RERANK_URL,
-    build_reranker,
-)
 from paper_core.search_engine import build_search_engine
 from paper_core.store import (
     PaperStore,
@@ -478,19 +472,6 @@ def create_app(
     feed_cache_ttl_s = max(0.0, feed_cache_ttl_s)
     feed_cache_stale_ttl_s = max(feed_cache_ttl_s * 5.0, 300.0) if feed_cache_ttl_s > 0.0 else 0.0
 
-    reranker_provider = (os.getenv("RERANKER_PROVIDER", "openrouter") or "openrouter").strip()
-    default_reranker_model = (
-        DEFAULT_BEDROCK_RERANK_MODEL
-        if reranker_provider.lower() == "bedrock"
-        else DEFAULT_OPENROUTER_RERANK_MODEL
-    )
-    reranker_model_id = (
-        os.getenv("RERANKER_MODEL_ID", default_reranker_model).strip() or default_reranker_model
-    )
-    reranker_aws_region = os.getenv("RERANKER_AWS_REGION", "").strip()
-    reranker_fallback_embed_model = os.getenv("RERANKER_FALLBACK_EMBED_MODEL", "").strip()
-    reranker_budget_ms = float(os.getenv("RERANKER_BUDGET_MS", "2000"))
-    reranker_skip_margin = float(os.getenv("RERANKER_SKIP_MARGIN", "0.0"))
     search_engine_backend = (os.getenv("SEARCH_ENGINE_BACKEND", "dynamodb") or "dynamodb").strip()
     search_engine_url = os.getenv("SEARCH_ENGINE_URL", "").strip()
     search_engine_collection = (
@@ -540,22 +521,6 @@ def create_app(
             nemotron_sagemaker_endpoint=os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT", ""),
             allow_local_fallback=False,
         )
-        reranker_kwargs = _filter_supported_kwargs(
-            build_reranker,
-            {
-                "provider": reranker_provider,
-                "endpoint_url": os.getenv("RERANKER_URL", DEFAULT_OPENROUTER_RERANK_URL),
-                "model_id": reranker_model_id,
-                "api_key": api_key,
-                "api_key_secret_arn": secret_arn,
-                "aws_region": region,
-                "reranker_aws_region": reranker_aws_region,
-                "fallback_embed_model": reranker_fallback_embed_model,
-                "fallback_embed_url": os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
-                "allow_disabled_without_credentials": False,
-            },
-        )
-        reranker = build_reranker(**reranker_kwargs)
         search_engine_kwargs = _filter_supported_kwargs(
             build_search_engine,
             {
@@ -574,10 +539,6 @@ def create_app(
             s3_bucket=os.environ["PAPERS_S3_BUCKET"],
             region_name=region,
             embedder=embedder,
-            reranker=reranker,
-            rerank_candidates=int(os.getenv("RERANKER_CANDIDATES", "20")),
-            rerank_budget_ms=reranker_budget_ms,
-            rerank_skip_margin=reranker_skip_margin,
             retrieval_mode=os.getenv("RETRIEVAL_MODE", "hybrid"),
             bm25_candidates=int(os.getenv("BM25_CANDIDATES", "20")),
             search_engine=search_engine,
@@ -3163,25 +3124,6 @@ def create_app(
         live_search_collection = (
             os.getenv("SEARCH_ENGINE_COLLECTION", search_engine_collection).strip() or "paper_chunks"
         )
-        live_rerank_provider = (
-            os.getenv("RERANKER_PROVIDER", reranker_provider) or "openrouter"
-        ).strip()
-        live_default_rr_model = (
-            DEFAULT_BEDROCK_RERANK_MODEL
-            if live_rerank_provider.lower() == "bedrock"
-            else DEFAULT_OPENROUTER_RERANK_MODEL
-        )
-        live_rerank_model = (
-            os.getenv("RERANKER_MODEL_ID", live_default_rr_model).strip() or live_default_rr_model
-        )
-        live_rerank_region = os.getenv("RERANKER_AWS_REGION", reranker_aws_region).strip()
-        live_fallback_embed = os.getenv(
-            "RERANKER_FALLBACK_EMBED_MODEL", reranker_fallback_embed_model
-        ).strip()
-        live_rerank_budget = float(os.getenv("RERANKER_BUDGET_MS", str(reranker_budget_ms)))
-        live_rerank_skip_margin = float(
-            os.getenv("RERANKER_SKIP_MARGIN", str(reranker_skip_margin))
-        )
         live_worker_lg = os.getenv("BATCH_WORKER_LOG_GROUP_NAME", batch_worker_log_group).strip()
         return {
             "model_and_agent": {
@@ -3261,13 +3203,6 @@ def create_app(
                 ),
                 "nemotron_endpoint": os.getenv("NEMOTRON_SAGEMAKER_ENDPOINT")
                 or os.getenv("NEMOTRON_EMBED_URL", DEFAULT_NEMOTRON_URL),
-                "reranker_provider": live_rerank_provider,
-                "reranker_model": live_rerank_model,
-                "reranker_model_id": live_rerank_model,
-                "reranker_aws_region": live_rerank_region or region,
-                "reranker_fallback_embed_model": live_fallback_embed,
-                "reranker_budget_ms": live_rerank_budget,
-                "reranker_skip_margin": live_rerank_skip_margin,
                 "retrieval_mode": os.getenv("RETRIEVAL_MODE", "hybrid"),
                 "papers_s3_bucket": os.getenv("PAPERS_S3_BUCKET", "(local)"),
                 "traces_dynamodb_table_name": os.getenv("DYNAMODB_TABLE_NAME", "(local)"),

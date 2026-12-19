@@ -72,7 +72,7 @@ class ModelProviderFactory:
         return None
 
     def resolve_openrouter_api_key(self) -> str | None:
-        """Public accessor for the cached OpenRouter API key (shared by OpenRouter models, embedder, reranker)."""
+        """Public accessor for the cached OpenRouter API key (shared by OpenRouter models and embedder)."""
         return self._resolve_openrouter_api_key()
 
     def resolve_effective_model(

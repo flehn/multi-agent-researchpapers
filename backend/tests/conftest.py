@@ -27,6 +27,10 @@ from strands.types.tools import ToolChoice, ToolSpec
 T = TypeVar("T", bound=BaseModel)
 StepResponder = Callable[[Messages, list[ToolSpec], str], dict[str, Any]]
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 TINY_PNG_BYTES: bytes = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 )

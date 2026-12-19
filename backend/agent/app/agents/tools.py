@@ -476,7 +476,7 @@ def build_paper_search_tools(
         exclude_paper_ids: list[str] | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
-        """Search the user's stored research paper library using hybrid (BM25 + vector + rerank) RAG.
+        """Search the user's stored research paper library using hybrid (dense + sparse RRF) RAG.
 
         No library passages are pre-injected before your turn. Reason over the full conversation
         history first, then call this tool whenever evidence from the stored paper library helps
@@ -490,15 +490,15 @@ def build_paper_search_tools(
         - Rephrase with synonyms, technical terms, or plain-English equivalents if needed.
         - Narrow (add a population, method, or outcome) or broaden (drop constraints).
         - Split a multi-part question into one focused search per sub-question.
-        - Use mode="hybrid" (default: BM25 + vector, reranked), mode="keyword" for exact names
-          (genes, drugs, acronyms, datasets, authors), or mode="semantic" for conceptual similarity.
+        - Use mode="hybrid" (default: dense + IDF sparse fused via RRF), mode="keyword" for exact
+          names (genes, drugs, acronyms, datasets, authors), or mode="semantic" for conceptual similarity.
         - Pass exclude_paper_ids with papers you already retrieved to discover new ones.
         Do not repeat an identical query. Each result has a `paper_id`; call
         `read_paper(paper_id)` for full text, figures, and tables.
 
         Args:
             query: Self-contained, context-augmented search query (topic + goal + key concepts).
-            mode: "hybrid" (BM25 + vector, reranked), "semantic" (vector), or "keyword" (BM25).
+            mode: "hybrid" (dense + sparse RRF), "semantic" (dense vector), or "keyword" (sparse lexical).
             max_results: Number of passages to return (1-20).
             exclude_paper_ids: Paper IDs to leave out, e.g. papers you have already seen.
             reason: One short sentence on what you are searching for and why.
@@ -582,7 +582,7 @@ def build_paper_search_tools(
                 "section": meta.get("section"),
                 "content": text[:_SNIPPET_CHARS] + ("..." if len(text) > _SNIPPET_CHARS else ""),
                 "found_by": list(meta.get("_retrieval_sources") or ["vector"]),
-                "rerank_score": _round_or_none(meta.get("_rerank_score")),
+                "rrf_score": _round_or_none(meta.get("_rrf_score")),
                 "bm25_score": _round_or_none(meta.get("_bm25_score")),
             }
             asset_id = str(meta.get("asset_id") or "").strip()

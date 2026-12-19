@@ -41,15 +41,8 @@ class RetrievalTelemetry:
     dense_ms: float = 0.0
     sparse_ms: float = 0.0
     fuse_ms: float = 0.0
-    rerank_ms: float = 0.0
     total_ms: float = 0.0
     embed_cache_hit: bool = False
-    rerank_skipped: bool = False
-    rerank_skip_reason: str = ""
-    rerank_model: str = ""
-    rerank_active_model: str = ""
-    rerank_fallback_used: bool = False
-    rerank_fallback_reason: str = ""
     candidate_count: int = 0
     result_count: int = 0
 
@@ -61,15 +54,8 @@ class RetrievalTelemetry:
             "dense_ms": round(self.dense_ms, 2),
             "sparse_ms": round(self.sparse_ms, 2),
             "fuse_ms": round(self.fuse_ms, 2),
-            "rerank_ms": round(self.rerank_ms, 2),
             "total_ms": round(self.total_ms, 2),
             "embed_cache_hit": self.embed_cache_hit,
-            "rerank_skipped": self.rerank_skipped,
-            "rerank_skip_reason": self.rerank_skip_reason,
-            "rerank_model": self.rerank_model,
-            "rerank_active_model": self.rerank_active_model,
-            "rerank_fallback_used": self.rerank_fallback_used,
-            "rerank_fallback_reason": self.rerank_fallback_reason,
             "candidate_count": self.candidate_count,
             "result_count": self.result_count,
         }

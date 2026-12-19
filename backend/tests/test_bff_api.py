@@ -1088,10 +1088,8 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
             "max_active_jobs_global": 3,
         }
         assert cfg["storage_and_sessions"]["search_engine_backend"] == "qdrant"
-        assert cfg["storage_and_sessions"]["reranker_provider"] == "openrouter"
-        assert cfg["storage_and_sessions"]["reranker_model_id"] == "nvidia/nemotron-3.5-rerank-8b"
-        assert cfg["storage_and_sessions"]["reranker_fallback_embed_model"] == ""
-        assert cfg["storage_and_sessions"]["reranker_budget_ms"] == 2000.0
+        assert "reranker_provider" not in cfg["storage_and_sessions"]
+        assert "reranker_model_id" not in cfg["storage_and_sessions"]
 
     # 1. Link with auto_crawl=false (body override) skips spawning crawl
     r_disabled = client.post(

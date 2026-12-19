@@ -526,7 +526,9 @@ def test_stray_matched_visuals_and_wrong_paper_citations_are_filtered(
 
 @pytest.mark.asyncio
 async def test_search_papers_refinement_scope_budget_and_tool_name_guards(tmp_path: Path) -> None:
-    store = create_local_dynamodb_paper_store(tmp_path)
+    from evals.harnesses.in_memory_qdrant import InMemoryQdrantHybridEngine
+
+    store = create_local_dynamodb_paper_store(tmp_path, search_engine=InMemoryQdrantHybridEngine())
     brca = await _save_text(store, "BRCA1 germline variants predict PARP inhibitor response.", "BRCA1 Study")
     sleep = await _save_text(store, "Sleep consolidation improves declarative memory recall.", "Sleep Study")
     nap = await _save_text(store, "Short daytime naps also improve memory consolidation.", "Nap Study")

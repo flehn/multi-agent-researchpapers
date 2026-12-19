@@ -56,7 +56,6 @@ from paper_core.models import (
     sanitize_paper_for_user,
 )
 from paper_core.rag_evals import RagSearchTrace
-from paper_core.reranker import build_reranker
 from paper_core.search_engine import build_search_engine
 from paper_core.store import (
     abuild_document_view_payload,
@@ -219,22 +218,6 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
         nemotron_sagemaker_endpoint=cfg.nemotron_sagemaker_endpoint,
         allow_local_fallback=not is_aws,
     )
-    reranker_kwargs = _filter_supported_kwargs(
-        build_reranker,
-        {
-            "provider": cfg.reranker_provider,
-            "endpoint_url": cfg.reranker_url,
-            "model_id": cfg.reranker_model_id,
-            "api_key": api_key,
-            "api_key_secret_arn": cfg.nemotron_api_key_secret_arn,
-            "aws_region": cfg.aws_region,
-            "reranker_aws_region": cfg.reranker_aws_region,
-            "fallback_embed_model": cfg.reranker_fallback_embed_model,
-            "fallback_embed_url": cfg.nemotron_embed_url,
-            "allow_disabled_without_credentials": not is_aws,
-        },
-    )
-    reranker = build_reranker(**reranker_kwargs)
     search_engine_kwargs = _filter_supported_kwargs(
         build_search_engine,
         {
@@ -254,10 +237,6 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
             s3_bucket=cfg.papers_s3_bucket,
             region_name=cfg.aws_region,
             embedder=embedder,
-            reranker=reranker,
-            rerank_candidates=cfg.reranker_candidates,
-            rerank_budget_ms=cfg.reranker_budget_ms,
-            rerank_skip_margin=cfg.reranker_skip_margin,
             retrieval_mode=cfg.retrieval_mode,
             bm25_candidates=cfg.bm25_candidates,
             chunk_chars=cfg.chunk_chars,
@@ -271,10 +250,6 @@ def _build_paper_store(cfg: Settings) -> DynamoDBPaperStore:
         cfg.data_dir,
         table_name=cfg.agent_storage_table_name,
         embedder=embedder,
-        reranker=reranker,
-        rerank_candidates=cfg.reranker_candidates,
-        rerank_budget_ms=cfg.reranker_budget_ms,
-        rerank_skip_margin=cfg.reranker_skip_margin,
         retrieval_mode=cfg.retrieval_mode,
         bm25_candidates=cfg.bm25_candidates,
         chunk_chars=cfg.chunk_chars,

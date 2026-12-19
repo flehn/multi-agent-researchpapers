@@ -13,8 +13,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
 
-from paper_core.bm25 import BM25Index
-
 if TYPE_CHECKING:
     from strands_dynamodb_storage import DynamoDBStorage
 
@@ -383,33 +381,6 @@ def _describe_embedder(embedder: Any) -> dict[str, Any]:
     }
 
 
-def _describe_reranker(reranker: Any | None) -> dict[str, Any]:
-    if reranker is None:
-        return {
-            "enabled": False,
-            "class": "None",
-            "model_id": "(disabled)",
-            "endpoint_url": "",
-        }
-    info: dict[str, Any] = {
-        "enabled": True,
-        "class": type(reranker).__name__,
-        "model_id": getattr(reranker, "model_id", type(reranker).__name__),
-        "active_model_id": getattr(reranker, "active_model_id", getattr(reranker, "model_id", "")),
-        "endpoint_url": getattr(reranker, "endpoint_url", ""),
-    }
-    fallback_model = getattr(reranker, "fallback_model_id", "")
-    if fallback_model:
-        info["fallback_model_id"] = fallback_model
-        info["fallback_used"] = bool(getattr(reranker, "fallback_used", False))
-    rerank_region = getattr(reranker, "rerank_region", "") or getattr(
-        getattr(reranker, "primary", None), "rerank_region", ""
-    )
-    if rerank_region:
-        info["rerank_region"] = rerank_region
-    return info
-
-
 def _percentile(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
@@ -547,9 +518,8 @@ async def build_rag_evals_overview(
     chunk hydration to ``chunk_limit`` (default 200), and reports Qdrant Cloud stats directly
     without loading an in-memory BM25Index when ``store.search_engine`` is active.
     """
+    from paper_core.bm25 import STOPWORDS
     from paper_core.dynamodb_store import (
-        LEXICAL_PREFIX,
-        LEXICAL_VERSION_KEY,
         MAX_TEXT_CHUNKS_PER_PAPER,
         PAPERS_CATALOG_NAMESPACE,
         PAPERS_MEMORY_NAMESPACE,
@@ -576,8 +546,6 @@ async def build_rag_evals_overview(
             store.catalog_storage.list("doc/"),
             store.catalog_storage.list("raw/"),
             store.catalog_storage.list("memkeys/"),
-            store.catalog_storage.list(LEXICAL_PREFIX),
-            store.catalog_storage.read(LEXICAL_VERSION_KEY),
         )
         return res, round((time.perf_counter() - t0) * 1000, 2)
 
@@ -595,7 +563,7 @@ async def build_rag_evals_overview(
         res = await _inspect_memory_from_memkeys(store)
         return res, None, round((time.perf_counter() - t0) * 1000, 2)
 
-    async def _load_bm25_or_engine() -> tuple[BM25Index | None, dict[str, Any] | None, float]:
+    async def _load_engine_stats() -> tuple[dict[str, Any] | None, float]:
         t0 = time.perf_counter()
         if engine is not None:
             stats_fn = getattr(engine, "index_stats", None)
@@ -610,9 +578,8 @@ async def build_rag_evals_overview(
                         getattr(engine, "collection_name", ""),
                     ),
                 }
-            return None, stats, round((time.perf_counter() - t0) * 1000, 2)
-        idx = await store._load_bm25_index()
-        return idx, None, round((time.perf_counter() - t0) * 1000, 2)
+            return stats, round((time.perf_counter() - t0) * 1000, 2)
+        return None, 0.0
 
     async def _load_searches() -> tuple[list[RagSearchTrace], float]:
         t0 = time.perf_counter()
@@ -620,15 +587,15 @@ async def build_rag_evals_overview(
         return res, round((time.perf_counter() - t0) * 1000, 2)
 
     (
-        ((papers, meta_keys, doc_keys, raw_keys, memkeys_keys, lexical_keys, lexical_ver_raw), catalog_list_ms),
+        ((papers, meta_keys, doc_keys, raw_keys, memkeys_keys), catalog_list_ms),
         (memory_items, engine_paper_counts, memory_inspect_ms),
-        (bm25_index, search_engine_stats, bm25_load_ms),
+        (search_engine_stats, bm25_load_ms),
         (recent_searches, searches_load_ms),
         search_keys,
     ) = await asyncio.gather(
         _load_catalog(),
         _load_memory_or_engine_counts(),
-        _load_bm25_or_engine(),
+        _load_engine_stats(),
         _load_searches(),
         store.rag_search_store._storage.list(RAG_SEARCH_PREFIX),
     )
@@ -724,38 +691,17 @@ async def build_rag_evals_overview(
                     }
                 )
     else:
-        # Index active lexical documents by key (when local BM25 is active)
-        lexical_by_key = (
-            {doc.key: doc for doc in bm25_index.active_documents()}
-            if bm25_index is not None
-            else {}
-        )
-        all_chunk_keys = list(dict.fromkeys([*memory_items.keys(), *lexical_by_key.keys()]))
+        all_chunk_keys = list(memory_items.keys())
         matching_keys: list[str] = []
         for key in all_chunk_keys:
-            mem_info = memory_items.get(key)
-            lex_doc = lexical_by_key.get(key)
-
-            merged_meta: dict[str, Any] = {}
-            if lex_doc and lex_doc.metadata:
-                merged_meta.update(lex_doc.metadata)
-            if mem_info and mem_info.get("metadata"):
-                merged_meta.update(mem_info["metadata"])
-
+            mem_info = memory_items.get(key) or {}
+            merged_meta = dict(mem_info.get("metadata") or {})
             pid = str(merged_meta.get("paper_id") or "")
-            if mem_info is not None and pid:
+            if pid:
                 per_paper_vector_counts[pid] = per_paper_vector_counts.get(pid, 0) + 1
-            if lex_doc is not None and pid:
-                per_paper_lexical_counts[pid] = per_paper_lexical_counts.get(pid, 0) + 1
-
-            content = (
-                (mem_info.get("content") if mem_info else None)
-                or (lex_doc.content if lex_doc else "")
-                or ""
-            )
+            content = str(mem_info.get("content") or "")
             if pid and content:
                 per_paper_chunk_chars[pid] = per_paper_chunk_chars.get(pid, 0) + len(content)
-
             if paper_id and pid != paper_id:
                 continue
             matching_keys.append(key)
@@ -766,22 +712,12 @@ async def build_rag_evals_overview(
             if paper_id
             else len(memory_items)
         )
-        total_lexical_chunks = (
-            per_paper_lexical_counts.get(paper_id, 0)
-            if paper_id
-            else len(lexical_by_key)
-        )
+        total_lexical_chunks = 0
 
         if include_chunks and matching_keys:
-            # Sort deterministically before truncating to a bounded page of keys.
             def _sort_key(k: str) -> tuple[str, int, int, str]:
                 mem_info = memory_items.get(k) or {}
-                lex_doc = lexical_by_key.get(k)
-                meta: dict[str, Any] = {}
-                if lex_doc and lex_doc.metadata:
-                    meta.update(lex_doc.metadata)
-                if mem_info.get("metadata"):
-                    meta.update(mem_info["metadata"])
+                meta = dict(mem_info.get("metadata") or {})
                 ctype = str(meta.get("chunk_type") or "unknown")
                 cidx = meta.get("chunk_index")
                 return (
@@ -796,43 +732,23 @@ async def build_rag_evals_overview(
                 chunks_truncated = True
             page_keys = ordered_matching[:effective_chunk_limit]
 
-            # Only fetch raw DynamoDB items for the bounded page when vectors or missing text are needed.
-            keys_needing_raw = (
-                page_keys
-                if include_vectors
-                else [k for k in page_keys if k not in lexical_by_key and k in memory_items]
-            )
-            if keys_needing_raw:
+            if page_keys:
                 t_raw = time.perf_counter()
                 hydrated = await _inspect_raw_memory_items(
                     store,
                     include_vectors=include_vectors,
                     include_data=True,
-                    max_items=len(keys_needing_raw),
-                    target_keys=keys_needing_raw,
+                    max_items=len(page_keys),
+                    target_keys=page_keys,
                 )
                 memory_items.update(hydrated)
                 memory_inspect_ms = round(memory_inspect_ms + (time.perf_counter() - t_raw) * 1000, 2)
 
             for key in page_keys:
                 mem_info = memory_items.get(key)
-                lex_doc = lexical_by_key.get(key)
-                merged_meta = {}
-                if lex_doc and lex_doc.metadata:
-                    merged_meta.update(lex_doc.metadata)
-                if mem_info and mem_info.get("metadata"):
-                    merged_meta.update(mem_info["metadata"])
+                merged_meta = dict((mem_info or {}).get("metadata") or {})
                 pid = str(merged_meta.get("paper_id") or "")
-                content = (
-                    (mem_info.get("content") if mem_info else None)
-                    or (lex_doc.content if lex_doc else "")
-                    or ""
-                )
-                bm25_doc_stats = (
-                    bm25_index.inspect_document(key, top_terms_limit=20)
-                    if (bm25_index is not None and lex_doc is not None)
-                    else None
-                )
+                content = str((mem_info or {}).get("content") or "")
                 paper_meta = papers_by_id.get(pid)
                 chunks.append(
                     {
@@ -856,8 +772,8 @@ async def build_rag_evals_overview(
                         "stored_bytes": (mem_info or {}).get("stored_bytes", 0),
                         "compressed": bool((mem_info or {}).get("compressed", False)),
                         "s3_offloaded": bool((mem_info or {}).get("s3_offloaded", False)),
-                        "lexical_indexed": lex_doc is not None,
-                        "bm25": bm25_doc_stats,
+                        "lexical_indexed": False,
+                        "bm25": None,
                     }
                 )
 
@@ -870,7 +786,7 @@ async def build_rag_evals_overview(
         elif engine is not None:
             in_sync = True
         else:
-            in_sync = vec_cnt == lex_cnt and vec_cnt > 0
+            in_sync = vec_cnt > 0
         documents_payload.append(
             {
                 **paper.model_dump(),
@@ -890,7 +806,7 @@ async def build_rag_evals_overview(
     ttl_attr = getattr(base_storage, "_ttl_attribute", "expireAt")
 
     storage_engine_desc = (
-        f"Amazon {engine.backend_name.title()} Hybrid Search + strands-dynamodb-storage"
+        f"Qdrant Cloud ({engine.backend_name}) Hybrid Search + strands-dynamodb-storage"
         if engine is not None
         else "strands-dynamodb-storage (DynamoDBStorage + DynamoDBMemoryStore)"
     )
@@ -906,7 +822,7 @@ async def build_rag_evals_overview(
             ),
             "vector_attribute": getattr(base_storage, "_vector_attribute", "vector"),
             "distance_function": (
-                "COSINE (FAISS HNSW innerproduct on unit vectors)"
+                "COSINE (INT8 quantized HNSW with float32 rescore)"
                 if engine is not None
                 else "COSINE"
             ),
@@ -916,7 +832,7 @@ async def build_rag_evals_overview(
                 if search_engine_stats
                 else "pk"
             ),
-            "projection": "FAISS HNSW + Lucene BM25" if engine is not None else "ALL",
+            "projection": "INT8 HNSW Dense + IDF Sparse" if engine is not None else "ALL",
         },
         "s3_offload": {
             "bucket": s3_bucket,
@@ -928,14 +844,19 @@ async def build_rag_evals_overview(
             "backend": engine.backend_name if engine else "dynamodb",
             "retrieval_mode": store.retrieval_mode,
             "default_search_results": store._default_search_results,
-            "rerank_candidates": store._rerank_candidates,
+            "rerank_candidates": 0,
             "bm25_candidates": store._bm25_candidates,
             "rrf_k": 60,
             "text_chunk_chars": TEXT_CHUNK_CHARS,
             "max_text_chunks_per_paper": MAX_TEXT_CHUNKS_PER_PAPER,
             "skip_reference_embeddings": bool(getattr(store, "_skip_reference_embeddings", True)),
             "embedder": _describe_embedder(store.embedder),
-            "reranker": _describe_reranker(store.reranker),
+            "reranker": {
+                "enabled": False,
+                "class": "None",
+                "model_id": "(removed)",
+                "endpoint_url": "",
+            },
         },
         "item_attributes": [
             {"name": "pk", "type": "S (HASH)", "description": "Partition key (first 2 key path segments, e.g. 'papers/catalog', 'library/papers')"},
@@ -977,17 +898,9 @@ async def build_rag_evals_overview(
                 "namespace": PAPERS_CATALOG_NAMESPACE,
                 "pk": PAPERS_CATALOG_NAMESPACE,
                 "prefix": "memkeys/",
-                "purpose": "Legacy DynamoDB per-paper manifest of vector memory keys",
+                "purpose": "Local DynamoDB per-paper manifest of vector memory keys",
                 "item_count": len(memkeys_keys),
                 "sample_keys": memkeys_keys[:5],
-            },
-            {
-                "namespace": PAPERS_CATALOG_NAMESPACE,
-                "pk": PAPERS_CATALOG_NAMESPACE,
-                "prefix": LEXICAL_PREFIX,
-                "purpose": "Legacy DynamoDB per-paper lexical payloads (local BM25 fallback)",
-                "item_count": len(lexical_keys),
-                "sample_keys": lexical_keys[:5],
             },
             {
                 "namespace": (
@@ -1030,16 +943,7 @@ async def build_rag_evals_overview(
     if search_engine_stats is not None:
         database_structure["search_engine"] = search_engine_stats
 
-    if bm25_index is not None:
-        bm25_payload = bm25_index.inspect_index(top_terms_limit=120)
-        bm25_payload["lexical_version"] = (
-            lexical_ver_raw.decode("utf-8", errors="replace") if lexical_ver_raw else "(unset)"
-        )
-        bm25_payload["load_latency_ms"] = bm25_load_ms
-    else:
-        assert search_engine_stats is not None
-        from .bm25 import STOPWORDS
-
+    if search_engine_stats is not None:
         bm25_payload = {
             "algorithm": "Qdrant Cloud IDF Sparse + INT8 HNSW Dense (RRF)",
             "managed_by": search_engine_stats.get("backend", "qdrant"),
@@ -1067,6 +971,28 @@ async def build_rag_evals_overview(
             "top_terms": [],
             "lexical_version": f"{search_engine_stats.get('backend', 'qdrant')}-managed",
             "load_latency_ms": bm25_load_ms,
+        }
+    else:
+        bm25_payload = {
+            "algorithm": "Dense semantic only (local DynamoDB mode; configure Qdrant for sparse hybrid)",
+            "managed_by": "none",
+            "parameters": {
+                "analyzer": "paper_core.bm25.tokenize_detailed",
+                "stopword_count": len(STOPWORDS),
+                "stopwords_sample": sorted(STOPWORDS)[:25],
+            },
+            "corpus_stats": {
+                "doc_count": len(memory_items),
+                "indexed_papers": len(per_paper_vector_counts),
+                "vocab_size": 0,
+                "total_tokens": 0,
+                "avg_doc_len": 0.0,
+                "min_doc_len": 0,
+                "max_doc_len": 0,
+            },
+            "top_terms": [],
+            "lexical_version": "disabled",
+            "load_latency_ms": 0.0,
         }
 
     total_ms = round((time.perf_counter() - t_total) * 1000, 2)

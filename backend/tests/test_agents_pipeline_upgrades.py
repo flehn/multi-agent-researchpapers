@@ -814,7 +814,7 @@ def test_dynamodb_trace_paginated_filters_size_cap_and_timeline_formatters() -> 
     assert any("8 reference(s) found" in e.event for e in tl.entries)
 
 
-def test_retrieval_telemetry_reranker_fields_and_agent_feed_pagination(tmp_path: Path) -> None:
+def test_retrieval_telemetry_summary_and_agent_feed_pagination(tmp_path: Path) -> None:
     wm = SharedWorkingMemory()
     wm.put(
         "retrieval_telemetry",
@@ -823,19 +823,15 @@ def test_retrieval_telemetry_reranker_fields_and_agent_feed_pagination(tmp_path:
                 "backend": "qdrant",
                 "total_ms": 42.5,
                 "embed_cache_hit": True,
-                "rerank_model": "cohere.rerank-v3-5:0",
-                "rerank_active_model": "google/gemini-embedding-2",
-                "rerank_fallback_used": True,
-                "rerank_fallback_reason": "AccessDeniedException",
             }
         ],
         author="memory_manager",
     )
     summary = AgentSystemFactory._summarize_retrieval_telemetry(wm)
     assert summary is not None
-    assert summary["reranker_fallback_used"] is True
-    assert summary["reranker_model_id"] == "google/gemini-embedding-2"
-    assert summary["reranker_fallback_reason"] == "AccessDeniedException"
+    assert summary["backend"] == "qdrant"
+    assert summary["embed_cache_hits"] == 1
+    assert "reranker_model_id" not in summary
 
     cfg = Settings(data_dir=str(tmp_path))
     store = create_local_dynamodb_paper_store(tmp_path)

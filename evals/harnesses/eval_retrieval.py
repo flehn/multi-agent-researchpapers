@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for extra in (REPO_ROOT / "backend" / "shared", REPO_ROOT / "backend" / "agent"):
+for extra in (REPO_ROOT, REPO_ROOT / "backend" / "shared", REPO_ROOT / "backend" / "agent"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
@@ -273,8 +273,14 @@ async def run_retrieval_eval(dataset_path: Path = DATASET_PATH) -> dict[str, Any
         if extra_case["query_id"] not in existing_ids:
             qrels.append(extra_case)
 
+    from evals.harnesses.in_memory_qdrant import InMemoryQdrantHybridEngine
+
     with tempfile.TemporaryDirectory(prefix="eval_retrieval_") as tmpdir:
-        store = create_local_dynamodb_paper_store(tmpdir, retrieval_mode="hybrid")
+        store = create_local_dynamodb_paper_store(
+            tmpdir,
+            retrieval_mode="hybrid",
+            search_engine=InMemoryQdrantHybridEngine(),
+        )
         corpus_stats = await _populate_corpus(store)
 
         ablation_results: dict[str, dict[str, float]] = {}
