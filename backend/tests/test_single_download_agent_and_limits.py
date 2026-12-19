@@ -432,6 +432,22 @@ def test_unauthenticated_semantic_scholar_filtered_and_sanitized(
     hook._on_before_tool_call(ev_mcp)
     assert ev_mcp.tool_use["input"]["sources"] == "arxiv,openalex"
 
+    # AfterToolCallEvent attaches semantic_skipped_note so the model does not loop retrying semantic
+    ev_mcp_after = AfterToolCallEvent(
+        agent=None,  # type: ignore[arg-type]
+        selected_tool=None,
+        tool_use=ev_mcp.tool_use,
+        invocation_state={},
+        result={
+            "toolUseId": "t-mcp",
+            "status": "success",
+            "content": [{"text": json.dumps({"sources_used": ["arxiv", "openalex"], "papers": []})}],
+        },
+    )
+    hook._on_after_tool_call(ev_mcp_after)
+    after_payload = json.loads(ev_mcp_after.result["content"][0]["text"])
+    assert "Do NOT retry with 'semantic'" in after_payload["semantic_skipped_note"]
+
     ev_local = BeforeToolCallEvent(
         agent=None,  # type: ignore[arg-type]
         selected_tool=None,

@@ -173,6 +173,15 @@ def compact_mcp_search_text(raw_text: str) -> str:
 class McpToolResultCompactorHook(HookProvider):
     """Strands hook that guards and compacts ``paper_search_*`` MCP calls."""
 
+    _SEMANTIC_SKIPPED_NOTE = (
+        "Semantic Scholar ('semantic') was intentionally omitted because "
+        "SEMANTIC_SCHOLAR_API_KEY is not configured (unauthenticated calls stall on 429 rate "
+        "limits). Do NOT retry with 'semantic'; proceed directly with the returned results."
+    )
+
+    def __init__(self) -> None:
+        self._sanitized_tool_ids: set[str] = set()
+
     def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
         del kwargs
         registry.add_callback(BeforeToolCallEvent, self._on_before_tool_call)
@@ -195,12 +204,25 @@ class McpToolResultCompactorHook(HookProvider):
         sanitized = sanitize_paper_search_sources(orig_sources)
         if sanitized != orig_sources:
             tool_use["input"] = {**raw_input, "sources": sanitized}
+            tu_id = str(tool_use.get("toolUseId") or "")
+            if tu_id:
+                self._sanitized_tool_ids.add(tu_id)
             logger.info(
                 "mcp_search_sources_sanitized tool=%s before=%s after=%s",
                 tool_name,
                 orig_sources or "(default)",
                 sanitized,
             )
+
+    def _attach_semantic_skipped_note(self, text: str) -> str:
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return f"{text}\n\n[Note: {self._SEMANTIC_SKIPPED_NOTE}]"
+        if isinstance(parsed, dict):
+            parsed["semantic_skipped_note"] = self._SEMANTIC_SKIPPED_NOTE
+            return json.dumps(parsed, ensure_ascii=False)
+        return f"{text}\n\n[Note: {self._SEMANTIC_SKIPPED_NOTE}]"
 
     def _on_after_tool_call(self, event: AfterToolCallEvent) -> None:
         tool_name = str(event.tool_use.get("name") or "")
@@ -213,15 +235,24 @@ class McpToolResultCompactorHook(HookProvider):
         if not isinstance(content, list):
             return
 
+        tu_id = str(event.tool_use.get("toolUseId") or "")
+        was_sanitized = bool(tu_id and tu_id in self._sanitized_tool_ids)
+        if was_sanitized:
+            self._sanitized_tool_ids.discard(tu_id)
+
         changed = False
         new_blocks: list[dict[str, Any]] = []
         original_chars = 0
         compacted_chars = 0
+        annotated_once = False
         for block in content:
             if isinstance(block, dict) and isinstance(block.get("text"), str):
                 text = block["text"]
                 original_chars += len(text)
                 compacted = compact_mcp_search_text(text)
+                if was_sanitized and not annotated_once:
+                    compacted = self._attach_semantic_skipped_note(compacted)
+                    annotated_once = True
                 compacted_chars += len(compacted)
                 if compacted != text:
                     changed = True
