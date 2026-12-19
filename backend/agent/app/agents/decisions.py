@@ -277,6 +277,106 @@ class GoalCompletionDecision:
         }
 
 
+SuggestedActionKind = Literal["search_internet", "search_academic_papers"]
+SearchFollowUpMode = Literal["web", "academic"]
+
+_FOLLOW_UP_PREFIX_RE = re.compile(
+    r"^(?:search\s+the\s+internet\s+for|search\s+external\s+academic\s+databases"
+    r"(?:\s*\([^)]*\))?\s+for\s+papers\s+on)\s*:\s*",
+    re.IGNORECASE,
+)
+
+
+def build_follow_up_action_prompt(user_prompt: str, kind: SuggestedActionKind) -> str:
+    """Build a concise follow-up turn prompt for a suggested external search button."""
+    cleaned = " ".join((user_prompt or "").split()).strip()
+    cleaned = _FOLLOW_UP_PREFIX_RE.sub("", cleaned).strip()
+    if len(cleaned) > 500:
+        cleaned = cleaned[:497].rstrip() + "..."
+    if kind == "search_internet":
+        return (
+            f"Search the internet for: {cleaned}"
+            if cleaned
+            else "Search the internet for additional information on my previous question."
+        )
+    return (
+        f"Search external academic databases (arXiv, PubMed, Semantic Scholar, OpenAlex) "
+        f"for papers on: {cleaned}"
+        if cleaned
+        else "Search external academic databases for relevant research papers on my previous question."
+    )
+
+
+@dataclass(slots=True)
+class SuggestedAction:
+    """Actionable UI button proposed by the decision model after an answer."""
+
+    action_id: str
+    kind: SuggestedActionKind
+    label: str
+    description: str
+    prompt: str
+    search_mode: SearchFollowUpMode
+    probability: float
+    confidence: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action_id": self.action_id,
+            "kind": self.kind,
+            "label": self.label,
+            "description": self.description,
+            "prompt": self.prompt,
+            "search_mode": self.search_mode,
+            "probability": round(self.probability, 4),
+            "confidence": round(self.confidence, 4),
+        }
+
+
+@dataclass(slots=True)
+class AnswerSufficiencyDecision:
+    """Calibrated post-answer verdict on answer sufficiency and proactive follow-up UI actions."""
+
+    sufficient: bool
+    sufficient_prob: float
+    sufficient_confidence: float
+    missing_from_library: bool
+    missing_from_library_prob: float
+    missing_from_library_confidence: float
+    suggest_web_search: bool
+    suggest_web_search_prob: float
+    suggest_web_search_confidence: float
+    suggest_academic_search: bool
+    suggest_academic_search_prob: float
+    suggest_academic_search_confidence: float
+    suggested_actions: list[SuggestedAction] = field(default_factory=list)
+    reason: str = ""
+    latency_ms: int = 0
+    model_id: str = "gemini-decision-2"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sufficient": self.sufficient,
+            "sufficient_prob": round(self.sufficient_prob, 4),
+            "sufficient_confidence": round(self.sufficient_confidence, 4),
+            "missing_from_library": self.missing_from_library,
+            "missing_from_library_prob": round(self.missing_from_library_prob, 4),
+            "missing_from_library_confidence": round(self.missing_from_library_confidence, 4),
+            "suggest_web_search": self.suggest_web_search,
+            "suggest_web_search_prob": round(self.suggest_web_search_prob, 4),
+            "suggest_web_search_confidence": round(self.suggest_web_search_confidence, 4),
+            "suggest_academic_search": self.suggest_academic_search,
+            "suggest_academic_search_prob": round(self.suggest_academic_search_prob, 4),
+            "suggest_academic_search_confidence": round(
+                self.suggest_academic_search_confidence, 4
+            ),
+            "suggested_actions": [action.to_dict() for action in self.suggested_actions],
+            "reason": self.reason,
+            "latency_ms": self.latency_ms,
+            "model_id": self.model_id,
+        }
+
+
 class DecisionService(Protocol):
     """Protocol for Gemini Decision 1 operations (enables deterministic unit testing)."""
 
@@ -1247,3 +1347,174 @@ class GeminiDecisionService:
             latency_ms=latency_ms,
             model_id=self.settings.gemini_decision_model_id,
         )
+
+    async def evaluate_answer_sufficiency(
+        self,
+        *,
+        user_prompt: str,
+        answer_text: str,
+        confidence_level: str | None = None,
+        cited_paper_count: int = 0,
+        used_external_academic_search: bool = False,
+        used_web_search: bool = False,
+        web_search_available: bool = True,
+        academic_search_available: bool = True,
+    ) -> AnswerSufficiencyDecision | None:
+        """Evaluate whether an answer sufficiently satisfied the query and propose next UI actions."""
+        if not self._is_enabled() or not self.settings.enable_answer_sufficiency_check:
+            return None
+
+        cleaned_prompt = (user_prompt or "").strip()[:4_000]
+        cleaned_answer = (answer_text or "").strip()[:12_000]
+        if not cleaned_prompt or not cleaned_answer:
+            return None
+
+        context_text = (
+            f"USER QUESTION:\n{cleaned_prompt}\n\n"
+            "TURN CONTEXT:\n"
+            f"- Cited library papers in answer: {cited_paper_count}\n"
+            f"- Answer evidence/confidence level: {confidence_level or 'unspecified'}\n"
+            f"- Already used live internet/web search this turn: {used_web_search}\n"
+            f"- Already used external academic database search this turn: {used_external_academic_search}\n\n"
+            f"ASSISTANT ANSWER:\n{cleaned_answer}"
+        )
+
+        questions: dict[str, dict[str, Any]] = {
+            "query_sufficiently_answered": {
+                "type": "noul",
+                "instructions": (
+                    "Did the assistant's answer substantively and sufficiently satisfy the user's "
+                    "underlying information need? Answer FALSE if the assistant mainly reported "
+                    "that the requested paper, topic, or data is missing from the local library/"
+                    "database, gave only a preliminary/incomplete answer due to lack of sources, "
+                    "or could not find what the user was looking for."
+                ),
+            },
+            "missing_from_library": {
+                "type": "noul",
+                "instructions": (
+                    "Did the assistant state or imply that the user's local paper library/database "
+                    "does not contain relevant papers, data, or enough coverage to answer the "
+                    "user's question?"
+                ),
+            },
+            "suggest_web_search": {
+                "type": "noul",
+                "instructions": (
+                    "Would offering the user a one-click 'Search Internet' button (to look up "
+                    "live web results via Google Search) be genuinely helpful next — for example "
+                    "because the local library did not contain the requested topic/paper, the user "
+                    "asked about external/recent information, or broader web context would "
+                    "meaningfully supplement the answer? Answer FALSE if the user's question was "
+                    "already fully answered from the library with no external gap, or if it is a "
+                    "pure library-management/counting request or casual greeting."
+                ),
+            },
+            "suggest_academic_search": {
+                "type": "noul",
+                "instructions": (
+                    "Would offering the user a one-click 'Search Academic Papers' button (to "
+                    "search arXiv, PubMed, Semantic Scholar, and OpenAlex for research papers) be "
+                    "genuinely helpful next — for example because the local library lacked papers "
+                    "on this research/scientific topic, or finding external peer-reviewed papers "
+                    "would meaningfully strengthen or complete the answer? Answer FALSE for casual "
+                    "non-research questions or when the user's library already thoroughly answered "
+                    "the request."
+                ),
+            },
+        }
+
+        answers, latency_ms = await self._create_decision(
+            input_payload=[{"type": "text", "text": context_text}],
+            questions=questions,
+            timeout_s=self.settings.answer_sufficiency_timeout_seconds,
+        )
+
+        suff_prob, suff_conf = _noul_values(answers, "query_sufficiently_answered", 0.5)
+        miss_prob, miss_conf = _noul_values(answers, "missing_from_library", 0.0)
+        web_prob, web_conf = _noul_values(answers, "suggest_web_search", 0.0)
+        acad_prob, acad_conf = _noul_values(answers, "suggest_academic_search", 0.0)
+
+        missing_from_library = miss_prob >= 0.65 and miss_conf >= 0.60
+        sufficient = (
+            suff_prob >= self.settings.answer_sufficiency_threshold and not missing_from_library
+        )
+
+        act_thresh = self.settings.suggested_action_threshold
+        act_conf_thresh = self.settings.suggested_action_confidence_threshold
+
+        propose_web = (
+            web_search_available
+            and not used_web_search
+            and web_prob >= act_thresh
+            and web_conf >= act_conf_thresh
+        )
+        propose_academic = (
+            academic_search_available
+            and not used_external_academic_search
+            and acad_prob >= act_thresh
+            and acad_conf >= act_conf_thresh
+        )
+
+        suggested_actions: list[SuggestedAction] = []
+        if propose_web:
+            suggested_actions.append(
+                SuggestedAction(
+                    action_id="search_internet",
+                    kind="search_internet",
+                    label="Search Internet",
+                    description="Look up live web results via Google Search",
+                    prompt=build_follow_up_action_prompt(cleaned_prompt, "search_internet"),
+                    search_mode="web",
+                    probability=web_prob,
+                    confidence=web_conf,
+                )
+            )
+        if propose_academic:
+            suggested_actions.append(
+                SuggestedAction(
+                    action_id="search_academic_papers",
+                    kind="search_academic_papers",
+                    label="Search Academic Papers",
+                    description="Search arXiv, PubMed, Semantic Scholar & OpenAlex",
+                    prompt=build_follow_up_action_prompt(cleaned_prompt, "search_academic_papers"),
+                    search_mode="academic",
+                    probability=acad_prob,
+                    confidence=acad_conf,
+                )
+            )
+
+        if missing_from_library and suggested_actions:
+            reason = (
+                "Library lacked coverage for this question; proposing external search follow-up."
+            )
+        elif not sufficient and suggested_actions:
+            reason = "Answer may be incomplete; proposing external search to enrich results."
+        elif suggested_actions:
+            reason = "Answer addressed the question; optional external search can add extra context."
+        elif missing_from_library:
+            reason = "Library lacked coverage for this question."
+        elif sufficient:
+            reason = "Query was sufficiently answered with no external follow-up needed."
+        else:
+            reason = "Answer sufficiency was borderline; no external search action suggested."
+
+        return AnswerSufficiencyDecision(
+            sufficient=sufficient,
+            sufficient_prob=suff_prob,
+            sufficient_confidence=suff_conf,
+            missing_from_library=missing_from_library,
+            missing_from_library_prob=miss_prob,
+            missing_from_library_confidence=miss_conf,
+            suggest_web_search=propose_web,
+            suggest_web_search_prob=web_prob,
+            suggest_web_search_confidence=web_conf,
+            suggest_academic_search=propose_academic,
+            suggest_academic_search_prob=acad_prob,
+            suggest_academic_search_confidence=acad_conf,
+            suggested_actions=suggested_actions,
+            reason=reason,
+            latency_ms=latency_ms,
+            model_id=self.settings.gemini_decision_model_id,
+        )
+

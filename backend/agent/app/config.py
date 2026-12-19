@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     safety_guard_fail_closed: bool = True
     safety_guard_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
     safety_guard_confidence_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    enable_answer_sufficiency_check: bool = True
+    answer_sufficiency_timeout_seconds: float = Field(default=6.0, gt=0.5, le=30.0)
+    answer_sufficiency_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    suggested_action_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    suggested_action_confidence_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     enable_web_search: bool = True
     enable_web_fetch: bool = True
     enable_notebook: bool = True
@@ -291,12 +296,13 @@ class Settings(BaseSettings):
                 "decision_model_enabled": self.enable_decision_model,
                 "gemini_decision_model_id": self.gemini_decision_model_id,
                 "decision_capabilities": (
-                    "ingestion_gatekeeper, query_router, multimodal_claim_verifier"
+                    "ingestion_gatekeeper, query_router, safety_guard, multimodal_claim_verifier, "
+                    "goal_completion, answer_sufficiency_and_suggested_actions"
                     if self.enable_decision_model
                     else "disabled"
                 ),
                 "web_search": (
-                    "native Strands GeminiModel GoogleSearch (when Gemini 4 Neon selected)"
+                    "native Gemini GoogleSearch + search_web tool (Gemini Google Search grounding)"
                     if self.enable_web_search
                     else "disabled"
                 ),

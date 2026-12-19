@@ -62,7 +62,11 @@ DECISION_MODEL_PROMPT_SUMMARY = (
     "the model call before untrusted content reaches the LLM.\n\n"
     "4. Multimodal Claim Verifier (`verify_answer_claims`):\n"
     "   - Evaluates up to 12 extracted factual claims in parallel directly against the raw PDF/text "
-    "sources (`supported` >= 0.70, `uncertain`, `unsupported` < 0.35)."
+    "sources (`supported` >= 0.70, `uncertain`, `unsupported` < 0.35).\n\n"
+    "5. Post-Answer Sufficiency & Suggested Actions Evaluator (`evaluate_answer_sufficiency`):\n"
+    "   - Scores `query_sufficiently_answered`, `missing_from_library`, `suggest_web_search`, and "
+    "`suggest_academic_search` in one parallel pass to propose one-click UI buttons (Search Internet "
+    "/ Search Academic Papers) when the library lacks coverage or external lookup would help."
 )
 
 
@@ -342,6 +346,17 @@ def build_agents_overview(
                 "is selected)."
             ),
             source="strands.models.gemini.GoogleSearch",
+        ),
+        AgentToolSpec(
+            name="search_web",
+            category="vended",
+            enabled=settings.enable_web_search,
+            disabled_reason="" if settings.enable_web_search else "ENABLE_WEB_SEARCH=false",
+            description=(
+                "Live internet search tool powered by Gemini Google Search grounding, attached "
+                "for Search Internet follow-up turns on non-Gemini main models."
+            ),
+            source="app.agents.web_search_tool.build_web_search_tool",
         ),
     ]
 
@@ -820,6 +835,7 @@ def build_agents_overview(
             "Pre-flight query router & skill selector",
             "In-loop ModelInputSafetyGuardHook (every tool output & unscreened model input)",
             "Post-answer & post-fact claim verifier",
+            "Post-answer sufficiency & suggested follow-up action evaluator",
         ],
         system_prompt=DECISION_MODEL_PROMPT_SUMMARY,
         dynamic_prompt_notes=[
@@ -858,6 +874,22 @@ def build_agents_overview(
                 enabled=settings.enable_decision_model,
                 description="Batched multimodal entailment verifying up to 12 factual claims directly against raw PDFs.",
                 source="app.agents.decisions.GeminiDecisionService.verify_answer_claims",
+            ),
+            AgentToolSpec(
+                name="evaluate_answer_sufficiency",
+                category="control_plane",
+                enabled=bool(
+                    settings.enable_decision_model and settings.enable_answer_sufficiency_check
+                ),
+                disabled_reason=""
+                if (settings.enable_decision_model and settings.enable_answer_sufficiency_check)
+                else "ENABLE_ANSWER_SUFFICIENCY_CHECK=false",
+                description=(
+                    "Evaluates whether the user's question was sufficiently answered or lacked "
+                    "library coverage, and proposes one-click Search Internet / Search Academic "
+                    "Papers follow-up buttons."
+                ),
+                source="app.agents.decisions.GeminiDecisionService.evaluate_answer_sufficiency",
             ),
         ],
         skill_names=skill_names,
