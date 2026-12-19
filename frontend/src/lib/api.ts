@@ -408,12 +408,64 @@ export interface ClaimVerificationSummary {
   claims: ClaimVerificationItem[];
 }
 
+export interface GoalCompletionCheckRecord {
+  accomplished: boolean;
+  accomplished_prob: number;
+  accomplished_confidence: number;
+  unaddressed_work_prob: number;
+  unaddressed_work_confidence: number;
+  open_tasks: string[];
+  task_scores?: Record<string, number>;
+  reason: string;
+  attempt: number;
+  latency_ms: number;
+  model_id: string;
+}
+
+export interface GoalCompletionSummary {
+  attempts: number;
+  final_accomplished: boolean;
+  resumes_triggered: number;
+  total_latency_ms: number;
+  checks: GoalCompletionCheckRecord[];
+}
+
+export interface ContextBudgetSnapshot {
+  tokens_used: number;
+  context_window_limit: number;
+  utilization_ratio?: number;
+  utilization_pct: number;
+  remaining_tokens: number;
+  message_count?: number;
+  turn: number;
+  max_turns: number;
+  deep_mode?: boolean;
+  advisory_threshold_pct?: number;
+  auto_compaction_threshold_pct?: number;
+  ctx_archive_index?: Record<string, string>;
+  notebooks?: string[];
+  todos_summary?: {
+    total: number;
+    completed: number;
+    in_progress: number;
+    pending: number;
+    open_tasks?: string[];
+  };
+}
+
+export interface ModelTodoItem {
+  content: string;
+  activeForm?: string;
+  status: "pending" | "in_progress" | "completed" | string;
+}
+
 export interface InvocationDecisions {
   ingestion_gate?: IngestionGateDecision;
   routing?: QueryRoutingDecision;
   claim_verification?: ClaimVerificationSummary;
   fact_verification?: FactVerificationRecord[];
   safety_guard?: SafetyGuardSummary;
+  goal_completion?: GoalCompletionSummary;
 }
 
 export interface ChatImageAttachment {
@@ -1719,6 +1771,17 @@ export type AgentStreamEvent =
       notebooks?: Record<string, string>;
       session_state?: Record<string, unknown>;
       stash?: Record<string, unknown>;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "context_budget";
+      context_budget: ContextBudgetSnapshot;
+      timestamp_ms?: number;
+    }
+  | {
+      type: "goal_check";
+      goal_completion: GoalCompletionSummary;
+      will_resume?: boolean;
       timestamp_ms?: number;
     }
   | { type: "text_delta"; delta: string; timestamp_ms?: number }

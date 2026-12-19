@@ -19,6 +19,10 @@ import {
   createInitialIngestionJob,
 } from "./components/IngestionPanel";
 import { MarkdownText } from "./components/MarkdownText";
+import {
+  ModelContextGoalsStrip,
+  extractModelContextAndGoals,
+} from "./components/ModelContextGoals";
 import { ObservabilityDashboard } from "./components/ObservabilityDashboard";
 import { PaperViewer } from "./components/PaperViewer";
 import { PapersPage } from "./components/PapersPage";
@@ -32,7 +36,9 @@ import {
   BatchIngestionJob,
   ChatImageAttachment,
   ChatSummary,
+  ContextBudgetSnapshot,
   DEFAULT_MAIN_MODEL_ID,
+  GoalCompletionSummary,
   FeedFactCard,
   InvocationDecisions,
   PaperMetadata,
@@ -566,8 +572,15 @@ export function App() {
   const [sessionNotebooks, setSessionNotebooks] = useState<Record<string, string>>({});
   const [sessionState, setSessionState] = useState<Record<string, unknown>>({});
   const [sessionStash, setSessionStash] = useState<Record<string, unknown>>({});
+  const [liveContextBudget, setLiveContextBudget] = useState<ContextBudgetSnapshot | null>(null);
+  const [liveGoalCompletion, setLiveGoalCompletion] = useState<GoalCompletionSummary | null>(null);
   const [sideWindowOpen, setSideWindowOpen] = useState<boolean>(false);
   const prevNotebookCountRef = useRef<number>(0);
+
+  const modelContextGoals = useMemo(
+    () => extractModelContextAndGoals(sessionState, liveContextBudget, liveGoalCompletion),
+    [sessionState, liveContextBudget, liveGoalCompletion]
+  );
 
   const [linkUrl, setLinkUrl] = useState("");
   const [ingestionJob, setIngestionJob] = useState<IngestionJobState | null>(null);
@@ -689,6 +702,8 @@ export function App() {
     setSessionNotebooks({});
     setSessionState({});
     setSessionStash({});
+    setLiveContextBudget(null);
+    setLiveGoalCompletion(null);
     setSessionId(crypto.randomUUID());
     setError(null);
     setView("workspace");
@@ -705,21 +720,25 @@ export function App() {
       try {
         const detail = await getChat(targetSessionId, accessToken);
         setSessionId(detail.session_id);
-        setMessages(
-          detail.messages.map((m) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            structuredAnswer: m.structured_answer ?? null,
-            visuals: m.visuals ?? undefined,
-            traceCount: m.trace_count ?? undefined,
-            modelId: m.model_id ?? undefined,
-            decisions: m.decisions ?? undefined,
-          }))
-        );
+        const mappedMessages = detail.messages.map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          structuredAnswer: m.structured_answer ?? null,
+          visuals: m.visuals ?? undefined,
+          traceCount: m.trace_count ?? undefined,
+          modelId: m.model_id ?? undefined,
+          decisions: m.decisions ?? undefined,
+        }));
+        setMessages(mappedMessages);
         setSessionNotebooks(detail.notebooks ?? {});
         setSessionState(detail.session_state ?? {});
         setSessionStash(detail.stash ?? {});
+        setLiveContextBudget(null);
+        const lastWithGoal = [...mappedMessages]
+          .reverse()
+          .find((m) => Boolean(m.decisions?.goal_completion));
+        setLiveGoalCompletion(lastWithGoal?.decisions?.goal_completion ?? null);
         setPendingImages([]);
         setView("workspace");
       } catch (err) {
@@ -745,6 +764,8 @@ export function App() {
           setSessionNotebooks({});
           setSessionState({});
           setSessionStash({});
+          setLiveContextBudget(null);
+          setLiveGoalCompletion(null);
           setSessionId(crypto.randomUUID());
         }
       } catch (err) {
@@ -1226,6 +1247,12 @@ export function App() {
           if (ev.type === "status" && ev.session_id) {
             setSessionId(ev.session_id);
           }
+          if (ev.type === "context_budget") {
+            setLiveContextBudget(ev.context_budget);
+          }
+          if (ev.type === "goal_check") {
+            setLiveGoalCompletion(ev.goal_completion);
+          }
           if (ev.type === "session_state") {
             if (ev.notebooks) setSessionNotebooks(ev.notebooks);
             if (ev.session_state) setSessionState(ev.session_state);
@@ -1236,6 +1263,9 @@ export function App() {
             if (ev.notebooks) setSessionNotebooks(ev.notebooks);
             if (ev.session_state) setSessionState(ev.session_state);
             if (ev.stash) setSessionStash(ev.stash);
+            if (ev.decisions?.goal_completion) {
+              setLiveGoalCompletion(ev.decisions.goal_completion);
+            }
           }
           setMessages((prev) =>
             prev.map((m) => (m.id === assistantMsgId ? applyStreamEventToMessage(m, ev) : m))
@@ -1246,6 +1276,9 @@ export function App() {
       if (data.notebooks) setSessionNotebooks(data.notebooks);
       if (data.session_state) setSessionState(data.session_state);
       if (data.stash) setSessionStash(data.stash);
+      if (data.decisions?.goal_completion) {
+        setLiveGoalCompletion(data.decisions.goal_completion);
+      }
       setMessages((prev) =>
         prev.map((m) =>
           m.id === assistantMsgId
@@ -1886,14 +1919,18 @@ export function App() {
                       : "btn secondary btn-sm sidewindow-toggle"
                   }
                   onClick={() => setSideWindowOpen((prev) => !prev)}
-                  title="Toggle Notebook & Session State side window"
+                  title="Toggle Model Context, Goals, Notebook & Session State inspector"
                 >
-                  Notebook &amp; State
-                  {Object.keys(sessionNotebooks).length > 0 && (
+                  Context &amp; Goals
+                  {modelContextGoals.budget ? (
+                    <span className="tab-count-badge">
+                      {Math.round(modelContextGoals.budget.utilization_pct)}%
+                    </span>
+                  ) : Object.keys(sessionNotebooks).length > 0 ? (
                     <span className="tab-count-badge">
                       {Object.keys(sessionNotebooks).length}
                     </span>
-                  )}
+                  ) : null}
                 </button>
               </div>
             </div>
@@ -2081,6 +2118,12 @@ export function App() {
               <div ref={messagesEndRef} />
             </div>
 
+            <ModelContextGoalsStrip
+              data={modelContextGoals}
+              streaming={loading}
+              onInspectDetails={() => setSideWindowOpen(true)}
+            />
+
             <div className="composer-wrap">
               <div className="composer-model-bar" aria-label="Main model and mode selection">
                 <div className="composer-model-group">
@@ -2218,6 +2261,7 @@ export function App() {
                 notebooks={sessionNotebooks}
                 sessionState={sessionState}
                 stash={sessionStash}
+                contextGoals={modelContextGoals}
                 onClose={() => setSideWindowOpen(false)}
               />
             </>

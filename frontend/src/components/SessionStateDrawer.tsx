@@ -1,5 +1,9 @@
 import { useState } from "react";
 import { MarkdownText } from "./MarkdownText";
+import {
+  ModelContextGoalsPanel,
+  ParsedModelContextAndGoals,
+} from "./ModelContextGoals";
 
 interface SessionStateDrawerProps {
   sessionId: string;
@@ -9,6 +13,7 @@ interface SessionStateDrawerProps {
   notebooks: Record<string, string>;
   sessionState: Record<string, unknown>;
   stash: Record<string, unknown>;
+  contextGoals: ParsedModelContextAndGoals;
   onClose: () => void;
 }
 
@@ -27,9 +32,10 @@ export function SessionStateDrawer({
   notebooks,
   sessionState,
   stash,
+  contextGoals,
   onClose,
 }: SessionStateDrawerProps) {
-  const [tab, setTab] = useState<"notebook" | "state">("notebook");
+  const [tab, setTab] = useState<"context" | "notebook" | "state">("context");
   const [rawNotebook, setRawNotebook] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -50,9 +56,25 @@ export function SessionStateDrawer({
   }
 
   return (
-    <aside className="sidewindow" aria-label="Notebook and Session State">
+    <aside className="sidewindow" aria-label="Model Context, Goals, Notebook and Session State">
       <div className="sidewindow-head">
         <div className="seg-group sidewindow-tabs" role="tablist" aria-label="Side panel tabs">
+          <button
+            id="sidewindow-tab-context"
+            type="button"
+            role="tab"
+            aria-selected={tab === "context"}
+            className={tab === "context" ? "seg-btn active" : "seg-btn"}
+            onClick={() => setTab("context")}
+          >
+            Context &amp; Goals
+            {contextGoals.todos.length > 0 && (
+              <span className="tab-count-badge">
+                {contextGoals.todos.filter((t) => t.status === "completed").length}/
+                {contextGoals.todos.length}
+              </span>
+            )}
+          </button>
           <button
             id="sidewindow-tab-notebook"
             type="button"
@@ -74,7 +96,7 @@ export function SessionStateDrawer({
             className={tab === "state" ? "seg-btn active" : "seg-btn"}
             onClick={() => setTab("state")}
           >
-            Session State
+            Raw State
             {stateEntries.length + stashEntries.length > 0 && (
               <span className="tab-count-badge">
                 {stateEntries.length + stashEntries.length}
@@ -87,14 +109,21 @@ export function SessionStateDrawer({
           className="icon-btn"
           onClick={onClose}
           title="Hide side window"
-          aria-label="Hide notebook and session state"
+          aria-label="Hide context, goals, notebook and session state"
         >
           ×
         </button>
       </div>
 
       <div className="sidewindow-body">
-        {tab === "notebook" ? (
+        {tab === "context" ? (
+          <ModelContextGoalsPanel
+            data={contextGoals}
+            notebooks={notebooks}
+            onCopy={(key, text) => void handleCopy(key, text)}
+            copiedKey={copiedKey}
+          />
+        ) : tab === "notebook" ? (
           notebookEntries.length === 0 ? (
             <div className="sidewindow-empty">
               <strong>Agent Notebook</strong>
