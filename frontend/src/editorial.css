@@ -198,16 +198,49 @@ body {
 }
 
 .topbar {
+  position: relative;
+  overflow: hidden;
   padding: 0 1.85rem;
-  min-height: 64px;
-  background: rgba(251, 250, 248, 0.88);
-  backdrop-filter: blur(20px) saturate(135%);
-  -webkit-backdrop-filter: blur(20px) saturate(135%);
-  border-bottom: 1px solid var(--border);
+  min-height: 68px;
+  background: #141413;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.2);
   box-shadow: none;
+  color: #faf9f7;
+}
+
+.topbar::before {
+  content: "";
+  position: absolute;
+  inset: -24px;
+  background-image: url("/images/auth-sanctuary.jpg");
+  background-size: cover;
+  background-position: center 0%;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.topbar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      115deg,
+      rgba(16, 15, 14, 0.34) 0%,
+      rgba(16, 15, 14, 0.18) 48%,
+      rgba(16, 15, 14, 0.42) 100%
+    ),
+    rgba(18, 18, 17, 0.24);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .topbar-left {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 0.7rem;
@@ -229,6 +262,11 @@ body {
   min-width: 0;
 }
 
+.topbar .brand-block:focus-visible {
+  outline: 2px solid #faf9f7;
+  outline-offset: 3px;
+}
+
 .brand-mark {
   width: 34px;
   height: 34px;
@@ -236,11 +274,21 @@ body {
   background: var(--obsidian);
   color: #faf9f7;
   border: 1px solid var(--obsidian);
-  transition: transform 0.2s ease;
+  transition: transform 0.2s ease, border-color 0.2s ease;
+}
+
+.topbar .brand-mark {
+  background: rgba(20, 20, 19, 0.36);
+  color: #faf9f7;
+  border: 1px solid rgba(255, 255, 255, 0.44);
 }
 
 .brand-block:hover .brand-mark {
   transform: translateY(-1px);
+}
+
+.topbar .brand-block:hover .brand-mark {
+  border-color: rgba(255, 255, 255, 0.72);
 }
 
 .topbar h1 {
@@ -249,7 +297,7 @@ body {
   font-weight: 500;
   letter-spacing: -0.01em;
   line-height: 1.05;
-  color: var(--obsidian);
+  color: #faf9f7;
 }
 
 .subtitle {
@@ -258,14 +306,16 @@ body {
   font-weight: 400;
   letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: var(--muted);
+  color: rgba(250, 249, 247, 0.74);
 }
 
 .topbar-actions {
+  position: relative;
+  z-index: 2;
   gap: 1.1rem;
 }
 
-/* Topbar Editorial Tab Navigation (hairline underline instead of boxy pill) */
+/* Topbar Editorial Tab Navigation (right-aligned white typography over frosted glass) */
 .topbar .seg-group {
   border: none;
   border-radius: 0;
@@ -280,20 +330,25 @@ body {
   font-size: 0.8rem;
   font-weight: 400;
   letter-spacing: 0.02em;
-  color: var(--muted);
+  color: rgba(250, 249, 247, 0.78);
   background: transparent;
   border-radius: 0;
   transition: color 0.18s ease;
 }
 
 .topbar .seg-btn:hover {
-  color: var(--obsidian);
+  color: #ffffff;
 }
 
 .topbar .seg-btn.active {
   background: transparent;
-  color: var(--obsidian);
-  font-weight: 500;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.topbar .seg-btn:focus-visible {
+  outline: 2px solid #faf9f7;
+  outline-offset: -2px;
 }
 
 .tab-count-badge {
@@ -307,9 +362,47 @@ body {
   color: var(--text-secondary);
 }
 
-.topbar .seg-btn.active .tab-count-badge {
-  background: var(--obsidian);
+.topbar .tab-count-badge {
+  background: rgba(255, 255, 255, 0.16);
   color: #faf9f7;
+}
+
+.topbar .seg-btn.active .tab-count-badge {
+  background: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
+.topbar .btn.secondary,
+.topbar .lab-ops-trigger {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  color: #faf9f7;
+}
+
+.topbar .btn.secondary:hover:not(:disabled),
+.topbar .lab-ops-trigger:hover {
+  background: rgba(255, 255, 255, 0.2);
+  border-color: #ffffff;
+  color: #ffffff;
+}
+
+.topbar .btn.primary,
+.topbar .lab-ops-trigger.active {
+  background: rgba(255, 255, 255, 0.24);
+  border: 1px solid #ffffff;
+  color: #ffffff;
+}
+
+.topbar .btn.primary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.34);
+  border-color: #ffffff;
+  color: #ffffff;
+}
+
+.topbar .btn:focus-visible,
+.topbar .lab-ops-trigger:focus-visible {
+  outline: 2px solid #faf9f7;
+  outline-offset: 2px;
 }
 
 .err-badge {
@@ -3521,16 +3614,24 @@ button.interest-chip {
     width: 38px;
     height: 38px;
     padding: 0;
-    border: 1px solid var(--border-strong);
+    border: 1px solid rgba(255, 255, 255, 0.34);
     border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--obsidian);
+    background: rgba(255, 255, 255, 0.1);
+    color: #faf9f7;
     cursor: pointer;
     flex-shrink: 0;
+    transition: background-color 0.16s ease, border-color 0.16s ease;
   }
 
+  .mobile-menu-btn:hover,
   .mobile-menu-btn:active {
-    background: var(--surface-tint);
+    background: rgba(255, 255, 255, 0.22);
+    border-color: #ffffff;
+  }
+
+  .mobile-menu-btn:focus-visible {
+    outline: 2px solid #faf9f7;
+    outline-offset: 2px;
   }
 
   /* Reset workspace grid cleanly so hidden desktop sidebar never leaves an auto row
