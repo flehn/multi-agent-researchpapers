@@ -8108,7 +8108,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   white-space: nowrap;
 }
 
-.composer-deep-toggle:hover:not(:disabled) {
+.composer-deep-toggle:not(.active):hover:not(:disabled) {
   border-color: var(--text);
   color: var(--text);
 }
@@ -8116,6 +8116,11 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 .composer-deep-toggle.active {
   border-color: var(--text);
   background: var(--text);
+  color: var(--panel);
+}
+
+.composer-deep-toggle.active:hover:not(:disabled) {
+  opacity: 0.88;
   color: var(--panel);
 }
 
