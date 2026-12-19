@@ -344,32 +344,52 @@ async def test_reading_list_upload_queues_batch_in_sync_and_stream_parity(tmp_pa
 
 
 def test_mcp_tool_result_compactor_trims_oversized_search_payloads() -> None:
-    """McpToolResultCompactorHook compacts >6KB paper_search_* JSON dumps while preserving key fields."""
-    huge_papers = [
+    """McpToolResultCompactorHook preserves normal multi-paper searches untouched and only trims >80KB dumps."""
+    # Normal 20-paper search (~25KB) passes through completely uncompressed.
+    normal_papers = [
         {
             "title": f"JEPA Study {i}",
-            "authors": [f"Author {j}" for j in range(8)],
+            "authors": [f"Author {j}" for j in range(6)],
             "year": 2026,
             "doi": f"10.48550/arXiv.2601.000{i:02d}",
             "pdf_url": f"https://arxiv.org/pdf/2601.000{i:02d}",
-            "abstract": "Very long abstract text. " * 60,
-            "extra_noise": "x" * 600,
+            "abstract": "Detailed abstract findings. " * 25,
         }
         for i in range(20)
     ]
+    normal_json = json.dumps({"query": "JEPA", "papers": normal_papers})
+    assert 10_000 < len(normal_json) < 80_000
+    assert compact_mcp_search_text(normal_json) == normal_json
+
+    # Pathological >80KB dump is lightly compacted while keeping up to 50 papers and rich abstracts.
+    huge_papers = [
+        {
+            "title": f"JEPA Study {i}",
+            "authors": [f"Author {j}" for j in range(18)],
+            "year": 2026,
+            "doi": f"10.48550/arXiv.2601.000{i:02d}",
+            "pdf_url": f"https://arxiv.org/pdf/2601.000{i:02d}",
+            "pmid": f"40000{i:02d}",
+            "abstract": "Very long abstract text. " * 80,
+            "extra_noise": "x" * 1200,
+        }
+        for i in range(60)
+    ]
     raw_json = json.dumps({"query": "JEPA", "papers": huge_papers})
-    assert len(raw_json) > 20_000
+    assert len(raw_json) > 100_000
 
     compacted = compact_mcp_search_text(raw_json)
     assert len(compacted) <= MCP_RESULT_MAX_COMPACT_CHARS
     parsed = json.loads(compacted)
     assert parsed["compacted"] is True
-    assert len(parsed["papers"]) <= 15
+    assert 20 <= len(parsed["papers"]) <= 50
     assert parsed["papers"][0]["title"] == "JEPA Study 0"
     assert parsed["papers"][0]["pdf_url"] == "https://arxiv.org/pdf/2601.00000"
+    assert parsed["papers"][0]["pmid"] == "4000000"
+    assert len(parsed["papers"][0]["abstract"]) > 800
     assert "extra_noise" not in parsed["papers"][0]
 
-    # Hook mutates oversized paper_search_* result and ignores non-MCP tools
+    # Hook mutates >80KB paper_search_* result and ignores non-MCP tools
     hook = McpToolResultCompactorHook()
     ev_mcp = AfterToolCallEvent(
         agent=None,  # type: ignore[arg-type]

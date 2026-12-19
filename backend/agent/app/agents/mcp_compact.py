@@ -26,12 +26,12 @@ DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES = (
 _FALLBACK_FREE_SOURCES = "openalex,arxiv,pubmed,crossref"
 _SEMANTIC_SOURCE_ALIASES = frozenset({"semantic", "semantic_scholar", "semanticscholar"})
 
-# Only compact MCP discovery outputs that exceed this character threshold.
-MCP_RESULT_COMPACT_THRESHOLD_CHARS = 6_000
+# Only compact extreme MCP discovery dumps that exceed this character threshold (~20k tokens).
+MCP_RESULT_COMPACT_THRESHOLD_CHARS = 80_000
 # Hard cap for compacted MCP search text added to conversation history.
-MCP_RESULT_MAX_COMPACT_CHARS = 6_500
-MCP_MAX_COMPACT_PAPERS = 15
-MCP_ABSTRACT_SNIPPET_CHARS = 240
+MCP_RESULT_MAX_COMPACT_CHARS = 85_000
+MCP_MAX_COMPACT_PAPERS = 50
+MCP_ABSTRACT_SNIPPET_CHARS = 1_500
 
 _KEEP_PAPER_FIELDS: tuple[str, ...] = (
     "title",
@@ -42,15 +42,26 @@ _KEEP_PAPER_FIELDS: tuple[str, ...] = (
     "publication_year",
     "doi",
     "arxiv_id",
+    "pmid",
+    "pmcid",
     "paper_id",
     "id",
     "pdf_url",
+    "open_access_pdf",
+    "open_access",
+    "is_open_access",
     "url",
     "source",
     "venue",
     "journal",
+    "publisher",
+    "type",
     "citation_count",
     "cited_by_count",
+    "categories",
+    "keywords",
+    "fields_of_study",
+    "tldr",
 )
 
 
@@ -79,10 +90,10 @@ def _compact_paper_item(item: dict[str, Any]) -> dict[str, Any]:
         val = item.get(key)
         if val is None or val == "" or val == []:
             continue
-        if key == "authors" and isinstance(val, list) and len(val) > 5:
-            compact[key] = [*val[:5], f"+{len(val) - 5} more"]
-        elif isinstance(val, str) and len(val) > 260:
-            compact[key] = val[:257].rstrip() + "..."
+        if key == "authors" and isinstance(val, list) and len(val) > 15:
+            compact[key] = [*val[:15], f"+{len(val) - 15} more"]
+        elif isinstance(val, str) and len(val) > 600:
+            compact[key] = val[:597].rstrip() + "..."
         else:
             compact[key] = val
     abstract = item.get("abstract") or item.get("summary")
@@ -91,11 +102,11 @@ def _compact_paper_item(item: dict[str, Any]) -> dict[str, Any]:
         if len(cleaned) > MCP_ABSTRACT_SNIPPET_CHARS:
             cleaned = cleaned[: MCP_ABSTRACT_SNIPPET_CHARS - 3].rstrip() + "..."
         compact["abstract"] = cleaned
-    return compact or {k: str(v)[:160] for k, v in list(item.items())[:8]}
+    return compact or {k: str(v)[:300] for k, v in list(item.items())[:12]}
 
 
 def compact_mcp_search_text(raw_text: str) -> str:
-    """Compact an oversized ``paper_search_*`` text payload while preserving key paper fields."""
+    """Compact only truly oversized ``paper_search_*`` payloads while preserving rich paper details."""
     if len(raw_text) <= MCP_RESULT_COMPACT_THRESHOLD_CHARS:
         return raw_text
 
@@ -106,7 +117,7 @@ def compact_mcp_search_text(raw_text: str) -> str:
         trimmed = raw_text[: MCP_RESULT_MAX_COMPACT_CHARS - 120].rstrip()
         return (
             f"{trimmed}\n\n"
-            f"[Compacted from {len(raw_text)} chars to save context tokens. "
+            f"[Compacted from {len(raw_text)} chars to stay within tool-result safety cap. "
             "Use `acquire_paper` (1 paper) or `enqueue_paper_downloads` (2+ papers) to download.]"
         )
 
@@ -114,7 +125,7 @@ def compact_mcp_search_text(raw_text: str) -> str:
     if isinstance(parsed, list):
         total = len(parsed)
         papers = [
-            _compact_paper_item(x) if isinstance(x, dict) else str(x)[:200]
+            _compact_paper_item(x) if isinstance(x, dict) else str(x)[:400]
             for x in parsed[:MCP_MAX_COMPACT_PAPERS]
         ]
         compacted_obj = {
@@ -128,13 +139,13 @@ def compact_mcp_search_text(raw_text: str) -> str:
         for k, v in parsed.items():
             if isinstance(v, list) and v and all(isinstance(x, dict) for x in v[:3]):
                 compacted_obj[k] = [
-                    _compact_paper_item(x) if isinstance(x, dict) else str(x)[:200]
+                    _compact_paper_item(x) if isinstance(x, dict) else str(x)[:400]
                     for x in v[:MCP_MAX_COMPACT_PAPERS]
                 ]
                 if len(v) > MCP_MAX_COMPACT_PAPERS:
                     compacted_obj[f"{k}_truncated_from"] = len(v)
-            elif isinstance(v, str) and len(v) > 400:
-                compacted_obj[k] = v[:397].rstrip() + "..."
+            elif isinstance(v, str) and len(v) > 1_500:
+                compacted_obj[k] = v[:1_497].rstrip() + "..."
             else:
                 compacted_obj[k] = v
         compacted_obj["compacted"] = True

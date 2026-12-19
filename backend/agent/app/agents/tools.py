@@ -439,7 +439,7 @@ def build_paper_reader_tools(
 
 
 SearchMode = Literal["hybrid", "semantic", "keyword"]
-_SNIPPET_CHARS = 600
+_SNIPPET_CHARS = 2_400
 
 
 def _round_or_none(value: Any) -> float | None:
