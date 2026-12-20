@@ -79,6 +79,23 @@ def _http_get_json(
         return None
 
 
+def _hydrate_watch_item(watch_item: dict[str, Any]) -> dict[str, Any]:
+    """Merge JSON ``payload`` fields into top-level watch dict when top-level keys are absent."""
+    merged: dict[str, Any] = {}
+    raw_payload = watch_item.get("payload")
+    if isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            parsed = json.loads(raw_payload)
+            if isinstance(parsed, dict):
+                merged.update(parsed)
+        except Exception:
+            pass
+    for k, v in watch_item.items():
+        if v is not None and v != "":
+            merged[k] = v
+    return merged
+
+
 def check_watch_item_delta(
     watch_item: dict[str, Any],
     *,
@@ -89,9 +106,10 @@ def check_watch_item_delta(
 
     Returns ``(delta_found, reason, resolved_openalex_id)``.
     """
-    doi = _clean_doi(watch_item.get("source_doi"))
-    oa_id = str(watch_item.get("source_openalex_id") or "").strip().split("/")[-1]
-    last_checked_ms = int(watch_item.get("last_challenged_at_ms") or 0)
+    hydrated = _hydrate_watch_item(watch_item)
+    doi = _clean_doi(hydrated.get("source_doi"))
+    oa_id = str(hydrated.get("source_openalex_id") or "").strip().split("/")[-1]
+    last_checked_ms = int(hydrated.get("last_challenged_at_ms") or 0)
     since_date = _iso_date_from_ms(last_checked_ms)
 
     # 1. Resolve OpenAlex work & check retraction status ($0)
@@ -178,31 +196,22 @@ def _advance_watch_item(
     resolved_oa_id: str,
 ) -> int:
     """Move a due watch entry forward to its next scheduled check date."""
-    fact_id = str(old_item.get("fact_id") or "").strip()
+    hydrated = _hydrate_watch_item(old_item)
+    fact_id = str(hydrated.get("fact_id") or "").strip()
     old_sk = str(old_item.get("SK") or "").strip()
-    tier = str(old_item.get("challenge_tier") or "standard").strip().lower()
+    tier = str(hydrated.get("challenge_tier") or "standard").strip().lower()
     next_due_ms = now_ms + _refresh_days_for_tier(tier) * 86_400_000
     new_sk = f"DUE#{next_due_ms:013d}#{fact_id}"
 
-    raw_payload: dict[str, Any] = {}
-    if old_item.get("payload"):
-        try:
-            raw_payload = json.loads(old_item["payload"])
-        except Exception:
-            raw_payload = {}
-
-    raw_payload.update(
-        {
-            "fact_id": fact_id,
-            "paper_id": str(old_item.get("paper_id") or raw_payload.get("paper_id") or ""),
-            "due_at_ms": next_due_ms,
-            "challenge_tier": tier if tier in {"high", "standard", "low"} else "standard",
-            "source_doi": _clean_doi(old_item.get("source_doi") or raw_payload.get("source_doi")),
-            "source_openalex_id": resolved_oa_id
-            or str(old_item.get("source_openalex_id") or raw_payload.get("source_openalex_id") or ""),
-            "last_challenged_at_ms": now_ms,
-        }
-    )
+    raw_payload: dict[str, Any] = {
+        "fact_id": fact_id,
+        "paper_id": str(hydrated.get("paper_id") or ""),
+        "due_at_ms": next_due_ms,
+        "challenge_tier": tier if tier in {"high", "standard", "low"} else "standard",
+        "source_doi": _clean_doi(hydrated.get("source_doi")),
+        "source_openalex_id": resolved_oa_id or str(hydrated.get("source_openalex_id") or ""),
+        "last_challenged_at_ms": now_ms,
+    }
 
     if old_sk and old_sk != new_sk:
         table.delete_item(Key={"PK": "FACT_WATCH#DUE", "SK": old_sk})
@@ -212,7 +221,7 @@ def _advance_watch_item(
             "PK": "FACT_WATCH#DUE",
             "SK": new_sk,
             "GSI1PK": f"FACT_WATCH_ID#{fact_id}",
-            "GSI1SK": new_sk,
+            "GSI1SK": "WATCH",
             "fact_id": fact_id,
             "paper_id": raw_payload["paper_id"],
             "due_at_ms": next_due_ms,
@@ -269,12 +278,13 @@ def handler(
 
     for item in due_items:
         scanned += 1
-        fact_id = str(item.get("fact_id") or "").strip()
+        hydrated = _hydrate_watch_item(item)
+        fact_id = str(hydrated.get("fact_id") or "").strip()
         if not fact_id:
             continue
         try:
             query_hint = ""
-            if not _clean_doi(item.get("source_doi")) and not str(item.get("source_openalex_id") or "").strip():
+            if not _clean_doi(hydrated.get("source_doi")) and not str(hydrated.get("source_openalex_id") or "").strip():
                 query_hint = _load_fact_query_hint(table, fact_id)
 
             delta_found, reason, resolved_oa = check_watch_item_delta(

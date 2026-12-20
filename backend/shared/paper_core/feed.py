@@ -1963,6 +1963,10 @@ class DynamoDBFactStore(FactStore):
                 "fact_id": entry.fact_id,
                 "paper_id": entry.paper_id,
                 "due_at_ms": int(entry.due_at_ms),
+                "challenge_tier": entry.challenge_tier,
+                "source_doi": entry.source_doi,
+                "source_openalex_id": entry.source_openalex_id,
+                "last_challenged_at_ms": int(entry.last_challenged_at_ms or 0),
                 "payload": entry.model_dump_json(),
             }
         )

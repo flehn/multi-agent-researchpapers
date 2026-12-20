@@ -787,14 +787,29 @@ async def _verify_challenger_grounding_stage_4b(
     *,
     proposed_entries: list[tuple[FactChallengeEntry, dict[str, Any]]],
     decision_service: DecisionService | None,
+    target_fact: PaperFact | None = None,
+    paper_store: Any | None = None,
     wm: SharedWorkingMemory | None = None,
 ) -> list[FactChallengeEntry]:
-    """Stage 4B: Ground-check each proposed challenge summary against its actual source snippet."""
+    """Stage 4B: Ground-check each proposed challenge summary against challenger + target context."""
     if not proposed_entries:
         return []
     verify_fn = getattr(decision_service, "verify_claims_list", None) if decision_service else None
     if not callable(verify_fn):
         return [entry for entry, _ in proposed_entries]
+
+    target_doc: dict[str, Any] | None = None
+    if target_fact is not None:
+        target_doc = {
+            "paper_id": target_fact.paper_id or "target",
+            "title": target_fact.paper_title,
+            "text": (
+                f"Target paper: {target_fact.paper_title} ({target_fact.citation_short}).\n"
+                f"Target claim: {target_fact.claim_text}\n"
+                f"Sample size: {target_fact.sample_size}\n"
+                f"Caveat: {target_fact.key_caveat}"
+            ),
+        }
 
     grounded: list[FactChallengeEntry] = []
     for entry, cand in proposed_entries:
@@ -805,16 +820,30 @@ async def _verify_challenger_grounding_stage_4b(
         if not snippet_text or not entry.why_it_challenges.strip():
             grounded.append(entry)
             continue
+
+        # For in-library challengers, enrich the grounding doc with up to 12k chars of the paper's
+        # stored text so numbers/sample sizes/results cited in why_it_challenges are verified faithfully.
+        grounding_text = snippet_text
+        if entry.paper_id and paper_store is not None and hasattr(paper_store, "aget"):
+            with contextlib.suppress(Exception):
+                doc_obj = await paper_store.aget(entry.paper_id)
+                if doc_obj is not None and getattr(doc_obj, "full_text", ""):
+                    grounding_text = f"{snippet_text}\n\n[Source paper excerpt]\n{doc_obj.full_text[:12000]}"
+
+        evidence_docs: list[dict[str, Any]] = [
+            {
+                "paper_id": str(entry.paper_id or entry.doi or cand.get("candidate_id") or "ext"),
+                "title": entry.title,
+                "text": grounding_text,
+            }
+        ]
+        if target_doc is not None:
+            evidence_docs.append(target_doc)
+
         try:
             summary = await verify_fn(
                 claims=[entry.why_it_challenges],
-                evidence_docs=[
-                    {
-                        "paper_id": str(entry.paper_id or entry.doi or cand.get("candidate_id") or "ext"),
-                        "title": entry.title,
-                        "text": snippet_text,
-                    }
-                ],
+                evidence_docs=evidence_docs,
             )
         except Exception as exc:
             logger.debug("Stage 4B challenger grounding skipped for %s: %s", entry.title[:60], exc)
@@ -1052,10 +1081,12 @@ async def challenge_single_fact(
                 )
                 proposed_pairs.append((entry, cand))
 
-            # Stage 4B: Ground-check each proposed challenger against its snippet via gemini-decision-2
+            # Stage 4B: Ground-check each proposed challenger against challenger + target fact context
             new_entries = await _verify_challenger_grounding_stage_4b(
                 proposed_entries=proposed_pairs,
                 decision_service=decision_service,
+                target_fact=fact,
+                paper_store=paper_store,
                 wm=wm,
             )
 
