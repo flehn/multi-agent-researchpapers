@@ -352,7 +352,7 @@ async def _retrieve_internal_challenge_candidates(
                 record_trace=False,
             )
         except Exception as exc:
-            logger.debug("Internal adversarial search failed for fact=%s: %s", fact.fact_id, exc)
+            logger.warning("Internal adversarial search failed for fact=%s: %s", fact.fact_id, exc)
             continue
 
         for hit in hits or []:

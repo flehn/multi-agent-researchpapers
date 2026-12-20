@@ -757,3 +757,52 @@ def test_invocations_challenge_facts_worker_and_registry(tmp_path: Path) -> None
     assert invocations[0]["payload"]["metadata"]["delta_only"] is True
     assert len(stopped_sessions) == 1
     assert stopped_sessions[0] == invocations[0]["session_id"]
+
+
+@pytest.mark.asyncio
+async def test_stage3a_and_reverse_search_validate_with_real_dynamodb_paper_store(
+    tmp_path: Path,
+) -> None:
+    """Regression test: real DynamoDBPaperStore.asearch_memory validates fact_challenge trace_source."""
+    from app.agents.fact_challenger import _retrieve_internal_challenge_candidates
+    from paper_core.dynamodb_store import create_local_dynamodb_paper_store
+    from paper_core.embedder import LocalHashEmbedder
+
+    paper_store = create_local_dynamodb_paper_store(tmp_path / "store", embedder=LocalHashEmbedder())
+    fact_store = LocalFactStore(tmp_path / "facts")
+
+    morton_doc = _make_morton_doc()
+    tagawa_doc = _make_tagawa_doc()
+    await paper_store.asave(morton_doc)
+    await paper_store.asave(tagawa_doc)
+
+    morton_fact = fact_store.upsert_fact(_make_morton_fact())
+    tagawa_fact = fact_store.upsert_fact(
+        PaperFact(
+            fact_id="fact-tagawa-reg",
+            paper_id="tagawa-2020",
+            paper_title=tagawa_doc.metadata.title,
+            citation_short="Tagawa et al. (2020)",
+            claim_text="Lean body mass continued to increase up to 3.5 g/kg/day with no hard plateau at 1.6 g/kg/day.",
+            verification_status="verified",
+        ).ensure_defaults()
+    )
+
+    cands = await _retrieve_internal_challenge_candidates(
+        fact=morton_fact,
+        paper_store=paper_store,
+        fact_store=fact_store,
+    )
+    assert any(c.get("paper_id") == "tagawa-2020" for c in cands)
+
+    # Reverse trace_source="fact_challenge_reverse" must also validate cleanly
+    rev_hits = await paper_store.asearch_memory(
+        tagawa_fact.claim_text,
+        max_search_results=4,
+        mode="hybrid",
+        excluded_paper_ids=["tagawa-2020"],
+        trace_source="fact_challenge_reverse",
+        record_trace=False,
+    )
+    assert any((getattr(h, "metadata", None) or {}).get("paper_id") == "morton-2018" for h in rev_hits)
+

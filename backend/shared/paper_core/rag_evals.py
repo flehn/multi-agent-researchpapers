@@ -79,6 +79,8 @@ class RagSearchTrace(BaseModel):
         "ui_search",
         "rag_eval_playground",
         "fact_synthesis",
+        "fact_challenge",
+        "fact_challenge_reverse",
         "direct",
     ] = "direct"
     query: str

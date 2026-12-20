@@ -1126,8 +1126,8 @@ class DynamoDBPaperStore(PaperStore):
         self.last_telemetry = telemetry
 
     async def _persist_search_trace(self, trace: RagSearchTrace) -> None:
-        # Never let background fact_synthesis queries evict user Q&A traces in rag/searches.
-        if trace.source == "fact_synthesis":
+        # Never let background fact_synthesis / fact_challenge queries evict user Q&A traces in rag/searches.
+        if trace.source in {"fact_synthesis", "fact_challenge", "fact_challenge_reverse"}:
             return
         await self.rag_search_store.asave(trace)
 
