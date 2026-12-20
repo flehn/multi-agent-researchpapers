@@ -375,6 +375,7 @@ class EdgeStack(Stack):
                 "AWS_LWA_INVOKE_MODE": "response_stream",
                 "AWS_LWA_READINESS_CHECK_PATH": "/ping",
                 "AWS_LWA_READINESS_CHECK_PORT": "8080",
+                "AWS_LWA_ASYNC_INIT": "true",
             }
         )
 
