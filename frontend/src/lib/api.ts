@@ -1790,9 +1790,33 @@ export interface PaperSearchHit {
   snippet: string;
 }
 
+export interface PaperPageBlock {
+  block_type: "paragraph" | "figure_image" | "table_image" | string;
+  text?: string;
+  asset_id?: string;
+  caption?: string;
+  markdown_table?: string;
+  bbox?: number[];
+}
+
+export interface PaperDocumentVisualAsset {
+  asset_id: string;
+  paper_id: string;
+  page_number: number;
+  kind: "embedded_image" | "figure_page" | "table_image" | "uploaded_image" | string;
+  mime_type: string;
+  width?: number;
+  height?: number;
+  caption: string;
+  bbox?: number[];
+  markdown_table?: string;
+  image_url: string;
+}
+
 export interface PaperDocumentPage {
   page_number: number;
   text: string;
+  blocks?: PaperPageBlock[];
 }
 
 export interface PaperDocumentView {
@@ -1803,6 +1827,7 @@ export interface PaperDocumentView {
   has_raw_pdf: boolean;
   download_url?: string | null;
   pages: PaperDocumentPage[];
+  visual_assets?: PaperDocumentVisualAsset[];
   full_text: string;
 }
 

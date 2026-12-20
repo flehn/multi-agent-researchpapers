@@ -254,11 +254,23 @@ def _normalize_claim_stance(value: object) -> str:
     return mapping.get(raw, "supports")
 
 
+class PaperPageBlock(BaseModel):
+    """Ordered content block on a parsed paper page (prose paragraph, cropped figure, or table)."""
+
+    block_type: Literal["paragraph", "figure_image", "table_image"] = "paragraph"
+    text: str = ""
+    asset_id: str = ""
+    caption: str = ""
+    markdown_table: str = ""
+    bbox: list[float] = Field(default_factory=list)
+
+
 class PaperPage(BaseModel):
     """Single page (or logical section page for text/HTML) of a parsed paper."""
 
     page_number: int = Field(..., ge=1)
     text: str
+    blocks: list[PaperPageBlock] = Field(default_factory=list)
 
 
 class PaperAnalysis(BaseModel):
@@ -339,17 +351,19 @@ class PaperEvidenceEvaluation(BaseModel):
 
 
 class PaperVisualAsset(BaseModel):
-    """Image, chart, graph, or figure page extracted from a paper for multimodal embedding & display."""
+    """Image, chart, graph, table, or figure page extracted from a paper for multimodal embedding & display."""
 
     asset_id: str
     paper_id: str = ""
     page_number: int = Field(default=1, ge=1)
-    kind: Literal["embedded_image", "figure_page", "uploaded_image"] = "embedded_image"
+    kind: Literal["embedded_image", "figure_page", "table_image", "uploaded_image"] = "embedded_image"
     mime_type: Literal["image/png", "image/jpeg"] = "image/png"
     width: int = 0
     height: int = 0
     caption: str = ""
     storage_key: str = ""
+    bbox: list[float] = Field(default_factory=list)
+    markdown_table: str = ""
 
 
 class VisualEvidence(BaseModel):

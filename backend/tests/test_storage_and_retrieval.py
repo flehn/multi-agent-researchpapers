@@ -468,3 +468,59 @@ async def test_pdf_figures_and_graphs_embedded_retrieved_deduped_and_served(tmp_
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("image/")
     assert len(resp.content) == len(visual_bytes)
+
+
+@pytest.mark.asyncio
+async def test_pdf_table_cropping_and_ordered_page_blocks_in_document_view(tmp_path: Path) -> None:
+    """Detected PDF tables are cropped as table_image PNGs and interleaved into ordered page blocks."""
+    import pymupdf
+    from paper_core.store import abuild_document_view_payload
+
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=612, height=792)
+    page.insert_text((60, 70), "Results Summary", fontsize=14)
+    page.insert_text((60, 100), "Table 1 Outcome Measures Across Groups", fontsize=11)
+    # Draw a 3-row x 3-col bordered table so PyMuPDF find_tables() detects it cleanly.
+    x_cols = [60, 220, 380, 540]
+    y_rows = [120, 155, 190, 225]
+    for y in y_rows:
+        page.draw_line((x_cols[0], y), (x_cols[-1], y), color=(0, 0, 0), width=1.0)
+    for x in x_cols:
+        page.draw_line((x, y_rows[0]), (x, y_rows[-1]), color=(0, 0, 0), width=1.0)
+    rows = [
+        ["Outcome", "Placebo", "Treatment"],
+        ["ISI Score", "12.8 +- 5.3", "11.0 +- 4.8"],
+        ["p-value", "0.049", "d = 0.20"],
+    ]
+    for r_idx, row in enumerate(rows):
+        for c_idx, cell in enumerate(row):
+            page.insert_text((x_cols[c_idx] + 8, y_rows[r_idx] + 22), cell, fontsize=10)
+    page.insert_text((60, 270), "Notes: Both groups improved significantly over 4 weeks.", fontsize=10)
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    doc = parse_paper_bytes(pdf_bytes, filename="table_trial.pdf", content_type="application/pdf")
+    saved = await store.asave(doc, raw_bytes=pdf_bytes, raw_filename="table_trial.pdf")
+
+    table_assets = [a for a in saved.visual_assets if a.kind == "table_image"]
+    assert len(table_assets) == 1
+    assert "Table 1" in table_assets[0].caption
+    assert table_assets[0].markdown_table  # Structured Markdown preserved for search/accessibility
+
+    payload = await abuild_document_view_payload(store, saved.metadata.paper_id)
+    assert payload is not None
+    assert len(payload["visual_assets"]) == len(saved.visual_assets)
+    assert payload["visual_assets"][0]["image_url"].startswith(
+        f"/api/papers/{saved.metadata.paper_id}/visuals/"
+    )
+    page_blocks = payload["pages"][0]["blocks"]
+    block_types = [b["block_type"] for b in page_blocks]
+    assert "table_image" in block_types
+    assert "paragraph" in block_types
+    # Flattened table cell text must NOT be duplicated in prose blocks, while full page.text stays searchable.
+    prose_joined = " ".join(b["text"] for b in page_blocks if b["block_type"] == "paragraph")
+    assert "12.8 +- 5.3" not in prose_joined
+    assert "Notes: Both groups improved" in prose_joined
+    assert "12.8 +- 5.3" in payload["pages"][0]["text"]
+

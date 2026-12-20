@@ -55,7 +55,7 @@ from paper_core.local_adapters import (
     make_local_vector_search_adapter,
 )
 from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata, PaperVisualAsset
-from paper_core.parser import extract_pdf_visual_assets
+from paper_core.parser import extract_pdf_visual_assets_and_blocks
 from paper_core.rag_evals import (
     RagEvalSearchStore,
     RagSearchHit,
@@ -1653,12 +1653,17 @@ class DynamoDBPaperStore(PaperStore):
         meta = document.metadata
         extracted: list[tuple[PaperVisualAsset, bytes]] = []
         if meta.has_raw_pdf and raw_bytes:
-            extracted = await asyncio.to_thread(
-                extract_pdf_visual_assets,
+            extracted, blocks_by_page = await asyncio.to_thread(
+                extract_pdf_visual_assets_and_blocks,
                 raw_bytes,
                 paper_id=meta.paper_id,
                 pages=document.pages,
             )
+            if blocks_by_page:
+                for page in document.pages:
+                    page_blocks = blocks_by_page.get(page.page_number)
+                    if page_blocks:
+                        page.blocks = page_blocks
         elif meta.has_raw_image and raw_bytes:
             mime: str = "image/jpeg" if meta.content_type == "image/jpeg" else "image/png"
             digest = hashlib.sha256(raw_bytes).hexdigest()[:8]

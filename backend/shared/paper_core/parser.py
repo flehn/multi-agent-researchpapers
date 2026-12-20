@@ -12,16 +12,35 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from paper_core.models import PaperDocument, PaperMetadata, PaperPage, PaperVisualAsset
+from paper_core.models import (
+    PaperDocument,
+    PaperMetadata,
+    PaperPage,
+    PaperPageBlock,
+    PaperVisualAsset,
+)
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB (Gemini API PDF limit)
 LOGICAL_PAGE_CHARS = 3500
-MAX_VISUAL_ASSETS_PER_PAPER = 12
+MAX_VISUAL_ASSETS_PER_PAPER = 16
 MIN_EXTRACTED_IMAGE_WIDTH = 120
 MIN_EXTRACTED_IMAGE_HEIGHT = 100
 MAX_VISUAL_ASSET_BYTES = 3 * 1024 * 1024  # 3 MB per extracted visual asset
 _FIGURE_CAPTION_RE = re.compile(
-    r"(?:Figure|Fig\.?|Chart|Graph|Diagram|Table)\s*\d+[A-Za-z]?\s*[:.\-–—]\s*[^\n]{5,240}",
+    r"(?:^|\n)\s*(?:Figure|Fig\.?|Chart|Graph|Diagram|Table)\s*\d+[A-Za-z]?(?![)])\s*[:.\-–—\s]\s*[^\n]{4,240}",
+    re.IGNORECASE,
+)
+_TABLE_CAPTION_RE = re.compile(
+    r"^\s*Table\s*\d+[A-Za-z]?(?![)])\b[:.\-–—\s]*[^\n]{2,220}",
+    re.IGNORECASE,
+)
+_FIG_ONLY_CAPTION_RE = re.compile(
+    r"^\s*(?:Figure|Fig\.?|Chart|Graph|Diagram)\s*\d+[A-Za-z]?(?![)])\b[:.\-–—\s]*[^\n]{2,220}",
+    re.IGNORECASE,
+)
+_REFERENCES_HEADING_RE = re.compile(r"^\s*(?:\d+\.?\s+)?references\s*$", re.IGNORECASE | re.MULTILINE)
+_PAGE_BOILERPLATE_LINE_RE = re.compile(
+    r"^\s*(?:powered\s+by\s+tcpdf\b.*|https?://doi\.org/\S+\s*)$",
     re.IGNORECASE,
 )
 PAYWALL_KEYWORDS = (
@@ -85,7 +104,88 @@ def _extract_page_captions(page_text: str) -> list[str]:
     return [re.sub(r"\s+", " ", m.group(0)).strip() for m in _FIGURE_CAPTION_RE.finditer(page_text or "")]
 
 
-def extract_pdf_visual_assets(
+def _rect_overlap_ratio(inner: tuple[float, float, float, float], outer: tuple[float, float, float, float]) -> float:
+    """Return fraction of ``inner`` area covered by ``outer``."""
+    ix0 = max(inner[0], outer[0])
+    iy0 = max(inner[1], outer[1])
+    ix1 = min(inner[2], outer[2])
+    iy1 = min(inner[3], outer[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter_area = (ix1 - ix0) * (iy1 - iy0)
+    inner_area = max(1e-6, (inner[2] - inner[0]) * (inner[3] - inner[1]))
+    return inter_area / inner_area
+
+
+def _clean_text_block(raw_block: str) -> str:
+    """Normalize a PyMuPDF text block into readable prose while stripping generator footers."""
+    lines = []
+    for line in (raw_block or "").replace("\r\n", "\n").splitlines():
+        stripped = line.strip()
+        if not stripped or _PAGE_BOILERPLATE_LINE_RE.match(stripped):
+            continue
+        lines.append(stripped)
+    if not lines:
+        return ""
+    joined = lines[0]
+    for nxt in lines[1:]:
+        if re.search(r"[A-Za-z]-$", joined) and re.match(r"^[a-z]", nxt):
+            joined = joined[:-1] + nxt
+        else:
+            joined = f"{joined} {nxt}"
+    return re.sub(r"\s+", " ", joined).strip()
+
+
+def _find_nearest_caption(
+    bbox: tuple[float, float, float, float],
+    text_blocks: list[tuple[tuple[float, float, float, float], str]],
+    *,
+    pattern: re.Pattern[str],
+    max_distance_pt: float = 90.0,
+) -> str:
+    """Find the closest matching Table/Figure caption text block near ``bbox``."""
+    best: tuple[float, str] | None = None
+    bx0, by0, bx1, by1 = bbox
+    for tb_rect, tb_text in text_blocks:
+        if not pattern.search(tb_text):
+            continue
+        tx0, ty0, tx1, ty1 = tb_rect
+        # Vertical gap between text block and target visual bbox.
+        if ty1 <= by0:
+            dist = by0 - ty1
+        elif ty0 >= by1:
+            dist = ty0 - by1
+        else:
+            dist = 0.0
+        if dist <= max_distance_pt and (best is None or dist < best[0]):
+            best = (dist, tb_text[:240])
+    return best[1] if best is not None else ""
+
+
+def _render_pdf_clip_png(
+    page: Any,
+    clip_rect: Any,
+    *,
+    pymupdf_mod: Any,
+    dpi: float = 160.0,
+    max_dim: float = 1400.0,
+) -> tuple[bytes, int, int] | None:
+    """Render a clipped region of a PyMuPDF page to crisp PNG bytes."""
+    try:
+        rect = pymupdf_mod.Rect(clip_rect) & page.rect
+        if rect.width < 40 or rect.height < 30:
+            return None
+        scale = min(dpi / 72.0, max_dim / max(rect.width, rect.height, 1.0))
+        pix = page.get_pixmap(matrix=pymupdf_mod.Matrix(scale, scale), clip=rect, alpha=False)
+        png_bytes = pix.tobytes("png")
+        if not png_bytes or len(png_bytes) > MAX_VISUAL_ASSET_BYTES:
+            return None
+        return png_bytes, int(pix.width), int(pix.height)
+    except Exception:
+        return None
+
+
+def extract_pdf_visual_assets_and_blocks(
     raw_bytes: bytes,
     *,
     paper_id: str = "",
@@ -93,36 +193,136 @@ def extract_pdf_visual_assets(
     max_assets: int = MAX_VISUAL_ASSETS_PER_PAPER,
     min_width: int = MIN_EXTRACTED_IMAGE_WIDTH,
     min_height: int = MIN_EXTRACTED_IMAGE_HEIGHT,
-) -> list[tuple[PaperVisualAsset, bytes]]:
-    """Extract embedded raster figures AND vector-drawn graph/chart page snapshots from a PDF.
+) -> tuple[list[tuple[PaperVisualAsset, bytes]], dict[int, list[PaperPageBlock]]]:
+    """Extract cropped tables, embedded figures, vector charts, and ordered per-page blocks.
 
-    Returns ``(PaperVisualAsset, image_bytes)`` pairs ready to be stored in ``DynamoDBStorage``
-    and embedded via Nemotron-3.5-Embed-1B multimodal (``embed_multimodal``).
+    Returns ``(visual_assets_with_bytes, blocks_by_page_number)`` so Text Reader can render
+    clean prose paragraphs interleaved with cropped figure/table PNGs in original reading order,
+    while ``PaperPage.text`` stays complete for BM25/vector search and citation matching.
     """
     if not raw_bytes or not raw_bytes[:1024].lstrip().startswith(b"%PDF"):
-        return []
+        return [], {}
     try:
         import pymupdf
     except Exception:
-        return []
+        return [], {}
 
     page_text_map = {p.page_number: p.text for p in (pages or [])}
     extracted: list[tuple[PaperVisualAsset, bytes]] = []
+    blocks_by_page: dict[int, list[PaperPageBlock]] = {}
     seen_hashes: set[str] = set()
     cap = max(1, int(max_assets))
 
+    in_references_section = False
     try:
         with pymupdf.open(stream=raw_bytes, filetype="pdf") as pdf_doc:
             for page_idx in range(pdf_doc.page_count):
-                if len(extracted) >= cap:
-                    break
                 page_num = page_idx + 1
                 page = pdf_doc.load_page(page_idx)
+                page_rect = page.rect
                 page_text = page_text_map.get(page_num) or _normalize_whitespace(page.get_text("text") or "")
+                if page_num >= 3 and _REFERENCES_HEADING_RE.search(page_text):
+                    in_references_section = True
                 captions = _extract_page_captions(page_text)
-                page_had_image = False
 
-                # Pass 1: Embedded raster images (photos, architecture figures, rasterized plots).
+                # Collect raw text blocks with bounding boxes for caption lookup & reading order.
+                raw_text_blocks: list[tuple[tuple[float, float, float, float], str]] = []
+                try:
+                    for blk in page.get_text("blocks"):
+                        if len(blk) >= 7 and int(blk[6]) == 0:
+                            cleaned = _clean_text_block(str(blk[4] or ""))
+                            if cleaned:
+                                raw_text_blocks.append(
+                                    ((float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3])), cleaned)
+                                )
+                except Exception:
+                    raw_text_blocks = []
+
+                page_visual_blocks: list[tuple[float, PaperPageBlock]] = []
+                masked_rects: list[tuple[float, float, float, float]] = []
+                table_rects: list[tuple[float, float, float, float]] = []
+                page_had_figure = False
+
+                # Pass 1: Detected tables (cropped PNG + Markdown representation).
+                if len(extracted) < cap:
+                    try:
+                        found_tables = page.find_tables()
+                        tables_list = list(getattr(found_tables, "tables", None) or [])
+                    except Exception:
+                        tables_list = []
+
+                    for t_idx, tbl in enumerate(tables_list):
+                        if len(extracted) >= cap:
+                            break
+                        if getattr(tbl, "row_count", 0) < 2 or getattr(tbl, "col_count", 0) < 2:
+                            continue
+                        tb = tuple(float(v) for v in tbl.bbox)
+                        if (tb[2] - tb[0]) < 120 or (tb[3] - tb[1]) < 40:
+                            continue
+                        # Pad slightly around table rules for crisp edges.
+                        clip = (
+                            max(page_rect.x0, tb[0] - 6.0),
+                            max(page_rect.y0, tb[1] - 6.0),
+                            min(page_rect.x1, tb[2] + 6.0),
+                            min(page_rect.y1, tb[3] + 6.0),
+                        )
+                        rendered = _render_pdf_clip_png(page, clip, pymupdf_mod=pymupdf)
+                        if rendered is None:
+                            continue
+                        png_bytes, pw, ph = rendered
+                        digest = hashlib.sha256(png_bytes).hexdigest()[:16]
+                        if digest in seen_hashes:
+                            continue
+                        seen_hashes.add(digest)
+
+                        caption = _find_nearest_caption(tb, raw_text_blocks, pattern=_TABLE_CAPTION_RE)
+                        if not caption:
+                            caption = f"Table on page {page_num}"
+                        md_table = ""
+                        try:
+                            md_table = str(tbl.to_markdown() or "").strip()[:4000]
+                        except Exception:
+                            md_table = ""
+
+                        asset = PaperVisualAsset(
+                            asset_id=f"p{page_num}_tbl{t_idx + 1}_{digest[:8]}",
+                            paper_id=paper_id,
+                            page_number=page_num,
+                            kind="table_image",
+                            mime_type="image/png",
+                            width=pw,
+                            height=ph,
+                            caption=caption,
+                            bbox=[round(v, 1) for v in tb],
+                            markdown_table=md_table,
+                        )
+                        extracted.append((asset, png_bytes))
+                        table_rects.append(tb)
+                        masked_rects.append(tb)
+                        page_visual_blocks.append(
+                            (
+                                tb[1],
+                                PaperPageBlock(
+                                    block_type="table_image",
+                                    asset_id=asset.asset_id,
+                                    caption=caption,
+                                    markdown_table=md_table,
+                                    bbox=asset.bbox,
+                                ),
+                            )
+                        )
+
+                # Pass 2: Embedded raster images (photos, architecture figures, rasterized plots).
+                img_bbox_by_xref: dict[int, tuple[float, float, float, float]] = {}
+                try:
+                    for info in page.get_image_info(xrefs=True):
+                        x = int(info.get("xref") or 0)
+                        b = info.get("bbox")
+                        if x and b and len(b) == 4 and x not in img_bbox_by_xref:
+                            img_bbox_by_xref[x] = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+                except Exception:
+                    pass
+
                 for img_idx, img_info in enumerate(page.get_images(full=True)):
                     if len(extracted) >= cap:
                         break
@@ -148,7 +348,6 @@ def extract_pdf_visual_assets(
                         mime = "image/png"
                         final_bytes = bytes(img_bytes)
                     else:
-                        # Convert non-PNG/JPEG formats (e.g. JP2, JBIG2, CMYK) to PNG via Pixmap.
                         try:
                             pix = pymupdf.Pixmap(pdf_doc, xref)
                             if pix.n - pix.alpha > 3:
@@ -165,7 +364,22 @@ def extract_pdf_visual_assets(
                         continue
                     seen_hashes.add(digest)
 
-                    caption = captions[img_idx] if img_idx < len(captions) else (captions[0] if captions else "")
+                    ib = img_bbox_by_xref.get(xref)
+                    caption = ""
+                    if ib is not None:
+                        caption = _find_nearest_caption(ib, raw_text_blocks, pattern=_FIG_ONLY_CAPTION_RE)
+                    if not caption:
+                        fig_caps = [c for c in captions if _FIG_ONLY_CAPTION_RE.match(c)]
+                        if img_idx < len(fig_caps):
+                            caption = fig_caps[img_idx]
+                        elif fig_caps:
+                            caption = fig_caps[0]
+                        elif img_idx < len(captions):
+                            caption = captions[img_idx]
+                        elif captions:
+                            caption = captions[0]
+                    caption = caption or f"Embedded figure on page {page_num}"
+
                     asset = PaperVisualAsset(
                         asset_id=f"p{page_num}_img{img_idx + 1}_{digest[:8]}",
                         paper_id=paper_id,
@@ -174,47 +388,186 @@ def extract_pdf_visual_assets(
                         mime_type="image/jpeg" if mime == "image/jpeg" else "image/png",
                         width=width,
                         height=height,
-                        caption=caption or f"Embedded figure on page {page_num}",
+                        caption=caption,
+                        bbox=[round(v, 1) for v in ib] if ib else [],
                     )
                     extracted.append((asset, final_bytes))
-                    page_had_image = True
+                    page_had_figure = True
+                    y_pos = ib[1] if ib else float(page_rect.height)
+                    page_visual_blocks.append(
+                        (
+                            y_pos,
+                            PaperPageBlock(
+                                block_type="figure_image",
+                                asset_id=asset.asset_id,
+                                caption=caption,
+                                bbox=asset.bbox,
+                            ),
+                        )
+                    )
 
-                # Pass 2: Vector-drawn graphs/charts (Matplotlib/TikZ/SVG drawings in PDFs) or
-                # figure-captioned pages that did not contain a raster image xref.
-                if not page_had_image and len(extracted) < cap:
+                # Pass 3: Vector-drawn graphs/charts/diagrams (Matplotlib/TikZ/CONSORT) outside tables.
+                if not page_had_figure and len(extracted) < cap:
+                    non_table_drawing_rects: list[tuple[float, float, float, float]] = []
                     try:
-                        drawing_count = len(page.get_drawings())
+                        for drw in page.get_drawings():
+                            r = drw.get("rect")
+                            if r is None:
+                                continue
+                            dr = (float(r.x0), float(r.y0), float(r.x1), float(r.y1))
+                            # Ignore thin page header/footer separator bars & drawings inside tables.
+                            if dr[1] < page_rect.height * 0.04 or dr[3] > page_rect.height * 0.94:
+                                continue
+                            if any(_rect_overlap_ratio(dr, tr) >= 0.5 for tr in table_rects):
+                                continue
+                            non_table_drawing_rects.append(dr)
                     except Exception:
-                        drawing_count = 0
-                    has_vector_graph = drawing_count >= 15
-                    has_figure_caption = bool(captions)
-                    if has_figure_caption or has_vector_graph:
-                        try:
-                            # Render at 130 DPI (crisp graphs, compact PNG size).
-                            rect = page.rect
-                            scale = min(130.0 / 72.0, 1024.0 / max(rect.width, rect.height, 1.0))
-                            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-                            png_bytes = pix.tobytes("png")
-                            if png_bytes and len(png_bytes) <= MAX_VISUAL_ASSET_BYTES:
-                                digest = hashlib.sha256(png_bytes).hexdigest()[:16]
-                                if digest not in seen_hashes:
-                                    seen_hashes.add(digest)
-                                    asset = PaperVisualAsset(
-                                        asset_id=f"p{page_num}_fig_{digest[:8]}",
-                                        paper_id=paper_id,
-                                        page_number=page_num,
-                                        kind="figure_page",
-                                        mime_type="image/png",
-                                        width=int(pix.width),
-                                        height=int(pix.height),
-                                        caption=captions[0] if captions else f"Figure/graph page {page_num}",
-                                    )
-                                    extracted.append((asset, png_bytes))
-                        except Exception:
-                            pass
-    except Exception:
-        return extracted
+                        non_table_drawing_rects = []
 
+                    fig_captions = [c for c in captions if _FIG_ONLY_CAPTION_RE.match(c)]
+                    has_vector_graph = (not in_references_section) and len(non_table_drawing_rects) >= 15
+                    has_figure_caption = bool(fig_captions) or (
+                        bool(captions) and not table_rects and not in_references_section
+                    )
+
+                    if has_figure_caption or has_vector_graph:
+                        # Prefer cropping tightly to the vector drawing region when it forms a clean figure box.
+                        clip_box: tuple[float, float, float, float] | None = None
+                        if len(non_table_drawing_rects) >= 8:
+                            ux0 = min(r[0] for r in non_table_drawing_rects)
+                            uy0 = min(r[1] for r in non_table_drawing_rects)
+                            ux1 = max(r[2] for r in non_table_drawing_rects)
+                            uy1 = max(r[3] for r in non_table_drawing_rects)
+                            w_span = ux1 - ux0
+                            h_span = uy1 - uy0
+                            if w_span >= 120 and h_span >= 80 and h_span <= page_rect.height * 0.78:
+                                clip_box = (
+                                    max(page_rect.x0, ux0 - 12.0),
+                                    max(page_rect.y0, uy0 - 12.0),
+                                    min(page_rect.x1, ux1 + 12.0),
+                                    min(page_rect.y1, uy1 + 12.0),
+                                )
+
+                        if clip_box is not None:
+                            rendered = _render_pdf_clip_png(page, clip_box, pymupdf_mod=pymupdf)
+                            used_bbox = clip_box
+                        else:
+                            # Fall back to full page render (skip bare page-1 title pages without figure captions).
+                            if page_num == 1 and not fig_captions and not has_vector_graph:
+                                rendered = None
+                                used_bbox = None
+                            else:
+                                rendered = _render_pdf_clip_png(
+                                    page,
+                                    (page_rect.x0, page_rect.y0, page_rect.x1, page_rect.y1),
+                                    pymupdf_mod=pymupdf,
+                                    dpi=130.0,
+                                    max_dim=1024.0,
+                                )
+                                used_bbox = (page_rect.x0, page_rect.y0, page_rect.x1, page_rect.y1)
+
+                        if rendered is not None:
+                            png_bytes, pw, ph = rendered
+                            digest = hashlib.sha256(png_bytes).hexdigest()[:16]
+                            if digest not in seen_hashes:
+                                seen_hashes.add(digest)
+                                fig_caption = ""
+                                if used_bbox is not None:
+                                    fig_caption = _find_nearest_caption(
+                                        used_bbox, raw_text_blocks, pattern=_FIG_ONLY_CAPTION_RE
+                                    )
+                                if not fig_caption:
+                                    fig_caption = (
+                                        fig_captions[0]
+                                        if fig_captions
+                                        else (captions[0] if captions else f"Figure/graph page {page_num}")
+                                    )
+                                asset = PaperVisualAsset(
+                                    asset_id=f"p{page_num}_fig_{digest[:8]}",
+                                    paper_id=paper_id,
+                                    page_number=page_num,
+                                    kind="figure_page",
+                                    mime_type="image/png",
+                                    width=pw,
+                                    height=ph,
+                                    caption=fig_caption,
+                                    bbox=[round(v, 1) for v in used_bbox] if used_bbox else [],
+                                )
+                                extracted.append((asset, png_bytes))
+                                if clip_box is not None:
+                                    masked_rects.append(clip_box)
+                                    page_visual_blocks.append(
+                                        (
+                                            clip_box[1],
+                                            PaperPageBlock(
+                                                block_type="figure_image",
+                                                asset_id=asset.asset_id,
+                                                caption=fig_caption,
+                                                bbox=asset.bbox,
+                                            ),
+                                        )
+                                    )
+                                elif not table_rects and (fig_captions or page_num > 1):
+                                    page_visual_blocks.append(
+                                        (
+                                            float(page_rect.height),
+                                            PaperPageBlock(
+                                                block_type="figure_image",
+                                                asset_id=asset.asset_id,
+                                                caption=fig_caption,
+                                                bbox=asset.bbox,
+                                            ),
+                                        )
+                                    )
+
+                # Assemble reading-order blocks: non-masked prose paragraphs + inline cropped visuals.
+                ordered_items: list[tuple[float, float, PaperPageBlock]] = []
+                for tb_rect, tb_text in raw_text_blocks:
+                    # Skip raw cell/diagram text that sits inside a cropped table or vector figure box.
+                    if any(_rect_overlap_ratio(tb_rect, mr) >= 0.55 for mr in masked_rects):
+                        continue
+                    ordered_items.append(
+                        (
+                            tb_rect[1],
+                            tb_rect[0],
+                            PaperPageBlock(
+                                block_type="paragraph",
+                                text=tb_text,
+                                bbox=[round(v, 1) for v in tb_rect],
+                            ),
+                        )
+                    )
+                for y_pos, vblock in page_visual_blocks:
+                    x_pos = vblock.bbox[0] if vblock.bbox else 0.0
+                    ordered_items.append((y_pos, x_pos, vblock))
+
+                ordered_items.sort(key=lambda item: (round(item[0], 1), round(item[1], 1)))
+                if ordered_items:
+                    blocks_by_page[page_num] = [item[2] for item in ordered_items]
+    except Exception:
+        return extracted, blocks_by_page
+
+    return extracted, blocks_by_page
+
+
+def extract_pdf_visual_assets(
+    raw_bytes: bytes,
+    *,
+    paper_id: str = "",
+    pages: list[PaperPage] | None = None,
+    max_assets: int = MAX_VISUAL_ASSETS_PER_PAPER,
+    min_width: int = MIN_EXTRACTED_IMAGE_WIDTH,
+    min_height: int = MIN_EXTRACTED_IMAGE_HEIGHT,
+) -> list[tuple[PaperVisualAsset, bytes]]:
+    """Extract embedded raster figures, cropped tables, and vector-drawn charts from a PDF."""
+    extracted, _ = extract_pdf_visual_assets_and_blocks(
+        raw_bytes,
+        paper_id=paper_id,
+        pages=pages,
+        max_assets=max_assets,
+        min_width=min_width,
+        min_height=min_height,
+    )
     return extracted
 
 

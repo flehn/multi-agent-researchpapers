@@ -1,8 +1,11 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
+  PaperDocumentPage,
   PaperDocumentView,
+  PaperDocumentVisualAsset,
   PaperMetadata,
   fetchPaperFileBlob,
+  fetchVisualAssetBlobUrl,
   getPaperDocument,
 } from "../lib/api";
 
@@ -12,6 +15,7 @@ interface PaperViewerProps {
   accessToken: string | null;
   initialSearchQuery?: string;
   initialPage?: number;
+  initialQuote?: string;
   onClose: () => void;
   onAskAboutPaper?: (paperId: string) => void;
 }
@@ -20,9 +24,107 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function highlightText(text: string, query: string): { nodes: ReactNode; matchCount: number } {
+/**
+ * Locate ``quote`` inside ``text`` tolerating PDF whitespace/hyphenation/dash differences.
+ * Returns [start, end] character offsets in ``text``, or null if not found.
+ */
+function findQuoteSpanInText(text: string, quote: string): [number, number] | null {
+  const cleanedQuote = (quote || "").replace(/\s+/g, " ").trim();
+  if (!text || cleanedQuote.length < 18) return null;
+
+  const lowerText = text.toLowerCase();
+  const lowerQuote = cleanedQuote.toLowerCase();
+  const directIdx = lowerText.indexOf(lowerQuote);
+  if (directIdx !== -1) {
+    return [directIdx, directIdx + cleanedQuote.length];
+  }
+
+  // Build normalized alphanumeric+space map from text -> original character indices.
+  const normChars: string[] = [];
+  const origIndices: number[] = [];
+  let prevSpace = true;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (/[a-zA-Z0-9]/.test(ch)) {
+      normChars.push(ch.toLowerCase());
+      origIndices.push(i);
+      prevSpace = false;
+    } else if (!prevSpace) {
+      normChars.push(" ");
+      origIndices.push(i);
+      prevSpace = true;
+    }
+  }
+  const normText = normChars.join("");
+  const normQuote = cleanedQuote
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (normQuote.length < 18) return null;
+
+  // Try full normalized quote, then progressively shorter leading/middle anchor windows.
+  const probes: string[] = [normQuote];
+  if (normQuote.length > 70) {
+    probes.push(normQuote.slice(0, 70).trim());
+    probes.push(normQuote.slice(0, 48).trim());
+    const midStart = Math.floor(normQuote.length * 0.2);
+    probes.push(normQuote.slice(midStart, midStart + 56).trim());
+  }
+
+  for (const probe of probes) {
+    if (probe.length < 18) continue;
+    const matchPos = normText.indexOf(probe);
+    if (matchPos !== -1) {
+      const startOrig = origIndices[matchPos] ?? 0;
+      const endNormIdx = Math.min(normText.length - 1, matchPos + Math.min(normQuote.length, probe.length + 140) - 1);
+      let endOrig = (origIndices[endNormIdx] ?? text.length - 1) + 1;
+      // Extend cleanly to the end of the containing sentence if nearby.
+      const tail = text.slice(endOrig, Math.min(text.length, endOrig + 90));
+      const sentEnd = tail.search(/[.!?](?:\d+)?(?:\s|$)/);
+      if (sentEnd !== -1 && sentEnd <= 70) {
+        endOrig += sentEnd + 1;
+      }
+      return [startOrig, Math.min(text.length, endOrig)];
+    }
+  }
+  return null;
+}
+
+function highlightText(
+  text: string,
+  query: string,
+  citationQuote?: string,
+  onCitationRef?: (el: HTMLElement | null) => void
+): { nodes: ReactNode; matchCount: number; hasCitationMatch: boolean } {
+  const quoteSpan = citationQuote ? findQuoteSpanInText(text, citationQuote) : null;
+  if (quoteSpan) {
+    const [start, end] = quoteSpan;
+    const before = text.slice(0, start);
+    const cited = text.slice(start, end);
+    const after = text.slice(end);
+    const beforeRes = query.trim() ? highlightText(before, query) : { nodes: before, matchCount: 0, hasCitationMatch: false };
+    const afterRes = query.trim() ? highlightText(after, query) : { nodes: after, matchCount: 0, hasCitationMatch: false };
+    return {
+      nodes: (
+        <>
+          {beforeRes.nodes}
+          <mark
+            ref={(el) => onCitationRef?.(el)}
+            className="doc-citation-highlight"
+            title="Cited evidence sentence"
+          >
+            {cited}
+          </mark>
+          {afterRes.nodes}
+        </>
+      ),
+      matchCount: beforeRes.matchCount + afterRes.matchCount,
+      hasCitationMatch: true,
+    };
+  }
+
   const cleaned = query.trim();
-  if (!cleaned) return { nodes: text, matchCount: 0 };
+  if (!cleaned) return { nodes: text, matchCount: 0, hasCitationMatch: false };
   const regex = new RegExp(`(${escapeRegExp(cleaned)})`, "gi");
   const parts = text.split(regex);
   let count = 0;
@@ -37,7 +139,91 @@ function highlightText(text: string, query: string): { nodes: ReactNode; matchCo
     }
     return part;
   });
-  return { nodes, matchCount: count };
+  return { nodes, matchCount: count, hasCitationMatch: false };
+}
+
+function InlinePaperVisual({
+  imageUrl,
+  caption,
+  kind,
+  pageNumber,
+  accessToken,
+  compact = false,
+  onZoom,
+}: {
+  imageUrl: string;
+  caption: string;
+  kind: string;
+  pageNumber: number;
+  accessToken: string | null;
+  compact?: boolean;
+  onZoom: (src: string, caption: string, kind: string, pageNumber: number) => void;
+}) {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!imageUrl) {
+      setFailed(true);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    fetchVisualAssetBlobUrl(imageUrl, accessToken)
+      .then((url) => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setSrc(url);
+        setFailed(false);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [imageUrl, accessToken]);
+
+  const badgeLabel =
+    kind === "table_image"
+      ? "Table"
+      : kind === "figure_page"
+        ? "Diagram / Chart"
+        : "Figure";
+
+  if (failed) return null;
+
+  return (
+    <figure className={`doc-inline-figure${compact ? " compact" : ""}`}>
+      {!src ? (
+        <div className="doc-inline-figure-loading">Loading {badgeLabel.toLowerCase()}…</div>
+      ) : (
+        <button
+          type="button"
+          className="doc-inline-figure-btn"
+          onClick={() => onZoom(src, caption, badgeLabel, pageNumber)}
+          title="Click to enlarge"
+        >
+          <img
+            src={src}
+            alt={caption || `${badgeLabel} on page ${pageNumber}`}
+            className="doc-inline-figure-img"
+            loading="lazy"
+          />
+        </button>
+      )}
+      <figcaption className="doc-inline-figure-caption">
+        <span className={`doc-inline-figure-badge ${kind === "table_image" ? "is-table" : "is-figure"}`}>
+          {badgeLabel} · p. {pageNumber}
+        </span>
+        {caption && <span className="doc-inline-figure-text">{caption}</span>}
+      </figcaption>
+    </figure>
+  );
 }
 
 /**
@@ -107,6 +293,7 @@ export function PaperViewer({
   accessToken,
   initialSearchQuery = "",
   initialPage,
+  initialQuote = "",
   onClose,
   onAskAboutPaper,
 }: PaperViewerProps) {
@@ -117,17 +304,26 @@ export function PaperViewer({
   const [error, setError] = useState<string | null>(null);
   const [showInfo, setShowInfo] = useState(false);
   const [findQuery, setFindQuery] = useState(initialSearchQuery);
+  const [activeQuote, setActiveQuote] = useState(initialQuote);
   const [activeTargetPage, setActiveTargetPage] = useState<number | undefined>(
     initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined
   );
   const [preferTextMode, setPreferTextMode] = useState<boolean>(
     () => typeof window !== "undefined" && window.innerWidth <= 768
   );
+  const [zoomedFigure, setZoomedFigure] = useState<{
+    src: string;
+    caption: string;
+    kind: string;
+    pageNumber: number;
+  } | null>(null);
   const pageRefs = useRef<Map<number, HTMLElement>>(new Map());
+  const citationMarkRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setActiveTargetPage(initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined);
-  }, [initialPage, paperId]);
+    setActiveQuote(initialQuote || "");
+  }, [initialPage, initialQuote, paperId]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -202,13 +398,46 @@ export function PaperViewer({
         doc.filename.toLowerCase().endsWith(".pdf"))
   );
 
-  const pagesToRender = useMemo(() => {
+  const pagesToRender = useMemo<PaperDocumentPage[]>(() => {
     if (!doc) return [];
     if (doc.pages.length > 0) return doc.pages;
     const text = doc.full_text || rawTextFallback || "";
     if (!text) return [];
     return [{ page_number: 1, text }];
   }, [doc, rawTextFallback]);
+
+  const visualAssets = useMemo<PaperDocumentVisualAsset[]>(() => {
+    return (doc?.visual_assets ?? []).filter((a) => {
+      if (!a.asset_id || !a.image_url) return false;
+      // Skip bare page-1 cover renders when no figure/table caption is present.
+      if (
+        a.page_number === 1 &&
+        a.kind === "figure_page" &&
+        !/^(?:fig|figure|table|chart|graph|diagram)\s*\d/i.test(a.caption || "")
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [doc]);
+
+  const visualAssetsById = useMemo(() => {
+    const map = new Map<string, PaperDocumentVisualAsset>();
+    for (const a of visualAssets) {
+      map.set(a.asset_id, a);
+    }
+    return map;
+  }, [visualAssets]);
+
+  const visualAssetsByPage = useMemo(() => {
+    const map = new Map<number, PaperDocumentVisualAsset[]>();
+    for (const a of visualAssets) {
+      const list = map.get(a.page_number) ?? [];
+      list.push(a);
+      map.set(a.page_number, list);
+    }
+    return map;
+  }, [visualAssets]);
 
   const canToggleTextPdf = isPdf && Boolean(fileUrl) && pagesToRender.length > 0;
   const showingPdfFrame = isPdf && Boolean(fileUrl) && !(canToggleTextPdf && preferTextMode);
@@ -217,16 +446,23 @@ export function PaperViewer({
     [fileUrl, activeTargetPage]
   );
 
-  // Scroll to target page in parsed-text reader once loaded or when switching modes
+  // Scroll to highlighted cited sentence (or target page) in parsed-text reader once loaded
   useEffect(() => {
-    if (loading || showingPdfFrame || !activeTargetPage || pagesToRender.length === 0) return;
-    const el = pageRefs.current.get(activeTargetPage);
-    if (!el) return;
+    if (loading || showingPdfFrame || pagesToRender.length === 0) return;
     const timer = window.setTimeout(() => {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 60);
+      if (activeQuote.trim() && citationMarkRef.current) {
+        citationMarkRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      if (activeTargetPage) {
+        pageRefs.current.get(activeTargetPage)?.scrollIntoView({
+          behavior: "smooth",
+          block: "start",
+        });
+      }
+    }, 80);
     return () => window.clearTimeout(timer);
-  }, [loading, showingPdfFrame, activeTargetPage, pagesToRender.length]);
+  }, [loading, showingPdfFrame, activeTargetPage, activeQuote, pagesToRender.length]);
 
   const totalTextMatches = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
@@ -319,7 +555,7 @@ export function PaperViewer({
                 title={
                   preferTextMode
                     ? "Switch to embedded PDF viewer"
-                    : "Switch to searchable text reader (recommended on mobile)"
+                    : "Switch to searchable text reader with inline figures & sentence highlighting"
                 }
               >
                 {preferTextMode ? "PDF View" : "Text Reader"}
@@ -356,6 +592,57 @@ export function PaperViewer({
             </button>
           </div>
         </header>
+
+        {activeQuote.trim() && !loading && !error && (
+          <div className="viewer-citation-banner" role="region" aria-label="Cited evidence sentence">
+            <div className="viewer-citation-banner-body">
+              <span className="viewer-citation-label">
+                Cited sentence{activeTargetPage ? ` · p. ${activeTargetPage}` : ""}
+              </span>
+              <span className="viewer-citation-quote">“{activeQuote.trim()}”</span>
+            </div>
+            <div className="viewer-citation-actions">
+              {showingPdfFrame && canToggleTextPdf && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => setPreferTextMode(true)}
+                >
+                  Highlight in Text
+                </button>
+              )}
+              {!showingPdfFrame && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() => {
+                    if (citationMarkRef.current) {
+                      citationMarkRef.current.scrollIntoView({
+                        behavior: "smooth",
+                        block: "center",
+                      });
+                    } else if (activeTargetPage) {
+                      pageRefs.current.get(activeTargetPage)?.scrollIntoView({
+                        behavior: "smooth",
+                        block: "start",
+                      });
+                    }
+                  }}
+                >
+                  Jump to Highlight
+                </button>
+              )}
+              <button
+                type="button"
+                className="text-toggle-btn"
+                onClick={() => setActiveQuote("")}
+                title="Dismiss citation highlight"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
 
         {!showingPdfFrame && !loading && !error && pagesToRender.length > 0 && (
           <div className="viewer-find-bar">
@@ -419,8 +706,15 @@ export function PaperViewer({
             ) : pagesToRender.length > 0 ? (
               <div className="doc-text-reader">
                 {pagesToRender.map((page) => {
-                  const paragraphs = formatPageParagraphs(page.text);
+                  const structuredBlocks = page.blocks && page.blocks.length > 0 ? page.blocks : null;
+                  const paragraphs = structuredBlocks ? [] : formatPageParagraphs(page.text);
+                  const legacyPageVisuals = structuredBlocks
+                    ? []
+                    : (visualAssetsByPage.get(page.page_number) ?? []);
                   const isTarget = activeTargetPage === page.page_number;
+                  const pageQuote =
+                    activeQuote.trim() && (!activeTargetPage || isTarget) ? activeQuote : "";
+
                   return (
                     <section
                       key={page.page_number}
@@ -435,12 +729,67 @@ export function PaperViewer({
                         {isTarget && <span className="doc-page-cited-tag">Cited page</span>}
                       </div>
                       <div className="doc-page-body doc-page-paragraphs">
-                        {paragraphs.length > 0 ? (
-                          paragraphs.map((para, pIdx) => (
-                            <p key={pIdx} className="doc-page-paragraph">
-                              {highlightText(para, findQuery).nodes}
-                            </p>
-                          ))
+                        {structuredBlocks ? (
+                          structuredBlocks.map((blk, bIdx) => {
+                            if (
+                              (blk.block_type === "figure_image" || blk.block_type === "table_image") &&
+                              blk.asset_id
+                            ) {
+                              const assetMeta = visualAssetsById.get(blk.asset_id);
+                              const imageUrl =
+                                assetMeta?.image_url ||
+                                `/api/papers/${encodeURIComponent(paperId)}/visuals/${encodeURIComponent(blk.asset_id)}`;
+                              return (
+                                <InlinePaperVisual
+                                  key={`blk-${bIdx}-${blk.asset_id}`}
+                                  imageUrl={imageUrl}
+                                  caption={blk.caption || assetMeta?.caption || ""}
+                                  kind={blk.block_type === "table_image" ? "table_image" : (assetMeta?.kind || "embedded_image")}
+                                  pageNumber={page.page_number}
+                                  accessToken={accessToken}
+                                  onZoom={(src, caption, kind, pNum) =>
+                                    setZoomedFigure({ src, caption, kind, pageNumber: pNum })
+                                  }
+                                />
+                              );
+                            }
+                            const textVal = blk.text || "";
+                            if (!textVal) return null;
+                            const rendered = highlightText(textVal, findQuery, pageQuote, (el) => {
+                              if (el) citationMarkRef.current = el;
+                            });
+                            return (
+                              <p key={`blk-${bIdx}`} className="doc-page-paragraph">
+                                {rendered.nodes}
+                              </p>
+                            );
+                          })
+                        ) : paragraphs.length > 0 || legacyPageVisuals.length > 0 ? (
+                          <>
+                            {paragraphs.map((para, pIdx) => {
+                              const rendered = highlightText(para, findQuery, pageQuote, (el) => {
+                                if (el) citationMarkRef.current = el;
+                              });
+                              return (
+                                <p key={pIdx} className="doc-page-paragraph">
+                                  {rendered.nodes}
+                                </p>
+                              );
+                            })}
+                            {legacyPageVisuals.map((asset) => (
+                              <InlinePaperVisual
+                                key={asset.asset_id}
+                                imageUrl={asset.image_url}
+                                caption={asset.caption}
+                                kind={asset.kind}
+                                pageNumber={asset.page_number}
+                                accessToken={accessToken}
+                                onZoom={(src, caption, kind, pNum) =>
+                                  setZoomedFigure({ src, caption, kind, pageNumber: pNum })
+                                }
+                              />
+                            ))}
+                          </>
                         ) : (
                           <p className="muted-sm">(No selectable text extracted on this page)</p>
                         )}
@@ -500,6 +849,29 @@ export function PaperViewer({
                   </ul>
                 </div>
               )}
+              {visualAssets.length > 0 && (
+                <div className="viewer-info-section">
+                  <div className="viewer-info-label">
+                    Figures &amp; Tables ({visualAssets.length})
+                  </div>
+                  <div className="doc-info-visuals">
+                    {visualAssets.slice(0, 8).map((asset) => (
+                      <InlinePaperVisual
+                        key={`info-${asset.asset_id}`}
+                        imageUrl={asset.image_url}
+                        caption={asset.caption}
+                        kind={asset.kind}
+                        pageNumber={asset.page_number}
+                        accessToken={accessToken}
+                        compact
+                        onZoom={(src, caption, kind, pNum) =>
+                          setZoomedFigure({ src, caption, kind, pageNumber: pNum })
+                        }
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="viewer-info-section">
                 <div className="viewer-info-label">Source</div>
                 <p className="viewer-source-ref">
@@ -516,6 +888,40 @@ export function PaperViewer({
           )}
         </div>
       </div>
+
+      {zoomedFigure && (
+        <div
+          className="visual-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enlarged figure preview"
+          onClick={() => setZoomedFigure(null)}
+        >
+          <div className="visual-lightbox-content" onClick={(e) => e.stopPropagation()}>
+            <div className="visual-lightbox-header">
+              <div>
+                <strong>{zoomedFigure.kind}</strong>
+                <span className="muted-sm"> · Page {zoomedFigure.pageNumber}</span>
+              </div>
+              <button
+                type="button"
+                className="text-toggle-btn"
+                onClick={() => setZoomedFigure(null)}
+              >
+                Close
+              </button>
+            </div>
+            <img
+              src={zoomedFigure.src}
+              alt={zoomedFigure.caption || "Enlarged figure"}
+              className="visual-lightbox-img"
+            />
+            {zoomedFigure.caption && (
+              <p className="visual-lightbox-caption">{zoomedFigure.caption}</p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

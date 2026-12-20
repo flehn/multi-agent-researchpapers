@@ -466,15 +466,30 @@ def _resolve_presigned_download_url(
     return None
 
 
-def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, Any] | None:
-    """Return full paper metadata, parsed pages/text, and inline view URL (if S3-backed)."""
-    doc = store.get(paper_id)
-    if doc is None:
-        return None
+def _serialize_document_view_payload(
+    store: Any,
+    doc: PaperDocument,
+) -> dict[str, Any]:
     meta = doc.metadata
     filename = safe_download_filename(meta)
     download_url = _resolve_presigned_download_url(store, meta, filename)
     has_raw_file = bool(meta.raw_storage_key) or meta.has_raw_pdf
+    visual_assets = [
+        {
+            "asset_id": a.asset_id,
+            "paper_id": meta.paper_id,
+            "page_number": a.page_number,
+            "kind": a.kind,
+            "mime_type": a.mime_type,
+            "width": a.width,
+            "height": a.height,
+            "caption": a.caption,
+            "bbox": list(a.bbox or []),
+            "markdown_table": a.markdown_table,
+            "image_url": f"/api/papers/{meta.paper_id}/visuals/{a.asset_id}",
+        }
+        for a in (doc.visual_assets or [])
+    ]
     return {
         "metadata": meta.model_dump(),
         "filename": filename,
@@ -482,9 +497,25 @@ def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, A
         "has_raw_file": has_raw_file,
         "has_raw_pdf": meta.has_raw_pdf,
         "download_url": download_url,
-        "pages": [{"page_number": p.page_number, "text": p.text} for p in doc.pages],
+        "pages": [
+            {
+                "page_number": p.page_number,
+                "text": p.text,
+                "blocks": [b.model_dump() for b in (p.blocks or [])],
+            }
+            for p in doc.pages
+        ],
+        "visual_assets": visual_assets,
         "full_text": doc.full_text,
     }
+
+
+def build_document_view_payload(store: PaperStore, paper_id: str) -> dict[str, Any] | None:
+    """Return full paper metadata, parsed pages/blocks/visuals, and inline view URL (if S3-backed)."""
+    doc = store.get(paper_id)
+    if doc is None:
+        return None
+    return _serialize_document_view_payload(store, doc)
 
 
 def resolve_paper_file_bytes(store: PaperStore, paper_id: str) -> tuple[bytes, str, str] | None:
@@ -508,20 +539,7 @@ async def abuild_document_view_payload(store: Any, paper_id: str) -> dict[str, A
     doc = await store.aget(paper_id) if hasattr(store, "aget") else store.get(paper_id)
     if doc is None:
         return None
-    meta = doc.metadata
-    filename = safe_download_filename(meta)
-    download_url = _resolve_presigned_download_url(store, meta, filename)
-    has_raw_file = bool(meta.raw_storage_key) or meta.has_raw_pdf
-    return {
-        "metadata": meta.model_dump(),
-        "filename": filename,
-        "content_type": meta.content_type,
-        "has_raw_file": has_raw_file,
-        "has_raw_pdf": meta.has_raw_pdf,
-        "download_url": download_url,
-        "pages": [{"page_number": p.page_number, "text": p.text} for p in doc.pages],
-        "full_text": doc.full_text,
-    }
+    return _serialize_document_view_payload(store, doc)
 
 
 async def aresolve_paper_file_bytes(store: Any, paper_id: str) -> tuple[bytes, str, str] | None:
