@@ -2803,6 +2803,47 @@ def create_app(
         _invalidate_feed_cache()
         return interests.record_fact_feedback(user.user_id, fact, payload.action)
 
+    @app.post("/api/feed/{fact_id}/challenge")
+    @app.post("/feed/{fact_id}/challenge")
+    def challenge_feed_fact(
+        fact_id: str,
+        payload: dict[str, Any] | None = None,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Run on-demand adversarial challenge check (internal + external) on one fact."""
+        user = _authenticate(authorization, x_origin_verify)
+        fact = facts.get_fact(fact_id)
+        if fact is None:
+            raise HTTPException(status_code=404, detail=f"Fact '{fact_id}' not found.")
+        include_external = bool((payload or {}).get("include_external", True))
+        session_id = _normalize_runtime_session_id(f"challenge-{fact_id[:12]}-{uuid.uuid4().hex[:8]}")
+        resp = _invoke_runtime(
+            {
+                "action": "challenge_facts",
+                "fact_id": fact_id,
+                "user_id": user.user_id,
+                "session_id": session_id,
+                "metadata": {
+                    "include_external": include_external,
+                    "trigger": "user_requested",
+                },
+            },
+            session_id=session_id,
+        )
+        if resp.get("error"):
+            raise HTTPException(status_code=502, detail=str(resp["error"]))
+        _invalidate_feed_cache()
+        raw_ch = resp.get("challenge_facts")
+        if isinstance(raw_ch, dict):
+            return raw_ch
+        return {
+            "fact_id": fact_id,
+            "facts_checked": 0,
+            "facts_updated": 0,
+            "new_challenges_added": 0,
+        }
+
     @app.get("/api/interests", response_model=UserInterestProfile)
     @app.get("/interests", response_model=UserInterestProfile)
     def get_interests(

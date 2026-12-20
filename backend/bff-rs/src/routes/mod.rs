@@ -163,6 +163,7 @@ fn api_routes() -> Router<AppState> {
         .route("/feed", get(feed::get_feed))
         .route("/feed/backfill", post(feed::backfill_feed_facts))
         .route("/feed/{fact_id}/feedback", post(feed::feed_fact_feedback))
+        .route("/feed/{fact_id}/challenge", post(feed::challenge_feed_fact))
         .route("/interests", get(feed::get_interests).post(feed::add_interest))
         .route(
             "/interests/{slug}",

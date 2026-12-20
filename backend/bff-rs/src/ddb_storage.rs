@@ -1319,6 +1319,7 @@ pub fn default_interest_profile() -> Value {
     json!({
         "interests": [],
         "saved_fact_ids": [],
+        "saved_fact_versions": {},
         "liked_fact_ids": [],
         "dismissed_fact_ids": [],
         "updated_at_ms": now_ms(),

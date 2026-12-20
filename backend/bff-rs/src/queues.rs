@@ -305,7 +305,7 @@ pub async fn build_message_queues_overview(
             target_action: "cross_paper_synthesis".into(),
             idempotency: "Runs in a fresh runtimeSessionId per message; updates superseded_fact_ids and writes versioned combined facts idempotently.".into(),
             retry_policy: "Transient upstream failures return batchItemFailures for SQS redelivery (max 3 receives before DLQ).".into(),
-            chains_to: Vec::new(),
+            chains_to: vec!["challenge_facts (for high-tier external adversarial check)".into()],
             payload_schema: schema_map(&[
                 ("task_type", "\"cross_paper_synthesis\""),
                 ("paper_id", "string (newly extracted paper ID)"),
@@ -314,12 +314,37 @@ pub async fn build_message_queues_overview(
                 ("trigger", "\"fact_extraction\" | \"background_worker\""),
             ]),
         },
+        QueueEventTypeSpec {
+            task_type: "challenge_facts".into(),
+            display_name: "Adversarial Fact Challenge".into(),
+            description: "Stress-tests a single PaperFact or a paper's facts against internal library papers and external scholarly APIs (OpenAlex, EuropePMC, Crossref), batch-screens candidates with Gemini Decision 2, adjudicates rigor/preprints/endpoints, and grounds each challenge.".into(),
+            producers: vec![
+                "AgentCore Runtime (queued for high-tier facts after cross_paper_synthesis)".into(),
+                "Fact Challenge Delta Sweeper Lambda (weekly EventBridge check on FACT_WATCH#DUE)".into(),
+                "Edge BFF (on-demand user re-challenge via POST /api/feed/{fact_id}/challenge)".into(),
+            ],
+            consumer: worker_name.clone(),
+            target_agent: "fact_challenger".into(),
+            target_action: "challenge_facts".into(),
+            idempotency: "Runs in a fresh runtimeSessionId per message; deduplicates FactChallengeEntry items by paper_id/DOI/title and advances next_challenge_after_ms in FACT_WATCH#DUE.".into(),
+            retry_policy: "Transient upstream failures return batchItemFailures for SQS redelivery (max 3 receives before DLQ).".into(),
+            chains_to: Vec::new(),
+            payload_schema: schema_map(&[
+                ("task_type", "\"challenge_facts\""),
+                ("fact_id", "string (optional single fact ID)"),
+                ("paper_id", "string (optional paper ID when challenging a paper)"),
+                ("user_id", "string (Cognito sub or background)"),
+                ("include_external", "bool (default true)"),
+                ("trigger", "\"initial\" | \"new_library_paper\" | \"scheduled_delta\" | \"user_requested\""),
+                ("delta_only", "bool (default false; true for scheduled delta checks)"),
+            ]),
+        },
     ];
 
     let dlq_events = vec![QueueEventTypeSpec {
         task_type: "dead_letter_message".into(),
         display_name: "Failed Ingestion / Worker Message (3+ Retries)".into(),
-        description: "Any SQS message from the primary ingestion queue (acquire_paper, crawl_references, extract_facts, or cross_paper_synthesis) that failed processing 3 consecutive times (for example due to persistent downstream outage, malformed payload, or repeated Lambda timeouts). Retained for 14 days for forensic inspection and replay.".into(),
+        description: "Any SQS message from the primary ingestion queue (acquire_paper, crawl_references, extract_facts, cross_paper_synthesis, or challenge_facts) that failed processing 3 consecutive times (for example due to persistent downstream outage, malformed payload, or repeated Lambda timeouts). Retained for 14 days for forensic inspection and replay.".into(),
         producers: vec![format!("Amazon SQS Redrive Policy ({prefix}-ingestion-queue after maxReceiveCount=3)")],
         consumer: "Manual operator inspection / redrive (no automated consumer)".into(),
         target_agent: "n/a".into(),
@@ -328,7 +353,7 @@ pub async fn build_message_queues_overview(
         retry_policy: "Terminal dead-letter queue — messages expire after 14 days unless redriven.".into(),
         chains_to: Vec::new(),
         payload_schema: schema_map(&[
-            ("original_body", "JSON payload of acquire_paper | crawl_references | extract_facts | cross_paper_synthesis"),
+            ("original_body", "JSON payload of acquire_paper | crawl_references | extract_facts | cross_paper_synthesis | challenge_facts"),
             ("ApproximateReceiveCount", "string (>= 3)"),
         ]),
     }];

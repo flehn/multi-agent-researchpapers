@@ -19,6 +19,7 @@ fn action_default_agent(action: &str) -> &'static str {
         "ask" | "ingest_upload" | "ingest_link" => "paper_agent",
         "backfill_facts" => "fact_extractor",
         "cross_paper_synthesis" => "fact_synthesizer",
+        "challenge_facts" => "fact_challenger",
         "crawl_references" => "reference_crawler_agent",
         "generate_image" => "image_generation_agent",
         _ => "paper_agent",
@@ -81,6 +82,8 @@ pub fn extract_agents_from_trace(trace: &Value) -> (String, Vec<String>) {
         } else if action == "cross_paper_synthesis" && seen.iter().any(|s| s == "fact_synthesizer")
         {
             resolved_primary = "fact_synthesizer".into();
+        } else if action == "challenge_facts" && seen.iter().any(|s| s == "fact_challenger") {
+            resolved_primary = "fact_challenger".into();
         } else if action == "ingest_link"
             && seen.iter().any(|s| s == "paper_download_agent")
             && !seen.iter().any(|s| s == "paper_agent")

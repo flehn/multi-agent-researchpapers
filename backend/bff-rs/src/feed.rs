@@ -782,6 +782,15 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
     let saved_set = str_set("saved_fact_ids");
     let liked_set = str_set("liked_fact_ids");
     let dismissed_set = str_set("dismissed_fact_ids");
+    let saved_versions: HashMap<String, i64> = profile
+        .get("saved_fact_versions")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n)))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut muted_slugs = HashSet::new();
     let mut active_interest_specs: Vec<(String, String, f64, HashSet<String>)> = Vec::new();
@@ -1025,11 +1034,22 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
             Some(aid) if !aid.is_empty() => format!("/api/papers/{pid}/visuals/{aid}"),
             _ => String::new(),
         };
+        let is_saved = saved_set.contains(&fid);
+        let current_ch_ver = fact
+            .get("challenge_version")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let evidence_updated = is_saved
+            && saved_versions
+                .get(&fid)
+                .map(|&seen_ver| current_ch_ver > seen_ver)
+                .unwrap_or(false);
         if let Some(obj) = fact.as_object_mut() {
             obj.insert("relevance_score".into(), json!(total_score));
             obj.insert("matched_interests".into(), json!(dedup_matched));
-            obj.insert("saved".into(), json!(saved_set.contains(&fid)));
+            obj.insert("saved".into(), json!(is_saved));
             obj.insert("liked".into(), json!(liked_set.contains(&fid)));
+            obj.insert("evidence_updated".into(), json!(evidence_updated));
             obj.insert("visual_image_url".into(), json!(visual_url));
         }
         fact
@@ -1318,6 +1338,15 @@ pub fn apply_fact_feedback(profile: &Value, fact: &Value, action: &str) -> Value
     let mut saved = read_list("saved_fact_ids");
     let mut liked = read_list("liked_fact_ids");
     let mut dismissed = read_list("dismissed_fact_ids");
+    let mut saved_versions: serde_json::Map<String, Value> = profile
+        .get("saved_fact_versions")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let fact_ch_ver = fact
+        .get("challenge_version")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let mut topic_delta = 0.0_f64;
 
     match action {
@@ -1325,21 +1354,29 @@ pub fn apply_fact_feedback(profile: &Value, fact: &Value, action: &str) -> Value
             if !saved.contains(&fid) {
                 saved.insert(0, fid.clone());
             }
+            saved_versions.insert(fid.clone(), json!(fact_ch_ver));
             dismissed.retain(|x| x != &fid);
             topic_delta = 0.65;
         }
         "unsave" => {
             saved.retain(|x| x != &fid);
+            if !liked.contains(&fid) {
+                saved_versions.remove(&fid);
+            }
         }
         "like" => {
             if !liked.contains(&fid) {
                 liked.insert(0, fid.clone());
             }
+            saved_versions.insert(fid.clone(), json!(fact_ch_ver));
             dismissed.retain(|x| x != &fid);
             topic_delta = 0.55;
         }
         "unlike" => {
             liked.retain(|x| x != &fid);
+            if !saved.contains(&fid) {
+                saved_versions.remove(&fid);
+            }
         }
         "dismiss" => {
             if !dismissed.contains(&fid) {
@@ -1354,10 +1391,13 @@ pub fn apply_fact_feedback(profile: &Value, fact: &Value, action: &str) -> Value
     saved.truncate(MAX_FEEDBACK_IDS);
     liked.truncate(MAX_FEEDBACK_IDS);
     dismissed.truncate(MAX_FEEDBACK_IDS);
+    let kept_ids: HashSet<&String> = saved.iter().chain(liked.iter()).collect();
+    saved_versions.retain(|k, _| kept_ids.contains(k));
 
     let mut updated = profile.clone();
     if let Some(obj) = updated.as_object_mut() {
         obj.insert("saved_fact_ids".into(), json!(saved));
+        obj.insert("saved_fact_versions".into(), Value::Object(saved_versions));
         obj.insert("liked_fact_ids".into(), json!(liked));
         obj.insert("dismissed_fact_ids".into(), json!(dismissed));
         obj.insert("updated_at_ms".into(), json!(now_ms()));

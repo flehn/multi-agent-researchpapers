@@ -1,12 +1,16 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BackfillFactsResult,
+  ChallengeType,
+  FactChallengeEntry,
   FactGlossaryTerm,
   FeedFactCard,
   FeedResponse,
   UserInterest,
   addInterest,
+  addPaperLink,
   backfillFeedFacts,
+  challengeFeedFact,
   deleteInterest,
   getFeed,
   sendFactFeedback,
@@ -100,6 +104,76 @@ function synthesisBadgeMeta(fact: FeedFactCard): {
     tone: "confirmed",
     paperCount,
   };
+}
+
+function challengeBadgeMeta(fact: FeedFactCard): {
+  label: string;
+  tone: "robust" | "nuanced" | "contested" | "weakened";
+  title: string;
+} | null {
+  const status = fact.challenge_status;
+  const count = (fact.challenges ?? []).length;
+  if (!status || status === "unchallenged") return null;
+  if (status === "weakened") {
+    return {
+      label: count > 0 ? `Weakened (${count})` : "Weakened",
+      tone: "weakened",
+      title: "Overturned by stronger newer consensus or a paper retraction alert",
+    };
+  }
+  if (status === "contested") {
+    return {
+      label: count > 0 ? `Contested (${count})` : "Contested",
+      tone: "contested",
+      title: "Peer-level or stronger evidence conflicts on the same question or endpoint",
+    };
+  }
+  if (status === "nuanced") {
+    return {
+      label: count > 0 ? `Nuanced (${count})` : "Nuanced",
+      tone: "nuanced",
+      title: "Holds in its core scope, with meaningful boundary conditions or exceptions",
+    };
+  }
+  return {
+    label: "Stress-tested",
+    tone: "robust",
+    title: "Adversarially checked against library and/or external literature with no credible refutation found",
+  };
+}
+
+function challengeTypeLabel(kind: ChallengeType): string {
+  switch (kind) {
+    case "direct_contradiction":
+      return "Direct contradiction";
+    case "methodological_critique":
+      return "Methodological critique";
+    case "scope_boundary":
+      return "Scope boundary";
+    case "different_outcome":
+      return "Different outcome";
+    case "newer_consensus":
+      return "Newer consensus";
+    case "integrity_alert":
+      return "Integrity alert";
+    default:
+      return "Counter-evidence";
+  }
+}
+
+function relativeStrengthLabel(strength?: string): string {
+  switch (strength) {
+    case "stronger":
+      return "Stronger design";
+    case "comparable":
+      return "Comparable rigor";
+    case "weaker":
+      return "Weaker design";
+    case "different_scope":
+      return "Different scope";
+    default:
+      return "";
+  }
 }
 
 function normalizeForCompare(text: string): string {
@@ -255,7 +329,11 @@ export function FeedPage({
   const [backfillResult, setBackfillResult] = useState<BackfillFactsResult | null>(null);
   const [expandedQuotes, setExpandedQuotes] = useState<Record<string, boolean>>({});
   const [expandedMethods, setExpandedMethods] = useState<Record<string, boolean>>({});
+  const [expandedChallenges, setExpandedChallenges] = useState<Record<string, boolean>>({});
   const [busyFactIds, setBusyFactIds] = useState<Record<string, boolean>>({});
+  const [challengingFactIds, setChallengingFactIds] = useState<Record<string, boolean>>({});
+  const [addingChallengerUrls, setAddingChallengerUrls] = useState<Record<string, boolean>>({});
+  const [addedChallengerUrls, setAddedChallengerUrls] = useState<Record<string, string>>({});
 
   const loadSeqRef = useRef(0);
 
@@ -431,6 +509,64 @@ export function FeedPage({
       setError(err instanceof Error ? err.message : "Could not save change.");
     } finally {
       setBusyFactIds((prev) => ({ ...prev, [fact.fact_id]: false }));
+    }
+  };
+
+  const handleChallengeFact = async (fact: FeedFactCard) => {
+    if (isGuest) {
+      onRequireAuth?.();
+      return;
+    }
+    setChallengingFactIds((prev) => ({ ...prev, [fact.fact_id]: true }));
+    setError(null);
+    try {
+      const res = await challengeFeedFact(fact.fact_id, accessToken, true);
+      if (res.fact) {
+        const updatedFact = res.fact;
+        setFeed((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            items: prev.items.map((item) =>
+              item.fact_id === fact.fact_id
+                ? {
+                    ...item,
+                    ...updatedFact,
+                    saved: item.saved,
+                    liked: item.liked,
+                    relevance_score: item.relevance_score,
+                    matched_interests: item.matched_interests,
+                    visual_image_url: item.visual_image_url,
+                  }
+                : item
+            ),
+          };
+        });
+      }
+      setExpandedChallenges((prev) => ({ ...prev, [fact.fact_id]: true }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not challenge this finding.");
+    } finally {
+      setChallengingFactIds((prev) => ({ ...prev, [fact.fact_id]: false }));
+    }
+  };
+
+  const handleIngestChallenger = async (entry: FactChallengeEntry) => {
+    const url = (entry.open_access_url ?? "").trim();
+    if (!url) return;
+    if (isGuest) {
+      onRequireAuth?.();
+      return;
+    }
+    setAddingChallengerUrls((prev) => ({ ...prev, [url]: true }));
+    setError(null);
+    try {
+      const savedPaper = await addPaperLink(url, accessToken, entry.title);
+      setAddedChallengerUrls((prev) => ({ ...prev, [url]: savedPaper.paper_id }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add challenger paper.");
+    } finally {
+      setAddingChallengerUrls((prev) => ({ ...prev, [url]: false }));
     }
   };
 
@@ -680,10 +816,15 @@ export function FeedPage({
                 const badge = evidenceBadgeMeta(fact.evidence_rating);
                 const causation = causationBadgeMeta(fact);
                 const synthesis = synthesisBadgeMeta(fact);
+                const challengeBadge = challengeBadgeMeta(fact);
+                const challenges = fact.challenges ?? [];
+                const reconciledTakeaway = (fact.reconciled_takeaway ?? "").trim();
                 const framingKicker = formatFramingKicker(fact, Boolean(synthesis));
                 const isBusy = Boolean(busyFactIds[fact.fact_id]);
+                const isChallenging = Boolean(challengingFactIds[fact.fact_id]);
                 const methodOpen = Boolean(expandedMethods[fact.fact_id]);
                 const quoteOpen = Boolean(expandedQuotes[fact.fact_id]);
+                const challengesOpen = Boolean(expandedChallenges[fact.fact_id]);
 
                 const plainDesc = (fact.plain_description ?? "").trim();
                 const showSummary =
@@ -714,7 +855,10 @@ export function FeedPage({
                   .map((c) => c.trim())
                   .filter(Boolean);
                 const hasMetaRow =
-                  cardTopics.length > 0 || methodologySummary !== "" || evidenceQuote !== "";
+                  cardTopics.length > 0 ||
+                  methodologySummary !== "" ||
+                  evidenceQuote !== "" ||
+                  challenges.length > 0;
 
                 return (
                   <article key={fact.fact_id} className="simple-feed-card">
@@ -726,6 +870,22 @@ export function FeedPage({
                         >
                           {badge.label}
                         </span>
+                        {challengeBadge && (
+                          <span
+                            className={`simple-feed-challenge-pill ${challengeBadge.tone}`}
+                            title={challengeBadge.title}
+                          >
+                            {challengeBadge.label}
+                          </span>
+                        )}
+                        {fact.evidence_updated && (
+                          <span
+                            className="simple-feed-updated-pill"
+                            title="New counter-evidence or status change arrived after you saved this finding"
+                          >
+                            Evidence Updated
+                          </span>
+                        )}
                         {causation && (
                           <span
                             className={`simple-feed-causal-pill ${causation.tone}`}
@@ -764,6 +924,13 @@ export function FeedPage({
                       <section className="simple-feed-why">
                         <span className="simple-feed-label">Why it matters</span>
                         <p className="simple-feed-summary">{plainDesc}</p>
+                      </section>
+                    )}
+
+                    {reconciledTakeaway && (
+                      <section className="simple-feed-reconciled">
+                        <span className="simple-feed-label">Balanced takeaway</span>
+                        <p>{reconciledTakeaway}</p>
                       </section>
                     )}
 
@@ -822,8 +989,25 @@ export function FeedPage({
                           </div>
                         )}
 
-                        {(methodologySummary || evidenceQuote) && (
+                        {(methodologySummary || evidenceQuote || challenges.length > 0) && (
                           <div className="simple-feed-disclosures">
+                            {challenges.length > 0 && (
+                              <button
+                                type="button"
+                                className={`simple-feed-disclosure-btn${challengesOpen ? " active" : ""}`}
+                                aria-expanded={challengesOpen}
+                                onClick={() =>
+                                  setExpandedChallenges((prev) => ({
+                                    ...prev,
+                                    [fact.fact_id]: !prev[fact.fact_id],
+                                  }))
+                                }
+                              >
+                                {challengesOpen
+                                  ? `Hide challenges (${challenges.length})`
+                                  : `Challenges (${challenges.length})`}
+                              </button>
+                            )}
                             {methodologySummary && (
                               <button
                                 type="button"
@@ -857,6 +1041,93 @@ export function FeedPage({
                           </div>
                         )}
                       </div>
+                    )}
+
+                    {challengesOpen && challenges.length > 0 && (
+                      <section
+                        className="simple-feed-challenges-panel"
+                        aria-label="Counter-evidence and challenges"
+                      >
+                        <span className="simple-feed-label">
+                          Counter-evidence &amp; boundary conditions
+                        </span>
+                        <div className="simple-feed-challenges-list">
+                          {challenges.map((entry) => {
+                            const strengthText = relativeStrengthLabel(entry.relative_strength);
+                            const oaUrl = (entry.open_access_url ?? "").trim();
+                            const addedPid = oaUrl ? addedChallengerUrls[oaUrl] : undefined;
+                            const resolvedPid = entry.paper_id || addedPid;
+                            const isAddingOa = Boolean(oaUrl && addingChallengerUrls[oaUrl]);
+                            return (
+                              <div key={entry.challenge_id} className="simple-feed-challenge-item">
+                                <div className="simple-feed-challenge-item-head">
+                                  <span
+                                    className={`simple-feed-challenge-type ${entry.challenge_type}`}
+                                  >
+                                    {challengeTypeLabel(entry.challenge_type)}
+                                  </span>
+                                  {strengthText && (
+                                    <span className="simple-feed-challenge-strength">
+                                      {strengthText}
+                                    </span>
+                                  )}
+                                  {entry.is_preprint && (
+                                    <span className="simple-feed-challenge-preprint">
+                                      Preprint (not peer-reviewed)
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="simple-feed-challenge-title">{entry.title}</p>
+                                {(entry.citation_short || entry.sample_size) && (
+                                  <p className="simple-feed-challenge-meta">
+                                    {[entry.citation_short, entry.sample_size]
+                                      .filter(Boolean)
+                                      .join(" · ")}
+                                  </p>
+                                )}
+                                <p className="simple-feed-challenge-why">
+                                  {entry.why_it_challenges}
+                                </p>
+                                {entry.why_they_differ && (
+                                  <p className="simple-feed-challenge-diff">
+                                    <strong>Why they differ:</strong> {entry.why_they_differ}
+                                  </p>
+                                )}
+                                <div className="simple-feed-challenge-item-actions">
+                                  {resolvedPid ? (
+                                    <button
+                                      type="button"
+                                      className="simple-feed-disclosure-btn"
+                                      onClick={() => onOpenPaper(resolvedPid)}
+                                    >
+                                      Open paper
+                                    </button>
+                                  ) : oaUrl && !isGuest ? (
+                                    <button
+                                      type="button"
+                                      className="simple-feed-disclosure-btn"
+                                      disabled={isAddingOa}
+                                      onClick={() => void handleIngestChallenger(entry)}
+                                    >
+                                      {isAddingOa ? "Adding..." : "Add paper to library"}
+                                    </button>
+                                  ) : null}
+                                  {oaUrl && !resolvedPid && (
+                                    <a
+                                      className="simple-feed-disclosure-btn"
+                                      href={oaUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    >
+                                      View source
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </section>
                     )}
 
                     {methodOpen && methodologySummary && (
@@ -916,6 +1187,21 @@ export function FeedPage({
                         >
                           Ask Main Agent
                         </button>
+                        {!isGuest && (
+                          <button
+                            type="button"
+                            className="simple-feed-action-btn"
+                            disabled={isChallenging}
+                            title="Stress-test this claim against library papers and external scholarly literature"
+                            onClick={() => void handleChallengeFact(fact)}
+                          >
+                            {isChallenging
+                              ? "Challenging..."
+                              : challengeBadge
+                                ? "Re-check"
+                                : "Challenge"}
+                          </button>
+                        )}
                         <button
                           type="button"
                           className={`simple-feed-action-btn${fact.saved ? " active" : ""}`}

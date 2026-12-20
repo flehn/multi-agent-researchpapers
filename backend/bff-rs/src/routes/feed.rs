@@ -288,6 +288,65 @@ pub async fn feed_fact_feedback(
     Ok(Json(updated))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ChallengeFactRequest {
+    #[serde(default = "default_true")]
+    pub include_external: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn challenge_feed_fact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(fact_id): Path<String>,
+    body: Option<Json<ChallengeFactRequest>>,
+) -> ApiResult<Json<Value>> {
+    let user = state.authenticate(&headers).await?;
+    let Some(_existing) = state.sessions.get_fact(&fact_id).await? else {
+        return Err(ApiError::not_found(format!("Fact '{fact_id}' not found.")));
+    };
+    let include_external = body.map(|b| b.0.include_external).unwrap_or(true);
+    let session_id = normalize_runtime_session_id(Some(&format!(
+        "challenge-{}-{}",
+        fact_id.chars().take(12).collect::<String>(),
+        &Uuid::new_v4().simple().to_string()[..8]
+    )));
+    let resp = state
+        .agentcore
+        .invoke_sync(
+            &json!({
+                "action": "challenge_facts",
+                "fact_id": fact_id,
+                "user_id": user.user_id,
+                "session_id": session_id,
+                "metadata": {
+                    "include_external": include_external,
+                    "trigger": "user_requested",
+                },
+            }),
+            Some(&session_id),
+        )
+        .await?;
+    if let Some(err) = resp.get("error").and_then(|v| v.as_str())
+        && !err.is_empty()
+    {
+        return Err(ApiError::bad_gateway(err));
+    }
+    state.feed_cache.invalidate().await;
+    if let Some(ch) = resp.get("challenge_facts").filter(|v| v.is_object()) {
+        return Ok(Json(ch.clone()));
+    }
+    Ok(Json(json!({
+        "fact_id": fact_id,
+        "facts_checked": 0,
+        "facts_updated": 0,
+        "new_challenges_added": 0,
+    })))
+}
+
 pub async fn get_interests(
     State(state): State<AppState>,
     headers: HeaderMap,

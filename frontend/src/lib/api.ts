@@ -204,6 +204,62 @@ export interface FactGlossaryTerm {
   plain_meaning: string;
 }
 
+export type ChallengeStatus =
+  | "unchallenged"
+  | "robust"
+  | "nuanced"
+  | "contested"
+  | "weakened";
+
+export type ChallengeType =
+  | "direct_contradiction"
+  | "methodological_critique"
+  | "scope_boundary"
+  | "different_outcome"
+  | "newer_consensus"
+  | "integrity_alert";
+
+export type RelativeStrength = "stronger" | "comparable" | "weaker" | "different_scope";
+
+export interface FactChallengeEntry {
+  challenge_id: string;
+  challenge_type: ChallengeType;
+  source_scope: "in_library" | "external_abstract";
+  trigger?: string;
+  detected_at_ms?: number;
+  paper_id?: string | null;
+  title: string;
+  citation_short?: string;
+  doi?: string;
+  openalex_id?: string;
+  publication_year?: number | null;
+  study_design?: CausalStrength;
+  sample_size?: string;
+  is_preprint?: boolean;
+  open_access_url?: string;
+  why_it_challenges: string;
+  why_they_differ?: string;
+  relative_strength?: RelativeStrength;
+  evidence_snippet?: string;
+  grounding_probability?: number;
+}
+
+export interface ChallengeFactResponse {
+  fact_id?: string;
+  paper_id?: string;
+  facts_checked: number;
+  facts_updated: number;
+  previous_status?: ChallengeStatus;
+  new_status?: ChallengeStatus;
+  candidates_scanned?: number;
+  candidates_shortlisted?: number;
+  new_challenges_added: number;
+  retraction_detected?: boolean;
+  used_external_search?: boolean;
+  latency_ms?: number;
+  fact?: FeedFactCard;
+}
+
 export interface FeedFactCard {
   fact_id: string;
   paper_id: string;
@@ -238,6 +294,14 @@ export interface FeedFactCard {
   superseded_by_fact_id?: string | null;
   contradicting_paper_ids?: string[];
   revision_note?: string;
+  challenge_status?: ChallengeStatus;
+  challenge_scope?: "none" | "library_only" | "library_and_external";
+  challenge_version?: number;
+  challenges?: FactChallengeEntry[];
+  reconciled_takeaway?: string;
+  last_challenged_at_ms?: number | null;
+  status_changed_at_ms?: number | null;
+  evidence_updated?: boolean;
   created_at_ms: number;
   relevance_score: number;
   matched_interests: string[];
@@ -2762,6 +2826,23 @@ export async function sendFactFeedback(
   const body = JSON.stringify({ action });
   return tracedFetch<UserInterestProfile>(
     `/feed/${encodeURIComponent(factId)}/feedback`,
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
+export async function challengeFeedFact(
+  factId: string,
+  token: string | null,
+  includeExternal = true
+): Promise<ChallengeFactResponse> {
+  const body = JSON.stringify({ include_external: includeExternal });
+  return tracedFetch<ChallengeFactResponse>(
+    `/feed/${encodeURIComponent(factId)}/challenge`,
     {
       method: "POST",
       headers: authHeaders(token, { "Content-Type": "application/json" }),
