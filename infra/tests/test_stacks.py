@@ -419,6 +419,36 @@ def test_dynamodb_search_backend_omits_qdrant_keepalive() -> None:
     )
 
 
+def test_prod_fact_challenge_sweeper_lambda_log_retention_and_schedule(
+    prod_templates: dict[str, Template],
+) -> None:
+    """Prod AgentCore stack provisions the weekly $0-LLM Fact Challenge Delta Sweeper with 7-day log retention."""
+    agentcore_tpl = prod_templates["paper-qa-prod-agentcore"]
+    agentcore_tpl.has_resource_properties(
+        "AWS::Lambda::Function",
+        {
+            "FunctionName": "paper-qa-prod-fact-challenge-sweeper",
+            "Handler": "fact_challenge_sweeper.handler",
+            "MemorySize": 128,
+            "Timeout": 60,
+        },
+    )
+    agentcore_tpl.has_resource_properties(
+        "AWS::Logs::LogGroup",
+        {
+            "LogGroupName": "/aws/lambda/paper-qa-prod-fact-challenge-sweeper",
+            "RetentionInDays": 7,
+        },
+    )
+    agentcore_tpl.has_resource_properties(
+        "AWS::Events::Rule",
+        {
+            "Name": "paper-qa-prod-fact-challenge-sweeper",
+            "ScheduleExpression": "rate(7 days)",
+        },
+    )
+
+
 def test_cdk_json_preserves_prod_cloudfront_auth_and_cors_origins(
     prod_templates: dict[str, Template],
 ) -> None:

@@ -458,3 +458,48 @@ class AgentCoreStack(Stack):
                 "QdrantKeepAliveArn",
                 value=self.qdrant_keepalive.function_arn,
             )
+
+        self.fact_challenge_sweeper: lambda_.Function | None = None
+        if ingestion_queue is not None:
+            sweeper_log_group = logs.LogGroup(
+                self,
+                "FactChallengeSweeperLogGroup",
+                log_group_name=f"/aws/lambda/{config.prefix}-fact-challenge-sweeper",
+                retention=logs.RetentionDays.ONE_WEEK,
+                removal_policy=RemovalPolicy.DESTROY,
+            )
+            self.fact_challenge_sweeper = lambda_.Function(
+                self,
+                "FactChallengeSweeper",
+                function_name=f"{config.prefix}-fact-challenge-sweeper",
+                description=(
+                    f"Weekly zero-LLM OpenAlex delta and retraction sweeper for FACT_WATCH due items ({config.prefix})"
+                ),
+                runtime=lambda_.Runtime.PYTHON_3_12,
+                handler="fact_challenge_sweeper.handler",
+                code=lambda_.Code.from_asset(str(WORKER_CODE_DIR)),
+                memory_size=128,
+                timeout=Duration.seconds(60),
+                environment={
+                    "SESSIONS_TABLE_NAME": sessions_table.table_name,
+                    "INGESTION_QUEUE_URL": ingestion_queue.queue_url,
+                },
+                log_group=sweeper_log_group,
+            )
+            sessions_table.grant_read_write_data(self.fact_challenge_sweeper)
+            ingestion_queue.grant_send_messages(self.fact_challenge_sweeper)
+
+            events.Rule(
+                self,
+                "FactChallengeSweeperSchedule",
+                rule_name=f"{config.prefix}-fact-challenge-sweeper",
+                description="Sweep due FACT_WATCH items every 7 days and enqueue SQS challenge_facts only on new literature deltas or retractions",
+                schedule=events.Schedule.rate(Duration.days(7)),
+                targets=[events_targets.LambdaFunction(self.fact_challenge_sweeper)],
+            )
+            CfnOutput(
+                self,
+                "FactChallengeSweeperArn",
+                value=self.fact_challenge_sweeper.function_arn,
+            )
+
