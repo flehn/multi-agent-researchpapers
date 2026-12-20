@@ -249,7 +249,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
             "FunctionName": "paper-qa-prod-bff",
             "PackageType": "Image",
             "Architectures": ["arm64"],
-            "MemorySize": 1536,
+            "MemorySize": 1769,
             "Timeout": 900,
         },
     )
@@ -277,6 +277,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert bff_env["AWS_LWA_INVOKE_MODE"] == "response_stream"
     assert bff_env["AWS_LWA_READINESS_CHECK_PATH"] == "/ping"
     assert bff_env["AWS_LWA_PORT"] == "8080"
+    assert bff_env["AWS_LWA_ASYNC_INIT"] == "true"
     assert bff_env["BFF_LOG_GROUP_NAME"] == "/aws/lambda/paper-qa-prod-bff"
     assert "COGNITO_USER_POOL_ID" in bff_env
     assert bff_env["UNAUTH_RATE_LIMIT_PER_MIN"] == "100"
@@ -339,10 +340,12 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
 def test_vpc_security_groups_configured_least_privilege(
     prod_templates: dict[str, Template],
 ) -> None:
-    """Verify least-privilege TCP 8080 BFF security group and zero OpenSearch domains."""
+    """Verify least-privilege TCP 8080 BFF security group, zero OpenSearch, and zero NAT Gateways."""
     data_tpl = prod_templates["paper-qa-prod-data"]
     net_tpl = prod_templates["paper-qa-prod-network"]
     data_tpl.resource_count_is("AWS::OpenSearchService::Domain", 0)
+    net_tpl.resource_count_is("AWS::EC2::NatGateway", 0)
+    net_tpl.resource_count_is("AWS::EC2::EIP", 0)
     net_tpl.has_resource_properties(
         "AWS::EC2::SecurityGroup",
         {"GroupName": "paper-qa-prod-bff-sg"},

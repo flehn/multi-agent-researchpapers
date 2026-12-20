@@ -352,7 +352,8 @@ jobs:
             -c search_engine_secret_name=prod_qdrant_api_key_research_papers \
             -c retrieval_mode=hybrid \
             -c bff_compute_mode=lambda \
-            -c bff_lambda_memory_mib=1536 \
+            -c bff_lambda_memory_mib=1769 \
+            -c nat_gateways=0 \
             -c agentcore_network_mode=PUBLIC \
             -c agentcore_idle_session_timeout_sec=180 \
             -c agentcore_max_lifetime_sec=3600 \

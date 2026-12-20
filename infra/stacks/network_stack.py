@@ -19,29 +19,36 @@ class NetworkStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
+        subnet_configuration = [
+            ec2.SubnetConfiguration(
+                name="public",
+                subnet_type=ec2.SubnetType.PUBLIC,
+                cidr_mask=24,
+            ),
+        ]
+        if config.nat_gateways > 0:
+            subnet_configuration.append(
+                ec2.SubnetConfiguration(
+                    name="private-egress",
+                    subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS,
+                    cidr_mask=24,
+                )
+            )
+        subnet_configuration.append(
+            ec2.SubnetConfiguration(
+                name="isolated",
+                subnet_type=ec2.SubnetType.PRIVATE_ISOLATED,
+                cidr_mask=24,
+            )
+        )
+
         self.vpc = ec2.Vpc(
             self,
             "PlatformVpc",
             vpc_name=f"{config.prefix}-vpc",
             max_azs=config.max_azs,
             nat_gateways=config.nat_gateways,
-            subnet_configuration=[
-                ec2.SubnetConfiguration(
-                    name="public",
-                    subnet_type=ec2.SubnetType.PUBLIC,
-                    cidr_mask=24,
-                ),
-                ec2.SubnetConfiguration(
-                    name="private-egress",
-                    subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS,
-                    cidr_mask=24,
-                ),
-                ec2.SubnetConfiguration(
-                    name="isolated",
-                    subnet_type=ec2.SubnetType.PRIVATE_ISOLATED,
-                    cidr_mask=24,
-                ),
-            ],
+            subnet_configuration=subnet_configuration,
         )
 
         self.vpc.add_gateway_endpoint(
