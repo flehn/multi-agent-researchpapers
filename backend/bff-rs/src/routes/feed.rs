@@ -1,0 +1,357 @@
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::agentcore::normalize_runtime_session_id;
+use crate::ddb_storage::default_interest_profile;
+use crate::error::{ApiError, ApiResult};
+use crate::feed::{
+    RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
+    encode_feed_cursor, extract_topics_from_paper, rank_feed_facts, remove_interest_from_profile,
+    update_interest_in_profile,
+};
+use crate::routes::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct FeedQuery {
+    pub topic: Option<String>,
+    pub theme: Option<String>,
+    pub q: Option<String>,
+    #[serde(default)]
+    pub saved_only: bool,
+    pub include_unverified: Option<bool>,
+    #[serde(default)]
+    pub include_superseded: bool,
+    #[serde(default = "default_feed_limit")]
+    pub limit: usize,
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+fn default_feed_limit() -> usize {
+    20
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackfillFactsRequest {
+    #[serde(default)]
+    pub paper_ids: Option<Vec<String>>,
+    #[serde(default = "default_backfill_limit")]
+    pub limit: i64,
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn default_backfill_limit() -> i64 {
+    25
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FactFeedbackRequest {
+    pub action: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddInterestRequest {
+    pub label: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateInterestRequest {
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+}
+
+pub async fn get_feed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FeedQuery>,
+) -> ApiResult<Response> {
+    let user = state.authenticate_optional(&headers).await?;
+    let snap = state
+        .feed_cache
+        .get_or_refresh(&state.agent_storage, &state.sessions, query.refresh)
+        .await?;
+
+    let (cache_control, profile) = if let Some(u) = &user {
+        let mut prof = state.sessions.get_interest_profile(&u.user_id).await?;
+        let has_interests = prof
+            .get("interests")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if !has_interests && !snap.paper_ids.is_empty()
+            && let Ok(papers) = state.agent_storage.list_all_papers_meta().await {
+                let mut seed_topics = Vec::new();
+                let mut seen = HashSet::new();
+                for p in papers.iter().take(12) {
+                    let is_mine = p
+                        .get("added_by_user_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().any(|x| x.as_str() == Some(u.user_id.as_str())))
+                        .unwrap_or(false);
+                    if is_mine {
+                        for t in extract_topics_from_paper(p) {
+                            if seen.insert(t.clone()) {
+                                seed_topics.push(t);
+                            }
+                        }
+                    }
+                }
+                if !seed_topics.is_empty() {
+                    seed_topics.truncate(10);
+                    prof = apply_topic_signals(&prof, &seed_topics, "paper", 0.9, None, None);
+                    let _ = state.sessions.save_interest_profile(&u.user_id, &prof).await;
+                }
+            }
+        ("private, no-store", prof)
+    } else {
+        (
+            "public, max-age=15, stale-while-revalidate=60",
+            default_interest_profile(),
+        )
+    };
+
+    let verified_count = snap
+        .facts
+        .iter()
+        .filter(|f| {
+            let v_ok = f
+                .get("verification_status")
+                .and_then(|v| v.as_str())
+                == Some("verified");
+            let status_ok = query.include_superseded
+                || f.get("fact_status").and_then(|v| v.as_str()).unwrap_or("active") != "superseded";
+            v_ok && status_ok
+        })
+        .count();
+
+    let papers_with_facts_ids: HashSet<&str> = snap
+        .facts
+        .iter()
+        .filter_map(|f| f.get("paper_id").and_then(|v| v.as_str()))
+        .collect();
+    let papers_with_facts = snap
+        .paper_ids
+        .iter()
+        .filter(|pid| papers_with_facts_ids.contains(pid.as_str()))
+        .count();
+    let effective_include_unverified = query.include_unverified.unwrap_or(verified_count == 0);
+
+    let cleaned_theme = query.theme.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let filtered_facts: Vec<Value>;
+    let candidates: &[Value] = if !cleaned_theme.is_empty() && cleaned_theme != "all" {
+        filtered_facts = snap
+            .facts
+            .iter()
+            .filter(|f| {
+                f.get("visual_theme")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case(&cleaned_theme))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        &filtered_facts
+    } else {
+        snap.facts.as_slice()
+    };
+
+    let page_size = query.limit.clamp(1, 100);
+    let offset = decode_feed_cursor(query.cursor.as_deref())?;
+    let ranked = rank_feed_facts(
+        candidates,
+        &profile,
+        &RankFeedOptions {
+            topic_filter: query.topic.as_deref(),
+            query: query.q.as_deref(),
+            saved_only: if user.is_some() { query.saved_only } else { false },
+            include_unverified: effective_include_unverified,
+            include_superseded: query.include_superseded,
+            limit: offset + page_size + 1,
+            now_ms: snap.fetched_at_ms,
+        },
+    );
+
+    let has_more = ranked.len() > offset + page_size;
+    let page_items: Vec<Value> = ranked.into_iter().skip(offset).take(page_size).collect();
+    let next_cursor = if has_more {
+        Some(encode_feed_cursor(offset + page_size))
+    } else {
+        None
+    };
+
+    let body = json!({
+        "items": page_items,
+        "profile": profile,
+        "total_verified_facts": verified_count,
+        "papers_total": snap.paper_ids.len(),
+        "papers_with_facts": papers_with_facts,
+        "papers_needing_backfill": snap.paper_ids.len().saturating_sub(papers_with_facts),
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    });
+
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, cache_control)],
+        Json(body),
+    )
+        .into_response())
+}
+
+pub async fn backfill_feed_facts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<BackfillFactsRequest>>,
+) -> ApiResult<Json<Value>> {
+    let user = state.authenticate(&headers).await?;
+    let req = body.map(|b| b.0).unwrap_or(BackfillFactsRequest {
+        paper_ids: None,
+        limit: 25,
+        force: false,
+    });
+    let session_id = normalize_runtime_session_id(Some(&format!(
+        "backfill-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    )));
+    let resp = state
+        .agentcore
+        .invoke_sync(
+            &json!({
+                "action": "backfill_facts",
+                "user_id": user.user_id,
+                "session_id": session_id,
+                "paper_ids": req.paper_ids,
+                "metadata": {
+                    "limit": req.limit.clamp(1, 200),
+                    "force": req.force,
+                },
+            }),
+            Some(&session_id),
+        )
+        .await?;
+    if let Some(err) = resp.get("error").and_then(|v| v.as_str())
+        && !err.is_empty()
+    {
+        return Err(ApiError::bad_gateway(err));
+    }
+    state.feed_cache.invalidate().await;
+    if let Some(bf) = resp.get("backfill").filter(|v| v.is_object()) {
+        return Ok(Json(bf.clone()));
+    }
+    Ok(Json(json!({
+        "papers_scanned": 0,
+        "papers_processed": 0,
+        "papers_skipped_existing": 0,
+        "facts_created": 0,
+        "facts_verified": 0,
+        "facts_rejected": 0,
+        "errors": [],
+    })))
+}
+
+pub async fn feed_fact_feedback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(fact_id): Path<String>,
+    Json(payload): Json<FactFeedbackRequest>,
+) -> ApiResult<Json<Value>> {
+    let user = state.authenticate(&headers).await?;
+    if !matches!(
+        payload.action.as_str(),
+        "save" | "unsave" | "like" | "unlike" | "dismiss"
+    ) {
+        return Err(ApiError::unprocessable("Invalid feedback action."));
+    }
+    let Some(fact) = state.sessions.get_fact(&fact_id).await? else {
+        return Err(ApiError::not_found(format!("Fact '{fact_id}' not found.")));
+    };
+    state.feed_cache.invalidate().await;
+    let profile = state.sessions.get_interest_profile(&user.user_id).await?;
+    let updated = apply_fact_feedback(&profile, &fact, &payload.action);
+    state
+        .sessions
+        .save_interest_profile(&user.user_id, &updated)
+        .await?;
+    Ok(Json(updated))
+}
+
+pub async fn get_interests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let user = state.authenticate(&headers).await?;
+    let profile = state.sessions.get_interest_profile(&user.user_id).await?;
+    Ok(Json(profile))
+}
+
+pub async fn add_interest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AddInterestRequest>,
+) -> ApiResult<Json<Value>> {
+    let user = state.authenticate(&headers).await?;
+    let len = payload.label.trim().len();
+    if !(2..=64).contains(&len) {
+        return Err(ApiError::unprocessable(
+            "label length must be between 2 and 64 characters.",
+        ));
+    }
+    let profile = state.sessions.get_interest_profile(&user.user_id).await?;
+    let updated = apply_topic_signals(
+        &profile,
+        &[payload.label],
+        "explicit",
+        2.0,
+        Some(payload.pinned),
+        Some(false),
+    );
+    state
+        .sessions
+        .save_interest_profile(&user.user_id, &updated)
+        .await?;
+    Ok(Json(updated))
+}
+
+pub async fn update_interest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(payload): Json<UpdateInterestRequest>,
+) -> ApiResult<Json<Value>> {
+    let user = state.authenticate(&headers).await?;
+    let profile = state.sessions.get_interest_profile(&user.user_id).await?;
+    let updated = update_interest_in_profile(&profile, &slug, payload.pinned, payload.muted);
+    state
+        .sessions
+        .save_interest_profile(&user.user_id, &updated)
+        .await?;
+    Ok(Json(updated))
+}
+
+pub async fn delete_interest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let user = state.authenticate(&headers).await?;
+    let profile = state.sessions.get_interest_profile(&user.user_id).await?;
+    let updated = remove_interest_from_profile(&profile, &slug);
+    state
+        .sessions
+        .save_interest_profile(&user.user_id, &updated)
+        .await?;
+    Ok(Json(updated))
+}

@@ -1,0 +1,507 @@
+use std::sync::Arc;
+
+use aws_config::BehaviorVersion;
+use aws_sdk_bedrockagentcore::Client as AgentCoreSdkClient;
+use aws_sdk_dynamodb::Client as DdbClient;
+use aws_sdk_s3::Client as S3Client;
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+use tower::ServiceExt;
+
+use paper_qa_bff::agent_loop::{build_trace_agent_loops, describe_tool_lineage};
+use paper_qa_bff::agentcore::normalize_runtime_session_id;
+use paper_qa_bff::auth::{
+    CognitoJwtVerifier, SlidingWindowRateLimiter, extract_client_ip, verify_origin_secret,
+};
+use paper_qa_bff::config::{
+    BffConfig, SecretResolver, canonicalize_model_id, normalize_selectable_model_id,
+    sanitize_url_for_config,
+};
+use paper_qa_bff::ddb_storage::{
+    AdminService, AgentStorageClient, SessionsClient, default_interest_profile,
+    recompute_batch_job_summary, sanitize_paper_for_user, split_agent_storage_key,
+};
+use paper_qa_bff::feed::{
+    RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
+    encode_feed_cursor, infer_visual_theme, normalize_topic_slug, prettify_topic_label,
+    rank_feed_facts,
+};
+use paper_qa_bff::qdrant::encode_sparse_vector;
+use paper_qa_bff::reading_list::{
+    extract_reading_list_candidates, is_reading_list_document, normalize_arxiv_id, normalize_doi,
+};
+use paper_qa_bff::routes::{AppState, build_router};
+
+#[test]
+fn qdrant_sparse_vector_matches_python_bit_for_bit() {
+    let cases: &[(&str, &[u32], &[f64])] = &[
+        (
+            "Attention Is All You Need",
+            &[56969, 176069, 201951],
+            &[1.0, 1.0, 1.0],
+        ),
+        (
+            "meta-analysis of GLP-1 receptor agonists & post-meal glucose AUC (2024)",
+            &[
+                48171, 52125, 361444, 370605, 393214, 427720, 494807, 593576, 626328, 805930,
+                824572, 844888, 852131, 896604,
+            ],
+            &[
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+            ],
+        ),
+        (
+            "arXiv:2401.12345 multi-agent RAG retrieval_v2.1 transformer transformer",
+            &[
+                67801, 143190, 197878, 301017, 362855, 464894, 796493, 796531, 824572, 832157,
+                950631, 969977, 1046587,
+            ],
+            &[
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.69315, 1.0,
+            ],
+        ),
+        ("the and of to in a", &[], &[]),
+    ];
+
+    for (text, exp_indices, exp_values) in cases {
+        let got = encode_sparse_vector(text);
+        assert_eq!(got.indices, *exp_indices, "indices mismatch for: {text}");
+        assert_eq!(got.values, *exp_values, "values mismatch for: {text}");
+    }
+}
+
+#[test]
+fn agent_storage_key_split_matches_strands_ddb_storage() {
+    let (pk, sk, full) = split_agent_storage_key("papers/catalog", "meta/p-123.json").unwrap();
+    assert_eq!(pk, "papers/catalog");
+    assert_eq!(sk, "meta/p-123.json");
+    assert_eq!(full, "papers/catalog/meta/p-123.json");
+
+    let (pk2, sk2, full2) =
+        split_agent_storage_key("papers/rag_evals", "searches/001.json").unwrap();
+    assert_eq!(pk2, "papers/rag_evals");
+    assert_eq!(sk2, "searches/001.json");
+    assert_eq!(full2, "papers/rag_evals/searches/001.json");
+}
+
+#[test]
+fn runtime_session_id_is_within_bedrock_bounds() {
+    let empty = normalize_runtime_session_id(None);
+    assert!(empty.len() >= 33 && empty.len() <= 256);
+
+    let short = normalize_runtime_session_id(Some("chat-1"));
+    assert!(short.starts_with("chat-1-"));
+    assert!(short.len() >= 33 && short.len() <= 256);
+
+    let long = "x".repeat(300);
+    let capped = normalize_runtime_session_id(Some(&long));
+    assert_eq!(capped.len(), 256);
+}
+
+#[test]
+fn client_ip_and_origin_secret_and_models() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        HeaderValue::from_static("1.2.3.4, 10.0.0.1, 10.0.0.2"),
+    );
+    assert_eq!(extract_client_ip(&headers, 0), "unknown");
+    assert_eq!(extract_client_ip(&headers, 1), "10.0.0.2");
+    assert_eq!(extract_client_ip(&headers, 2), "10.0.0.1");
+    assert_eq!(extract_client_ip(&headers, 3), "1.2.3.4");
+
+    headers.insert("x-origin-verify", HeaderValue::from_static("s3cr3t"));
+    assert!(verify_origin_secret(&headers, "s3cr3t").is_ok());
+    assert!(verify_origin_secret(&headers, "wrong").is_err());
+
+    assert_eq!(
+        canonicalize_model_id(Some("meta/muse-ember-1.1:free")),
+        "meta/muse-ember-1.1"
+    );
+    assert_eq!(
+        normalize_selectable_model_id(Some("gemini-4-neon")).unwrap(),
+        Some("gemini-4-neon".into())
+    );
+    assert!(normalize_selectable_model_id(Some("invalid/model")).is_err());
+    assert_eq!(
+        sanitize_url_for_config("https://user:pass@qdrant.example.com:6333/path?k=v"),
+        "https://qdrant.example.com:6333/path"
+    );
+}
+
+#[test]
+fn reading_list_extraction_and_normalization() {
+    assert_eq!(normalize_doi("https://doi.org/10.1038/s41586-020-2649-2."), "10.1038/s41586-020-2649-2");
+    assert_eq!(normalize_arxiv_id("https://arxiv.org/abs/2401.12345v2"), "2401.12345");
+
+    let doc = "# Reading List\n\
+        - [Attention Is All You Need](https://arxiv.org/abs/1706.03762)\n\
+        - [AlphaFold](https://doi.org/10.1038/s41586-021-03819-2)\n\
+        - https://youtube.com/watch?v=dQw4w9WgXcQ\n";
+    let (is_list, res) = is_reading_list_document(doc, "reading.md", Some("text/markdown"));
+    assert!(is_list);
+    assert_eq!(res.candidates.len(), 2);
+    assert_eq!(res.skipped_non_paper_count, 1);
+    assert_eq!(res.candidates[0].arxiv_id, "1706.03762");
+    assert_eq!(res.candidates[1].doi, "10.1038/s41586-021-03819-2");
+
+    let res2 = extract_reading_list_candidates(doc, 1);
+    assert_eq!(res2.candidates.len(), 1);
+    assert_eq!(res2.truncated_count, 1);
+}
+
+#[test]
+fn feed_cursor_ranking_diversity_and_feedback() {
+    let cur = encode_feed_cursor(40);
+    assert_eq!(decode_feed_cursor(Some(&cur)).unwrap(), 40);
+    assert_eq!(decode_feed_cursor(Some("15")).unwrap(), 15);
+    assert!(decode_feed_cursor(Some("not-valid-base64!!!")).is_err());
+
+    assert_eq!(normalize_topic_slug("Large Language Models (LLMs)"), "large-language-models-llms");
+    assert_eq!(prettify_topic_label("llm_rag-evals"), "LLM RAG Evals");
+    assert_eq!(infer_visual_theme(&["blood sugar".into()], "post-meal glucose peak"), "nutrition");
+
+    let now = 1_750_000_000_000i64;
+    let facts = vec![
+        json!({
+            "fact_id": "f1",
+            "paper_id": "p1",
+            "paper_title": "Protein Timing Trial",
+            "claim_text": "Protein before carbs reduces post-meal glucose spikes.",
+            "study_design": "causal_experiment",
+            "evidence_rating": 5,
+            "verification_status": "verified",
+            "verification_probability": 0.95,
+            "topics": ["Nutrition", "Glucose"],
+            "created_at_ms": now,
+        }),
+        json!({
+            "fact_id": "f2",
+            "paper_id": "p1",
+            "paper_title": "Protein Timing Trial",
+            "claim_text": "Fiber slows gastric emptying.",
+            "study_design": "causal_experiment",
+            "evidence_rating": 4,
+            "verification_status": "verified",
+            "verification_probability": 0.9,
+            "topics": ["Nutrition"],
+            "created_at_ms": now - 1000,
+        }),
+        json!({
+            "fact_id": "f3",
+            "paper_id": "p2",
+            "paper_title": "Transformer Scaling",
+            "claim_text": "Sparse attention reduces memory usage.",
+            "study_design": "benchmark_simulation",
+            "evidence_rating": 4,
+            "verification_status": "verified",
+            "verification_probability": 0.92,
+            "topics": ["AI", "Transformers"],
+            "created_at_ms": now - 2000,
+        }),
+    ];
+
+    let mut prof = default_interest_profile();
+    prof = apply_topic_signals(&prof, &["Nutrition".into()], "explicit", 2.0, Some(true), Some(false));
+    let ranked = rank_feed_facts(
+        &facts,
+        &prof,
+        &RankFeedOptions {
+            topic_filter: None,
+            query: None,
+            saved_only: false,
+            include_unverified: false,
+            include_superseded: false,
+            limit: 10,
+            now_ms: now,
+        },
+    );
+    assert_eq!(ranked.len(), 3);
+    // Diversity interleaving must not place p1 back-to-back (f1, f3, f2)
+    assert_eq!(ranked[0]["fact_id"], "f1");
+    assert_eq!(ranked[1]["paper_id"], "p2");
+    assert_eq!(ranked[2]["fact_id"], "f2");
+
+    let prof_after = apply_fact_feedback(&prof, &facts[0], "save");
+    assert_eq!(prof_after["saved_fact_ids"], json!(["f1"]));
+}
+
+#[test]
+fn sanitize_paper_and_batch_job_summary_and_agent_loop() {
+    let paper = json!({
+        "paper_id": "p1",
+        "title": "Demo",
+        "added_by_user_ids": ["u1", "u2"],
+    });
+    let san = sanitize_paper_for_user(paper, "u2");
+    assert_eq!(san["added_by_me"], json!(true));
+    assert_eq!(san["added_by_user_ids"], json!([]));
+
+    let mut job = json!({
+        "job_id": "j1",
+        "seed_paper_title": "Seed Title",
+        "created_at_ms": 100,
+        "updated_at_ms": 200,
+        "items": [
+            {"status": "saved"},
+            {"status": "duplicate"},
+            {"status": "queued"},
+        ],
+    });
+    recompute_batch_job_summary(&mut job);
+    assert_eq!(job["total_items"], json!(3));
+    assert_eq!(job["saved_count"], json!(1));
+    assert_eq!(job["duplicate_count"], json!(1));
+    assert_eq!(job["queued_count"], json!(1));
+    assert_eq!(job["seed_title"], json!("Seed Title"));
+    assert_eq!(job["status"], json!("running"));
+
+    let lineage = describe_tool_lineage("search_papers", None);
+    assert_eq!(lineage.execution_category, "search_and_rerank");
+
+    let trace = json!({
+        "trace_id": "t-1",
+        "action": "ask",
+        "status": "ok",
+        "started_at_ms": 1000,
+        "duration_ms": 500,
+        "primary_agent": "paper_agent",
+        "events": [
+            {"event_name": "InvokeModelStage.Start", "agent_name": "paper_agent", "timestamp_ms": 10.0, "details": {"tokens_used": 1200, "context_window_limit": 100000}},
+            {"event_name": "BeforeToolCallEvent", "agent_name": "paper_agent", "timestamp_ms": 50.0, "details": {"tool_name": "search_papers", "tool_use_id": "tu1"}},
+            {"event_name": "AfterToolCallEvent", "agent_name": "paper_agent", "timestamp_ms": 120.0, "details": {"tool_name": "search_papers", "tool_use_id": "tu1", "status": "success"}},
+            {"event_name": "InvokeModelStage.End", "agent_name": "paper_agent", "timestamp_ms": 200.0, "details": {"duration_ms": 190.0}}
+        ]
+    });
+    let loops = build_trace_agent_loops(&trace);
+    assert_eq!(loops.primary_agent, "paper_agent");
+    assert_eq!(loops.agents.len(), 1);
+    assert_eq!(loops.agents[0].iterations.len(), 1);
+    assert_eq!(loops.agents[0].total_tool_calls, 1);
+}
+
+async fn make_test_state(
+    require_auth: bool,
+    origin_secret: &str,
+    admin_user_ids: Vec<String>,
+    rate_limit: usize,
+) -> AppState {
+    let mut cfg = BffConfig::from_env();
+    cfg.require_auth = require_auth;
+    cfg.cognito_user_pool_id = String::new();
+    cfg.cognito_client_id = String::new();
+    cfg.origin_verify_secret = origin_secret.to_string();
+    cfg.admin_user_ids = admin_user_ids;
+    cfg.admin_emails = Vec::new();
+    cfg.agent_storage_table_name = String::new();
+    cfg.sessions_table_name = String::new();
+    cfg.papers_s3_bucket = String::new();
+    cfg.search_engine_url = String::new();
+    cfg.ingestion_queue_url = String::new();
+    cfg.unauth_rate_limit_per_min = rate_limit;
+    cfg.bff_compute_mode = "lambda".to_string();
+
+    let cfg = Arc::new(cfg);
+    let aws_cfg = aws_config::defaults(BehaviorVersion::latest())
+        .region(aws_config::Region::new("us-east-1"))
+        .load()
+        .await;
+    let ddb = DdbClient::new(&aws_cfg);
+    let s3 = S3Client::new(&aws_cfg);
+    let http = reqwest::Client::new();
+    let sessions = Arc::new(SessionsClient::new(ddb.clone(), &cfg));
+    let agent_storage = Arc::new(AgentStorageClient::new(ddb, s3, &cfg));
+    let admins = Arc::new(AdminService::new((*sessions).clone(), None, &cfg));
+    let verifier = Arc::new(CognitoJwtVerifier::new(&cfg, http.clone()));
+    let qdrant = Arc::new(paper_qa_bff::qdrant::QdrantHybridClient::new(
+        &cfg,
+        http,
+        SecretResolver::new(None),
+    ));
+    let agentcore = Arc::new(paper_qa_bff::agentcore::AgentCoreProxy::new(
+        AgentCoreSdkClient::new(&aws_cfg),
+        "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/test".into(),
+        20.0,
+    ));
+
+    AppState {
+        cfg: Arc::clone(&cfg),
+        verifier,
+        rate_limiter: Arc::new(SlidingWindowRateLimiter::new(rate_limit)),
+        agentcore,
+        agent_storage,
+        sessions,
+        admins,
+        qdrant,
+        sqs: None,
+        logs: None,
+        feed_cache: Arc::new(paper_qa_bff::feed::FeedSnapshotCache::new(0.0)),
+        agents_cache: Arc::new(RwLock::new(None)),
+    }
+}
+
+#[tokio::test]
+async fn router_ping_auth_stealth_admin_and_rate_limit_401_feedback() {
+    // 1. Ping & origin secret & stealth admin 404 vs admin 200
+    let state = make_test_state(true, "edge-secret", vec!["admin-user".into()], 100).await;
+    let app = build_router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["status"], "Healthy");
+
+    // Wrong origin secret -> 403
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .header("x-origin-verify", "bad")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Valid origin secret, missing Bearer -> 401
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .header("x-origin-verify", "edge-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Dev fallback (no Cognito pool) with non-admin user -> stealth 404 on admin routes & no capabilities in /account/me
+    let state_non_admin = make_test_state(true, "", vec!["real-admin".into()], 100).await;
+    let app_na = build_router(state_non_admin);
+
+    // Create unsigned JWT with sub="regular-user" (accepted when cognito_user_pool_id is empty)
+    let hdr = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        r#"{"alg":"none"}"#,
+    );
+    let pay_user = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        r#"{"sub":"regular-user","email":"user@example.com"}"#,
+    );
+    let user_tok = format!("Bearer {hdr}.{pay_user}.sig");
+
+    for path in [
+        "/api/config",
+        "/config",
+        "/api/observability/config",
+        "/api/admin/users",
+        "/api/admin/queues",
+        "/api/traces",
+        "/api/rag-evals/overview",
+    ] {
+        let resp = app_na
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("authorization", &user_tok)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "non-admin must receive stealth 404 on {path}"
+        );
+    }
+
+    let me_user = app_na
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/account/me")
+                .header("authorization", &user_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_user.status(), StatusCode::OK);
+    let me_body: Value =
+        serde_json::from_slice(&me_user.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(me_body["user_id"], "regular-user");
+    assert!(me_body.get("capabilities").is_none());
+
+    // Admin user gets capabilities + 200 on /api/config with bff_runtime="rust"
+    let pay_admin = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        r#"{"sub":"real-admin","email":"admin@example.com"}"#,
+    );
+    let admin_tok = format!("Bearer {hdr}.{pay_admin}.sig");
+
+    let me_admin = app_na
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/account/me")
+                .header("authorization", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_admin.status(), StatusCode::OK);
+    let me_admin_body: Value =
+        serde_json::from_slice(&me_admin.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(me_admin_body["capabilities"], json!(["admin_console"]));
+
+    let cfg_resp = app_na
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/config")
+                .header("authorization", &admin_tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+    let cfg_body: Value =
+        serde_json::from_slice(&cfg_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(cfg_body["auth_and_edge"]["bff_runtime"], "rust");
+    assert_eq!(cfg_body["auth_and_edge"]["bff_compute_mode"], "lambda");
+
+    // 2. Rate limiter 401 feedback: 2 forged Bearer requests allowed (return 401), 3rd returns 429
+    let rl_state = make_test_state(true, "", vec![], 2).await;
+    let rl_app = build_router(rl_state);
+    for expected in [StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS] {
+        let resp = rl_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/papers")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header("authorization", "Bearer ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+}
