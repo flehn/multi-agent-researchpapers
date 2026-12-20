@@ -4,14 +4,16 @@ import { VisualEvidence, fetchVisualAssetBlobUrl } from "../lib/api";
 interface VisualGalleryProps {
   visuals: VisualEvidence[];
   accessToken?: string | null;
-  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number) => void;
+  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number, initialQuote?: string) => void;
 }
 
 const KIND_LABELS: Record<string, string> = {
   embedded_image: "Figure",
+  table_image: "Table",
   figure_page: "Graph / Chart",
   uploaded_image: "Uploaded Image",
   generated_plot: "Generated Plot",
+  generated_image: "Generated Visual",
 };
 
 function VisualCardImage({

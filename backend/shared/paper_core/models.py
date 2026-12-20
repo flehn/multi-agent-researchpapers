@@ -324,6 +324,7 @@ class PaperEvidenceEvaluation(BaseModel):
     limitations: list[str] = Field(default_factory=list)
     rating_rationale: str = ""
     citation_pages: list[str] = Field(default_factory=list)
+    citation_quote: str = ""
 
     @field_validator("relevance_stance", mode="before")
     @classmethod

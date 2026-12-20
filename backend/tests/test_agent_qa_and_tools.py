@@ -919,3 +919,87 @@ def test_scihub_search_by_title_rejects_unrelated_crossref_match() -> None:
         "AnchorOpt: Structured Runtime Optimization in Agent Harnesses",
         "NEXUS: Structured Runtime Safety for Tool-Using LLM Agent",
     )
+
+
+def test_inline_paper_visual_embeds_validated_enriched_and_hallucinations_stripped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid inline paper-visual:// embeds are preserved & enriched; hallucinated ones are stripped."""
+    import pymupdf
+    from app.agents.orchestrator import AgentSystemFactory
+    from paper_core.models import StructuredAnswer
+    from paper_core.parser import parse_paper_bytes
+
+    pdf = pymupdf.open()
+    page = pdf.new_page(width=612, height=792)
+    page.insert_text((60, 70), "Table 1 Sleep Outcomes", fontsize=12)
+    x_cols = [60, 220, 380]
+    y_rows = [95, 130, 165]
+    for y in y_rows:
+        page.draw_line((x_cols[0], y), (x_cols[-1], y), color=(0, 0, 0), width=1.0)
+    for x in x_cols:
+        page.draw_line((x, y_rows[0]), (x, y_rows[-1]), color=(0, 0, 0), width=1.0)
+    page.insert_text((68, 118), "Group", fontsize=10)
+    page.insert_text((228, 118), "ISI Change", fontsize=10)
+    page.insert_text((68, 152), "Magnesium", fontsize=10)
+    page.insert_text((228, 152), "-3.9 (p=0.049)", fontsize=10)
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=128)
+    doc = parse_paper_bytes(pdf_bytes, filename="sleep_trial.pdf", content_type="application/pdf")
+    saved = store.save(doc, raw_bytes=pdf_bytes, raw_filename="sleep_trial.pdf")
+    assert saved.visual_assets
+    real_asset = saved.visual_assets[0]
+
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        enable_decision_model=False,
+    )
+    factory = AgentSystemFactory(cfg, paper_store=store)
+
+    class FakeAgent:
+        def __init__(self, *, working_memory: Any, **_: Any) -> None:
+            self.wm = working_memory
+
+        async def invoke_async(self, *_args: Any, **_kwargs: Any) -> Any:
+            self.wm.put("seen_paper_ids", [saved.metadata.paper_id], author="search_papers")
+            self.wm.put(
+                "structured_answer",
+                StructuredAnswer(
+                    short_answer=(
+                        "Magnesium lowered ISI scores by 3.9 points.\n\n"
+                        f"![Table 1](paper-visual://{saved.metadata.paper_id}/{real_asset.asset_id})\n\n"
+                        f"![Fake](paper-visual://{saved.metadata.paper_id}/does_not_exist)"
+                    ),
+                    confidence_level="moderate",
+                    confidence_summary="Single randomized trial.",
+                    caveats=["Short 4-week follow-up."],
+                    paper_evaluations=[
+                        {
+                            "paper_id": saved.metadata.paper_id,
+                            "paper_title": saved.metadata.title,
+                            "citation_pages": ["p. 1"],
+                            "citation_quote": "Magnesium lowered ISI scores by 3.9 points.",
+                        }
+                    ],
+                ).model_dump(),
+                author="present_answer",
+            )
+            return SimpleNamespace(stop_reason="end_turn", metrics=None, __str__=lambda self: "Summary.")
+
+    monkeypatch.setattr(factory, "_build_paper_agent", lambda **kw: FakeAgent(working_memory=kw["working_memory"]))
+    client = TestClient(create_app(settings=cfg, paper_store=store, agent_system=factory))
+    body = client.post("/invocations", json={"prompt": "Show me the sleep outcomes table."}).json()
+
+    sa = body["structured_answer"]
+    assert f"paper-visual://{saved.metadata.paper_id}/{real_asset.asset_id}" in sa["short_answer"]
+    assert "does_not_exist" not in sa["short_answer"]
+    assert len(sa["visuals"]) == 1
+    assert sa["visuals"][0]["asset_id"] == real_asset.asset_id
+    assert sa["visuals"][0]["kind"] == real_asset.kind
+    assert sa["visuals"][0]["image_url"] == f"/api/papers/{saved.metadata.paper_id}/visuals/{real_asset.asset_id}"
+    assert sa["paper_evaluations"][0]["citation_quote"] == "Magnesium lowered ISI scores by 3.9 points."
+

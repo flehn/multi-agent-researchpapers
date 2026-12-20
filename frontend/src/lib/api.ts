@@ -61,6 +61,7 @@ export interface PaperEvidenceEvaluation {
   limitations: string[];
   rating_rationale: string;
   citation_pages: string[];
+  citation_quote?: string;
 }
 
 export interface VisualEvidence {

@@ -566,6 +566,7 @@ export function App() {
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
   const [viewingPaperId, setViewingPaperId] = useState<string | null>(null);
   const [viewingPaperPage, setViewingPaperPage] = useState<number | undefined>(undefined);
+  const [viewingPaperQuote, setViewingPaperQuote] = useState<string>("");
 
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [chatsLoading, setChatsLoading] = useState(false);
@@ -899,15 +900,21 @@ export function App() {
     [papers, viewingPaperId]
   );
 
-  function openPaperAtPage(paperId: string, initialPage?: number) {
+  function openPaperAtPage(paperId: string, initialPage?: number, initialQuote?: string) {
     setViewingPaperId(paperId);
     setViewingPaperPage(initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined);
+    setViewingPaperQuote((initialQuote || "").trim());
   }
 
-  function openPaperByIdOrTitle(paperId: string, paperTitle: string, initialPage?: number) {
+  function openPaperByIdOrTitle(
+    paperId: string,
+    paperTitle: string,
+    initialPage?: number,
+    initialQuote?: string
+  ) {
     const cleanPage = initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined;
     if (paperId && papers.some((p) => p.paper_id === paperId)) {
-      openPaperAtPage(paperId, cleanPage);
+      openPaperAtPage(paperId, cleanPage, initialQuote);
       return;
     }
     const normalizedTitle = paperTitle.trim().replace(/\s+/g, " ").toLowerCase();
@@ -915,9 +922,9 @@ export function App() {
       ? papers.find((p) => p.title.trim().replace(/\s+/g, " ").toLowerCase() === normalizedTitle)
       : undefined;
     if (matched) {
-      openPaperAtPage(matched.paper_id, cleanPage);
+      openPaperAtPage(matched.paper_id, cleanPage, initialQuote);
     } else if (paperId) {
-      openPaperAtPage(paperId, cleanPage);
+      openPaperAtPage(paperId, cleanPage, initialQuote);
     } else {
       setError(`Could not find paper "${paperTitle}" in your library.`);
     }
@@ -2630,9 +2637,11 @@ export function App() {
           accessToken={accessToken}
           initialSearchQuery=""
           initialPage={viewingPaperPage}
+          initialQuote={viewingPaperQuote}
           onClose={() => {
             setViewingPaperId(null);
             setViewingPaperPage(undefined);
+            setViewingPaperQuote("");
           }}
           onAskAboutPaper={(pid) => {
             setSelectedPaperIds([pid]);

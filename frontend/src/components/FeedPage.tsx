@@ -15,7 +15,7 @@ import {
 interface FeedPageProps {
   accessToken: string | null;
   cognitoReady: boolean;
-  onOpenPaper: (paperId: string, initialPage?: number) => void;
+  onOpenPaper: (paperId: string, initialPage?: number, initialQuote?: string) => void;
   onAskAgentAboutFact: (fact: FeedFactCard) => void;
   onRequireAuth?: () => void;
 }
@@ -882,7 +882,7 @@ export function FeedPage({
                       <button
                         type="button"
                         className="simple-feed-source-link"
-                        onClick={() => onOpenPaper(fact.paper_id, firstPage)}
+                        onClick={() => onOpenPaper(fact.paper_id, firstPage, fact.evidence_quote)}
                         title={
                           isGuest
                             ? "Sign in to open source paper"

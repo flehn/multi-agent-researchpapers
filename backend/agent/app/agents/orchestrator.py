@@ -4725,40 +4725,103 @@ class AgentSystemFactory:
             )
 
         validated_visuals: list[VisualEvidence] = []
+        seen_visual_keys: set[tuple[str, str]] = set()
         dropped_visuals = 0
+
+        async def _resolve_paper_visual(
+            pid: str,
+            aid: str,
+            fallback_caption: str = "",
+            fallback_page: int = 1,
+            fallback_kind: str = "embedded_image",
+            fallback_note: str = "",
+        ) -> VisualEvidence | None:
+            if not pid or (seen_cited_ids and pid not in seen_cited_ids):
+                return None
+            doc = await _load_doc(pid)
+            if doc is None:
+                return None
+            if aid == "raw":
+                if not doc.metadata.has_raw_image:
+                    return None
+                return VisualEvidence(
+                    paper_id=pid,
+                    asset_id="raw",
+                    paper_title=str(doc.metadata.title or ""),
+                    page_number=1,
+                    caption=fallback_caption or str(doc.metadata.title or ""),
+                    kind="uploaded_image",
+                    mime_type=str(doc.metadata.content_type or "image/png"),
+                    image_url=f"/api/papers/{pid}/file",
+                    relevance_note=fallback_note,
+                )
+            matched_asset = next(
+                (a for a in (doc.visual_assets or []) if a.asset_id == aid),
+                None,
+            )
+            if matched_asset is None:
+                return None
+            return VisualEvidence(
+                paper_id=pid,
+                asset_id=aid,
+                paper_title=str(doc.metadata.title or ""),
+                page_number=max(1, int(matched_asset.page_number or fallback_page)),
+                caption=fallback_caption or str(matched_asset.caption or ""),
+                kind=str(matched_asset.kind or fallback_kind or "embedded_image"),
+                mime_type=str(matched_asset.mime_type or "image/png"),
+                image_url=f"/api/papers/{pid}/visuals/{aid}",
+                relevance_note=fallback_note,
+            )
+
         for vis in structured_answer.visuals:
             if vis.kind in {"generated_plot", "generated_image"} or vis.image_data_url:
                 validated_visuals.append(vis)
                 continue
             pid = str(vis.paper_id or "").strip()
             aid = str(vis.asset_id or "").strip()
-            if not pid or (seen_cited_ids and pid not in seen_cited_ids):
-                dropped_visuals += 1
-                continue
-            doc = await _load_doc(pid)
-            if doc is None:
-                dropped_visuals += 1
-                continue
-            if aid == "raw":
-                if not doc.metadata.has_raw_image:
-                    dropped_visuals += 1
-                    continue
-                canonical_url = f"/api/papers/{pid}/file"
-            else:
-                asset_ids = {a.asset_id for a in (doc.visual_assets or [])}
-                if not aid or aid not in asset_ids:
-                    dropped_visuals += 1
-                    continue
-                canonical_url = f"/api/papers/{pid}/visuals/{aid}"
-            validated_visuals.append(
-                vis.model_copy(
-                    update={
-                        "paper_id": pid,
-                        "paper_title": str(doc.metadata.title or vis.paper_title),
-                        "image_url": canonical_url,
-                    }
-                )
+            resolved = await _resolve_paper_visual(
+                pid,
+                aid,
+                fallback_caption=vis.caption,
+                fallback_page=vis.page_number,
+                fallback_kind=vis.kind,
+                fallback_note=vis.relevance_note,
             )
+            if resolved is None:
+                dropped_visuals += 1
+                continue
+            if (pid, aid) not in seen_visual_keys:
+                seen_visual_keys.add((pid, aid))
+                validated_visuals.append(resolved)
+
+        # Validate any inline `![caption](paper-visual://<pid>/<aid>)` or `/api/papers/<pid>/visuals/<aid>`
+        # embeds in short_answer: strip hallucinated embeds and attach verified metadata to validated_visuals.
+        inline_visual_re = re.compile(
+            r"!\[([^\]]*)\]\((?:paper-visual://([A-Za-z0-9_-]+)/([A-Za-z0-9_.-]+)|/api/papers/([A-Za-z0-9_-]+)/visuals/([A-Za-z0-9_.-]+))\)"
+        )
+        cleaned_short_answer = structured_answer.short_answer
+        inline_matches = list(inline_visual_re.finditer(cleaned_short_answer))
+        if inline_matches:
+            rebuilt_parts: list[str] = []
+            cursor = 0
+            for m in inline_matches:
+                rebuilt_parts.append(cleaned_short_answer[cursor : m.start()])
+                alt_text = (m.group(1) or "").strip()
+                pid = (m.group(2) or m.group(4) or "").strip()
+                aid = (m.group(3) or m.group(5) or "").strip()
+                resolved = await _resolve_paper_visual(pid, aid, fallback_caption=alt_text)
+                if resolved is None:
+                    dropped_visuals += 1
+                else:
+                    rebuilt_parts.append(
+                        f"![{alt_text or resolved.caption}](paper-visual://{pid}/{aid})"
+                    )
+                    if (pid, aid) not in seen_visual_keys:
+                        seen_visual_keys.add((pid, aid))
+                        validated_visuals.append(resolved)
+                cursor = m.end()
+            rebuilt_parts.append(cleaned_short_answer[cursor:])
+            cleaned_short_answer = "".join(rebuilt_parts).strip()
 
         if dropped_papers or canonicalized_papers or dropped_visuals:
             wm.record_trace(
@@ -4774,6 +4837,7 @@ class AgentSystemFactory:
 
         return structured_answer.model_copy(
             update={
+                "short_answer": cleaned_short_answer,
                 "paper_evaluations": validated_evals,
                 "visuals": validated_visuals,
             }

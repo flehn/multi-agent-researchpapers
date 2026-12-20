@@ -1156,7 +1156,12 @@ def build_answer_tools() -> list[Any]:
         Args:
             short_answer: Clear, plain-English summary answering the user's question directly and
                 explaining any special/technical terms in everyday language. May use brief markdown
-                paragraphs or bullets when helpful.
+                paragraphs, bullets, tables, or math. When discussing a paper that has a directly
+                relevant figure, chart, or table from tool results (`read_paper` `visual_assets` /
+                `visual_catalog` or `search_papers` `asset_id`), embed it natively right where you
+                explain it using markdown image syntax on its own line:
+                `![Short caption](paper-visual://<paper_id>/<asset_id>)` (ONLY use verified
+                `paper_id` and `asset_id` values returned by tools this turn).
             confidence_level: Overall evidence strength across the backing papers:
                 "strong", "moderate", "preliminary", "mixed", or "insufficient".
             confidence_summary: 1 plain-English sentence explaining WHY evidence strength is at
@@ -1169,15 +1174,18 @@ def build_answer_tools() -> list[Any]:
                 the summary. Each item: {"term": "Special term", "plain_meaning": "Simple meaning"}.
             paper_evaluations: ONLY papers from this turn's search/read results that directly back
                 your answer. Copy exact `paper_id` and `paper_title` verbatim from tool results
-                (optional: `citation_pages`, `study_design`, `proves_causation`, `limitations`).
+                (include `citation_pages` and a short verbatim `citation_quote` sentence from the
+                cited page when available; optional: `study_design`, `proves_causation`, `limitations`).
                 Never cite papers that were off-topic or not directly used; pass [] if the library
                 does not cover the question.
             simple_explanation: Optional legacy field; omit for normal answers.
             everyday_analogy: Optional legacy field; omit for normal answers.
             key_takeaways: Optional legacy field; omit for normal answers.
-            visuals: Leave empty for normal answers. Only pass a figure if the user explicitly
-                asked to show a specific figure/graph from a cited paper and you verified its
-                exact `paper_id` and `asset_id`.
+            visuals: When discussing a paper that has relevant figures, charts, or tables in this
+                turn's tool results, include the 1-3 most informative visuals (preferring cropped
+                figures, charts, and tables over generic cover pages) with their exact `paper_id`,
+                `asset_id`, `page_number`, `caption`, and `kind` so they display natively in the
+                chat answer. Leave empty if no paper visuals are directly relevant.
             follow_up_questions: Leave empty (the UI does not display suggested follow-up queries).
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)

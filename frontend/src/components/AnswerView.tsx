@@ -12,7 +12,24 @@ interface AnswerViewProps {
   accessToken?: string | null;
   traceCount?: number;
   modelId?: string;
-  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number) => void;
+  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number, initialQuote?: string) => void;
+}
+
+const INLINE_VISUAL_RE =
+  /!\[[^\]]*\]\((?:paper-visual:\/\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_.-]+)|\/api\/papers\/([A-Za-z0-9_-]+)\/visuals\/([A-Za-z0-9_.-]+))\)/g;
+
+function extractInlineVisualKeys(markdown: string): Set<string> {
+  const keys = new Set<string>();
+  if (!markdown) return keys;
+  let match: RegExpExecArray | null = INLINE_VISUAL_RE.exec(markdown);
+  while (match !== null) {
+    const pid = (match[1] || match[3] || "").trim();
+    const aid = (match[2] || match[4] || "").trim();
+    if (pid && aid) keys.add(`${pid}:${aid}`);
+    match = INLINE_VISUAL_RE.exec(markdown);
+  }
+  INLINE_VISUAL_RE.lastIndex = 0;
+  return keys;
 }
 
 function parseCitationPageNumber(cite: string): number | undefined {
@@ -78,15 +95,20 @@ export function AnswerView({
   const terms = (answer.glossary ?? []).filter((g) => g.term?.trim() && g.plain_meaning?.trim());
   const papers = (answer.paper_evaluations ?? []).filter((p) => p.paper_title?.trim());
 
-  // Only surface explicitly generated plots/images in Q&A, never stray auto-attached paper figures.
+  // Surface curated paper visuals and generated charts/images; avoid duplicating figures
+  // already rendered natively inline inside short_answer.
   const allVisuals = visuals && visuals.length > 0 ? visuals : (answer.visuals ?? []);
-  const generatedVisuals = allVisuals.filter(
-    (v) => v.kind === "generated_plot" || v.kind === "generated_image"
-  );
+  const inlineKeys = extractInlineVisualKeys(answer.short_answer);
+  const galleryVisuals = allVisuals.filter((v) => {
+    if (v.paper_id && v.asset_id && inlineKeys.has(`${v.paper_id}:${v.asset_id}`)) {
+      return false;
+    }
+    return true;
+  });
 
   return (
     <div className="answer-card answer-card-compact">
-      {/* 1. Evidence Strength + Plain-English Summary */}
+      {/* 1. Evidence Strength + Plain-English Summary (with native inline visuals) */}
       <section className="answer-hero">
         <div className="answer-hero-top">
           <span className="answer-kicker">Summary</span>
@@ -103,7 +125,13 @@ export function AnswerView({
           </div>
         </div>
 
-        <MarkdownText content={answer.short_answer} className="answer-summary-body" />
+        <MarkdownText
+          content={answer.short_answer}
+          className="answer-summary-body"
+          visuals={allVisuals}
+          accessToken={accessToken}
+          onOpenPaper={onOpenPaper}
+        />
 
         {answer.confidence_summary && (
           <div className={`confidence-note ${confidence.tone}`}>
@@ -143,10 +171,10 @@ export function AnswerView({
         </section>
       )}
 
-      {/* 4. Explicitly Generated Charts / Images Only */}
-      {generatedVisuals.length > 0 && (
+      {/* 4. Curated Paper Figures, Tables & Generated Charts not already inline */}
+      {galleryVisuals.length > 0 && (
         <VisualGallery
-          visuals={generatedVisuals}
+          visuals={galleryVisuals}
           accessToken={accessToken}
           onOpenPaper={onOpenPaper}
         />
@@ -162,6 +190,7 @@ export function AnswerView({
                 paper.citation_pages && paper.citation_pages.length > 0
                   ? parseCitationPageNumber(paper.citation_pages[0])
                   : undefined;
+              const quoteHint = paper.citation_quote?.trim() || "";
               return (
                 <div
                   key={`${paper.paper_id || paper.paper_title}-${idx}`}
@@ -171,8 +200,14 @@ export function AnswerView({
                     <button
                       type="button"
                       className="answer-source-chip"
-                      onClick={() => onOpenPaper(paper.paper_id, paper.paper_title, firstPage)}
-                      title={`Open "${paper.paper_title}"`}
+                      onClick={() =>
+                        onOpenPaper(paper.paper_id, paper.paper_title, firstPage, quoteHint)
+                      }
+                      title={
+                        quoteHint
+                          ? `Open "${paper.paper_title}" and highlight cited sentence`
+                          : `Open "${paper.paper_title}"`
+                      }
                     >
                       <span className="answer-source-title">{paper.paper_title}</span>
                       {paper.citation_pages && paper.citation_pages.length > 0 && (

@@ -1,7 +1,109 @@
 import katex from "katex";
-import { Fragment, ReactNode } from "react";
+import { Fragment, ReactNode, useEffect, useState } from "react";
+import { VisualEvidence, fetchVisualAssetBlobUrl } from "../lib/api";
 
 type TableAlign = "left" | "center" | "right" | undefined;
+
+const PAPER_VISUAL_LINE_RE =
+  /^\s*!\[([^\]]*)\]\((?:paper-visual:\/\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_.-]+)|\/api\/papers\/([A-Za-z0-9_-]+)\/visuals\/([A-Za-z0-9_.-]+))\)\s*$/;
+
+function ChatInlineVisual({
+  paperId,
+  assetId,
+  altCaption,
+  matchedVisual,
+  accessToken,
+  onOpenPaper,
+  onZoom,
+}: {
+  paperId: string;
+  assetId: string;
+  altCaption: string;
+  matchedVisual?: VisualEvidence;
+  accessToken?: string | null;
+  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number, initialQuote?: string) => void;
+  onZoom: (src: string, caption: string, title: string, page?: number) => void;
+}) {
+  const imageUrl =
+    matchedVisual?.image_url ||
+    `/api/papers/${encodeURIComponent(paperId)}/visuals/${encodeURIComponent(assetId)}`;
+  const [src, setSrc] = useState<string | null>(matchedVisual?.image_data_url || null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (matchedVisual?.image_data_url) {
+      setSrc(matchedVisual.image_data_url);
+      setFailed(false);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    fetchVisualAssetBlobUrl(imageUrl, accessToken ?? null)
+      .then((url) => {
+        if (!active) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setSrc(url);
+        setFailed(false);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [imageUrl, matchedVisual?.image_data_url, accessToken]);
+
+  if (failed) return null;
+
+  const caption = altCaption || matchedVisual?.caption || "";
+  const pageNum = matchedVisual?.page_number && matchedVisual.page_number > 0 ? matchedVisual.page_number : undefined;
+  const kind = matchedVisual?.kind || "embedded_image";
+  const badgeLabel =
+    kind === "table_image" ? "Table" : kind === "figure_page" ? "Chart / Diagram" : "Figure";
+  const paperTitle = matchedVisual?.paper_title || "Source paper";
+
+  return (
+    <figure className="chat-inline-visual">
+      {!src ? (
+        <div className="doc-inline-figure-loading">Loading {badgeLabel.toLowerCase()}…</div>
+      ) : (
+        <button
+          type="button"
+          className="chat-inline-visual-btn"
+          onClick={() => onZoom(src, caption, paperTitle, pageNum)}
+          title="Click to enlarge"
+        >
+          <img
+            src={src}
+            alt={caption || paperTitle}
+            className="chat-inline-visual-img"
+            loading="lazy"
+          />
+        </button>
+      )}
+      <figcaption className="chat-inline-visual-meta">
+        <span className={`doc-inline-figure-badge ${kind === "table_image" ? "is-table" : "is-figure"}`}>
+          {badgeLabel}
+          {pageNum ? ` · p. ${pageNum}` : ""}
+        </span>
+        {caption && <span className="chat-inline-visual-caption">{caption}</span>}
+        {onOpenPaper && (
+          <button
+            type="button"
+            className="link-inline-btn"
+            onClick={() => onOpenPaper(paperId, paperTitle, pageNum)}
+          >
+            Open{pageNum ? ` p. ${pageNum}` : ""} →
+          </button>
+        )}
+      </figcaption>
+    </figure>
+  );
+}
 
 function renderKatexHtml(expr: string, displayMode: boolean): string {
   try {
@@ -237,6 +339,7 @@ function isBlockStarter(lines: string[], idx: number): boolean {
     ORDERED_ITEM_RE.test(line) ||
     BLOCKQUOTE_RE.test(line) ||
     HR_RE.test(line) ||
+    PAPER_VISUAL_LINE_RE.test(line) ||
     DISPLAY_MATH_DOLLAR_OPEN_RE.test(line) ||
     DISPLAY_MATH_BRACKET_OPEN_RE.test(line) ||
     isTableStart(lines, idx)
@@ -246,15 +349,36 @@ function isBlockStarter(lines: string[], idx: number): boolean {
 interface MarkdownTextProps {
   content: string;
   className?: string;
+  visuals?: VisualEvidence[];
+  accessToken?: string | null;
+  onOpenPaper?: (paperId: string, paperTitle: string, initialPage?: number, initialQuote?: string) => void;
 }
 
 /**
  * Lightweight, XSS-safe Markdown renderer for model responses.
  * Supports headings, paragraphs, GFM tables, KaTeX display & inline math,
- * ordered/unordered lists, blockquotes, fenced code blocks, horizontal rules,
- * and rich inline formatting.
+ * native inline paper visuals (`paper-visual://`), ordered/unordered lists,
+ * blockquotes, fenced code blocks, horizontal rules, and rich inline formatting.
  */
-export function MarkdownText({ content, className }: MarkdownTextProps) {
+export function MarkdownText({
+  content,
+  className,
+  visuals,
+  accessToken,
+  onOpenPaper,
+}: MarkdownTextProps) {
+  const [zoomed, setZoomed] = useState<{
+    src: string;
+    caption: string;
+    title: string;
+    page?: number;
+  } | null>(null);
+  const visualMap = new Map<string, VisualEvidence>();
+  for (const v of visuals ?? []) {
+    if (v.paper_id && v.asset_id) {
+      visualMap.set(`${v.paper_id}:${v.asset_id}`, v);
+    }
+  }
   const normalized = content.replace(/\r\n?/g, "\n");
   const lines = normalized.split("\n");
   const blocks: ReactNode[] = [];
@@ -385,6 +509,29 @@ export function MarkdownText({ content, className }: MarkdownTextProps) {
           </table>
         </div>,
       );
+      continue;
+    }
+
+    // Standalone native paper visual embed: ![Caption](paper-visual://<pid>/<aid>)
+    const visualLineMatch = PAPER_VISUAL_LINE_RE.exec(line);
+    if (visualLineMatch) {
+      const altCaption = (visualLineMatch[1] || "").trim();
+      const pid = (visualLineMatch[2] || visualLineMatch[4] || "").trim();
+      const aid = (visualLineMatch[3] || visualLineMatch[5] || "").trim();
+      const matched = visualMap.get(`${pid}:${aid}`);
+      blocks.push(
+        <ChatInlineVisual
+          key={`b-${blockKey++}`}
+          paperId={pid}
+          assetId={aid}
+          altCaption={altCaption}
+          matchedVisual={matched}
+          accessToken={accessToken}
+          onOpenPaper={onOpenPaper}
+          onZoom={(src, caption, title, page) => setZoomed({ src, caption, title, page })}
+        />,
+      );
+      i += 1;
       continue;
     }
 
@@ -525,5 +672,36 @@ export function MarkdownText({ content, className }: MarkdownTextProps) {
     );
   }
 
-  return <div className={className ? `md-content ${className}` : "md-content"}>{blocks}</div>;
+  return (
+    <div className={className ? `md-content ${className}` : "md-content"}>
+      {blocks}
+      {zoomed && (
+        <div
+          className="visual-lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Enlarged figure preview"
+          onClick={() => setZoomed(null)}
+        >
+          <div className="visual-lightbox-content" onClick={(e) => e.stopPropagation()}>
+            <div className="visual-lightbox-header">
+              <div>
+                <strong>{zoomed.title}</strong>
+                {zoomed.page ? <span className="muted-sm"> · Page {zoomed.page}</span> : null}
+              </div>
+              <button type="button" className="text-toggle-btn" onClick={() => setZoomed(null)}>
+                Close
+              </button>
+            </div>
+            <img
+              src={zoomed.src}
+              alt={zoomed.caption || zoomed.title}
+              className="visual-lightbox-img"
+            />
+            {zoomed.caption && <p className="visual-lightbox-caption">{zoomed.caption}</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
