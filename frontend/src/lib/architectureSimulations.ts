@@ -124,8 +124,8 @@ export const ARCH_ZONES: ArchZone[] = [
   },
   {
     id: "edge_api",
-    label: "Edge & BFF Layer",
-    sublabel: "AWS WAFv2 · ALB · ECS Fargate ARM64",
+    label: "Serverless Edge & BFF",
+    sublabel: "CloudFront · Lambda Function URL · ARM64",
     x: 268,
     y: 20,
     width: 236,
@@ -135,7 +135,7 @@ export const ARCH_ZONES: ArchZone[] = [
   {
     id: "compute",
     label: "AgentCore Runtime & MCP",
-    sublabel: "Bedrock AgentCore ARM64 · Strands VLM Agent",
+    sublabel: "Bedrock AgentCore ARM64 (PUBLIC · 180s Idle)",
     x: 528,
     y: 20,
     width: 318,
@@ -201,12 +201,12 @@ export const ARCH_NODES: ArchNode[] = [
     securityNote: "Zero client secrets in browser; PKCE code_verifier prevents authorization code interception.",
   },
 
-  // Edge & BFF
+  // Serverless Edge & BFF
   {
     id: "waf_alb",
     zone: "edge_api",
-    title: "AWS WAFv2 + ALB",
-    subtitle: "L7 Edge Filtering · TLS",
+    title: "Lambda Function URL",
+    subtitle: "CloudFront HTTPS · RESPONSE_STREAM",
     badge: "Edge",
     icon: "firewall",
     x: 284,
@@ -214,25 +214,25 @@ export const ARCH_NODES: ArchNode[] = [
     width: 204,
     height: 92,
     description:
-      "Application Load Balancer protected by AWS WAFv2 managed rule sets. Terminates TLS, rate-limits /api/* traffic, and routes streaming SSE connections with keepalives to the Edge BFF.",
-    techStack: ["AWS WAFv2", "Application Load Balancer", "HTTPS / SSE"],
-    endpointsOrTools: ["/api/* routing", "WAF Rate Limiting", "Health Checks (/health)"],
-    securityNote: "Large binary uploads bypass ALB/WAF body caps via presigned S3 PUT URLs.",
+      "CloudFront /api/* origin routing over HTTPS (ALL_VIEWER_EXCEPT_HOST_HEADER) directly to AWS Lambda Function URL in RESPONSE_STREAM mode — zero always-on ALB, WAF, or NAT Gateway charges.",
+    techStack: ["CloudFront HTTPS", "Lambda Function URL", "RESPONSE_STREAM", "Zero Idle Cost"],
+    endpointsOrTools: ["/api/* HTTPS routing", "SSE Response Streaming", "Optional X-Origin-Verify"],
+    securityNote: "Large binary uploads bypass Lambda's 6 MB payload cap via direct presigned S3 PUT URLs.",
   },
   {
     id: "bff",
     zone: "edge_api",
-    title: "Edge BFF",
-    subtitle: "ECS Fargate ARM64 (2 GiB)",
-    badge: "API Gateway",
+    title: "Serverless Edge BFF",
+    subtitle: "Lambda ARM64 (1769 MiB · LWA)",
+    badge: "Serverless API",
     icon: "server",
     x: 284,
     y: 214,
     width: 204,
     height: 92,
     description:
-      "FastAPI Backend-for-Frontend running on ECS Fargate ARM64 (min 2 tasks, 2 GiB RAM). Verifies Cognito RS256 JWTs, enforces per-user ownership on jobs/traces/deletes, issues presigned S3 URLs, queries Qdrant Cloud/DynamoDB, and invokes AgentCore over IAM SigV4.",
-    techStack: ["FastAPI", "ECS Fargate ARM64", "PyJWT + JWKS", "boto3 SigV4", "SSE Keepalive"],
+      "FastAPI Backend-for-Frontend running on AWS Lambda ARM64 (1769 MiB, 15m timeout) via AWS Lambda Web Adapter with precompiled bytecode. Verifies Cognito RS256 JWTs, enforces per-user ownership on jobs/traces/deletes, issues presigned S3 URLs, queries Qdrant Cloud/DynamoDB, and invokes PUBLIC AgentCore over IAM SigV4.",
+    techStack: ["FastAPI", "AWS Lambda ARM64", "Lambda Web Adapter", "PyJWT + JWKS", "boto3 SigV4"],
     endpointsOrTools: [
       "GET /api/feed (cursor paginated)",
       "POST /api/papers/upload-url",
@@ -240,7 +240,7 @@ export const ARCH_NODES: ArchNode[] = [
       "GET /api/traces (server-filtered)",
       "GET /api/ingestion-jobs",
     ],
-    securityNote: "Enforces RS256 JWT auth and per-user IDOR ownership checks on traces, crawl jobs, and paper deletions.",
+    securityNote: "Enforces RS256 JWT auth, unauthenticated rate limiting, and per-user IDOR ownership checks on traces, crawl jobs, and paper deletions.",
   },
 
   // AgentCore Compute & MCP
@@ -603,10 +603,10 @@ code_challenge_method=S256`,
       },
       {
         id: "login-5",
-        title: "Authenticated Bootstrap Request via WAFv2 + ALB",
+        title: "Authenticated Bootstrap Request via CloudFront",
         summary: "SPA fetches the user's paper library and chat history with Bearer JWT.",
         detail:
-          "The browser issues GET /api/papers with Authorization: Bearer <JWT>. AWS WAFv2 inspects the request against managed security rules and ALB forwards it to the ECS Fargate Edge BFF.",
+          "The browser issues GET /api/papers with Authorization: Bearer <JWT>. CloudFront proxies /api/* over HTTPS to the Lambda Function URL running the Serverless Edge BFF.",
         protocol: "HTTPS Bearer JWT",
         latencyMs: 28,
         activeNodes: ["spa", "waf_alb", "bff"],
@@ -621,7 +621,7 @@ code_challenge_method=S256`,
           {
             from: "waf_alb",
             to: "bff",
-            protocol: "WAF Passed",
+            protocol: "HTTPS Stream",
             label: "Bearer JWT",
             tone: "blue",
             delay: 0.38,
@@ -629,11 +629,11 @@ code_challenge_method=S256`,
         ],
         payloadTitle: "HTTP Request Headers",
         payload: `GET /api/papers HTTP/2
-Host: papers.example.com
+Host: d2ul6zs0y8ad0a.cloudfront.net
 Authorization: Bearer eyJraWQiOiJ...RS256...
 X-Forwarded-Proto: https`,
         uiStateLabel: "Loading workspace...",
-        uiStateDetail: "Request passed AWS WAFv2 & ALB to Edge BFF",
+        uiStateDetail: "Request routed via CloudFront Function URL to Serverless BFF",
         tone: "blue",
       },
       {
@@ -709,7 +709,7 @@ X-Forwarded-Proto: https`,
     id: "image_upload",
     title: "Image / Scientific Poster Upload",
     shortTitle: "Image Upload",
-    tagline: "Direct presigned S3 upload bypassing ALB/WAF limits, multimodal VLM analysis, >380 KB S3 offload, and 2048-d visual indexing.",
+    tagline: "Direct presigned S3 upload bypassing Lambda 6 MB body limits, multimodal VLM analysis, >380 KB S3 offload, and 2048-d visual indexing.",
     userAction: "User uploads a 2.4 MB research poster PNG (ablation_poster.png)",
     badge: "Multimodal Ingest",
     accentTone: "amber",
@@ -719,7 +719,7 @@ X-Forwarded-Proto: https`,
         title: "Request Presigned S3 Upload URL",
         summary: "SPA calls POST /api/papers/upload-url with filename and MIME type (image/png).",
         detail:
-          "Instead of streaming multi-megabyte binary files through WAFv2 and ALB body limits, the SPA first requests a short-lived, single-object S3 presigned PUT URL from the Edge BFF.",
+          "Instead of streaming multi-megabyte binary files through Lambda's 6 MB payload cap, the SPA first requests a short-lived, single-object S3 presigned PUT URL from the Serverless Edge BFF.",
         protocol: "HTTPS JSON",
         latencyMs: 32,
         activeNodes: ["spa", "waf_alb", "bff"],
@@ -755,7 +755,7 @@ X-Forwarded-Proto: https`,
         title: "BFF Issues Scoped S3 Presigned PUT URL",
         summary: "Edge BFF signs a short-lived S3 URL targeting staging/<uuid>_ablation_poster.png.",
         detail:
-          "Using its ECS task IAM role, BFF generates a SigV4 presigned PUT URL restricted to the exact S3 object key and Content-Type, and returns it to the SPA.",
+          "Using its Lambda IAM execution role, BFF generates a SigV4 presigned PUT URL restricted to the exact S3 object key and Content-Type, and returns it to the SPA.",
         protocol: "S3 Presign",
         latencyMs: 18,
         activeNodes: ["bff", "s3", "spa"],
@@ -789,9 +789,9 @@ X-Forwarded-Proto: https`,
       {
         id: "img-3",
         title: "Direct Browser PUT to Amazon S3",
-        summary: "Browser streams the 2.4 MB PNG directly to S3 PapersBucket, bypassing WAF & ALB.",
+        summary: "Browser streams the 2.4 MB PNG directly to S3 PapersBucket, bypassing Lambda payload caps.",
         detail:
-          "The React SPA uploads raw binary bytes directly to S3 over HTTPS. This avoids API Gateway / ALB payload caps and keeps ECS Fargate memory flat even under concurrent uploads.",
+          "The React SPA uploads raw binary bytes directly to S3 over HTTPS. This avoids Lambda Function URL payload limits and keeps BFF compute usage near zero even under concurrent uploads.",
         protocol: "Direct S3 PUT",
         latencyMs: 260,
         activeNodes: ["spa", "s3"],
@@ -1071,10 +1071,10 @@ data: {
     steps: [
       {
         id: "ask-1",
-        title: "Stream Question via WAFv2 & Edge BFF",
+        title: "Stream Question via CloudFront & Lambda BFF",
         summary: "SPA opens POST /api/invocations/stream with Bearer JWT, session_id, and optional attached images.",
         detail:
-          "AWS WAFv2 + ALB forward the SSE stream (with 20s keepalives) to Edge BFF, which verifies the Cognito RS256 JWT and invokes Bedrock AgentCore Runtime over IAM SigV4.",
+          "CloudFront routes /api/* over HTTPS to the Lambda Function URL (RESPONSE_STREAM) running FastAPI via Lambda Web Adapter, which verifies the Cognito RS256 JWT and invokes PUBLIC Bedrock AgentCore Runtime over IAM SigV4.",
         protocol: "HTTPS SSE + SigV4",
         latencyMs: 42,
         activeNodes: ["spa", "waf_alb", "bff", "runtime"],
@@ -1372,7 +1372,7 @@ data: {
       {
         id: "dl-1",
         title: "User Request Routed to AgentCore Runtime",
-        summary: "SPA streams the discovery request through WAFv2 + Edge BFF to the Main Agent.",
+        summary: "SPA streams the discovery request through CloudFront + Serverless Edge BFF to the Main Agent.",
         detail:
           "Edge BFF authenticates the Cognito JWT and invokes Bedrock AgentCore Runtime via IAM SigV4 with SSE streaming enabled so every MCP search and download step appears live in the UI activity feed.",
         protocol: "SSE + IAM SigV4",

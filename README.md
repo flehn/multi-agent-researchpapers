@@ -8,17 +8,17 @@ Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) 
 
 ```mermaid
 flowchart TB
-    subgraph Edge["Client, Auth & Edge Layer"]
+    subgraph Edge["Client, Auth & Serverless Edge Layer"]
         UI["React SPA (CloudFront + CF Function SPA Rewrite + S3 OAC)\nFeed · Chat · Papers · Stealth Admin Console (Admins Only)"]
         Cognito["Amazon Cognito\nOAuth 2.0 PKCE · Self-Signup · admin Group\nAuto-Logout on Token Expiry"]
-        WAF["AWS WAFv2 + ALB"]
-        BFF["Edge BFF (ECS Fargate ARM64, 512 CPU / 2048 MiB, HA min=2 in prod)\nRS256 JWKS Auth · Admin Role Guards · SSE Keepalives\nPresigned S3 URLs · Ownership Guards"]
+        FnUrl["Lambda Function URL\nHTTPS · RESPONSE_STREAM · Zero Idle Cost"]
+        BFF["Serverless Edge BFF (AWS Lambda ARM64, 1769 MiB · Lambda Web Adapter)\nRS256 JWKS Auth · Admin Role Guards · SSE Streaming\nPresigned S3 URLs · Ownership Guards"]
     end
 
-    subgraph Compute["Amazon Bedrock AgentCore Runtime (ARM64, In-VPC) & Async Workers"]
+    subgraph Compute["Amazon Bedrock AgentCore Runtime (ARM64, PUBLIC · 180s Idle) & Async Workers"]
         Runtime["Strands VLM Main Agent (paper_agent)\nAgentSkills · search_papers · read_paper · save_paper\npresent_answer · LocalStagingWorkspace · notebook · python_repl"]
         SQS["Amazon SQS (IngestionQueue + DLQ)\nAsync Batch Ingestion · Reference Crawl · Async Fact Extraction"]
-        Worker["Batch Ingestion Worker (AWS Lambda Python 3.12)\nDedup · Bounded Crawl Dispatch · extract_facts"]
+        Worker["Batch Ingestion Worker (AWS Lambda Python 3.12)\nDedup · Bounded Crawl Dispatch · extract_facts · StopRuntimeSession"]
         KeepAlive["Qdrant Keep-Alive (EventBridge rate 3 days -> Lambda)\nPrevents Qdrant Cloud Free Tier 7-day suspension"]
     end
 
@@ -36,7 +36,7 @@ flowchart TB
     end
 
     UI <-->|"PKCE Sign-in / Sign-up / Logout"| Cognito
-    UI -->|"/api/* (Bearer JWT + SSE)"| WAF --> BFF
+    UI -->|"/api/* (HTTPS Bearer JWT + SSE)"| FnUrl --> BFF
     UI -.->|"Direct PUT (presigned URL)"| S3
     BFF -->|"Verify RS256 JWKS"| Cognito
     BFF -->|"InvokeAgentRuntime (IAM SigV4)\nask / ingest_staged / ingest_link / extract_facts"| Runtime
@@ -49,7 +49,7 @@ flowchart TB
     Runtime -->|"Hybrid Search & Indexing (HTTPS API Key)"| SearchEngine
     Runtime -->|"Full PDF / image read & session state"| AgentDDB
     Runtime -->|"Enqueue async extract_facts"| SQS
-    SQS --> Worker -->|"InvokeAgentRuntime (IAM SigV4)"| Runtime
+    SQS --> Worker -->|"InvokeAgentRuntime + StopRuntimeSession (IAM SigV4)"| Runtime
     KeepAlive -->|"POST /points/count (every 3 days)"| SearchEngine
     AgentDDB -->|"Offload >380 KB"| S3
     Runtime -->|"Write execution traces"| TracesDDB
@@ -61,18 +61,19 @@ flowchart TB
 ```
 
 > **Configurable toggles** (in `infra/cdk.json` / `infra/config.py`):
+> - **Serverless Edge BFF** (`bff_compute_mode=lambda` by default, 1769 MiB ARM64 Docker Lambda + AWS Lambda Web Adapter + Function URL `RESPONSE_STREAM` behind CloudFront, `nat_gateways=0`, `agentcore_network_mode=PUBLIC`, 180s AgentCore idle timeout); set `-c bff_compute_mode=ecs -c enable_waf=true -c nat_gateways=1` to run the always-on ECS Fargate + ALB + WAFv2 edge tier instead.
 > - **Hybrid search engine** (`search_engine_backend=qdrant` by default) using Qdrant Cloud (`INT8` HNSW dense + IDF sparse hybrid search, `on_disk_payload=true`, API key via AWS Secrets Manager, plus an EventBridge `rate(3 days)` keep-alive Lambda outside VPC); set `-c search_engine_backend=dynamodb` for local dev without an external search engine.
-> - **Async SQS ingestion & fact extraction** (`enable_async_ingestion=true`, `ASYNC_FACT_EXTRACTION=true`) with DLQ and bounded reference crawling (`crawl_max_depth=1`, `crawl_max_papers=200`, `crawl_max_refs_per_paper=200`, `crawl_max_active_jobs=2`).
+> - **Async SQS ingestion & fact extraction** (`enable_async_ingestion=true`, `ASYNC_FACT_EXTRACTION=true`) with DLQ, immediate `StopRuntimeSession` cleanup, and bounded reference crawling (`crawl_max_depth=1`, `crawl_max_papers=200`, `crawl_max_refs_per_paper=200`, `crawl_max_active_jobs=2`).
 > - **Isolated Python REPL sandbox** (`SANDBOX_BACKEND=agentcore|docker|ssh`) using AgentCore Code Interpreter, Docker, or SSH.
 
 ---
 
 ## How It Works
 
-1. **Auth, Edge & Direct Uploads**:
+1. **Auth, Serverless Edge & Direct Uploads**:
    - The React SPA is served via CloudFront + S3 OAC with a **CloudFront Function (`VIEWER_REQUEST`)** attached strictly to the default S3 SPA behavior so extensionless deep links (`/feed`, `/chat`, `/papers`, `/admin`) rewrite to `/index.html` while `/api/*` HTTP 401/403/404 responses pass through untouched.
    - Authentication uses **Amazon Cognito OAuth 2.0 Authorization Code + PKCE** (with self-signup, optional TOTP MFA, Cognito `admin` group, and automatic logout on token expiry).
-   - The **Edge BFF** (ECS Fargate ARM64, 512 CPU / 2048 MiB, min 2 tasks in prod behind CloudFront + WAFv2 + ALB) cryptographically verifies Cognito RS256 JWTs via JWKS, enforces per-user ownership checks on jobs and deletions, gates internal ops endpoints strictly to admins (returning HTTP 404 to non-admins), issues presigned S3 upload URLs (`POST /api/papers/upload-url`), emits SSE keepalives, and invokes AgentCore Runtime over IAM SigV4.
+   - The **Serverless Edge BFF** (FastAPI ARM64 container on AWS Lambda, 1769 MiB, 15-minute timeout, AWS Lambda Web Adapter in `RESPONSE_STREAM` mode behind CloudFront `/api/*`) cryptographically verifies Cognito RS256 JWTs via JWKS, enforces per-user ownership checks on jobs and deletions, gates internal ops endpoints strictly to admins (returning HTTP 404 to non-admins), issues presigned S3 upload URLs (`POST /api/papers/upload-url`), streams SSE chunks with keepalives, and invokes `PUBLIC` AgentCore Runtime over IAM SigV4 with zero idle compute cost.
 
 2. **Unified Multimodal Paper Ingestion, Async Fact Extraction & Bounded Discovery**:
    - Every URL, direct upload, or S3 staged upload is screened by **`gemini-decision-2`** (ingestion gatekeeper) and evaluated by the multimodal VLM agent.
