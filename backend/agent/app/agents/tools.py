@@ -714,14 +714,24 @@ def build_ingestion_tools(
         tool_context: ToolContext,
         query: str = "",
         doi: str = "",
+        url: str = "",
     ) -> str:
-        """Search legitimate open-access repositories (OpenAlex, arXiv) for an open PDF URL."""
+        """Search legitimate open-access repositories and official scholarly APIs (OpenAlex, NCBI PMC, EuropePMC, medRxiv/bioRxiv, arXiv) for full-text PDF or JATS XML."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
-        results = await search_open_access_pdf(
-            query=query.strip() or None,
-            doi=doi.strip() or None,
-            http_client=http_client,
-        )
+        effective_url = url.strip() or original_url.strip() or None
+        search_kwargs: dict[str, Any] = {
+            "query": query.strip() or None,
+            "doi": doi.strip() or None,
+            "http_client": http_client,
+        }
+        if effective_url:
+            search_kwargs["url"] = effective_url
+        try:
+            results = await search_open_access_pdf(**search_kwargs)
+        except TypeError:
+            # Backward compatibility for test monkeypatches that omit the `url` kwarg.
+            search_kwargs.pop("url", None)
+            results = await search_open_access_pdf(**search_kwargs)
         wm.record_trace(
             "paper_agent",
             "tool",
@@ -734,9 +744,12 @@ def build_ingestion_tools(
         if not wm.get("saved_paper_ids") and staging_state.get("latest_key"):
             latest_key = str(staging_state["latest_key"])
             staged = staged_papers.get(latest_key)
-            if staged and getattr(staged["doc"].metadata, "has_raw_pdf", False):
+            if staged and (
+                getattr(staged["doc"].metadata, "has_raw_pdf", False)
+                or staged.get("method") == "xml"
+            ):
                 payload["reminder"] = (
-                    f"A valid PDF is already downloaded and staged as paper_key='{latest_key}' "
+                    f"A valid full-text paper is already downloaded and staged as paper_key='{latest_key}' "
                     f"('{staged['doc'].metadata.title}'). Stop searching and call "
                     f"save_paper(paper_key='{latest_key}', ...) immediately."
                 )
@@ -848,7 +861,11 @@ def build_ingestion_tools(
             if doi.strip() and not doc.metadata.doi:
                 doc.metadata.doi = doi.strip()
             paper_key = str(doc.metadata.paper_id)
-            method = "pdf" if doc.metadata.has_raw_pdf else "html"
+            method = (
+                "pdf"
+                if doc.metadata.has_raw_pdf
+                else ("xml" if doc.metadata.content_type == "application/xml" else "html")
+            )
             stash_paths: dict[str, str] | None = None
             if stash_workspace is not None:
                 try:

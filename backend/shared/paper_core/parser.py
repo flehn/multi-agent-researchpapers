@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import uuid
@@ -26,6 +27,7 @@ MAX_VISUAL_ASSETS_PER_PAPER = 16
 MIN_EXTRACTED_IMAGE_WIDTH = 120
 MIN_EXTRACTED_IMAGE_HEIGHT = 100
 MAX_VISUAL_ASSET_BYTES = 3 * 1024 * 1024  # 3 MB per extracted visual asset
+MIN_JATS_BODY_CHARS = 800
 _FIGURE_CAPTION_RE = re.compile(
     r"(?:^|\n)\s*(?:Figure|Fig\.?|Chart|Graph|Diagram|Table)\s*\d+[A-Za-z]?(?![)])\s*[:.\-–—\s]\s*[^\n]{4,240}",
     re.IGNORECASE,
@@ -53,6 +55,42 @@ PAYWALL_KEYWORDS = (
     "rent or buy",
     "paywall",
 )
+BOT_CHALLENGE_KEYWORDS = (
+    "client challenge",
+    "checking your browser",
+    "just a moment",
+    "verify you are human",
+    "enable javascript and cookies",
+    "attention required! | cloudflare",
+    "ddos protection by cloudflare",
+    "browser verification",
+)
+# Known publisher/portal web hosts that frequently serve JS anti-bot challenges or 403s
+# to programmatic HTTP fetches; ranked after direct open repositories and official OA APIs.
+_WAF_BLOCKED_WEB_HOSTS = (
+    "academic.oup.com",
+    "bjsm.bmj.com",
+    "bmj.com",
+    "link.springer.com",
+    "springer.com",
+    "nature.com",
+    "biomedcentral.com",
+    "tandfonline.com",
+    "wiley.com",
+    "sciencedirect.com",
+    "elsevier.com",
+    "pmc.ncbi.nlm.nih.gov",
+    "europepmc.org",
+    "pubmed.ncbi.nlm.nih.gov",
+)
+_PMC_ID_RE = re.compile(r"\bPMC(\d+)\b", re.IGNORECASE)
+_PMC_URL_RE = re.compile(r"pmc/articles/(?:PMC)?(\d+)", re.IGNORECASE)
+_PUBMED_URL_RE = re.compile(r"pubmed\.ncbi\.nlm\.nih\.gov/(\d+)", re.IGNORECASE)
+_PDF_URL_HINT_RE = re.compile(
+    r"(?:\.pdf(?:$|[?#])|/pdf(?:/|$|[?#])|/track/pdf/|blobtype=pdf|pdf=render)",
+    re.IGNORECASE,
+)
+_DOI_CLEAN_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 
 
 def validate_http_url(url: str) -> str:
@@ -627,6 +665,288 @@ def _extract_plain_text(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
     return title, _split_into_logical_pages(text)
 
 
+def _xml_local_tag(elem: ET.Element) -> str:
+    tag = elem.tag
+    if isinstance(tag, str) and "}" in tag:
+        return tag.rsplit("}", 1)[-1].lower()
+    return str(tag).lower()
+
+
+def _xml_clean_text(elem: ET.Element | None) -> str:
+    if elem is None:
+        return ""
+    raw = "".join(elem.itertext())
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _is_jats_xml(raw_bytes: bytes, content_type: str | None = None) -> bool:
+    """Return True when raw_bytes looks like a PMC/JATS XML or NCBI XML error document."""
+    head = raw_bytes[:2048].lstrip().lower()
+    if any(
+        marker in head
+        for marker in (
+            b"<pmc-articleset",
+            b"<article ",
+            b"<article>",
+            b"<jats:article",
+            b"dtd-version=",
+            b"<eerrorresult",
+        )
+    ):
+        return True
+    ct = (content_type or "").split(";")[0].strip().lower()
+    return ct in {"application/xml", "text/xml"} and any(
+        marker in head for marker in (b"<article", b"<pmc-articleset", b"<error>", b"<eerrorresult")
+    )
+
+
+def _format_jats_table(table_wrap: ET.Element) -> str:
+    """Render a JATS <table-wrap> element into readable plain/Markdown text."""
+    parts: list[str] = []
+    label = _xml_clean_text(next((c for c in table_wrap if _xml_local_tag(c) == "label"), None))
+    caption_el = next((c for c in table_wrap if _xml_local_tag(c) == "caption"), None)
+    caption = _xml_clean_text(caption_el)
+    header = " ".join(p for p in (label, caption) if p).strip()
+    if header:
+        parts.append(header)
+
+    rows: list[list[str]] = []
+    for elem in table_wrap.iter():
+        if _xml_local_tag(elem) == "tr":
+            cells = [
+                _xml_clean_text(c).replace("|", "/")
+                for c in elem
+                if _xml_local_tag(c) in {"th", "td"}
+            ]
+            if any(cells):
+                rows.append(cells)
+
+    if rows:
+        col_count = max(len(r) for r in rows)
+        normalized = [r + [""] * (col_count - len(r)) for r in rows]
+        md_lines = [
+            "| " + " | ".join(normalized[0]) + " |",
+            "| " + " | ".join(["---"] * col_count) + " |",
+        ]
+        for row in normalized[1:]:
+            md_lines.append("| " + " | ".join(row) + " |")
+        parts.append("\n".join(md_lines))
+    return "\n".join(parts).strip()
+
+
+def _append_jats_section(sec: ET.Element, out: list[str]) -> None:
+    """Recursively extract headings, paragraphs, figures, and tables from a JATS <sec>."""
+    for child in sec:
+        tag = _xml_local_tag(child)
+        if tag == "title":
+            heading = _xml_clean_text(child)
+            if heading:
+                out.append(heading)
+        elif tag == "p":
+            para = _xml_clean_text(child)
+            if para:
+                out.append(para)
+        elif tag == "sec":
+            _append_jats_section(child, out)
+        elif tag == "table-wrap":
+            tbl = _format_jats_table(child)
+            if tbl:
+                out.append(tbl)
+        elif tag == "fig":
+            label = _xml_clean_text(next((c for c in child if _xml_local_tag(c) == "label"), None))
+            cap = _xml_clean_text(next((c for c in child if _xml_local_tag(c) == "caption"), None))
+            fig_line = " ".join(p for p in (label, cap) if p).strip()
+            if fig_line:
+                out.append(fig_line)
+        elif tag == "list":
+            items = [
+                f"- {_xml_clean_text(li)}"
+                for li in child
+                if _xml_local_tag(li) == "list-item" and _xml_clean_text(li)
+            ]
+            if items:
+                out.append("\n".join(items))
+
+
+def _extract_jats_xml(raw_bytes: bytes) -> tuple[str | None, list[PaperPage]]:
+    """Parse PMC / bioRxiv / medRxiv / EuropePMC JATS XML into structured PaperPages.
+
+    Strictly requires a substantive full-text ``<body>`` so abstract-only or embargoed
+    PMC records are never mistaken for full papers.
+    """
+    try:
+        root = ET.fromstring(raw_bytes)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid XML document: {exc}") from exc
+
+    if _xml_local_tag(root) in {"error", "eerrorresult"} or any(
+        _xml_local_tag(el) == "error" for el in root
+    ):
+        raise ValueError("PMC XML endpoint returned an error instead of an article.")
+
+    article = root
+    if _xml_local_tag(root) != "article":
+        found = next((el for el in root.iter() if _xml_local_tag(el) == "article"), None)
+        if found is None:
+            raise ValueError("XML document does not contain a JATS <article> element.")
+        article = found
+
+    body_el = next((el for el in article.iter() if _xml_local_tag(el) == "body"), None)
+    if body_el is None:
+        raise ValueError("PMC/JATS XML does not contain open-access full text (abstract/metadata only).")
+
+    body_blocks: list[str] = []
+    _append_jats_section(body_el, body_blocks)
+    body_text_len = sum(len(b) for b in body_blocks)
+    if body_text_len < MIN_JATS_BODY_CHARS:
+        raise ValueError("PMC/JATS XML body is too short to be a full-text research paper.")
+
+    title: str | None = None
+    for el in article.iter():
+        if _xml_local_tag(el) == "article-title":
+            cand = _xml_clean_text(el)
+            if cand:
+                title = cand
+                break
+
+    authors: list[str] = []
+    for contrib in article.iter():
+        if _xml_local_tag(contrib) == "contrib" and contrib.attrib.get("contrib-type", "author") == "author":
+            surname = _xml_clean_text(next((e for e in contrib.iter() if _xml_local_tag(e) == "surname"), None))
+            given = _xml_clean_text(next((e for e in contrib.iter() if _xml_local_tag(e) == "given-names"), None))
+            collab = _xml_clean_text(next((e for e in contrib.iter() if _xml_local_tag(e) == "collab"), None))
+            full_name = " ".join(p for p in (given, surname) if p).strip() or collab
+            if full_name and full_name not in authors:
+                authors.append(full_name)
+        if len(authors) >= 25:
+            break
+
+    journal = _xml_clean_text(next((e for e in article.iter() if _xml_local_tag(e) == "journal-title"), None))
+    pub_year = ""
+    for pub_date in article.iter():
+        if _xml_local_tag(pub_date) == "pub-date":
+            yr = _xml_clean_text(next((e for e in pub_date if _xml_local_tag(e) == "year"), None))
+            if yr.isdigit():
+                pub_year = yr
+                break
+
+    doi_val = ""
+    pmcid_val = ""
+    for aid in article.iter():
+        if _xml_local_tag(aid) == "article-id":
+            id_type = (aid.attrib.get("pub-id-type") or "").lower()
+            val = _xml_clean_text(aid)
+            if id_type == "doi" and not doi_val:
+                doi_val = val
+            elif id_type in {"pmc", "pmcid"} and not pmcid_val:
+                pmcid_val = val if val.upper().startswith("PMC") else f"PMC{val}"
+
+    sections: list[str] = []
+    header_lines: list[str] = []
+    if title:
+        header_lines.append(title)
+    if authors:
+        header_lines.append("Authors: " + ", ".join(authors))
+    meta_bits = [
+        b
+        for b in (
+            journal,
+            pub_year,
+            f"DOI: {doi_val}" if doi_val else "",
+            pmcid_val,
+        )
+        if b
+    ]
+    if meta_bits:
+        header_lines.append(" | ".join(meta_bits))
+    if header_lines:
+        sections.append("\n".join(header_lines))
+
+    abstract_el = next((e for e in article.iter() if _xml_local_tag(e) == "abstract"), None)
+    if abstract_el is not None:
+        abs_blocks: list[str] = []
+        _append_jats_section(abstract_el, abs_blocks)
+        if abs_blocks:
+            sections.append("Abstract\n\n" + "\n\n".join(abs_blocks))
+
+    sections.extend(body_blocks)
+
+    ref_list_el = next((e for e in article.iter() if _xml_local_tag(e) == "ref-list"), None)
+    if ref_list_el is not None:
+        ref_lines: list[str] = []
+        for idx, ref in enumerate(
+            (el for el in ref_list_el if _xml_local_tag(el) == "ref"),
+            start=1,
+        ):
+            ref_text = _xml_clean_text(ref)
+            if ref_text:
+                ref_lines.append(f"[{idx}] {ref_text}")
+            if len(ref_lines) >= 250:
+                break
+        if ref_lines:
+            sections.append("REFERENCES\n\n" + "\n".join(ref_lines))
+
+    full_text = "\n\n".join(sections)
+    return title, _split_into_logical_pages(full_text)
+
+
+def _is_bot_challenge_page(
+    status_code: int,
+    title: str | None,
+    body_text: str,
+) -> bool:
+    """Return True when an HTTP response is an anti-bot/JS verification interstitial."""
+    if status_code == 203:
+        return True
+    low_title = (title or "").strip().lower()
+    if any(
+        kw in low_title
+        for kw in ("client challenge", "checking your browser", "just a moment", "access denied", "attention required")
+    ):
+        return True
+    if len(body_text) < 2500:
+        low_body = body_text.lower()
+        if any(kw in low_body for kw in BOT_CHALLENGE_KEYWORDS):
+            return True
+    return False
+
+
+def _is_waf_web_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == blocked or host.endswith(f".{blocked}") for blocked in _WAF_BLOCKED_WEB_HOSTS)
+
+
+def _normalize_pmcid(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    text = str(raw).strip()
+    m = _PMC_ID_RE.search(text)
+    if m:
+        return f"PMC{m.group(1)}"
+    m_url = _PMC_URL_RE.search(text)
+    if m_url:
+        return f"PMC{m_url.group(1)}"
+    if text.isdigit():
+        return f"PMC{text}"
+    return None
+
+
+def _normalize_doi(raw: str | None) -> str:
+    if not raw:
+        return ""
+    cleaned = _DOI_CLEAN_RE.sub("", str(raw).strip())
+    return cleaned.strip(" .;,/)")
+
+
+def _extract_pmid_from_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    m = _PUBMED_URL_RE.search(url)
+    return m.group(1) if m else None
+
+
 MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB inline image limit
 
 
@@ -660,6 +980,8 @@ def _infer_content_type(filename: str, content_type: str | None, raw_bytes: byte
         return "image/png"
     if img_fmt == "jpeg":
         return "image/jpeg"
+    if _is_jats_xml(raw_bytes, content_type):
+        return "application/xml"
     if ct in {"text/html", "application/xhtml+xml"} or lower_name.endswith((".html", ".htm")):
         return "text/html"
     if lower_name.endswith(".md"):
@@ -678,7 +1000,7 @@ def parse_paper_bytes(
     paper_id: str | None = None,
     tenant_id: str = "default",
 ) -> PaperDocument:
-    """Prepare raw PDF, PNG/JPEG image, HTML, Markdown, or plain-text bytes as a PaperDocument.
+    """Prepare raw PDF, PNG/JPEG image, JATS XML, HTML, Markdown, or plain-text bytes as a PaperDocument.
 
     PDFs extract page-numbered text via PyMuPDF for full-body chunked RAG indexing AND preserve
     raw PDF bytes for Gemini 4 Neon's native multimodal encoder (figures, tables, equations).
@@ -706,6 +1028,11 @@ def parse_paper_bytes(
                 f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MB inline image limit."
             )
         page_count = 1
+    elif resolved_ct == "application/xml" and _is_jats_xml(raw_bytes, content_type):
+        detected_title, pages = _extract_jats_xml(raw_bytes)
+        page_count = len(pages)
+        if not pages:
+            raise ValueError("No readable text could be extracted from PMC/JATS XML document.")
     elif resolved_ct == "text/html":
         detected_title, pages = _extract_html(raw_bytes)
         page_count = len(pages)
@@ -822,6 +1149,23 @@ async def inspect_url_metadata(
     for tag in soup(["script", "style", "noscript"]):
         tag.decompose()
     body_text = _normalize_whitespace(soup.get_text(separator="\n"))
+    if _is_bot_challenge_page(response.status_code, title, body_text):
+        return {
+            "url": final_url,
+            "status_code": response.status_code,
+            "content_type": content_type or "text/html",
+            "is_pdf": False,
+            "title": title,
+            "doi": doi,
+            "pdf_candidates": [],
+            "blocked_by_challenge": True,
+            "paywall_detected": False,
+            "reason": (
+                f"HTTP {response.status_code} browser/anti-bot challenge page ('{title or 'blocked'}'). "
+                "Use lookup_open_access_pdf with the paper's DOI/title/URL instead of scraping this web page."
+            ),
+        }
+
     lower_body = body_text.lower()
     paywall_hits = [kw for kw in PAYWALL_KEYWORDS if kw in lower_body]
 
@@ -834,6 +1178,7 @@ async def inspect_url_metadata(
         "doi": doi,
         "citation_pdf_url": citation_pdf_url,
         "pdf_candidates": pdf_candidates[:10],
+        "blocked_by_challenge": False,
         "paywall_detected": bool(paywall_hits) and not pdf_candidates,
         "paywall_signals": paywall_hits,
         "text_length": len(body_text),
@@ -841,14 +1186,70 @@ async def inspect_url_metadata(
     }
 
 
+_RELIABLE_DIRECT_PDF_HOSTS = (
+    "arxiv.org",
+    "export.arxiv.org",
+    "medrxiv.org",
+    "biorxiv.org",
+    "openreview.net",
+    "aclanthology.org",
+    "proceedings.mlr.press",
+    "proceedings.neurips.cc",
+    "papers.nips.cc",
+)
+
+
+def _is_reliable_direct_pdf_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    return any(host == good or host.endswith(f".{good}") for good in _RELIABLE_DIRECT_PDF_HOSTS)
+
+
+def _rank_oa_candidates(candidates: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Rank OA candidates by empirical download reliability.
+
+    Order:
+    0. Reliable open preprint/proceedings PDFs (arXiv, medRxiv, bioRxiv, OpenReview, etc.)
+    1. Official programmatic full-text XML APIs (NCBI PMC E-utilities, medRxiv/bioRxiv XML)
+    2. Other open/institutional repository PDFs (fallback when no preprint/PMC API exists)
+    3. Known WAF/bot-challenge publisher web PDFs (last-resort fallback)
+    """
+    seen: set[str] = set()
+    scored: list[tuple[int, int, dict[str, str]]] = []
+    for idx, cand in enumerate(candidates):
+        url = (cand.get("pdf_url") or "").strip()
+        if not url:
+            continue
+        norm_url = url.rstrip("/").lower()
+        if norm_url in seen:
+            continue
+        seen.add(norm_url)
+
+        fmt = cand.get("format") or "pdf"
+        if fmt == "jats_xml":
+            priority = 1
+        elif _is_reliable_direct_pdf_host(url):
+            priority = 0
+        elif _is_waf_web_host(url):
+            priority = 3
+        else:
+            priority = 2
+        scored.append((priority, idx, cand))
+
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in scored[:8]]
+
+
 async def search_open_access_pdf(
     *,
     query: str | None = None,
     doi: str | None = None,
+    url: str | None = None,
     timeout: float = 20.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> list[dict[str, str]]:
-    """Search legitimate open-access repositories (OpenAlex & arXiv) for a PDF URL."""
+    """Search legitimate open-access repositories and official scholarly APIs for full-text PDF or JATS XML."""
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(
         follow_redirects=True,
@@ -856,36 +1257,176 @@ async def search_open_access_pdf(
         headers={"User-Agent": "paper-qa-agent/1.0"},
     )
     candidates: list[dict[str, str]] = []
+    cleaned_doi = _normalize_doi(doi)
+    discovered_pmcid: str | None = _normalize_pmcid(url) or _normalize_pmcid(query)
+    discovered_pmid: str | None = _extract_pmid_from_url(url)
+    discovered_title: str = (query or "").strip()
+
     try:
-        # 1. OpenAlex lookup by DOI or title (free, no API key required)
-        if doi or query:
-            oa_url = (
-                f"https://api.openalex.org/works/https://doi.org/{doi.strip()}"
-                if doi
-                else "https://api.openalex.org/works"
-            )
-            params = None if doi else {"search": query, "per-page": 3}
+        # 1. OpenAlex lookup by DOI, PMID, or title (collect ALL OA locations + PMCID, not just best_oa_location)
+        if cleaned_doi or discovered_pmid or query:
+            if cleaned_doi:
+                oa_url = f"https://api.openalex.org/works/https://doi.org/{cleaned_doi}"
+                params: dict[str, Any] | None = None
+            elif discovered_pmid:
+                oa_url = f"https://api.openalex.org/works/pmid:{discovered_pmid}"
+                params = None
+            else:
+                oa_url = "https://api.openalex.org/works"
+                params = {"search": query, "per-page": 3}
             try:
                 resp = await client.get(oa_url, params=params)
                 if resp.status_code == 200:
                     data = resp.json()
-                    works = [data] if doi else data.get("results", [])
+                    works = [data] if (cleaned_doi or discovered_pmid) else data.get("results", [])
                     for work in works:
+                        if not isinstance(work, dict):
+                            continue
+                        work_title = str(work.get("title") or "").strip()
+                        if work_title and not discovered_title:
+                            discovered_title = work_title
+                        ids = work.get("ids") or {}
+                        if not cleaned_doi and ids.get("doi"):
+                            cleaned_doi = _normalize_doi(str(ids["doi"]))
+                        work_pmcid = _normalize_pmcid(ids.get("pmcid"))
+                        if work_pmcid and not discovered_pmcid:
+                            discovered_pmcid = work_pmcid
+
                         oa = work.get("open_access") or {}
                         best = work.get("best_oa_location") or {}
-                        pdf_url = best.get("pdf_url") or oa.get("oa_url")
-                        if pdf_url:
+                        raw_urls: list[tuple[str, str]] = []
+                        if best.get("pdf_url"):
+                            raw_urls.append(("openalex", str(best["pdf_url"])))
+                        if oa.get("oa_url"):
+                            raw_urls.append(("openalex", str(oa["oa_url"])))
+                        for loc in work.get("locations") or []:
+                            if not isinstance(loc, dict):
+                                continue
+                            loc_pdf = loc.get("pdf_url")
+                            loc_land = str(loc.get("landing_page_url") or "")
+                            if not work_pmcid and "pmc" in loc_land.lower():
+                                loc_pmc = _normalize_pmcid(loc_land)
+                                if loc_pmc:
+                                    work_pmcid = loc_pmc
+                                    if not discovered_pmcid:
+                                        discovered_pmcid = loc_pmc
+                            if loc_pdf:
+                                src_obj = loc.get("source")
+                                src_name = (
+                                    str(src_obj.get("display_name") or "openalex").strip()
+                                    if isinstance(src_obj, dict)
+                                    else "openalex"
+                                )
+                                raw_urls.append((f"openalex:{src_name}", str(loc_pdf)))
+
+                        for src_label, cand_url in raw_urls:
                             candidates.append(
                                 {
-                                    "source": "openalex",
-                                    "title": str(work.get("title") or ""),
-                                    "pdf_url": str(pdf_url),
+                                    "source": src_label,
+                                    "title": work_title,
+                                    "pdf_url": cand_url,
+                                    "format": "pdf",
+                                }
+                            )
+                        if work_pmcid:
+                            candidates.append(
+                                {
+                                    "source": "ncbi_pmc_xml",
+                                    "title": work_title or discovered_title,
+                                    "pdf_url": (
+                                        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+                                        f"?db=pmc&id={work_pmcid}&retmode=xml"
+                                    ),
+                                    "format": "jats_xml",
+                                    "pmcid": work_pmcid,
                                 }
                             )
             except Exception:
                 pass
 
-        # 2. arXiv Atom API lookup by title/query (free, no API key required)
+        # 2. EuropePMC REST search fallback when PMCID was not found via OpenAlex (DOI or PMID)
+        if not discovered_pmcid and (cleaned_doi or discovered_pmid):
+            epmc_query = f'DOI:"{cleaned_doi}"' if cleaned_doi else f"EXT_ID:{discovered_pmid}"
+            try:
+                resp = await client.get(
+                    "https://www.ebi.ac.uk/europepmc/webservices/rest/search",
+                    params={"query": epmc_query, "format": "json", "resultType": "lite", "pageSize": 1},
+                )
+                if resp.status_code == 200:
+                    hits = (resp.json().get("resultList") or {}).get("result") or []
+                    if hits and isinstance(hits[0], dict):
+                        hit = hits[0]
+                        hit_pmcid = _normalize_pmcid(hit.get("pmcid"))
+                        if hit_pmcid and (hit.get("isOpenAccess") == "Y" or hit.get("inEPMC") == "Y"):
+                            discovered_pmcid = hit_pmcid
+                            hit_title = str(hit.get("title") or discovered_title).strip()
+                            candidates.append(
+                                {
+                                    "source": "ncbi_pmc_xml",
+                                    "title": hit_title,
+                                    "pdf_url": (
+                                        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+                                        f"?db=pmc&id={hit_pmcid}&retmode=xml"
+                                    ),
+                                    "format": "jats_xml",
+                                    "pmcid": hit_pmcid,
+                                }
+                            )
+            except Exception:
+                pass
+
+        # 3. Direct NCBI PMC XML candidate if PMCID was passed in URL/query and not yet added
+        if discovered_pmcid and not any(c.get("pmcid") == discovered_pmcid for c in candidates):
+            candidates.append(
+                {
+                    "source": "ncbi_pmc_xml",
+                    "title": discovered_title,
+                    "pdf_url": (
+                        "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+                        f"?db=pmc&id={discovered_pmcid}&retmode=xml"
+                    ),
+                    "format": "jats_xml",
+                    "pmcid": discovered_pmcid,
+                }
+            )
+
+        # 4. bioRxiv / medRxiv official API for 10.1101/ preprint DOIs
+        if cleaned_doi.startswith("10.1101/") and not any(
+            "biorxiv.org" in c.get("pdf_url", "") or "medrxiv.org" in c.get("pdf_url", "")
+            for c in candidates
+        ):
+            for server in ("medrxiv", "biorxiv"):
+                try:
+                    resp = await client.get(f"https://api.biorxiv.org/details/{server}/{cleaned_doi}")
+                    if resp.status_code == 200:
+                        col = resp.json().get("collection") or []
+                        if col and isinstance(col[-1], dict):
+                            latest = col[-1]
+                            ver = str(latest.get("version") or "1").strip()
+                            pre_title = str(latest.get("title") or discovered_title).strip()
+                            candidates.append(
+                                {
+                                    "source": server,
+                                    "title": pre_title,
+                                    "pdf_url": f"https://www.{server}.org/content/{cleaned_doi}v{ver}.full.pdf",
+                                    "format": "pdf",
+                                }
+                            )
+                            jats_url = str(latest.get("jatsxml") or "").strip()
+                            if jats_url:
+                                candidates.append(
+                                    {
+                                        "source": f"{server}_xml",
+                                        "title": pre_title,
+                                        "pdf_url": jats_url,
+                                        "format": "jats_xml",
+                                    }
+                                )
+                            break
+                except Exception:
+                    continue
+
+        # 5. arXiv Atom API lookup by title/query (free, no API key required)
         if query:
             try:
                 resp = await client.get(
@@ -911,6 +1452,7 @@ async def search_open_access_pdf(
                                     "source": "arxiv",
                                     "title": re.sub(r"\s+", " ", entry_title),
                                     "pdf_url": pdf_link,
+                                    "format": "pdf",
                                 }
                             )
             except Exception:
@@ -919,7 +1461,7 @@ async def search_open_access_pdf(
         if owns_client:
             await client.aclose()
 
-    return candidates
+    return _rank_oa_candidates(candidates)
 
 
 async def fetch_and_parse_url(
@@ -940,17 +1482,50 @@ async def fetch_and_parse_url(
     )
     try:
         response = await client.get(target_url)
+        # Respect NCBI E-utilities 3 req/s rate limit cleanly under concurrent batch workers.
+        if (
+            response.status_code == 429
+            and (urlparse(target_url).hostname or "").lower() == "eutils.ncbi.nlm.nih.gov"
+        ):
+            await asyncio.sleep(0.6)
+            response = await client.get(target_url)
         response.raise_for_status()
         raw_bytes = response.content
         if len(raw_bytes) > MAX_DOWNLOAD_BYTES:
             raise ValueError(f"Paper exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes).")
         content_type = response.headers.get("content-type")
+        status_code = response.status_code
     finally:
         if owns_client:
             await client.aclose()
 
+    ct_base = (content_type or "").split(";")[0].strip().lower()
+    is_html_resp = ct_base in {"text/html", "application/xhtml+xml"} or (
+        not raw_bytes[:1024].lstrip().startswith(b"%PDF")
+        and not _is_jats_xml(raw_bytes, content_type)
+        and b"<html" in raw_bytes[:1024].lower()
+    )
+    if is_html_resp:
+        html_preview = raw_bytes[:32_000].decode("utf-8", errors="replace")
+        soup = BeautifulSoup(html_preview, "html.parser")
+        page_title = soup.title.string.strip() if soup.title and soup.title.string else None
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        body_preview = _normalize_whitespace(soup.get_text(separator="\n"))
+        if _is_bot_challenge_page(status_code, page_title, body_preview):
+            raise ValueError(
+                f"URL returned an anti-bot/browser challenge page ('{page_title or 'blocked'}') "
+                "instead of the research paper. Try another open-access mirror or API candidate."
+            )
+        if _PDF_URL_HINT_RE.search(target_url) and len(body_preview) < 4000:
+            raise ValueError(
+                "PDF URL returned a short HTML page instead of a valid %PDF document."
+            )
+
     parsed_url = urlparse(target_url)
     filename = parsed_url.path.rstrip("/").rsplit("/", 1)[-1] or "paper"
+    if _is_jats_xml(raw_bytes, content_type) and not filename.lower().endswith(".xml"):
+        filename = f"{filename}.xml"
     doc = parse_paper_bytes(
         raw_bytes,
         filename=filename,

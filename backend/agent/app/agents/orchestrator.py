@@ -2368,7 +2368,16 @@ class AgentSystemFactory:
             except Exception:
                 pre_info = None
 
-            if pre_info is not None and not pre_info.get("is_pdf"):
+            if pre_info is not None and pre_info.get("blocked_by_challenge"):
+                oa_hits = await search_open_access_pdf(
+                    query=(title or str(pre_info.get("title") or "")).strip() or None,
+                    doi=str(pre_info.get("doi") or "").strip() or None,
+                    url=cleaned_url,
+                    http_client=http_client,
+                )
+                if oa_hits:
+                    oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+            elif pre_info is not None and not pre_info.get("is_pdf"):
                 preview_blob = (
                     f"URL: {cleaned_url}\n"
                     f"Title: {pre_info.get('title') or ''}\n"
@@ -2413,12 +2422,13 @@ class AgentSystemFactory:
                     oa_hits = await search_open_access_pdf(
                         query=str(pre_info.get("title") or "").strip() or None,
                         doi=str(pre_info.get("doi") or "").strip() or None,
+                        url=cleaned_url,
                         http_client=http_client,
                     )
                     if oa_hits:
                         oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
                     else:
-                        msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/arXiv."
+                        msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/PMC/arXiv."
                         self._save_trace(
                             self._build_trace_record(
                                 wm,
@@ -3874,7 +3884,23 @@ class AgentSystemFactory:
             except Exception:
                 pre_info = None
 
-            if pre_info is not None and not pre_info.get("is_pdf"):
+            if pre_info is not None and pre_info.get("blocked_by_challenge"):
+                yield {
+                    "type": "stage",
+                    "stage": "screening",
+                    "progress": 40,
+                    "message": "Publisher/portal challenge detected — resolving open-access mirror...",
+                    "timestamp_ms": int(time.time() * 1000),
+                }
+                oa_hits = await search_open_access_pdf(
+                    query=(title or str(pre_info.get("title") or "")).strip() or None,
+                    doi=str(pre_info.get("doi") or "").strip() or None,
+                    url=cleaned_url,
+                    http_client=http_client,
+                )
+                if oa_hits:
+                    oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
+            elif pre_info is not None and not pre_info.get("is_pdf"):
                 yield {
                     "type": "stage",
                     "stage": "screening",
@@ -3942,18 +3968,19 @@ class AgentSystemFactory:
                         "type": "stage",
                         "stage": "screening",
                         "progress": 42,
-                        "message": "Checking OpenAlex & arXiv for open-access PDF...",
+                        "message": "Checking OpenAlex, PMC & arXiv for open-access full text...",
                         "timestamp_ms": int(time.time() * 1000),
                     }
                     oa_hits = await search_open_access_pdf(
                         query=str(pre_info.get("title") or "").strip() or None,
                         doi=str(pre_info.get("doi") or "").strip() or None,
+                        url=cleaned_url,
                         http_client=http_client,
                     )
                     if oa_hits:
                         oa_hint_url = str(oa_hits[0].get("pdf_url") or "").strip() or None
                     else:
-                        msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/arXiv."
+                        msg = f"{gate_decision.reason} No open-access PDF found on OpenAlex/PMC/arXiv."
                         self._save_trace(
                             self._build_trace_record(
                                 wm,

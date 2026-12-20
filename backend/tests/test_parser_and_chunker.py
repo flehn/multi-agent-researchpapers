@@ -213,3 +213,233 @@ def test_structural_chunker_preserves_sections_overlap_and_exceeds_old_cap() -> 
         len(set(a.text.split()[-12:]) & set(b.text.split()[:30])) >= 3
         for a, b in same_page_pairs
     )
+
+
+def _sample_pmc_jats_xml() -> bytes:
+    body_para = (
+        "In a systematic review and meta-analysis of 49 randomized controlled trials "
+        "involving 1,863 healthy adults performing resistance exercise training, dietary "
+        "protein supplementation significantly augmented changes in fat-free mass and "
+        "one-repetition maximum strength. Breakpoint regression indicated that fat-free "
+        "mass gains plateaued around 1.62 g/kg/day with an upper confidence interval near "
+        "2.2 g/kg/day across resistance-trained and untrained cohorts. "
+    ) * 4
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<pmc-articleset><article>"
+        "<front><journal-meta><journal-title-group>"
+        "<journal-title>British Journal of Sports Medicine</journal-title>"
+        "</journal-title-group></journal-meta>"
+        "<article-meta>"
+        '<article-id pub-id-type="doi">10.1136/bjsports-2017-097608</article-id>'
+        '<article-id pub-id-type="pmc">5867436</article-id>'
+        "<title-group><article-title>Protein supplementation and resistance training</article-title></title-group>"
+        '<contrib-group><contrib contrib-type="author"><name>'
+        "<surname>Morton</surname><given-names>Robert W</given-names>"
+        "</name></contrib></contrib-group>"
+        "<pub-date><year>2018</year></pub-date>"
+        "<abstract><p>Dietary protein augments resistance training gains in muscle mass.</p></abstract>"
+        "</article-meta></front>"
+        "<body>"
+        f"<sec><title>Results</title><p>{body_para}</p>"
+        "<table-wrap><label>Table 1</label><caption><p>Summary of pooled effects</p></caption>"
+        "<table><thead><tr><th>Outcome</th><th>Effect</th></tr></thead>"
+        "<tbody><tr><td>Fat-free mass</td><td>+0.30 kg</td></tr></tbody></table>"
+        "</table-wrap>"
+        "<fig><label>Figure 1</label><caption><p>Breakpoint dose-response curve.</p></caption></fig>"
+        "</sec>"
+        "</body>"
+        "<back><ref-list><ref><mixed-citation>Tagawa et al. 2020 Dose-response review.</mixed-citation></ref></ref-list></back>"
+        "</article></pmc-articleset>"
+    ).encode()
+
+
+def test_parse_pmc_jats_xml_extracts_full_text_tables_and_rejects_abstract_only() -> None:
+    xml_bytes = _sample_pmc_jats_xml()
+    doc = parse_paper_bytes(
+        xml_bytes,
+        filename="efetch.fcgi.xml",
+        source_type="link",
+        source_ref="https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC5867436&retmode=xml",
+        content_type="text/xml; charset=UTF-8",
+    )
+    assert doc.metadata.content_type == "application/xml"
+    assert doc.metadata.has_raw_pdf is False
+    assert doc.metadata.title == "Protein supplementation and resistance training"
+    full = doc.full_text
+    assert "Robert W Morton" in full
+    assert "British Journal of Sports Medicine | 2018 | DOI: 10.1136/bjsports-2017-097608 | PMC5867436" in full
+    assert "| Outcome | Effect |" in full
+    assert "| Fat-free mass | +0.30 kg |" in full
+    assert "Figure 1 Breakpoint dose-response curve." in full
+    assert "REFERENCES" in full
+    assert "Tagawa et al. 2020" in full
+
+    abstract_only_xml = (
+        b"<pmc-articleset><article><front><article-meta>"
+        b"<title-group><article-title>Embargoed Paper</article-title></title-group>"
+        b"<abstract><p>Only abstract is available.</p></abstract>"
+        b"</article-meta></front></article></pmc-articleset>"
+    )
+    with pytest.raises(ValueError, match="abstract/metadata only"):
+        parse_paper_bytes(abstract_only_xml, filename="stub.xml", content_type="application/xml")
+
+    error_xml = b"<eErrorResult><ERROR>Invalid PMC ID</ERROR></eErrorResult>"
+    with pytest.raises(ValueError, match="error"):
+        parse_paper_bytes(error_xml, filename="err.xml", content_type="application/xml")
+
+
+@pytest.mark.asyncio
+async def test_bot_challenge_detection_and_fetch_rejection() -> None:
+    from paper_core.parser import fetch_and_parse_url
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "pubmed.ncbi.nlm.nih.gov" in url:
+            return httpx.Response(
+                203,
+                content=b"<html><head><title>Checking your browser...</title></head><body>Checking your browser... Please wait.</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        if "jissn.biomedcentral.com/track/pdf" in url:
+            return httpx.Response(
+                200,
+                content=b"<html><head><title>Client Challenge</title></head><body>Client Challenge: enable JavaScript and cookies.</body></html>",
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        info = await inspect_url_metadata(
+            "https://pubmed.ncbi.nlm.nih.gov/26500462/",
+            http_client=client,
+        )
+        assert info["blocked_by_challenge"] is True
+        assert info["paywall_detected"] is False
+
+        with pytest.raises(ValueError, match="anti-bot/browser challenge"):
+            await fetch_and_parse_url(
+                "https://jissn.biomedcentral.com/track/pdf/10.1186/s12970-015-0100-0",
+                http_client=client,
+            )
+
+
+@pytest.mark.asyncio
+async def test_search_open_access_pdf_ranks_repo_and_pmc_above_waf_publishers() -> None:
+    from paper_core.parser import fetch_and_parse_url
+
+    efetch_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal efetch_calls
+        url = str(request.url)
+        if "api.openalex.org/works/https://doi.org/10.1007/s40279-025-02285-4" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Dietary Recommendations for Athletes",
+                    "ids": {"pmcid": "https://www.ncbi.nlm.nih.gov/pmc/articles/12513969"},
+                    "best_oa_location": {
+                        "pdf_url": "https://link.springer.com/content/pdf/10.1007/s40279-025-02285-4.pdf"
+                    },
+                    "locations": [
+                        {
+                            "source": {"display_name": "Sports Medicine"},
+                            "pdf_url": "https://link.springer.com/content/pdf/10.1007/s40279-025-02285-4.pdf",
+                        },
+                        {
+                            "source": {"display_name": "Leeds Beckett Repository"},
+                            "pdf_url": "https://eprints.leedsbeckett.ac.uk/id/eprint/12325/1/paper.pdf",
+                        },
+                    ],
+                },
+            )
+        if "api.openalex.org/works/https://doi.org/10.1101/2020.02.21.20026252" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Dose-response protein meta-analysis",
+                    "best_oa_location": {
+                        "pdf_url": "https://academic.oup.com/nutritionreviews/article-pdf/79/1/66/nuaa104.pdf"
+                    },
+                    "locations": [],
+                },
+            )
+        if "api.biorxiv.org/details/medrxiv/10.1101/2020.02.21.20026252" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "collection": [
+                        {
+                            "title": "Dose-response protein meta-analysis",
+                            "version": "2",
+                            "jatsxml": "https://www.medrxiv.org/content/early/2020/06/17/2020.02.21.20026252.source.xml",
+                        }
+                    ]
+                },
+            )
+        if "ebi.ac.uk/europepmc/webservices/rest/search" in url and request.url.params.get("query") == "EXT_ID:26500462":
+            return httpx.Response(
+                200,
+                json={
+                    "resultList": {
+                        "result": [
+                            {
+                                "pmcid": "PMC4617900",
+                                "isOpenAccess": "Y",
+                                "title": "High protein diet 3.4 g/kg/d",
+                            }
+                        ]
+                    }
+                },
+            )
+        if "eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi" in url:
+            efetch_calls += 1
+            if efetch_calls == 1:
+                return httpx.Response(429, content=b"Too Many Requests")
+            return httpx.Response(
+                200,
+                content=_sample_pmc_jats_xml(),
+                headers={"content-type": "text/xml; charset=UTF-8"},
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        # 1. Official NCBI PMC XML ranked #1, institutional repo PDF #2, WAF publisher PDF #3
+        hits = await search_open_access_pdf(
+            doi="10.1007/s40279-025-02285-4",
+            http_client=client,
+        )
+        assert [h["pdf_url"] for h in hits] == [
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=PMC12513969&retmode=xml",
+            "https://eprints.leedsbeckett.ac.uk/id/eprint/12325/1/paper.pdf",
+            "https://link.springer.com/content/pdf/10.1007/s40279-025-02285-4.pdf",
+        ]
+
+        # 2. medRxiv 10.1101 DOI resolves medRxiv PDF + XML ahead of Oxford Academic 403
+        preprint_hits = await search_open_access_pdf(
+            doi="10.1101/2020.02.21.20026252",
+            http_client=client,
+        )
+        assert preprint_hits[0]["source"] == "medrxiv"
+        assert preprint_hits[0]["pdf_url"].endswith("10.1101/2020.02.21.20026252v2.full.pdf")
+        assert preprint_hits[1]["source"] == "medrxiv_xml"
+        assert preprint_hits[-1]["pdf_url"].startswith("https://academic.oup.com/")
+
+        # 3. PubMed URL (with or without trailing slash) resolves PMCID via EuropePMC fallback
+        for pubmed_url in (
+            "https://pubmed.ncbi.nlm.nih.gov/26500462/",
+            "https://pubmed.ncbi.nlm.nih.gov/26500462",
+        ):
+            pubmed_hits = await search_open_access_pdf(url=pubmed_url, http_client=client)
+            assert len(pubmed_hits) == 1
+            assert pubmed_hits[0]["pmcid"] == "PMC4617900"
+            assert "eutils.ncbi.nlm.nih.gov" in pubmed_hits[0]["pdf_url"]
+
+        # 4. fetch_and_parse_url retries once on NCBI 429 and parses JATS XML cleanly
+        doc, _raw, fname = await fetch_and_parse_url(pubmed_hits[0]["pdf_url"], http_client=client)
+        assert efetch_calls == 2
+        assert fname.endswith(".xml")
+        assert doc.metadata.content_type == "application/xml"
+        assert doc.metadata.char_count > 800
+
