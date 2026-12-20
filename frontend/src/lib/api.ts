@@ -2524,7 +2524,7 @@ export interface RagEvalBm25Index {
   managed_by?: string;
   lexical_version: string;
   load_latency_ms: number;
-  opensearch_stats?: Record<string, unknown>;
+  search_engine_stats?: Record<string, unknown>;
   parameters: {
     k1?: number;
     b?: number;

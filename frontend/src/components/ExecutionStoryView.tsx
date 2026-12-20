@@ -200,7 +200,7 @@ export function getRetrievalSloThresholdMs(backend: string | undefined): {
   label: string;
 } {
   const b = (backend || "dynamodb").toLowerCase();
-  if (b.includes("opensearch") || b.includes("qdrant")) {
+  if (b.includes("qdrant")) {
     return { thresholdMs: 100, label: "100 ms" };
   }
   return { thresholdMs: 1500, label: "1.5 s" };
@@ -304,9 +304,9 @@ export function describeRerankerStatus(
     };
   }
   return {
-    label: "Cohere Rerank v3.5",
+    label: "Hybrid RRF (Qdrant)",
     tone: "ok",
-    detail: "Default Bedrock Cohere Rerank v3.5 with embedding fallback.",
+    detail: "Qdrant Cloud native Reciprocal Rank Fusion (INT8 HNSW dense + IDF sparse).",
   };
 }
 
