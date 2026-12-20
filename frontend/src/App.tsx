@@ -1644,12 +1644,12 @@ export function App() {
           accessToken={accessToken}
           cognitoReady={cognitoReady}
           onRequireAuth={() => setView("login")}
-          onOpenPaper={(pid, page) => {
+          onOpenPaper={(pid, page, quote) => {
             if (isGuest) {
               setView("login");
               return;
             }
-            openPaperAtPage(pid, page);
+            openPaperAtPage(pid, page, quote);
           }}
           onAskAgentAboutFact={(fact: FeedFactCard) => {
             if (isGuest) {
