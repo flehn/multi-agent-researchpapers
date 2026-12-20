@@ -1,18 +1,57 @@
+use std::error::Error as StdError;
 use std::time::Duration;
 
-use aws_sdk_bedrockagentcore::primitives::Blob;
+use aws_config::SdkConfig;
+use aws_config::stalled_stream_protection::StalledStreamProtectionConfig;
+use aws_config::timeout::TimeoutConfig;
 use aws_sdk_bedrockagentcore::Client as AgentCoreSdkClient;
+use aws_sdk_bedrockagentcore::primitives::Blob;
 use axum::body::Body;
 use axum::http::header;
 use axum::response::Response;
 use bytes::Bytes;
 use futures::stream::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::ddb_storage::now_ms;
 use crate::error::{ApiError, ApiResult};
+
+/// Build an AgentCore SDK client config suitable for long-lived SSE streams.
+///
+/// AWS SDK for Rust enables stalled-stream protection by default with a 5-second grace period,
+/// which aborts SSE streams whenever AgentCore pauses >5s between chunks (e.g. parsing/cropping
+/// PDFs, initializing MCP tools, or waiting for an LLM turn). Disabling stalled-stream protection
+/// here keeps SSE streams open while `read_timeout` still bounds genuinely hung connections.
+pub fn build_agentcore_client_config(
+    sdk_config: &SdkConfig,
+    read_timeout_s: u64,
+) -> aws_sdk_bedrockagentcore::Config {
+    let timeouts = TimeoutConfig::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(read_timeout_s.max(30)))
+        .build();
+    aws_sdk_bedrockagentcore::config::Builder::from(sdk_config)
+        .timeout_config(timeouts)
+        .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
+        .build()
+}
+
+/// Format an error together with its causal source chain so opaque wrapper messages
+/// (such as `ByteStreamError`'s bare `"streaming error"`) include the underlying reason.
+pub fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(cause) = current {
+        let msg = cause.to_string();
+        if !msg.is_empty() && parts.last().map(|p| p != &msg).unwrap_or(true) {
+            parts.push(msg);
+        }
+        current = cause.source();
+    }
+    parts.join(": ")
+}
 
 /// Normalize a session ID to Bedrock AgentCore's [33..256] character requirement.
 pub fn normalize_runtime_session_id(session_id: Option<&str>) -> String {
@@ -63,13 +102,25 @@ impl AgentCoreProxy {
             .payload(Blob::new(body))
             .send()
             .await
-            .map_err(|e| ApiError::bad_gateway(format!("AgentCore Runtime invocation failed: {e}")))?;
+            .map_err(|e| {
+                let detail = format_error_chain(&e);
+                tracing::error!(
+                    session_id = %runtime_session_id,
+                    error = %detail,
+                    "AgentCore Runtime sync invocation failed"
+                );
+                ApiError::bad_gateway(format!("AgentCore Runtime invocation failed: {detail}"))
+            })?;
 
-        let collected = out
-            .response
-            .collect()
-            .await
-            .map_err(|e| ApiError::bad_gateway(format!("AgentCore response read failed: {e}")))?;
+        let collected = out.response.collect().await.map_err(|e| {
+            let detail = format_error_chain(&e);
+            tracing::error!(
+                session_id = %runtime_session_id,
+                error = %detail,
+                "AgentCore Runtime sync response read failed"
+            );
+            ApiError::bad_gateway(format!("AgentCore response read failed: {detail}"))
+        })?;
         let bytes = collected.into_bytes();
         let text = String::from_utf8_lossy(&bytes);
         let decoded = serde_json::from_str::<Value>(&text)
@@ -122,8 +173,14 @@ impl AgentCoreProxy {
                         match res {
                             Ok(o) => break o,
                             Err(e) => {
+                                let detail = format_error_chain(&e);
+                                tracing::error!(
+                                    session_id = %runtime_session_id,
+                                    error = %detail,
+                                    "AgentCore Runtime streaming start failed"
+                                );
                                 let frame = sse_error_frame(
-                                    &format!("AgentCore Runtime streaming failed: {e}"),
+                                    &format!("AgentCore Runtime streaming failed: {detail}"),
                                     &runtime_session_id,
                                 );
                                 let _ = tx.send(Bytes::from(frame)).await;
@@ -172,8 +229,14 @@ impl AgentCoreProxy {
                         }
                     }
                     Err(e) => {
+                        let detail = format_error_chain(&e);
+                        tracing::error!(
+                            session_id = %runtime_session_id,
+                            error = %detail,
+                            "AgentCore Runtime JSON response stream interrupted"
+                        );
                         let frame = sse_error_frame(
-                            &format!("AgentCore Runtime stream interrupted: {e}"),
+                            &format!("AgentCore Runtime stream interrupted: {detail}"),
                             &runtime_session_id,
                         );
                         let _ = tx.send(Bytes::from(frame)).await;
@@ -192,8 +255,14 @@ impl AgentCoreProxy {
                                 }
                             }
                             Some(Err(e)) => {
+                                let detail = format_error_chain(&e);
+                                tracing::error!(
+                                    session_id = %runtime_session_id,
+                                    error = %detail,
+                                    "AgentCore Runtime SSE stream interrupted"
+                                );
                                 let frame = sse_error_frame(
-                                    &format!("AgentCore Runtime stream interrupted: {e}"),
+                                    &format!("AgentCore Runtime stream interrupted: {detail}"),
                                     &runtime_session_id,
                                 );
                                 let _ = tx.send(Bytes::from(frame)).await;
@@ -281,3 +350,80 @@ pub fn batch_job_sse_response(job: Value) -> Response {
     });
     sse_response_from_receiver(rx)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct InnerErr(&'static str);
+
+    impl fmt::Display for InnerErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl StdError for InnerErr {}
+
+    #[derive(Debug)]
+    struct WrapperErr {
+        msg: &'static str,
+        source: InnerErr,
+    }
+
+    impl fmt::Display for WrapperErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl StdError for WrapperErr {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.source)
+        }
+    }
+
+    #[test]
+    fn agentcore_client_config_disables_stalled_stream_protection() {
+        let sdk = SdkConfig::builder()
+            .behavior_version(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new("eu-north-1"))
+            .build();
+        let conf = build_agentcore_client_config(&sdk, 300);
+
+        let ssp = conf
+            .stalled_stream_protection()
+            .expect("stalled_stream_protection must be explicitly configured");
+        assert!(
+            !ssp.is_enabled(),
+            "stalled-stream protection must be disabled for long-lived SSE streams"
+        );
+        let timeouts = conf
+            .timeout_config()
+            .expect("timeout_config must be configured");
+        assert_eq!(timeouts.connect_timeout(), Some(Duration::from_secs(10)));
+        assert_eq!(timeouts.read_timeout(), Some(Duration::from_secs(300)));
+
+        // Lower bound guard still enforces >= 30s read_timeout.
+        let clamped = build_agentcore_client_config(&sdk, 5);
+        assert_eq!(
+            clamped.timeout_config().and_then(|t| t.read_timeout()),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn format_error_chain_includes_nested_cause() {
+        let err = WrapperErr {
+            msg: "streaming error",
+            source: InnerErr("minimum throughput was specified at 1 B/s, but 0 B/s was observed"),
+        };
+        assert_eq!(
+            format_error_chain(&err),
+            "streaming error: minimum throughput was specified at 1 B/s, but 0 B/s was observed"
+        );
+    }
+}
+

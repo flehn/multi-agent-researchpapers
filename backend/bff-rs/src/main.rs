@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_config::BehaviorVersion;
-use aws_config::timeout::TimeoutConfig;
 use aws_sdk_bedrockagentcore::Client as AgentCoreSdkClient;
 use aws_sdk_cloudwatchlogs::Client as LogsClient;
 use aws_sdk_cognitoidentityprovider::Client as CognitoClient;
@@ -15,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
 
-use paper_qa_bff::agentcore::AgentCoreProxy;
+use paper_qa_bff::agentcore::{AgentCoreProxy, build_agentcore_client_config};
 use paper_qa_bff::auth::{CognitoJwtVerifier, SlidingWindowRateLimiter};
 use paper_qa_bff::config::{BffConfig, SecretResolver};
 use paper_qa_bff::ddb_storage::{AdminService, AgentStorageClient, SessionsClient};
@@ -41,17 +40,7 @@ async fn main() {
 
     let region = aws_config::Region::new(cfg.aws_region.clone());
     let shared_aws = aws_config::defaults(BehaviorVersion::latest())
-        .region(region.clone())
-        .load()
-        .await;
-
-    let agentcore_timeouts = TimeoutConfig::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(cfg.bff_read_timeout_s))
-        .build();
-    let agentcore_aws = aws_config::defaults(BehaviorVersion::latest())
         .region(region)
-        .timeout_config(agentcore_timeouts)
         .load()
         .await;
 
@@ -79,7 +68,8 @@ async fn main() {
     };
     let logs = Some(LogsClient::new(&shared_aws));
 
-    let agentcore_sdk = AgentCoreSdkClient::new(&agentcore_aws);
+    let agentcore_cfg = build_agentcore_client_config(&shared_aws, cfg.bff_read_timeout_s);
+    let agentcore_sdk = AgentCoreSdkClient::from_conf(agentcore_cfg);
     let agentcore = Arc::new(AgentCoreProxy::new(
         agentcore_sdk,
         cfg.agent_runtime_arn.clone(),
