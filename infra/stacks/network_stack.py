@@ -114,5 +114,18 @@ class NetworkStack(Stack):
             "Allow HTTP 8080 ingress from Application Load Balancer",
         )
 
+        # Retain legacy VPC/SG cross-stack exports during Phase 1 so AgentCore (PUBLIC)
+        # and Edge (Lambda Function URL) can release their imports first; removed in Phase 2
+        # alongside nat_gateways=0.
+        if config.nat_gateways > 0:
+            self.export_value(self.agentcore_sg.security_group_id)
+            self.export_value(self.alb_sg.security_group_id)
+            self.export_value(self.bff_sg.security_group_id)
+            self.export_value(self.vpc.vpc_id)
+            for subnet in self.vpc.private_subnets:
+                self.export_value(subnet.subnet_id)
+            for subnet in self.vpc.public_subnets:
+                self.export_value(subnet.subnet_id)
+
         CfnOutput(self, "VpcId", value=self.vpc.vpc_id)
         CfnOutput(self, "BffSecurityGroupId", value=self.bff_sg.security_group_id)
