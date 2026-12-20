@@ -303,6 +303,10 @@ class AgentCoreStack(Stack):
             ),
             authorizer_configuration=authorizer_config,
             network_configuration=network_config,
+            lifecycle_configuration=bedrockagentcore.CfnRuntime.LifecycleConfigurationProperty(
+                idle_runtime_session_timeout=config.agentcore_idle_session_timeout_sec,
+                max_lifetime=config.agentcore_max_lifetime_sec,
+            ),
             environment_variables=runtime_env,
         )
 
@@ -383,7 +387,10 @@ class AgentCoreStack(Stack):
             self.batch_ingestion_worker.add_to_role_policy(
                 iam.PolicyStatement(
                     sid="InvokeAgentCoreRuntime",
-                    actions=["bedrock-agentcore:InvokeAgentRuntime"],
+                    actions=[
+                        "bedrock-agentcore:InvokeAgentRuntime",
+                        "bedrock-agentcore:StopRuntimeSession",
+                    ],
                     resources=[
                         self.runtime.attr_agent_runtime_arn,
                         f"{self.runtime.attr_agent_runtime_arn}/*",

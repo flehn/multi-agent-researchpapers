@@ -32,7 +32,6 @@ def prod_templates() -> dict[str, Template]:
             "environment": "prod",
             "enable_frontend": True,
             "enable_alb": True,
-            "enable_waf": True,
             "enable_async_ingestion": True,
             "agent_image_uri": TEST_AGENT_IMAGE,
             "bff_image_uri": TEST_BFF_IMAGE,
@@ -98,7 +97,11 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
         "AWS::BedrockAgentCore::Runtime",
         {
             "ProtocolConfiguration": "HTTP",
-            "NetworkConfiguration": Match.object_like({"NetworkMode": "VPC"}),
+            "NetworkConfiguration": {"NetworkMode": "PUBLIC"},
+            "LifecycleConfiguration": {
+                "IdleRuntimeSessionTimeout": 180,
+                "MaxLifetime": 3600,
+            },
             "AuthorizerConfiguration": Match.absent(),
             "EnvironmentVariables": Match.object_like(
                 {
@@ -203,7 +206,16 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                                 "Sid": "WorkerCatalogDedupRead",
                                 "Action": ["dynamodb:GetItem", "dynamodb:Query"],
                             }
-                        )
+                        ),
+                        Match.object_like(
+                            {
+                                "Sid": "InvokeAgentCoreRuntime",
+                                "Action": [
+                                    "bedrock-agentcore:InvokeAgentRuntime",
+                                    "bedrock-agentcore:StopRuntimeSession",
+                                ],
+                            }
+                        ),
                     ]
                 )
             }
@@ -226,87 +238,50 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     )
 
     edge_tpl = prod_templates["paper-qa-prod-edge"]
-    edge_tpl.resource_count_is("AWS::ElasticLoadBalancingV2::LoadBalancer", 1)
-    edge_tpl.resource_count_is("AWS::ECS::Service", 1)
-    edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 1)
-    edge_tpl.has_resource_properties(
-        "AWS::WAFv2::WebACL",
-        {
-            "Rules": Match.array_with(
-                [
-                    Match.object_like({"Name": "AWSManagedRulesAmazonIpReputationList"}),
-                    Match.object_like({"Name": "BlockScannerPaths"}),
-                    Match.object_like(
-                        {
-                            "Name": "RateLimitUnauthenticatedPerIp",
-                            "Priority": 5,
-                            "Action": {"Block": {"CustomResponse": {"ResponseCode": 429}}},
-                            "Statement": {
-                                "RateBasedStatement": {
-                                    "Limit": 100,
-                                    "EvaluationWindowSec": 60,
-                                    "AggregateKeyType": "FORWARDED_IP",
-                                    "ForwardedIPConfig": {
-                                        "HeaderName": "X-Forwarded-For",
-                                        "FallbackBehavior": "MATCH",
-                                    },
-                                    "ScopeDownStatement": {
-                                        "NotStatement": {
-                                            "Statement": {
-                                                "ByteMatchStatement": {
-                                                    "FieldToMatch": {
-                                                        "SingleHeader": {"Name": "authorization"}
-                                                    },
-                                                    "PositionalConstraint": "STARTS_WITH",
-                                                    "SearchString": "bearer ",
-                                                    "TextTransformations": [
-                                                        {"Priority": 0, "Type": "LOWERCASE"}
-                                                    ],
-                                                }
-                                            }
-                                        }
-                                    },
-                                }
-                            },
-                        }
-                    ),
-                    Match.object_like(
-                        {
-                            "Name": "RateLimitPerIp",
-                            "Priority": 6,
-                            "Action": {"Block": {"CustomResponse": {"ResponseCode": 429}}},
-                            "Statement": {
-                                "RateBasedStatement": {
-                                    "Limit": 2000,
-                                    "EvaluationWindowSec": 300,
-                                    "AggregateKeyType": "FORWARDED_IP",
-                                    "ForwardedIPConfig": {
-                                        "HeaderName": "X-Forwarded-For",
-                                        "FallbackBehavior": "MATCH",
-                                    },
-                                }
-                            },
-                        }
-                    ),
-                ]
-            )
-        },
-    )
+    edge_tpl.resource_count_is("AWS::ElasticLoadBalancingV2::LoadBalancer", 0)
+    edge_tpl.resource_count_is("AWS::ECS::Service", 0)
+    edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 0)
     edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
+    edge_tpl.resource_count_is("AWS::Lambda::Url", 1)
     edge_tpl.has_resource_properties(
-        "AWS::ECS::TaskDefinition",
+        "AWS::Lambda::Function",
         {
-            "Cpu": "512",
-            "Memory": "2048",
+            "FunctionName": "paper-qa-prod-bff",
+            "PackageType": "Image",
+            "Architectures": ["arm64"],
+            "MemorySize": 1536,
+            "Timeout": 900,
         },
     )
-    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
-    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
-    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    edge_tpl.has_resource_properties(
+        "AWS::Lambda::Url",
+        {
+            "AuthType": "NONE",
+            "InvokeMode": "RESPONSE_STREAM",
+        },
+    )
+    edge_tpl.has_resource_properties(
+        "AWS::Logs::LogGroup",
+        {
+            "LogGroupName": "/aws/lambda/paper-qa-prod-bff",
+            "RetentionInDays": 30,
+        },
+    )
+    bff_fns = edge_tpl.find_resources("AWS::Lambda::Function")
+    bff_fn = next(
+        fn for fn in bff_fns.values() if fn["Properties"].get("FunctionName") == "paper-qa-prod-bff"
+    )
+    bff_env = bff_fn["Properties"]["Environment"]["Variables"]
+    assert "AWS_REGION" not in bff_env  # Reserved by AWS Lambda runtime
+    assert bff_env["BFF_COMPUTE_MODE"] == "lambda"
+    assert bff_env["AWS_LWA_INVOKE_MODE"] == "response_stream"
+    assert bff_env["AWS_LWA_READINESS_CHECK_PATH"] == "/ping"
+    assert bff_env["AWS_LWA_PORT"] == "8080"
+    assert bff_env["BFF_LOG_GROUP_NAME"] == "/aws/lambda/paper-qa-prod-bff"
     assert "COGNITO_USER_POOL_ID" in bff_env
     assert bff_env["UNAUTH_RATE_LIMIT_PER_MIN"] == "100"
     assert bff_env["WAF_AUTHENTICATED_RATE_LIMIT"] == "2000"
-    assert bff_env["TRUSTED_PROXY_HOPS"] == "2"
+    assert bff_env["TRUSTED_PROXY_HOPS"] == "1"
     assert not any(k.startswith("RERANKER_") for k in bff_env)
     assert bff_env["SEARCH_ENGINE_BACKEND"] == "qdrant"
     assert "SEARCH_ENGINE_URL" in bff_env
@@ -319,21 +294,6 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert bff_env["CRAWL_MAX_ACTIVE_JOBS"] == "2"
     assert bff_env["ASYNC_FACT_EXTRACTION"] == "true"
     assert "INGESTION_QUEUE_URL" in bff_env
-    edge_tpl.has_resource_properties(
-        "AWS::ECS::Service",
-        {
-            "DesiredCount": 2,
-            "NetworkConfiguration": {
-                "AwsvpcConfiguration": Match.object_like(
-                    {"SecurityGroups": [Match.any_value()]}
-                )
-            },
-        },
-    )
-    edge_tpl.has_resource_properties(
-        "AWS::ApplicationAutoScaling::ScalableTarget",
-        {"MinCapacity": 2, "MaxCapacity": 10},
-    )
     edge_tpl.has_resource_properties(
         "AWS::IAM::Policy",
         {
@@ -351,10 +311,20 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                                                 [
                                                     "arn:",
                                                     {"Ref": "AWS::Partition"},
+                                                    ":logs:eu-north-1:123456789012:log-group:/aws/lambda/paper-qa-prod-bff:*",
+                                                ],
+                                            ]
+                                        },
+                                        {
+                                            "Fn::Join": [
+                                                "",
+                                                [
+                                                    "arn:",
+                                                    {"Ref": "AWS::Partition"},
                                                     ":logs:eu-north-1:123456789012:log-group:/aws/lambda/paper-qa-prod-batch-ingestion-worker:*",
                                                 ],
                                             ]
-                                        }
+                                        },
                                     ]
                                 ),
                             }
@@ -424,6 +394,7 @@ def test_dynamodb_search_backend_omits_qdrant_keepalive() -> None:
             "project_name": "paper-qa",
             "environment": "dev",
             "search_engine_backend": "dynamodb",
+            "bff_compute_mode": "ecs",
             "agent_image_uri": TEST_AGENT_IMAGE,
             "bff_image_uri": TEST_BFF_IMAGE,
         },
@@ -494,6 +465,7 @@ def test_edge_hardening_and_headless_mode_toggles() -> None:
             "enable_frontend": True,
             "enable_alb": True,
             "enable_waf": True,
+            "bff_compute_mode": "ecs",
             "origin_verify_secret": "cf-origin-secret-token",
             "cloudfront_prefix_list_id": "pl-3b927c52",
             "agent_image_uri": TEST_AGENT_IMAGE,
@@ -551,6 +523,7 @@ def test_waf_rate_limit_overrides_and_direct_alb_ip_mode() -> None:
             "enable_frontend": False,
             "enable_alb": True,
             "enable_waf": True,
+            "bff_compute_mode": "ecs",
             "waf_unauthenticated_rate_limit": 50,
             "waf_unauthenticated_rate_window_sec": 60,
             "waf_authenticated_rate_limit": 1500,
@@ -646,9 +619,11 @@ def test_admin_group_and_bff_admin_and_sqs_policies(prod_templates: dict[str, Te
             }
         },
     )
-    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
-    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
-    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    bff_fns = edge_tpl.find_resources("AWS::Lambda::Function")
+    bff_fn = next(
+        fn for fn in bff_fns.values() if fn["Properties"].get("FunctionName") == "paper-qa-prod-bff"
+    )
+    bff_env = bff_fn["Properties"]["Environment"]["Variables"]
     assert bff_env["ADMIN_GROUP_NAME"] == "admin"
     assert "INGESTION_DLQ_URL" in bff_env
 
@@ -703,11 +678,26 @@ def test_qdrant_backend_and_secret_wiring() -> None:
     )
 
     edge_tpl = stacks["paper-qa-prod-edge"]
-    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
-    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
-    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    bff_fns = edge_tpl.find_resources("AWS::Lambda::Function")
+    bff_fn = next(
+        fn for fn in bff_fns.values() if fn["Properties"].get("FunctionName") == "paper-qa-prod-bff"
+    )
+    bff_env = bff_fn["Properties"]["Environment"]["Variables"]
     assert bff_env["SEARCH_ENGINE_BACKEND"] == "qdrant"
     assert bff_env["SEARCH_ENGINE_URL"] == qdrant_url
     assert bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] == "prod_qdrant_api_key_research_papers"
+
+    # Verify serverless prod stacks have zero imports on paper-qa-prod-network (safe for NAT removal)
+    assert "paper-qa-prod-network:" not in json.dumps(agent_tpl.to_json())
+    assert "paper-qa-prod-network:" not in json.dumps(edge_tpl.to_json())
+
+    # Verify CloudFront /api/* uses ALL_VIEWER_EXCEPT_HOST_HEADER so Lambda Function URL accepts requests
+    dists = edge_tpl.find_resources("AWS::CloudFront::Distribution")
+    dist_cfg = next(iter(dists.values()))["Properties"]["DistributionConfig"]
+    api_behavior = next(
+        b for b in dist_cfg["CacheBehaviors"] if b["PathPattern"] == "/api/*"
+    )
+    assert api_behavior["OriginRequestPolicyId"] == "b689b0a8-53d0-40ab-baf2-68738e2966ac"
+
 
 

@@ -54,10 +54,14 @@ class PlatformConfig:
 
     max_azs: int = 2
     nat_gateways: int = 1
+    bff_compute_mode: str = "lambda"
+    bff_lambda_memory_mib: int = 1536
     bff_cpu: int = 512
     bff_memory_mib: int = 2048
     bff_min_capacity: int = 1
-    agentcore_network_mode: str = "VPC"
+    agentcore_network_mode: str = "PUBLIC"
+    agentcore_idle_session_timeout_sec: int = 180
+    agentcore_max_lifetime_sec: int = 3600
     model_provider: str = "openrouter"
     openrouter_model_id: str = "meta/muse-ember-1.1"
     gemini_model_id: str = "gemini-4-neon"
@@ -95,6 +99,14 @@ class PlatformConfig:
         return self.environment.lower() == "prod"
 
     @property
+    def use_lambda_bff(self) -> bool:
+        return self.enable_alb and self.bff_compute_mode == "lambda"
+
+    @property
+    def use_ecs_bff(self) -> bool:
+        return self.enable_alb and self.bff_compute_mode == "ecs"
+
+    @property
     def prefix(self) -> str:
         return f"{self.project_name}-{self.environment}"
 
@@ -113,6 +125,8 @@ class PlatformConfig:
         search_engine_backend = str(
             scope.node.try_get_context("search_engine_backend") or "qdrant"
         ).lower()
+        raw_bff_mode = str(scope.node.try_get_context("bff_compute_mode") or "lambda").strip().lower()
+        bff_compute_mode = raw_bff_mode if raw_bff_mode in {"lambda", "ecs"} else "lambda"
 
         valid_waf_windows = {60, 120, 300, 600}
         raw_unauth_window = int(
@@ -180,7 +194,19 @@ class PlatformConfig:
                 scope.node.try_get_context("enable_container_insights"), False
             ),
             max_azs=int(scope.node.try_get_context("max_azs") or (3 if is_prod else 2)),
-            nat_gateways=int(scope.node.try_get_context("nat_gateways") or (2 if is_prod else 1)),
+            nat_gateways=int(
+                scope.node.try_get_context("nat_gateways")
+                if scope.node.try_get_context("nat_gateways") is not None
+                else (2 if is_prod else 1)
+            ),
+            bff_compute_mode=bff_compute_mode,
+            bff_lambda_memory_mib=max(
+                512,
+                min(
+                    10240,
+                    int(scope.node.try_get_context("bff_lambda_memory_mib") or 1536),
+                ),
+            ),
             bff_cpu=int(scope.node.try_get_context("bff_cpu") or 512),
             bff_memory_mib=int(scope.node.try_get_context("bff_memory_mib") or 2048),
             bff_min_capacity=max(
@@ -191,8 +217,22 @@ class PlatformConfig:
                 ),
             ),
             agentcore_network_mode=str(
-                scope.node.try_get_context("agentcore_network_mode") or "VPC"
+                scope.node.try_get_context("agentcore_network_mode") or "PUBLIC"
             ).upper(),
+            agentcore_idle_session_timeout_sec=max(
+                60,
+                min(
+                    28800,
+                    int(scope.node.try_get_context("agentcore_idle_session_timeout_sec") or 180),
+                ),
+            ),
+            agentcore_max_lifetime_sec=max(
+                60,
+                min(
+                    28800,
+                    int(scope.node.try_get_context("agentcore_max_lifetime_sec") or 3600),
+                ),
+            ),
             model_provider=str(
                 scope.node.try_get_context("model_provider") or "openrouter"
             ).lower(),
