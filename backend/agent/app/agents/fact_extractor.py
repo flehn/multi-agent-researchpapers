@@ -121,9 +121,55 @@ _COVER_BOILERPLATE_RE = re.compile(
     r"(?:preprint\.?\s*under\s+review|arxiv:\s*\d{4}\.\d{4,5}|copyright\s*(?:©|\(c\))|"
     r"permission\s+to\s+make\s+digital|correspondence\s+to[:\s]|equal\s+contribution|"
     r"published\s+as\s+a\s+conference\s+paper|proceedings\s+of\s+the\s+\d+|"
-    r"all\s+rights\s+reserved|@[a-z0-9.-]+\.[a-z]{2,})",
+    r"all\s+rights\s+reserved|@[a-z0-9.-]+\.[a-z]{2,}|"
+    r"non-commercial\s+academic\s+license|mapi\s+research\s+trust|"
+    r"freely\s+available\s+for\s+non-funded\s+academic|without\s+copyright\s+restrictions|"
+    r"creative\s+commons\s+attribution\s+license|powered\s+by\s+tcpdf)",
     re.IGNORECASE,
 )
+
+# Pure methods/instrument description cues penalized during fallback quote extraction.
+_METHODS_INSTRUMENT_DESC_RE = re.compile(
+    r"\b(?:was\s+used\s+for\s+initial\s+screening|was\s+evaluated\s+using|"
+    r"assessed\s+sleep\s+quality\s+on\s+a|measured\s+emotional\s+states|"
+    r"evaluated\s+perceived\s+stress|screened\s+for\s+symptoms|"
+    r"administered\s+biweekly|as\s+per\s+the\s+study\s+protocol|"
+    r"available\s+for\s+non-funded\s+academic)\b",
+    re.IGNORECASE,
+)
+
+_EMPIRICAL_RESULT_SIGNAL_RE = re.compile(
+    r"\b(?:statistically\s+significant|no\s+statistically\s+significant|"
+    r"time\s*[×x]\s*group|between-group|within-group|compared\s+(?:to|with)\s+placebo|"
+    r"reduction\s+in|adverse\s+events?|withdrew\s+due\s+to|correlation|spearman|"
+    r"pearson|cohen['’]s\s+d|95%\s*ci|p\s*[<≤=]\s*0?\.\d+|responder|clinically\s+significant)\b",
+    re.IGNORECASE,
+)
+
+# Patterns indicating a claim does NOT establish a positive causal treatment effect
+# (null findings, untested responder/subgroup splits, exploratory correlations, AE tallies).
+_NON_CAUSAL_CLAIM_RE = re.compile(
+    r"\b(?:did\s+not\s+significantly|no\s+statistically\s+significant|"
+    r"no\s+significant\s+(?:difference|differences|effect|effects|improvement|improvements|reduction|change|changes)|"
+    r"not\s+statistically\s+significant|failed\s+to\s+significantly|"
+    r"no\s+serious\s+adverse\s+events|adverse\s+events?\s+(?:occurred|were\s+reported)|"
+    r"exploratory\s+(?:analysis|analyses|correlation)|spearman|pearson)\b",
+    re.IGNORECASE,
+)
+
+_UNTESTED_CAVEAT_RE = re.compile(
+    r"\b(?:without\s+a\s+formal\s+statistical\s+test|no\s+formal\s+statistical\s+test|"
+    r"not\s+statistically\s+tested|descriptive\s+count|exploratory\s+correlation|"
+    r"data\s+not\s+shown)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_non_causal_claim(claim_text: str, key_caveat: str = "") -> bool:
+    """Return True when a claim is a null result, untested split, correlation, or AE tally."""
+    if _NON_CAUSAL_CLAIM_RE.search(claim_text or ""):
+        return True
+    return bool(_UNTESTED_CAVEAT_RE.search(key_caveat or ""))
 
 _QUOTE_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -358,6 +404,21 @@ def _find_quote_page_in_doc(
     return None
 
 
+def _split_body_sentences(raw_page: str) -> list[str]:
+    """Split flattened PDF page text into sentences, handling superscript citation numbers.
+
+    Many publishers (e.g. DovePress, Nature, AMA) place superscript footnote numbers right
+    after a sentence-ending period (``...purposes.32 Secondary endpoints`` or ``...scale.34,35``).
+    Splitting on ``(?<=[.!?])(?:\\d+(?:[,–\\-]\\d+)*)?\\s+`` prevents whole Methods paragraphs
+    from collapsing into a single giant pseudo-sentence.
+    """
+    return [
+        part.strip()
+        for part in re.split(r"(?<=[.!?])(?:\d+(?:[,–\-]\d+)*)?\s+", raw_page)
+        if part and part.strip()
+    ]
+
+
 def _extract_best_body_quote(
     doc: PaperDocument,
     claim_text: str,
@@ -378,7 +439,7 @@ def _extract_best_body_quote(
         raw_page = re.sub(r"([A-Za-z]{2,})-\s+([a-z]{2,})", r"\1\2", " ".join((page.text or "").split()))
         if not raw_page:
             continue
-        sentences = re.split(r"(?<=[.!?])\s+", raw_page)
+        sentences = _split_body_sentences(raw_page)
         for sent in sentences:
             candidate = sent.strip()
             if len(candidate) < 40:
@@ -394,6 +455,10 @@ def _extract_best_body_quote(
                 score += 0.25
             if _QUANT_RE.search(candidate):
                 score += 0.15
+            if _EMPIRICAL_RESULT_SIGNAL_RE.search(candidate):
+                score += 0.30
+            if _METHODS_INSTRUMENT_DESC_RE.search(candidate):
+                score -= 0.45
             truncated = _clean_truncate(candidate, 380)
             if len(truncated) < 40:
                 continue
@@ -517,12 +582,19 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "  * `limitations`: 2–5 specific limitations or caveats noted in the paper.\n"
     "  * `sections`: ordered list of the paper's main section headings observed in `paper_excerpt`.\n\n"
     "Verification & Classification Rules:\n"
-    "- Provide `evidence_quote`: a VERBATIM quote (>= 40 characters) copied directly from the main body of "
-    "`paper_excerpt` (Results/Methods/Discussion—NEVER cover-page title, author list, affiliations, or "
-    "copyright headers) that directly supports the claim.\n"
-    "- Set `proves_causation` to `true` ONLY for randomized controlled experiments, causal meta-analyses "
-    "of randomized trials, or strong quasi-experimental designs—NEVER `true` for observational/survey "
-    "studies, benchmark evaluations, or theoretical reviews.\n"
+    "- Provide `evidence_quote`: a VERBATIM quote (>= 40 characters) copied directly from the empirical "
+    "Results or Discussion body of `paper_excerpt` (NEVER cover-page title, author list, affiliations, "
+    "copyright/license notices, or pure questionnaire/instrument definitions) that directly states the outcome.\n"
+    "- In `paper_analysis` and `key_caveat`, accurately report active co-ingredients or co-interventions "
+    "(e.g., glycine co-administered in magnesium bisglycinate without a glycine-only control), exact "
+    "analyzed vs. randomized sample sizes when they differ, and all non-significant secondary endpoints "
+    "(including secondary sleep/symptom scales). Keep `key_caveat` 100% faithful to the paper—never "
+    "attribute an overall group mean to a subgroup (such as responders) unless the paper explicitly reports it.\n"
+    "- Set `proves_causation` to `true` ONLY for positive, statistically tested causal treatment effects "
+    "from randomized controlled experiments, causal meta-analyses of randomized trials, or strong "
+    "quasi-experimental designs—NEVER `true` for observational/survey studies, benchmark evaluations, "
+    "theoretical reviews, null/no-difference findings, untested responder/subgroup counts, exploratory "
+    "correlations, or descriptive adverse-event tallies.\n"
     "- Return STRICT JSON ONLY (an object with keys `paper_analysis` and `facts` containing a list of 2–5 objects), "
     "with no markdown or prose outside JSON."
 )
@@ -545,13 +617,15 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "If no genuinely useful combination exists, return `{\"combined_facts\": []}`.\n"
     "- Return at most 3 combined facts.\n\n"
     "Style & Structure for each combined fact (written for readers with ZERO prior background):\n"
-    "- Write `claim_text` as an insight-first, standalone plain-English takeaway (1–2 crisp sentences) "
-    "naming the specific methods/interventions/datasets explicitly, clarifying unfamiliar acronyms inline, "
-    "never starting with dangling pronouns/connectors ('This approach...', 'Also...', 'They found...'), "
-    "and using ONLY numbers/findings strictly present in the provided papers (never invent pooled stats).\n"
+    "- Write `claim_text` as an insight-first, standalone plain-English takeaway (1–2 crisp sentences, "
+    "<= 500 characters total so it never truncates) explicitly summarizing what the contributing papers found, "
+    "clarifying unfamiliar acronyms inline, never starting with dangling pronouns/connectors ('This approach...', "
+    "'Also...', 'They found...'), and using ONLY numbers/findings strictly present in the provided papers "
+    "(never invent pooled stats or confuse elemental vs. compound supplement doses).\n"
     "- Provide `highlight_phrase`: an EXACT contiguous substring of `claim_text` (6–18 words).\n"
-    "- Provide `evidence_quote`: a REAL verbatim quote copied from `evidence_quote` of the input facts "
-    "or `related_paper_passages`—NEVER copy your own `claim_text` as `evidence_quote`.\n"
+    "- Provide `evidence_quote`: a REAL verbatim quote copied preferably from the NEW paper's `evidence_quote` "
+    "(so `paper_id` and `citation_pages` match the same document), or from `related_paper_passages`—NEVER copy "
+    "your own `claim_text` as `evidence_quote`.\n"
     "- Include ALL 4 beginner-friendly subsections:\n"
     "  1. `plain_description` (NEVER empty, NEVER a repeat of `claim_text`): 2–3 approachable sentences "
     "explaining why this combined picture matters in practice.\n"
@@ -559,11 +633,12 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "  3. `methodology_summary`: Plain-English comparison of how the contributing studies were done.\n"
     "  4. `glossary`: ONLY specialized terms/acronyms that ACTUALLY APPEAR in your combined card (0–5 items, "
     "1 crisp plain-English sentence each).\n"
-    "- `supporting_paper_ids`: MUST contain the new paper's ID plus at least one OTHER provided paper ID.\n"
-    "- `contradicting_paper_ids`: List paper IDs that disagree if `relationship` is `\"contested\"`, else `[]`.\n"
+    "- `supporting_paper_ids`: List paper IDs that SUPPORT/CORROBORATE the primary direction (MUST include "
+    "the new paper's ID; do NOT duplicate contradicting paper IDs here).\n"
+    "- `contradicting_paper_ids`: List ONLY paper IDs that disagree when `relationship` is `\"contested\"`, else `[]`.\n"
     "- `supersedes_fact_ids`: List any existing `fact_id`(s) from `related_existing_facts` that are "
     "directly replaced/updated by this combined fact (ALWAYS supersede an older combined fact on the same claim; "
-    "only supersede single-paper facts when the combined fact fully captures and updates that exact claim).\n"
+    "only supersede single-paper facts when the combined fact fully captures and explicitly includes that exact finding).\n"
     "- `revision_note`: 1 clear plain-English sentence explaining what the new paper adds, strengthens, "
     "narrows, or challenges compared with the earlier paper(s).\n"
     "- Return STRICT JSON ONLY: `{\"combined_facts\": [...]}`."
@@ -1296,12 +1371,23 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             item.get("study_design") or (analysis.study_type if analysis else "correlational")
         )
         design_label = STUDY_DESIGN_LABELS.get(design, "Research Study")
+        key_caveat = _clean_truncate(
+            str(
+                item.get("key_caveat")
+                or (analysis.limitations[0] if analysis and analysis.limitations else "")
+            ),
+            420,
+        )
         raw_causal = (
             bool(item.get("proves_causation"))
             if item.get("proves_causation") is not None
             else design in {"meta_analysis", "causal_experiment"}
         )
-        proves_causation = raw_causal and (design in _CAUSAL_STUDY_DESIGNS)
+        proves_causation = (
+            raw_causal
+            and (design in _CAUSAL_STUDY_DESIGNS)
+            and not _is_non_causal_claim(claim_text, key_caveat)
+        )
         citation_short = _build_citation_for_doc(doc, str(item.get("citation_short") or ""))
 
         sample_size = _clean_truncate(
@@ -1317,13 +1403,6 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
         )
         methodology_summary = _clean_truncate(
             str(item.get("methodology_summary") or item.get("how_it_was_done") or ""), 520
-        )
-        key_caveat = _clean_truncate(
-            str(
-                item.get("key_caveat")
-                or (analysis.limitations[0] if analysis and analysis.limitations else "")
-            ),
-            420,
         )
         raw_glossary = _parse_glossary_items(item.get("glossary"))
         card_text = " ".join(
@@ -1623,8 +1702,9 @@ def _resolve_combined_evidence_quote(
     eligible_new_facts: list[PaperFact],
     related_facts: list[PaperFact],
     related_passages: list[dict[str, Any]],
+    primary_paper_id: str = "",
 ) -> tuple[str, list[int]]:
-    """Ensure combined facts use real verbatim quotes instead of echoing ``claim_text``."""
+    """Ensure combined facts use real verbatim quotes and never cite pages from a different PDF."""
     cleaned = _clean_truncate(raw_quote, 380)
     norm_claim = _normalize_for_quote_match(claim_text)
     norm_quote = _normalize_for_quote_match(cleaned)
@@ -1643,41 +1723,66 @@ def _resolve_combined_evidence_quote(
         return False
 
     supporting_set = set(supporting_ids)
-    # Build candidate pool of real quotes from contributing facts & retrieved passages.
-    source_quotes: list[tuple[str, list[int]]] = []
+    # Build candidate pool of (quote, citation_pages, source_paper_id) from facts & passages.
+    source_quotes: list[tuple[str, list[int], str]] = []
     for f in [*eligible_new_facts, *related_facts]:
         if (
-            (f.paper_id in supporting_set or (set(f.supporting_paper_ids) & supporting_set))
+            (
+                f.paper_id in supporting_set
+                or (set(f.supporting_paper_ids) & supporting_set)
+                or (set(f.contradicting_paper_ids) & supporting_set)
+            )
             and f.evidence_quote
             and len(f.evidence_quote.strip()) >= 40
         ):
-            source_quotes.append((f.evidence_quote.strip(), list(f.citation_pages or [])))
+            source_quotes.append((f.evidence_quote.strip(), list(f.citation_pages or []), f.paper_id))
     for p in related_passages:
-        if str(p.get("paper_id") or "") in supporting_set:
+        p_pid = str(p.get("paper_id") or "")
+        if p_pid in supporting_set:
             p_text = str(p.get("text") or "").strip()
             if len(p_text) >= 40:
                 source_quotes.append(
-                    (_clean_truncate(p_text, 380), [int(p.get("page_number") or 1)])
+                    (_clean_truncate(p_text, 380), [int(p.get("page_number") or 1)], p_pid)
                 )
 
+    def _pages_for_primary(pages: list[int], src_pid: str) -> list[int]:
+        if primary_paper_id and src_pid and src_pid != primary_paper_id:
+            return []
+        return pages[:4]
+
     if not _is_echo_of_claim() and not _is_cover_boilerplate(cleaned):
-        # Match against source quotes/passages to derive citation_pages if available.
-        for sq, pages in source_quotes:
+        # Prefer an exact match against the primary paper first so paper_id + citation_pages align.
+        if primary_paper_id:
+            for sq, pages, src_pid in source_quotes:
+                if src_pid == primary_paper_id and norm_quote[:40] in _normalize_for_quote_match(sq):
+                    return cleaned, pages[:4]
+        for sq, pages, src_pid in source_quotes:
             if norm_quote[:40] in _normalize_for_quote_match(sq):
-                return cleaned, pages[:4]
+                # Do NOT attach another paper's page numbers onto primary_paper_id.
+                return cleaned, _pages_for_primary(pages, src_pid)
         return cleaned, []
 
-    # Fallback: pick the real verbatim quote with highest content-token overlap with claim_text.
-    best_quote: tuple[float, str, list[int]] | None = None
-    for sq, pages in source_quotes:
-        if _is_cover_boilerplate(sq):
-            continue
-        overlap = len(claim_toks & _content_tokens(sq))
-        score = overlap / max(1, len(claim_toks))
-        if best_quote is None or score > best_quote[0]:
-            best_quote = (score, _clean_truncate(sq, 380), pages[:4])
-    if best_quote is not None:
-        return best_quote[1], best_quote[2]
+    # Fallback: prefer the best overlapping verbatim quote from primary_paper_id when available.
+    def _pick_best(candidates: list[tuple[str, list[int], str]]) -> tuple[float, str, list[int], str] | None:
+        best: tuple[float, str, list[int], str] | None = None
+        for sq, pages, src_pid in candidates:
+            if _is_cover_boilerplate(sq):
+                continue
+            overlap = len(claim_toks & _content_tokens(sq))
+            score = overlap / max(1, len(claim_toks))
+            if best is None or score > best[0]:
+                best = (score, _clean_truncate(sq, 380), pages[:4], src_pid)
+        return best
+
+    if primary_paper_id:
+        primary_candidates = [c for c in source_quotes if c[2] == primary_paper_id]
+        best_primary = _pick_best(primary_candidates)
+        if best_primary is not None and best_primary[0] > 0:
+            return best_primary[1], best_primary[2]
+
+    best_any = _pick_best(source_quotes)
+    if best_any is not None:
+        return best_any[1], _pages_for_primary(best_any[2], best_any[3])
     return cleaned, []
 
 
@@ -1964,7 +2069,7 @@ async def synthesize_cross_paper_facts(
     seen_claims: set[str] = set()
 
     for item in raw_combined[:MAX_COMBINED_FACTS_PER_PAPER]:
-        claim_text = _clean_truncate(_strip_dangling_opener(str(item.get("claim_text") or "")), 420)
+        claim_text = _clean_truncate(_strip_dangling_opener(str(item.get("claim_text") or "")), 600)
         if len(claim_text) < 20:
             continue
         norm_key = re.sub(r"[^a-z0-9]+", " ", claim_text.lower()).strip()
@@ -1974,20 +2079,27 @@ async def synthesize_cross_paper_facts(
         raw_supp = [str(p).strip() for p in (item.get("supporting_paper_ids") or []) if str(p).strip()]
         raw_contra = [str(p).strip() for p in (item.get("contradicting_paper_ids") or []) if str(p).strip()]
 
-        # Validate paper IDs: must include new_pid + at least one real other paper from retrieved candidates
-        valid_others = [p for p in raw_supp if p != new_pid and p in valid_other_ids]
-        valid_contra = [p for p in raw_contra if p != new_pid and p in valid_other_ids]
-        combined_other_ids = list(dict.fromkeys([*valid_others, *valid_contra]))
-        if not combined_other_ids:
+        # Validate paper IDs: must include new_pid + at least one real other paper from retrieved candidates.
+        # Keep supporting_paper_ids strictly disjoint from contradicting_paper_ids.
+        valid_contra = list(dict.fromkeys(p for p in raw_contra if p != new_pid and p in valid_other_ids))
+        contra_set = set(valid_contra)
+        valid_others = list(
+            dict.fromkeys(
+                p for p in raw_supp if p != new_pid and p in valid_other_ids and p not in contra_set
+            )
+        )
+        all_other_ids = list(dict.fromkeys([*valid_others, *valid_contra]))
+        if not all_other_ids:
             continue
-        supporting_ids = list(dict.fromkeys([new_pid, *combined_other_ids]))
-        if len(supporting_ids) < 2:
+        supporting_ids = list(dict.fromkeys([new_pid, *valid_others]))
+        all_involved_ids = list(dict.fromkeys([new_pid, *all_other_ids]))
+        if len(all_involved_ids) < 2:
             continue
 
         seen_claims.add(norm_key)
 
         supporting_citations = [
-            citation_map.get(pid, pid) for pid in supporting_ids
+            citation_map.get(pid, pid) for pid in all_involved_ids
         ]
         citation_short = " + ".join(supporting_citations[:3])
         if len(supporting_citations) > 3:
@@ -2008,7 +2120,7 @@ async def synthesize_cross_paper_facts(
         primary_supersedes_id = next((fid for fid in valid_supersedes if fid in related_facts_map), None)
 
         framing = _clean_truncate(
-            str(item.get("framing") or "") or f"Across {len(supporting_ids)} papers",
+            str(item.get("framing") or "") or f"Across {len(all_involved_ids)} papers",
             140,
         )
         highlight = " ".join(str(item.get("highlight_phrase") or "").split()).strip()
@@ -2017,8 +2129,14 @@ async def synthesize_cross_paper_facts(
 
         design = _normalize_study_design(item.get("study_design") or "correlational")
         design_label = STUDY_DESIGN_LABELS.get(design, "Multi-Study Synthesis")
+        key_caveat = _clean_truncate(str(item.get("key_caveat") or ""), 420)
         raw_causal = bool(item.get("proves_causation")) if item.get("proves_causation") is not None else False
-        proves_causation = raw_causal and (design in _CAUSAL_STUDY_DESIGNS) and fact_status != "contested"
+        proves_causation = (
+            raw_causal
+            and (design in _CAUSAL_STUDY_DESIGNS)
+            and fact_status != "contested"
+            and not _is_non_causal_claim(claim_text, key_caveat)
+        )
 
         raw_topics = item.get("topics")
         topics: list[str] = []
@@ -2040,7 +2158,6 @@ async def synthesize_cross_paper_facts(
             sample_size=sample_size,
         )
         methodology_summary = _clean_truncate(str(item.get("methodology_summary") or ""), 520)
-        key_caveat = _clean_truncate(str(item.get("key_caveat") or ""), 420)
         revision_note = _clean_truncate(str(item.get("revision_note") or ""), 360)
         raw_glossary = _parse_glossary_items(item.get("glossary"))
         card_text = " ".join(
@@ -2062,10 +2179,11 @@ async def synthesize_cross_paper_facts(
         resolved_quote, resolved_pages = _resolve_combined_evidence_quote(
             raw_quote=str(item.get("evidence_quote") or ""),
             claim_text=claim_text,
-            supporting_ids=supporting_ids,
+            supporting_ids=all_involved_ids,
             eligible_new_facts=eligible_new_facts,
             related_facts=related_facts,
             related_passages=related_passages,
+            primary_paper_id=new_pid,
         )
 
         combined_fact = PaperFact(
@@ -2107,7 +2225,11 @@ async def synthesize_cross_paper_facts(
     accepted: list[tuple[PaperFact, list[str]]] = []
     for candidate_fact, supersedes_ids in candidates:
         evidence_docs: list[dict[str, Any]] = []
-        paper_ids_to_verify = list(candidate_fact.supporting_paper_ids)
+        paper_ids_to_verify = list(
+            dict.fromkeys(
+                [*candidate_fact.supporting_paper_ids, *candidate_fact.contradicting_paper_ids]
+            )
+        )
         remaining_total_chars = MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS
         per_doc_text_budget = max(
             8_000,
@@ -2146,7 +2268,7 @@ async def synthesize_cross_paper_facts(
         verified_list = await _verify_facts_against_evidence_docs(
             [candidate_fact],
             evidence_docs=evidence_docs,
-            context_label=f"synthesis:{'+'.join(candidate_fact.supporting_paper_ids[:3])}",
+            context_label=f"synthesis:{'+'.join(paper_ids_to_verify[:3])}",
             decision_service=decision_service,
             wm=wm,
         )
@@ -2178,6 +2300,11 @@ async def synthesize_cross_paper_facts(
             superseded_for_fact.append(old_fid)
             affected_paper_ids.add(updated_old.paper_id)
 
+        involved_saved_ids = list(
+            dict.fromkeys(
+                [*saved_combined.supporting_paper_ids, *saved_combined.contradicting_paper_ids]
+            )
+        )
         supporting_papers_info = [
             {
                 "paper_id": pid,
@@ -2189,7 +2316,7 @@ async def synthesize_cross_paper_facts(
                     100,
                 ),
             }
-            for idx, pid in enumerate(saved_combined.supporting_paper_ids)
+            for idx, pid in enumerate(involved_saved_ids)
         ]
         result.combined_fact_summaries.append(
             {

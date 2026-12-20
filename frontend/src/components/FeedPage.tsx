@@ -76,11 +76,11 @@ function synthesisBadgeMeta(fact: FeedFactCard): {
   paperCount: number;
 } | null {
   const supporting = fact.supporting_paper_ids ?? [];
-  if (supporting.length <= 1) return null;
-  const uniqueIds = new Set([fact.paper_id, ...supporting].filter(Boolean));
+  const contradicting = fact.contradicting_paper_ids ?? [];
+  const uniqueIds = new Set([fact.paper_id, ...supporting, ...contradicting].filter(Boolean));
+  if (uniqueIds.size <= 1) return null;
   const paperCount = Math.max(2, uniqueIds.size);
-  const isMixed =
-    fact.fact_status === "contested" || (fact.contradicting_paper_ids?.length ?? 0) > 0;
+  const isMixed = fact.fact_status === "contested" || contradicting.length > 0;
   if (isMixed) {
     return {
       label: `Mixed across ${paperCount} papers`,

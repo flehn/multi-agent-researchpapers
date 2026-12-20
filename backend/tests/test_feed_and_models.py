@@ -1529,3 +1529,282 @@ async def test_unified_full_paper_analysis_enrichment_upgrades_sparse_download_a
     assert preserved.key_findings == analysis.key_findings
     assert preserved.limitations == analysis.limitations
 
+
+def test_truncate_at_word_boundary_skips_abbreviations_like_us_and_et_al() -> None:
+    """Abbreviation periods (U.S., et al., e.g.) must not cause premature mid-sentence cuts."""
+    from paper_core.feed import truncate_at_word_boundary
+
+    claim = (
+        "Lower magnesium status was consistently linked to poorer sleep in a cross-sectional "
+        "study of 1,041 Saudi adults, where serum magnesium below 1.8 mg/dL meant 30-80% higher "
+        "odds of poor sleep on the Pittsburgh Sleep Quality Index (PSQI), and in a NHANES "
+        "analysis of 10,486 U.S. adults where higher dietary magnesium quartiles predicted lower "
+        "odds of Circadian Syndrome."
+    )
+    cut = truncate_at_word_boundary(claim, 320)
+    assert not cut.endswith("U.S.")
+    assert "10,486 U.S. adults" in cut
+    assert cut.endswith("...")
+
+    # A longer combined claim fits cleanly under the 600-char synthesis cap without truncating.
+    assert truncate_at_word_boundary(claim, 600) == claim
+
+
+def test_extract_best_body_quote_splits_superscript_citations_and_prefers_results() -> None:
+    """Fallback quote grounding must split '.32 ' citations and pick Results over Methods/license text."""
+    from app.agents.fact_extractor import _validate_and_ground_evidence_quote
+    from paper_core.models import PaperDocument, PaperMetadata, PaperPage
+
+    doc = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="mg-rct-1",
+            title="Magnesium Bisglycinate Supplementation in Healthy Adults Reporting Poor Sleep",
+            source_type="link",
+            source_ref="https://example.org/mg.pdf",
+            content_type="application/pdf",
+            page_count=8,
+            char_count=2000,
+        ),
+        pages=[
+            PaperPage(page_number=1, text="Title page and abstract."),
+            PaperPage(
+                page_number=4,
+                text=(
+                    "The ISI was used under a non-commercial academic license from MAPI Research "
+                    "Trust for non-funded academic research purposes.32 Secondary endpoints The "
+                    "Regensburg Insomnia Scale (RIS) was used for initial screening at day 28.29 "
+                    "Fatigue was evaluated using the Fatigue Severity Scale (FSS).34,35 The Epworth "
+                    "Sleepiness Scale assessed daytime sleepiness.36 Perceived stress, mood, anxiety, "
+                    "and depression were assessed with PSS, PANAS, and PHQ-4.37,38,39,40"
+                ),
+            ),
+            PaperPage(
+                page_number=8,
+                text=(
+                    "Secondary Endpoints\n"
+                    "No statistically significant time x group interaction was observed for fatigue, "
+                    "daytime sleepiness, perceived stress, mood, anxiety, or depression in both ITT "
+                    "and PP analyses (Table 2)."
+                ),
+            ),
+        ],
+    )
+    quote, pages = _validate_and_ground_evidence_quote(
+        doc,
+        claim_text=(
+            "Daily magnesium bisglycinate for 4 weeks did not significantly improve fatigue, "
+            "daytime sleepiness, perceived stress, mood, anxiety, or depression versus placebo."
+        ),
+        raw_quote="paraphrased quote that does not match verbatim",
+        raw_pages=[8],
+    )
+    assert pages == [8]
+    assert "MAPI Research Trust" not in quote
+    assert "No statistically significant" in quote
+
+
+@pytest.mark.asyncio
+async def test_single_and_combined_fact_guards_causation_disjoint_ids_and_quote_paper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-causal RCT guards, disjoint contested paper IDs, and primary-paper quote pages."""
+    from app.agents.fact_extractor import (
+        _resolve_combined_evidence_quote,
+        extract_and_verify_paper_facts,
+        synthesize_cross_paper_facts,
+    )
+    from app.agents.models import ModelProviderFactory
+    from paper_core.feed import LocalFactStore, PaperFact
+    from paper_core.models import PaperDocument, PaperMetadata, PaperPage
+
+    # 1. Single-paper RCT null/untested/AE claims must have proves_causation=False,
+    # while a positive statistically tested RCT claim retains proves_causation=True.
+    doc_a = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="rct-a",
+            title="Magnesium Bisglycinate RCT",
+            source_type="link",
+            source_ref="https://example.org/a.pdf",
+            content_type="application/pdf",
+            page_count=4,
+            char_count=1200,
+        ),
+        pages=[
+            PaperPage(page_number=1, text="Abstract of Magnesium Bisglycinate RCT."),
+            PaperPage(
+                page_number=2,
+                text=(
+                    "The magnesium group showed a greater ISI reduction of -3.9 versus -2.3 with "
+                    "placebo (p = 0.049). No statistically significant differences were observed "
+                    "for fatigue, stress, mood, anxiety, or depression. In our study, 26 versus 15 "
+                    "participants improved by at least 6 points (data not shown). There were no "
+                    "serious adverse events reported in the trial."
+                ),
+            ),
+        ],
+    )
+
+    raw_items = [
+        {
+            "framing": "In a 4-week randomized trial",
+            "claim_text": "Magnesium bisglycinate lowered ISI scores by 3.9 points versus 2.3 with placebo (p = 0.049).",
+            "plain_description": "A small extra drop in insomnia scores occurred in the supplement arm.",
+            "methodology_summary": "Adults took magnesium bisglycinate or placebo for 4 weeks.",
+            "study_design": "causal_experiment",
+            "proves_causation": True,
+            "key_caveat": "The effect size was small (d = 0.2) and self-reported.",
+            "evidence_quote": "The magnesium group showed a greater ISI reduction of -3.9 versus -2.3 with placebo (p = 0.049).",
+            "citation_pages": [2],
+            "topics": ["Sleep Quality"],
+        },
+        {
+            "framing": "In a 4-week randomized trial",
+            "claim_text": "Daily magnesium bisglycinate did not significantly improve fatigue, stress, mood, anxiety, or depression versus placebo.",
+            "plain_description": "No broad mood or fatigue advantage appeared over placebo.",
+            "methodology_summary": "Secondary scales were analyzed over 4 weeks.",
+            "study_design": "causal_experiment",
+            "proves_causation": True,
+            "key_caveat": "Baseline mood symptoms were relatively low.",
+            "evidence_quote": "No statistically significant differences were observed for fatigue, stress, mood, anxiety, or depression.",
+            "citation_pages": [2],
+            "topics": ["Mood"],
+        },
+        {
+            "framing": "In a 4-week randomized trial",
+            "claim_text": "An improvement of at least 6 ISI points occurred in 26 magnesium versus 15 placebo participants.",
+            "plain_description": "More supplement recipients crossed a 6-point threshold.",
+            "methodology_summary": "Responders were counted descriptively at week 4.",
+            "study_design": "causal_experiment",
+            "proves_causation": True,
+            "key_caveat": "Those responder counts were reported without a formal statistical test in the text.",
+            "evidence_quote": "In our study, 26 versus 15 participants improved by at least 6 points (data not shown).",
+            "citation_pages": [2],
+            "topics": ["Insomnia"],
+        },
+    ]
+
+    async def _fake_extract_llm(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        return None, raw_items
+
+    monkeypatch.setattr("app.agents.fact_extractor._call_llm_for_analysis_and_facts", _fake_extract_llm)
+    cfg = Settings(paper_store_backend="local", search_engine_backend="dynamodb")
+    model_factory = ModelProviderFactory(cfg)
+    facts = await extract_and_verify_paper_facts(
+        doc_a,
+        settings=cfg,
+        model_factory=model_factory,
+        decision_service=_FakeDecisionVerifier(),
+        use_llm=True,
+    )
+    assert len(facts) == 3
+    assert facts[0].proves_causation is True
+    assert facts[1].proves_causation is False  # null finding
+    assert facts[2].proves_causation is False  # untested responder count
+
+    # 2. _resolve_combined_evidence_quote must NOT attach another paper's page onto primary_paper_id.
+    other_fact = PaperFact(
+        paper_id="other-paper",
+        paper_title="Other Sleep Trial",
+        claim_text="No serious adverse events were observed in the other trial.",
+        evidence_quote="There were no reports of any serious adverse events in the trial, although two participants in the placebo group withdrew.",
+        citation_pages=[9],
+    ).ensure_defaults()
+    q_text, q_pages = _resolve_combined_evidence_quote(
+        raw_quote=other_fact.evidence_quote,
+        claim_text="Short-term trials showed no serious adverse events, though older-adult safety reporting was incomplete.",
+        supporting_ids=["primary-meta", "other-paper"],
+        eligible_new_facts=[],
+        related_facts=[other_fact],
+        related_passages=[],
+        primary_paper_id="primary-meta",
+    )
+    assert "no reports of any serious adverse events" in q_text
+    assert q_pages == []  # Never misattribute page 9 of other-paper to primary-meta
+
+    # 3. Contested cross-paper synthesis keeps supporting_paper_ids and contradicting_paper_ids disjoint.
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    doc_b = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="rct-b",
+            title="Crossover Pilot Mood Trial",
+            source_type="link",
+            source_ref="https://example.org/b.pdf",
+            content_type="application/pdf",
+            page_count=2,
+            char_count=600,
+        ),
+        pages=[
+            PaperPage(page_number=1, text="Abstract of Crossover Pilot Mood Trial."),
+            PaperPage(
+                page_number=2,
+                text="Significant improvements for Tension, Anger, and Depression subscales on POMS were found versus placebo.",
+            ),
+        ],
+    )
+    await store.asave(doc_a)
+    await store.asave(doc_b)
+    fact_store = LocalFactStore(tmp_path)
+    saved_a = fact_store.upsert_fact(facts[1])
+    fact_b = PaperFact(
+        paper_id="rct-b",
+        paper_title="Crossover Pilot Mood Trial",
+        claim_text="Upgraded Magnesium improved POMS tension, anger, and depression scores versus placebo.",
+        evidence_quote="Significant improvements for Tension, Anger, and Depression subscales on POMS were found versus placebo.",
+        citation_pages=[2],
+        verification_status="verified",
+    ).ensure_defaults()
+    saved_b = fact_store.upsert_fact(fact_b)
+
+    synth_payload = json.dumps(
+        {
+            "combined_facts": [
+                {
+                    "relationship": "contested",
+                    "framing": "Across 2 randomized trials in adults with poor sleep",
+                    "claim_text": "A 31-person crossover pilot reported lower tension, anger, and depression scores on POMS with Upgraded Magnesium, whereas a 155-person magnesium bisglycinate trial found no significant mood, anxiety, stress, or fatigue benefit over placebo.",
+                    "plain_description": "Evidence on whether magnesium improves mood in poor sleepers is mixed across small and larger trials.",
+                    "methodology_summary": "One trial used a 2-week crossover design in 31 adults; the other used a 4-week parallel RCT in 155 adults.",
+                    "key_caveat": "Different formulations, doses, durations, and baseline mood levels limit direct comparison.",
+                    "study_design": "causal_experiment",
+                    "proves_causation": True,
+                    "supporting_paper_ids": ["rct-b", "rct-a"],
+                    "contradicting_paper_ids": ["rct-a"],
+                    "supersedes_fact_ids": [saved_a.fact_id],
+                    "revision_note": "The pilot challenges the larger trial's null mood finding.",
+                    "evidence_quote": saved_b.evidence_quote,
+                    "topics": ["Mood", "Sleep Quality"],
+                }
+            ]
+        }
+    )
+
+    async def _fake_synth_llm(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return json.loads(synth_payload)
+
+    async def _fake_retrieve(*args: Any, **kwargs: Any) -> tuple[list[PaperFact], list[dict[str, Any]], set[str]]:
+        return [saved_a], [], {"rct-a"}
+
+    monkeypatch.setattr("app.agents.fact_extractor._call_structured_json_llm", _fake_synth_llm)
+    monkeypatch.setattr("app.agents.fact_extractor._retrieve_similar_other_paper_content", _fake_retrieve)
+
+    synth = await synthesize_cross_paper_facts(
+        new_doc=doc_b,
+        new_facts=[saved_b],
+        paper_store=store,
+        fact_store=fact_store,
+        settings=cfg,
+        model_factory=model_factory,
+        decision_service=_FakeDecisionVerifier(),
+        use_llm=True,
+    )
+    assert len(synth.combined_facts) == 1
+    cf = synth.combined_facts[0]
+    assert cf.fact_status == "contested"
+    assert cf.proves_causation is False
+    assert cf.supporting_paper_ids == ["rct-b"]
+    assert cf.contradicting_paper_ids == ["rct-a"]
+    assert set(cf.supporting_paper_ids).isdisjoint(set(cf.contradicting_paper_ids))
+    assert cf.citation_pages == [2]
+
+

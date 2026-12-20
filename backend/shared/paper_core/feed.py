@@ -384,6 +384,71 @@ MAX_USER_INTERESTS = 60
 MAX_FEEDBACK_IDS = 500
 
 
+_NON_SENTENCE_ABBREVS: frozenset[str] = frozenset(
+    {
+        "u.s",
+        "u.k",
+        "e.u",
+        "e.g",
+        "i.e",
+        "vs",
+        "al",
+        "dr",
+        "mr",
+        "mrs",
+        "ms",
+        "prof",
+        "fig",
+        "figs",
+        "tab",
+        "no",
+        "nos",
+        "vol",
+        "p",
+        "pp",
+        "st",
+        "approx",
+        "est",
+        "inc",
+        "ltd",
+        "co",
+        "jr",
+        "sr",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+    }
+)
+
+
+def _is_sentence_end_dot(text: str, dot_idx: int) -> bool:
+    """Return False when a period at ``dot_idx`` belongs to an abbreviation or initial."""
+    if dot_idx < 0 or dot_idx >= len(text) or text[dot_idx] != ".":
+        return True
+    # Capture the token immediately preceding the period (including internal dots like "U.S").
+    start = dot_idx
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "."):
+        start -= 1
+    token = text[start:dot_idx].lower().strip(".")
+    if not token:
+        return False
+    # Single-letter initials (e.g. "J." or "U.S.") or dotted acronyms (e.g. "U.S.", "Ph.D.").
+    if len(token) == 1 and token.isalpha():
+        return False
+    if "." in token and all(len(part) <= 2 for part in token.split(".") if part):
+        return False
+    return token not in _NON_SENTENCE_ABBREVS
+
+
 def truncate_at_word_boundary(text: str, max_chars: int) -> str:
     """Truncate text cleanly on sentence or word boundaries (never slicing mid-word)."""
     cleaned = " ".join((text or "").split()).strip()
@@ -392,10 +457,14 @@ def truncate_at_word_boundary(text: str, max_chars: int) -> str:
 
     window = cleaned[: max_chars + 1]
     min_sentence_cut = int(max_chars * 0.55)
-    # 1. Prefer ending at a complete sentence boundary within [55%, 100%] of max_chars.
+    # 1. Prefer ending at a complete sentence boundary within [55%, 100%] of max_chars,
+    # skipping abbreviation periods like "U.S.", "et al.", "e.g.", or "Fig.".
     best_sent_end = -1
     for match in re.finditer(r"[.!?](?:\s|$)", window):
-        pos = match.start() + 1
+        dot_idx = match.start()
+        if window[dot_idx] == "." and not _is_sentence_end_dot(cleaned, dot_idx):
+            continue
+        pos = dot_idx + 1
         if min_sentence_cut <= pos <= max_chars:
             best_sent_end = pos
     if best_sent_end != -1:
@@ -415,7 +484,7 @@ def truncate_at_word_boundary(text: str, max_chars: int) -> str:
         cut = cut[: cut.rfind("[")].rstrip(" ,;:-")
     if not cut:
         return cleaned[:max_chars].strip()
-    if cut.endswith((".", "!", "?")):
+    if cut.endswith(("!", "?")) or (cut.endswith(".") and _is_sentence_end_dot(cut, len(cut) - 1)):
         return cut
     return f"{cut}..."
 
