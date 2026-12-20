@@ -350,10 +350,10 @@ class EdgeStack(Stack):
             )
         else:
             docker_code = lambda_.DockerImageCode.from_image_asset(
-                str(BACKEND_DOCKER_CONTEXT),
-                file="bff/Dockerfile",
+                str(BACKEND_DOCKER_CONTEXT / "bff-rs"),
+                file="Dockerfile",
                 platform=ecr_assets.Platform.LINUX_ARM64,
-                exclude=BFF_DOCKER_EXCLUDES,
+                exclude=["target", ".git", "*.log"],
             )
 
         bff_env = self._build_bff_env(
@@ -384,7 +384,7 @@ class EdgeStack(Stack):
             "BffFunction",
             function_name=f"{config.prefix}-bff",
             description=(
-                f"Serverless Edge BFF (FastAPI + Lambda Web Adapter SSE streaming) for {config.prefix}"
+                f"Serverless Edge BFF (Rust/Axum + Lambda Web Adapter SSE streaming) for {config.prefix}"
             ),
             code=docker_code,
             architecture=lambda_.Architecture.ARM_64,

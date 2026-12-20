@@ -55,7 +55,7 @@ class PlatformConfig:
     max_azs: int = 2
     nat_gateways: int = 1
     bff_compute_mode: str = "lambda"
-    bff_lambda_memory_mib: int = 1536
+    bff_lambda_memory_mib: int = 512
     bff_cpu: int = 512
     bff_memory_mib: int = 2048
     bff_min_capacity: int = 1
@@ -201,10 +201,10 @@ class PlatformConfig:
             ),
             bff_compute_mode=bff_compute_mode,
             bff_lambda_memory_mib=max(
-                512,
+                256,
                 min(
                     10240,
-                    int(scope.node.try_get_context("bff_lambda_memory_mib") or 1536),
+                    int(scope.node.try_get_context("bff_lambda_memory_mib") or 512),
                 ),
             ),
             bff_cpu=int(scope.node.try_get_context("bff_cpu") or 512),

@@ -54,6 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_python: ${{ steps.changes.outputs.run_python }}
+      run_rust: ${{ steps.changes.outputs.run_rust }}
       run_frontend: ${{ steps.changes.outputs.run_frontend }}
       deploy_needed: ${{ steps.changes.outputs.deploy_needed }}
       deploy_infra: ${{ steps.changes.outputs.deploy_infra }}
@@ -74,6 +75,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TARGET="${{ inputs.deploy_target || 'all' }}"
             RUN_PY="true"
+            RUN_RS="true"
             RUN_FE="true"
             D_INFRA="false"
             D_AGENT="false"
@@ -83,14 +85,15 @@ jobs:
               all)
                 D_INFRA="true"; D_AGENT="true"; D_BFF="true"; D_FE="true" ;;
               frontend)
-                RUN_PY="false"; D_FE="true" ;;
+                RUN_PY="false"; RUN_RS="false"; D_FE="true" ;;
               agent)
-                RUN_FE="false"; D_AGENT="true" ;;
+                RUN_RS="false"; RUN_FE="false"; D_AGENT="true" ;;
               bff)
                 RUN_FE="false"; D_BFF="true" ;;
             esac
             {
               echo "run_python=${RUN_PY}"
+              echo "run_rust=${RUN_RS}"
               echo "run_frontend=${RUN_FE}"
               echo "deploy_needed=true"
               echo "deploy_infra=${D_INFRA}"
@@ -127,14 +130,18 @@ jobs:
           }
 
           RUN_PY="false"
+          RUN_RS="false"
           RUN_FE="false"
           D_INFRA="false"
           D_AGENT="false"
           D_BFF="false"
           D_FE="false"
 
-          if has_match '^(backend/|infra/|evals/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci-cd\.yml$)'; then
+          if has_match '^(backend/(agent|bff|shared|worker|tests)/|infra/|evals/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci-cd\.yml$)'; then
             RUN_PY="true"
+          fi
+          if has_match '^(backend/bff-rs/|\.github/workflows/ci-cd\.yml$)'; then
+            RUN_RS="true"
           fi
           if has_match '^(frontend/|\.github/workflows/ci-cd\.yml$)'; then
             RUN_FE="true"
@@ -145,7 +152,7 @@ jobs:
           if has_match '^(backend/agent/|backend/shared/|backend/\.dockerignore$)'; then
             D_AGENT="true"
           fi
-          if has_match '^(backend/bff/|backend/shared/|backend/\.dockerignore$)'; then
+          if has_match '^(backend/bff/|backend/bff-rs/|backend/shared/|backend/\.dockerignore$)'; then
             D_BFF="true"
           fi
           if has_match '^frontend/'; then
@@ -157,9 +164,10 @@ jobs:
             D_NEEDED="true"
           fi
 
-          echo "Plan -> run_python=${RUN_PY} run_frontend=${RUN_FE} deploy_needed=${D_NEEDED} (infra=${D_INFRA} agent=${D_AGENT} bff=${D_BFF} frontend=${D_FE})"
+          echo "Plan -> run_python=${RUN_PY} run_rust=${RUN_RS} run_frontend=${RUN_FE} deploy_needed=${D_NEEDED} (infra=${D_INFRA} agent=${D_AGENT} bff=${D_BFF} frontend=${D_FE})"
           {
             echo "run_python=${RUN_PY}"
+            echo "run_rust=${RUN_RS}"
             echo "run_frontend=${RUN_FE}"
             echo "deploy_needed=${D_NEEDED}"
             echo "deploy_infra=${D_INFRA}"
@@ -205,6 +213,24 @@ jobs:
           uv run python evals/harnesses/eval_decisions.py --gate
           uv run python evals/harnesses/eval_agent_strands.py --gate
 
+      - name: Set up Rust toolchain
+        if: steps.changes.outputs.run_rust == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust dependencies
+        if: steps.changes.outputs.run_rust == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend/bff-rs
+
+      - name: Rust clippy & parity tests
+        if: steps.changes.outputs.run_rust == 'true'
+        run: |
+          cargo clippy --manifest-path backend/bff-rs/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path backend/bff-rs/Cargo.toml
+
       - name: Set up Node 22
         if: steps.changes.outputs.run_frontend == 'true'
         uses: actions/setup-node@v4
@@ -241,6 +267,7 @@ jobs:
       DEPLOY_AGENT: ${{ needs.ci.outputs.deploy_agent }}
       DEPLOY_BFF: ${{ needs.ci.outputs.deploy_bff }}
       DEPLOY_FRONTEND: ${{ needs.ci.outputs.deploy_frontend }}
+      DOCKER_BUILDKIT: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -352,7 +379,7 @@ jobs:
             -c search_engine_secret_name=prod_qdrant_api_key_research_papers \
             -c retrieval_mode=hybrid \
             -c bff_compute_mode=lambda \
-            -c bff_lambda_memory_mib=1769 \
+            -c bff_lambda_memory_mib=512 \
             -c nat_gateways=0 \
             -c agentcore_network_mode=PUBLIC \
             -c agentcore_idle_session_timeout_sec=180 \

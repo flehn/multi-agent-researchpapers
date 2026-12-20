@@ -18,7 +18,7 @@
     "enable_container_insights": false,
     "nat_gateways": 0,
     "bff_compute_mode": "lambda",
-    "bff_lambda_memory_mib": 1769,
+    "bff_lambda_memory_mib": 512,
     "bff_cpu": 512,
     "bff_memory_mib": 2048,
     "agentcore_network_mode": "PUBLIC",

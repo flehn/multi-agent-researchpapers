@@ -249,7 +249,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
             "FunctionName": "paper-qa-prod-bff",
             "PackageType": "Image",
             "Architectures": ["arm64"],
-            "MemorySize": 1769,
+            "MemorySize": 512,
             "Timeout": 900,
         },
     )
