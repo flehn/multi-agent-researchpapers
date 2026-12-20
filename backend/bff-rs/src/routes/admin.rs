@@ -478,7 +478,8 @@ fn summarize_search_latencies(searches: &[Value]) -> Value {
     let mut vals: Vec<f64> = searches
         .iter()
         .filter_map(|s| {
-            s.get("latencies_ms")
+            s.get("latency")
+                .or_else(|| s.get("latencies_ms"))
                 .and_then(|l| l.get("total_ms"))
                 .and_then(|v| v.as_f64())
         })
@@ -509,11 +510,10 @@ fn summarize_search_latencies(searches: &[Value]) -> Value {
 
 fn compact_search_trace(mut trace: Value) -> Value {
     if let Some(obj) = trace.as_object_mut() {
-        obj.insert("vector_hits".into(), json!([]));
-        obj.insert("bm25_hits".into(), json!([]));
-        obj.insert("rrf_hits".into(), json!([]));
-        obj.insert("reranked_hits".into(), json!([]));
-        obj.insert("final_hits".into(), json!([]));
+        obj.insert("vector_results".into(), json!([]));
+        obj.insert("bm25_results".into(), json!([]));
+        obj.insert("rrf_results".into(), json!([]));
+        obj.insert("reranked_results".into(), json!([]));
     }
     trace
 }

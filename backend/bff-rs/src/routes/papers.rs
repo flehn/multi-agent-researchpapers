@@ -900,7 +900,8 @@ pub async fn search_papers(
         .execute_rag_search_trace(cleaned, "hybrid", max_results, None, None, "ui_search")
         .await?;
     let hits: Vec<Value> = trace
-        .get("final_hits")
+        .get("reranked_results")
+        .or_else(|| trace.get("rrf_results"))
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
@@ -961,7 +962,8 @@ pub async fn search_papers(
             }
         }
         let content = hit
-            .get("content_preview")
+            .get("snippet")
+            .or_else(|| hit.get("content_preview"))
             .or_else(|| hit.get("content"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
@@ -976,7 +978,8 @@ pub async fn search_papers(
             .and_then(|v| v.as_str())
             .unwrap_or("semantic_vector");
         let sources = hit
-            .get("retrieval_sources")
+            .get("sources")
+            .or_else(|| hit.get("retrieval_sources"))
             .cloned()
             .unwrap_or_else(|| json!(["vector"]));
         let score = hit
