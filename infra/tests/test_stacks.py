@@ -377,6 +377,11 @@ def test_vpc_security_groups_configured_least_privilege(
         "AWS::EC2::SecurityGroup",
         {"GroupName": "paper-qa-prod-bff-sg"},
     )
+    all_sgs = net_tpl.find_resources("AWS::EC2::SecurityGroup")
+    assert all(
+        sg["Properties"].get("GroupName") != "paper-qa-prod-opensearch-sg"
+        for sg in all_sgs.values()
+    )
     ingress_rules = net_tpl.find_resources("AWS::EC2::SecurityGroupIngress")
     bff_port_8080_rules = [
         r["Properties"]
