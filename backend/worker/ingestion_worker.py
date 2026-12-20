@@ -471,6 +471,25 @@ def _safe_session_id(prefix: str, job_id: str, suffix: str) -> str:
     return cleaned[:64]
 
 
+def _stop_agentcore_session(
+    agentcore_client: Any,
+    agent_runtime_arn: str,
+    session_id: str,
+) -> None:
+    """Release one-shot AgentCore microVM memory immediately after a worker task finishes (fail-open)."""
+    stop_fn = getattr(agentcore_client, "stop_runtime_session", None)
+    if not callable(stop_fn) or not agent_runtime_arn or not session_id:
+        return
+    try:
+        stop_fn(agentRuntimeArn=agent_runtime_arn, runtimeSessionId=session_id)
+    except Exception:
+        logger.warning(
+            "Failed to stop one-shot AgentCore session_id=%s (non-fatal; will expire on idle timeout)",
+            session_id,
+            exc_info=True,
+        )
+
+
 def _classify_agent_response(resp_json: dict[str, Any]) -> tuple[str, str, str | None, str | None]:
     """Map AgentCore ``acquire_paper`` JSON response into (item_status, message, paper_id, saved_title)."""
     ingestion = resp_json.get("ingestion") or {}
@@ -774,6 +793,8 @@ def _process_extract_facts_record(
         logger.exception("extract_facts failed for paper_id=%s job_id=%s", paper_id, job_id)
         if _is_transient_exception(exc):
             raise
+    finally:
+        _stop_agentcore_session(agentcore_client, agent_runtime_arn, session_id)
 
 
 def _process_crawl_references_record(
@@ -841,6 +862,8 @@ def _process_crawl_references_record(
         if job_id:
             _record_crawled_paper_on_meta(table, job_id, paper_id)
         return
+    finally:
+        _stop_agentcore_session(agentcore_client, agent_runtime_arn, session_id)
 
     crawl_result = resp_json.get("crawl_result") or {}
     discovered = list(crawl_result.get("discovered_references") or [])
@@ -937,6 +960,8 @@ def _process_cross_paper_synthesis_record(
         logger.exception("Background cross_paper_synthesis failed for paper_id=%s", paper_id)
         if _is_transient_exception(exc):
             raise
+    finally:
+        _stop_agentcore_session(agentcore_client, agent_runtime_arn, session_id)
 
 
 def process_record(
@@ -1122,6 +1147,8 @@ def process_record(
             )
             if job_type == "reference_crawl":
                 _release_budget_slot(table, job_id)
+    finally:
+        _stop_agentcore_session(agentcore_client, agent_runtime_arn, session_id)
 
 
 def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:

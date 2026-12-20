@@ -3209,6 +3209,7 @@ def create_app(
                 "session_storage_backend": os.getenv("SESSION_STORAGE_BACKEND", "dynamodb"),
             },
             "auth_and_edge": {
+                "bff_compute_mode": os.getenv("BFF_COMPUTE_MODE", "ecs"),
                 "require_auth_header": enforce_auth,
                 "jwt_cryptographic_verification": verifier.verifies_cryptographically,
                 "origin_header_verification": bool(expected_origin_secret),

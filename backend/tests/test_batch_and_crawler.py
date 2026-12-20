@@ -871,3 +871,61 @@ def test_reference_extraction_and_crawl_caps_support_200_refs() -> None:
     assert req.max_refs_per_paper == 200
 
 
+def test_worker_stops_agentcore_sessions_fail_open() -> None:
+    worker = load_worker_module()
+    stopped: list[tuple[str, str]] = []
+    raise_on_stop = False
+
+    class _FakeAgentCore:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            body = json.loads(kwargs["payload"].decode("utf-8"))
+            return {"response": io.BytesIO(json.dumps({"response": f"ok:{body['action']}"}).encode("utf-8"))}
+
+        def stop_runtime_session(self, **kwargs: Any) -> dict[str, Any]:
+            stopped.append((kwargs["agentRuntimeArn"], kwargs["runtimeSessionId"]))
+            if raise_on_stop:
+                raise RuntimeError("stop throttled")
+            return {}
+
+    ac = _FakeAgentCore()
+    arn = "arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test"
+
+    worker.process_record(
+        {"body": json.dumps({"task_type": "extract_facts", "paper_id": "p-1", "user_id": "u-1"})},
+        table=None,
+        agentcore_client=ac,
+        agent_runtime_arn=arn,
+    )
+    worker.process_record(
+        {"body": json.dumps({"task_type": "cross_paper_synthesis", "paper_id": "p-1"})},
+        table=None,
+        agentcore_client=ac,
+        agent_runtime_arn=arn,
+    )
+    worker.process_record(
+        {"body": json.dumps({"task_type": "crawl_references", "paper_id": "p-1", "depth": 0, "max_depth": 1})},
+        table=None,
+        agentcore_client=ac,
+        agent_runtime_arn=arn,
+    )
+    worker.process_record(
+        {"body": json.dumps({"task_type": "acquire_paper", "url": "https://arxiv.org/abs/2401.00001"})},
+        table=None,
+        agentcore_client=ac,
+        agent_runtime_arn=arn,
+    )
+    assert len(stopped) == 4
+    assert all(a == arn and len(sid) >= 33 for a, sid in stopped)
+
+    # Stop failure must fail open and never fail an already-completed worker record.
+    raise_on_stop = True
+    worker.process_record(
+        {"body": json.dumps({"task_type": "extract_facts", "paper_id": "p-2", "user_id": "u-1"})},
+        table=None,
+        agentcore_client=ac,
+        agent_runtime_arn=arn,
+    )
+    assert len(stopped) == 5
+
+
+

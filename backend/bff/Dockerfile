@@ -1,6 +1,7 @@
-# ARM64 Edge BFF container (ECS Fargate behind ALB + WAF + CloudFront).
+# ARM64 Edge BFF container (AWS Lambda Response Streaming via Lambda Web Adapter, or ECS Fargate).
 # Build context is backend/ so shared paper_core is included cleanly.
 FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:latest AS uv_bin
+FROM --platform=linux/arm64 public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 AS lambda_adapter
 FROM --platform=linux/arm64 python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -11,6 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+COPY --from=lambda_adapter /lambda-adapter /opt/extensions/lambda-adapter
 COPY --from=uv_bin /uv /usr/local/bin/uv
 COPY bff/requirements.txt .
 RUN uv pip install --system --no-cache -r requirements.txt
