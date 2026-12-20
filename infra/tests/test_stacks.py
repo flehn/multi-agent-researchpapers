@@ -346,6 +346,13 @@ def test_vpc_security_groups_configured_least_privilege(
     data_tpl.resource_count_is("AWS::OpenSearchService::Domain", 0)
     net_tpl.resource_count_is("AWS::EC2::NatGateway", 0)
     net_tpl.resource_count_is("AWS::EC2::EIP", 0)
+    subnets = net_tpl.find_resources("AWS::EC2::Subnet")
+    isolated_cidrs = sorted(
+        s["Properties"]["CidrBlock"]
+        for k, s in subnets.items()
+        if "isolatedSubnet" in k
+    )
+    assert isolated_cidrs == ["10.0.6.0/24", "10.0.7.0/24", "10.0.8.0/24"]
     net_tpl.has_resource_properties(
         "AWS::EC2::SecurityGroup",
         {"GroupName": "paper-qa-prod-bff-sg"},

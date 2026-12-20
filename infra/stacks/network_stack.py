@@ -25,22 +25,24 @@ class NetworkStack(Stack):
                 subnet_type=ec2.SubnetType.PUBLIC,
                 cidr_mask=24,
             ),
-        ]
-        if config.nat_gateways > 0:
-            subnet_configuration.append(
-                ec2.SubnetConfiguration(
-                    name="private-egress",
-                    subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS,
-                    cidr_mask=24,
-                )
-            )
-        subnet_configuration.append(
+            ec2.SubnetConfiguration(
+                name="private-egress",
+                subnet_type=(
+                    ec2.SubnetType.PRIVATE_WITH_EGRESS
+                    if config.nat_gateways > 0
+                    else ec2.SubnetType.PRIVATE_ISOLATED
+                ),
+                cidr_mask=24,
+                # Reserve the legacy private-egress CIDR range (10.0.3-5.0/24) when nat_gateways=0
+                # so existing isolated subnets keep 10.0.6-8.0/24 without CIDR collision.
+                reserved=config.nat_gateways == 0,
+            ),
             ec2.SubnetConfiguration(
                 name="isolated",
                 subnet_type=ec2.SubnetType.PRIVATE_ISOLATED,
                 cidr_mask=24,
-            )
-        )
+            ),
+        ]
 
         self.vpc = ec2.Vpc(
             self,
