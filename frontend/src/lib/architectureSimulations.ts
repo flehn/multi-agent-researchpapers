@@ -223,7 +223,7 @@ export const ARCH_NODES: ArchNode[] = [
     id: "bff",
     zone: "edge_api",
     title: "Serverless Edge BFF",
-    subtitle: "Lambda ARM64 (1769 MiB · LWA)",
+    subtitle: "Rust/Axum · Lambda ARM64 (512 MiB · LWA)",
     badge: "Serverless API",
     icon: "server",
     x: 284,
@@ -231,8 +231,8 @@ export const ARCH_NODES: ArchNode[] = [
     width: 204,
     height: 92,
     description:
-      "FastAPI Backend-for-Frontend running on AWS Lambda ARM64 (1769 MiB, 15m timeout) via AWS Lambda Web Adapter with precompiled bytecode. Verifies Cognito RS256 JWTs, enforces per-user ownership on jobs/traces/deletes, issues presigned S3 URLs, queries Qdrant Cloud/DynamoDB, and invokes PUBLIC AgentCore over IAM SigV4.",
-    techStack: ["FastAPI", "AWS Lambda ARM64", "Lambda Web Adapter", "PyJWT + JWKS", "boto3 SigV4"],
+      "Rust/Axum Backend-for-Frontend compiled to native ARM64 running on AWS Lambda (512 MiB, 15m timeout) via AWS Lambda Web Adapter. Verifies Cognito RS256 JWTs, enforces per-user ownership on jobs/traces/deletes, issues presigned S3 URLs, queries Qdrant Cloud/DynamoDB, and invokes PUBLIC AgentCore over IAM SigV4 with sub-second cold starts.",
+    techStack: ["Rust + Axum", "AWS Lambda ARM64", "Lambda Web Adapter", "RS256 JWKS", "AWS SDK Rust"],
     endpointsOrTools: [
       "GET /api/feed (cursor paginated)",
       "POST /api/papers/upload-url",
