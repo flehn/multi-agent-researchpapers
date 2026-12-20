@@ -2665,7 +2665,8 @@ class AgentSystemFactory:
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
         try:
-            doc = parse_paper_bytes(
+            doc = await asyncio.to_thread(
+                parse_paper_bytes,
                 raw_bytes,
                 filename=filename,
                 source_type="upload",
@@ -3337,7 +3338,8 @@ class AgentSystemFactory:
                 "message": f"Parsing {filename} ({size_label})...",
                 "timestamp_ms": int(time.time() * 1000),
             }
-            doc = parse_paper_bytes(
+            doc = await asyncio.to_thread(
+                parse_paper_bytes,
                 raw_bytes,
                 filename=filename,
                 source_type="upload",
