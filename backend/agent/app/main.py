@@ -92,6 +92,7 @@ class InvocationRequest(BaseModel):
         "extract_facts",
         "backfill_facts",
         "cross_paper_synthesis",
+        "challenge_facts",
         "crawl_references",
         "generate_image",
         "list_agents",
@@ -105,6 +106,7 @@ class InvocationRequest(BaseModel):
     authors: str | None = None
     doi: str | None = None
     paper_id: str | None = None
+    fact_id: str | None = None
     job_id: str | None = None
     depth: int = Field(default=0, ge=0, le=10)
     max_refs_per_paper: int | None = Field(default=None, ge=1, le=500)
@@ -144,6 +146,7 @@ class InvocationResponse(BaseModel):
     ingestion: IngestionResult | None = None
     backfill: BackfillFactsResult | None = None
     cross_paper_synthesis: dict[str, Any] | None = None
+    challenge_facts: dict[str, Any] | None = None
     crawl_result: dict[str, Any] | None = None
     generated_image: ImageGenerationResponse | None = None
     agents_overview: AgentsOverviewResponse | None = None
@@ -544,6 +547,44 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 cross_paper_synthesis=synth_payload,
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "challenge_facts":
+            target_fact_id = (
+                (payload.fact_id or "").strip()
+                or str(payload.metadata.get("fact_id") or "").strip()
+            )
+            target_paper_id = (payload.paper_id or "").strip()
+            if not target_fact_id and not target_paper_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="fact_id or paper_id is required for challenge_facts.",
+                )
+            include_external = bool(payload.metadata.get("include_external", True))
+            delta_only = bool(payload.metadata.get("delta_only", False))
+            parent_trace_id = str(payload.metadata.get("parent_trace_id") or "")
+            raw_trigger = str(payload.metadata.get("trigger") or "user_requested").strip()
+            challenge_res = await system.run_challenge_facts(
+                fact_id=target_fact_id or None,
+                paper_id=target_paper_id or None,
+                user_id=user_id,
+                parent_trace_id=parent_trace_id,
+                include_external=include_external,
+                trigger=raw_trigger,
+                delta_only=delta_only,
+                http_client=http_client,
+            )
+            if target_fact_id and challenge_res.get("not_found"):
+                raise HTTPException(status_code=404, detail=f"Fact not found: {target_fact_id}")
+            return InvocationResponse(
+                response=(
+                    f"Adversarial fact challenge complete: checked {challenge_res.get('facts_checked', 0)} fact(s), "
+                    f"added {challenge_res.get('new_challenges_added', 0)} challenge(s)."
+                ),
+                session_id=session_id,
+                model_id=cfg.active_model_id,
+                challenge_facts=challenge_res,
                 timestamp_ms=int(time.time() * 1000),
             )
 

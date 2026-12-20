@@ -457,6 +457,7 @@ def test_admin_stealth_and_user_promotion_flow(tmp_path: Path, monkeypatch: Any)
         "crawl_references",
         "extract_facts",
         "cross_paper_synthesis",
+        "challenge_facts",
     }
     assert queues_by_id["sns_topics"]["status"] == "not_provisioned"
     assert len(q_data["timeout_chain"]) == 4

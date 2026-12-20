@@ -1518,3 +1518,116 @@ class GeminiDecisionService:
             model_id=self.settings.gemini_decision_model_id,
         )
 
+    async def screen_challenge_candidates(
+        self,
+        *,
+        claim_text: str,
+        scope_conditions: str = "",
+        candidates: list[dict[str, Any]],
+        min_tension_prob: float = 0.40,
+    ) -> ChallengeScreeningSummary | None:
+        """Stage 3C: Batch-score candidate papers/passages in one zero-output-token pass for genuine tension."""
+        items = [c for c in (candidates or []) if isinstance(c, dict) and c.get("candidate_id")][:16]
+        if not self._is_enabled() or not claim_text.strip() or not items:
+            return None
+
+        candidate_lines: list[str] = []
+        for idx, cand in enumerate(items):
+            cid = str(cand.get("candidate_id") or f"c{idx}")
+            title = str(cand.get("title") or "").strip()[:200]
+            year = cand.get("publication_year") or ""
+            snippet = str(cand.get("text") or "").strip()[:1100]
+            candidate_lines.append(f"[{cid}] ({year}) {title}\n{snippet}")
+
+        shared_text = (
+            f"TARGET FACT CLAIM:\n{claim_text.strip()[:900]}\n"
+            f"ORIGINAL SCOPE / CONDITIONS:\n{(scope_conditions or 'Unspecified').strip()[:500]}\n\n"
+            "CANDIDATE EVIDENCE ITEMS:\n" + "\n\n---\n\n".join(candidate_lines)
+        )
+
+        questions: dict[str, dict[str, Any]] = {}
+        for idx, cand in enumerate(items):
+            cid = str(cand.get("candidate_id") or f"c{idx}")
+            questions[f"tension_{idx}"] = {
+                "type": "noul",
+                "instructions": (
+                    f"Does candidate [{cid}] meaningfully challenge, contradict, critique the "
+                    "methodology/ceiling of, narrow the scope/population of, or report a meaningfully "
+                    "different outcome/newer consensus compared with the TARGET FACT CLAIM? "
+                    "Answer false if it is unrelated OR merely agrees/repeats the target claim without "
+                    "adding a contradiction, critique, boundary condition, or conflicting nuance."
+                ),
+            }
+
+        answers, latency_ms = await self._create_decision(
+            input_payload=shared_text,
+            questions=questions,
+            timeout_s=max(self.settings.decision_timeout_seconds, 15.0),
+        )
+
+        scores: list[ChallengeCandidateScore] = []
+        for idx, cand in enumerate(items):
+            cid = str(cand.get("candidate_id") or f"c{idx}")
+            prob, conf = _noul_values(answers, f"tension_{idx}", 0.0)
+            scores.append(
+                ChallengeCandidateScore(
+                    candidate_id=cid,
+                    tension_probability=prob,
+                    confidence=conf,
+                    shortlisted=prob >= min_tension_prob,
+                )
+            )
+
+        return ChallengeScreeningSummary(
+            scores=scores,
+            latency_ms=latency_ms,
+            model_id=self.settings.gemini_decision_model_id,
+        )
+
+
+@dataclass(slots=True)
+class ChallengeCandidateScore:
+    """Single candidate evidence item scored by Gemini Decision 2 for claim tension."""
+
+    candidate_id: str
+    tension_probability: float
+    confidence: float
+    shortlisted: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "candidate_id": self.candidate_id,
+            "tension_probability": round(self.tension_probability, 4),
+            "confidence": round(self.confidence, 4),
+            "shortlisted": self.shortlisted,
+        }
+
+
+@dataclass(slots=True)
+class ChallengeScreeningSummary:
+    """Stage 3C batched tension-screening outcome."""
+
+    scores: list[ChallengeCandidateScore] = field(default_factory=list)
+    latency_ms: int = 0
+    model_id: str = "gemini-decision-2"
+
+    @property
+    def shortlisted_ids(self) -> list[str]:
+        ordered = sorted(
+            (s for s in self.scores if s.shortlisted),
+            key=lambda s: s.tension_probability,
+            reverse=True,
+        )
+        return [s.candidate_id for s in ordered]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_candidates": len(self.scores),
+            "shortlisted_count": len(self.shortlisted_ids),
+            "shortlisted_ids": self.shortlisted_ids,
+            "latency_ms": self.latency_ms,
+            "model_id": self.model_id,
+            "scores": [s.to_dict() for s in self.scores],
+        }
+
+

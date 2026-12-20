@@ -238,13 +238,48 @@ INGESTION_QUEUE_EVENT_TYPES: list[QueueEventTypeSpec] = [
             "Transient upstream failures return batchItemFailures for SQS redelivery (max 3 receives "
             "before DLQ)."
         ),
-        chains_to=[],
+        chains_to=["challenge_facts (for high-tier external adversarial check)"],
         payload_schema={
             "task_type": '"cross_paper_synthesis"',
             "paper_id": "string (newly extracted paper ID)",
             "user_id": "string (Cognito sub)",
             "parent_trace_id": "string (originating trace ID)",
             "trigger": '"fact_extraction" | "background_worker"',
+        },
+    ),
+    QueueEventTypeSpec(
+        task_type="challenge_facts",
+        display_name="Adversarial Fact Challenge",
+        description=(
+            "Stress-tests a single PaperFact or a paper's facts against internal library papers "
+            "and external scholarly APIs (OpenAlex, EuropePMC, Crossref), batch-screens candidates "
+            "with Gemini Decision 2, adjudicates rigor/preprints/endpoints, and grounds each challenge."
+        ),
+        producers=[
+            "AgentCore Runtime (queued for high-tier facts after cross_paper_synthesis)",
+            "Fact Challenge Delta Sweeper Lambda (weekly EventBridge check on FACT_WATCH#DUE)",
+            "Edge BFF (on-demand user re-challenge via POST /api/feed/{fact_id}/challenge)",
+        ],
+        consumer="Batch Ingestion Worker Lambda (paper-qa-{env}-batch-ingestion-worker)",
+        target_agent="fact_challenger",
+        target_action="challenge_facts",
+        idempotency=(
+            "Runs in a fresh runtimeSessionId per message; deduplicates FactChallengeEntry items "
+            "by paper_id/DOI/title and advances next_challenge_after_ms in FACT_WATCH#DUE."
+        ),
+        retry_policy=(
+            "Transient upstream failures return batchItemFailures for SQS redelivery (max 3 receives "
+            "before DLQ)."
+        ),
+        chains_to=[],
+        payload_schema={
+            "task_type": '"challenge_facts"',
+            "fact_id": "string (optional single fact ID)",
+            "paper_id": "string (optional paper ID when challenging a paper)",
+            "user_id": "string (Cognito sub or background)",
+            "include_external": "bool (default true)",
+            "trigger": '"initial" | "new_library_paper" | "scheduled_delta" | "user_requested"',
+            "delta_only": "bool (default false; true for scheduled delta checks)",
         },
     ),
 ]

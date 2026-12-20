@@ -17,6 +17,15 @@ from app.agents.download_agent import (
     PAPER_DOWNLOAD_AGENT_NAME,
     PAPER_DOWNLOAD_SYSTEM_PROMPT,
 )
+from app.agents.fact_challenger import (
+    FACT_CHALLENGE_ADJUDICATION_SYSTEM_PROMPT,
+    FACT_CHALLENGER_AGENT_NAME,
+    HIGH_TIER_REFRESH_DAYS,
+    MAX_ADJUDICATION_CANDIDATES,
+    MAX_CHALLENGES_PER_FACT,
+    MAX_SCREENING_CANDIDATES,
+    STANDARD_TIER_REFRESH_DAYS,
+)
 from app.agents.fact_extractor import (
     CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT,
     DEFAULT_PAPER_EXCERPT_MAX_CHARS,
@@ -796,23 +805,106 @@ def build_agents_overview(
         },
     )
 
-    # 7. Control Plane: decision_model
+    # 7. Pipeline Agent: fact_challenger
+    fact_challenger = AgentDefinitionSpec(
+        agent_id=FACT_CHALLENGER_AGENT_NAME,
+        display_name="Adversarial Fact Challenger",
+        role="pipeline",
+        summary=(
+            "Stress-tests extracted facts against internal library papers and external scholarly "
+            "APIs (OpenAlex, EuropePMC, Crossref), batch-screens candidates with Gemini Decision 2, "
+            "adjudicates study rigor/preprints/endpoints, and grounds every challenge before saving."
+        ),
+        enabled=True,
+        model_id=settings.active_model_id,
+        provider=settings.model_provider,
+        secondary_model_id=(
+            settings.gemini_decision_model_id if settings.enable_decision_model else ""
+        ),
+        actions=["challenge_facts", "cross_paper_synthesis"],
+        invoked_by=[
+            "Background SQS worker (task_type=challenge_facts, isolated session)",
+            "Post-synthesis internal adversarial check & bidirectional late-arrival check",
+            "Weekly $0-LLM Fact Challenge Delta Sweeper (FACT_WATCH#DUE)",
+            "POST /api/feed/{fact_id}/challenge (user on-demand re-check)",
+        ],
+        system_prompt=FACT_CHALLENGE_ADJUDICATION_SYSTEM_PROMPT,
+        dynamic_prompt_notes=[
+            "Stage 3A queries internal hybrid RAG with Stage 1 adversarial queries (excluding source paper).",
+            "Stage 3B queries OpenAlex (forward citations, search, is_retracted), EuropePMC, and Crossref at $0 LLM cost.",
+            "Stage 3C batch-screens up to 16 candidates with zero-output-token `gemini-decision-2` before Stage 4A adjudication.",
+            "Stage 4B verifies every generated `why_it_challenges` against challenger text/abstract via `decision_model`.",
+        ],
+        tools=[
+            AgentToolSpec(
+                name="internal_adversarial_retrieval",
+                category="pipeline",
+                description="Hybrid dense + BM25 search across other library papers using falsifiability adversarial queries.",
+                source="app.agents.fact_challenger._retrieve_internal_challenge_candidates",
+            ),
+            AgentToolSpec(
+                name="external_scholarly_delta_lookup",
+                category="pipeline",
+                description="Deterministic OpenAlex, EuropePMC, and Crossref retrieval for counter-evidence, forward citations, and retractions.",
+                source="app.agents.fact_challenger.check_fact_external_deltas",
+            ),
+            AgentToolSpec(
+                name="screen_challenge_candidates",
+                category="control_plane",
+                enabled=settings.enable_decision_model,
+                disabled_reason="" if settings.enable_decision_model else "ENABLE_DECISION_MODEL=false",
+                delegates_to_agent="decision_model",
+                description="Batched zero-output-token Gemini Decision 2 screening for genuine contradiction, critique, or scope tension.",
+                source="app.agents.decisions.GeminiDecisionService.screen_challenge_candidates",
+            ),
+            AgentToolSpec(
+                name="verify_answer_claims",
+                category="control_plane",
+                enabled=settings.enable_decision_model,
+                disabled_reason="" if settings.enable_decision_model else "ENABLE_DECISION_MODEL=false",
+                delegates_to_agent="decision_model",
+                description="Ground-checks each proposed challenger summary against the retrieved challenger snippet.",
+                source="app.agents.decisions.GeminiDecisionService.verify_claims_list",
+            ),
+        ],
+        skill_names=[],
+        skill_notes="Deterministic multi-stage pipeline with single-shot JSON referee adjudication (no ReAct loop).",
+        plugins=["DynamoDBPaperStore (Hybrid RAG)", "FactStore Temporal Watchlist (FACT_WATCH#DUE)"],
+        limits={
+            "max_screening_candidates": MAX_SCREENING_CANDIDATES,
+            "max_adjudication_candidates": MAX_ADJUDICATION_CANDIDATES,
+            "max_challenges_per_fact": MAX_CHALLENGES_PER_FACT,
+            "high_tier_refresh_days": HIGH_TIER_REFRESH_DAYS,
+            "standard_tier_refresh_days": STANDARD_TIER_REFRESH_DAYS,
+        },
+    )
+
+    # 8. Control Plane: decision_model
     decision_agent = AgentDefinitionSpec(
         agent_id="decision_model",
         display_name="Gemini Decision 2 Control Plane",
         role="control_plane",
         summary=(
             "Zero-output-token calibrated probability control plane powering pre-ingestion screening, "
-            "prompt-injection defense, RAG/skill routing, and multimodal PDF claim verification."
+            "prompt-injection defense, RAG/skill routing, challenge tension screening, and multimodal PDF claim verification."
         ),
         enabled=settings.enable_decision_model,
         model_id=settings.gemini_decision_model_id,
         provider="gemini",
-        actions=["ask", "ingest_upload", "ingest_link", "extract_facts", "backfill_facts"],
+        actions=[
+            "ask",
+            "ingest_upload",
+            "ingest_link",
+            "extract_facts",
+            "backfill_facts",
+            "cross_paper_synthesis",
+            "challenge_facts",
+        ],
         invoked_by=[
             "Pre-ingestion gatekeeper",
             "Pre-flight query router & skill selector",
             "In-loop ModelInputSafetyGuardHook (every tool output & unscreened model input)",
+            "Adversarial fact-challenge tension screener & grounding verifier",
             "Post-answer & post-fact claim verifier",
             "Post-answer sufficiency & suggested follow-up action evaluator",
         ],
@@ -846,6 +938,13 @@ def build_agents_overview(
                 else "ENABLE_MODEL_INPUT_SAFETY_GUARD=false",
                 description="Screens every tool / python_repl / MCP output and unscreened model input for direct/indirect prompt injection and harmful behavior before it reaches the LLM.",
                 source="app.agents.decisions.GeminiDecisionService.screen_model_input",
+            ),
+            AgentToolSpec(
+                name="screen_challenge_candidates",
+                category="control_plane",
+                enabled=settings.enable_decision_model,
+                description="Batched zero-output-token screening of candidate counter-evidence abstracts/passages against a research fact.",
+                source="app.agents.decisions.GeminiDecisionService.screen_challenge_candidates",
             ),
             AgentToolSpec(
                 name="verify_answer_claims",
@@ -895,6 +994,7 @@ def build_agents_overview(
             image_agent,
             fact_extractor,
             fact_synthesizer,
+            fact_challenger,
             decision_agent,
         ],
         skills=skill_specs,

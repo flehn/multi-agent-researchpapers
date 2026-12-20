@@ -78,6 +78,7 @@ class ExecutionTraceRecord(BaseModel):
         "extract_facts",
         "backfill_facts",
         "cross_paper_synthesis",
+        "challenge_facts",
         "crawl_references",
         "generate_image",
     ]

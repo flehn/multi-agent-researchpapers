@@ -964,6 +964,69 @@ def _process_cross_paper_synthesis_record(
         _stop_agentcore_session(agentcore_client, agent_runtime_arn, session_id)
 
 
+def _process_challenge_facts_record(
+    body: dict[str, Any],
+    *,
+    agentcore_client: Any,
+    agent_runtime_arn: str,
+) -> None:
+    """Invoke AgentCore Runtime ``action="challenge_facts"`` in an isolated background session."""
+    fact_id = str(body.get("fact_id") or "").strip()
+    paper_id = str(body.get("paper_id") or "").strip()
+    if not fact_id and not paper_id:
+        logger.warning("Skipping challenge_facts record without fact_id or paper_id")
+        return
+
+    user_id = str(body.get("user_id") or "background")
+    parent_trace_id = str(body.get("parent_trace_id") or "").strip()
+    trigger = str(body.get("trigger") or "initial").strip()
+    include_external = bool(body.get("include_external", True))
+    delta_only = bool(body.get("delta_only", False))
+
+    payload: dict[str, Any] = {
+        "action": "challenge_facts",
+        "user_id": user_id,
+        "metadata": {
+            "parent_trace_id": parent_trace_id,
+            "trigger": trigger,
+            "include_external": include_external,
+            "delta_only": delta_only,
+        },
+    }
+    if fact_id:
+        payload["fact_id"] = fact_id
+    if paper_id:
+        payload["paper_id"] = paper_id
+
+    target_key = fact_id or paper_id
+    session_id = _safe_session_id("challenge", target_key, uuid.uuid4().hex[:8])
+
+    try:
+        response = agentcore_client.invoke_agent_runtime(
+            agentRuntimeArn=agent_runtime_arn,
+            runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="application/json",
+            payload=json.dumps(payload).encode("utf-8"),
+        )
+        raw_body = response["response"].read().decode("utf-8")
+        resp_json = json.loads(raw_body) if raw_body else {}
+        ch = resp_json.get("challenge_facts") or {}
+        logger.info(
+            "Background challenge_facts finished target=%s checked=%s updated=%s new_challenges=%s",
+            target_key,
+            ch.get("facts_checked", 0),
+            ch.get("facts_updated", 0),
+            ch.get("new_challenges_added", 0),
+        )
+    except Exception as exc:
+        logger.exception("Background challenge_facts failed for target=%s", target_key)
+        if _is_transient_exception(exc):
+            raise
+    finally:
+        _stop_agentcore_session(agentcore_client, agent_runtime_arn, session_id)
+
+
 def process_record(
     record: dict[str, Any],
     *,
@@ -974,7 +1037,7 @@ def process_record(
     queue_url: str = "",
     catalog_table: Any | None = None,
 ) -> None:
-    """Process one SQS record (``acquire_paper``, ``crawl_references``, ``extract_facts``, or ``cross_paper_synthesis``)."""
+    """Process one SQS record (``acquire_paper``, ``crawl_references``, ``extract_facts``, ``cross_paper_synthesis``, or ``challenge_facts``)."""
     body = json.loads(record.get("body") or "{}")
     task_type = str(body.get("task_type") or "acquire_paper").strip()
 
@@ -988,6 +1051,14 @@ def process_record(
 
     if task_type == "cross_paper_synthesis":
         _process_cross_paper_synthesis_record(
+            body,
+            agentcore_client=agentcore_client,
+            agent_runtime_arn=agent_runtime_arn,
+        )
+        return
+
+    if task_type == "challenge_facts":
+        _process_challenge_facts_record(
             body,
             agentcore_client=agentcore_client,
             agent_runtime_arn=agent_runtime_arn,

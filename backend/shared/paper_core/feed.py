@@ -36,6 +36,24 @@ from paper_core.models import (
 InterestSource = Literal["explicit", "paper", "chat", "feedback"]
 FactVerificationStatus = Literal["verified", "unverified", "rejected"]
 FactLifecycleStatus = Literal["active", "updated", "contested", "superseded"]
+ChallengeStatus = Literal["unchallenged", "robust", "nuanced", "contested", "weakened"]
+ChallengeType = Literal[
+    "direct_contradiction",
+    "methodological_critique",
+    "scope_boundary",
+    "different_outcome",
+    "newer_consensus",
+    "integrity_alert",
+]
+ChallengeTrigger = Literal[
+    "initial",
+    "new_library_paper",
+    "scheduled_delta",
+    "user_requested",
+]
+RelativeStrength = Literal["stronger", "comparable", "weaker", "different_scope"]
+ChallengeScope = Literal["none", "library_only", "library_and_external"]
+ChallengeTier = Literal["high", "standard", "low"]
 VisualTheme = Literal[
     "nutrition",
     "medicine",
@@ -999,6 +1017,70 @@ def _enrich_fact_glossary(
     return out[:6]
 
 
+class FalsifiabilityFrame(BaseModel):
+    """Structured falsifiability spec emitted during extraction to drive adversarial challenge queries."""
+
+    core_proposition: str = ""
+    scope_conditions: str = ""
+    adversarial_queries: list[str] = Field(default_factory=list)
+    challenge_tier: ChallengeTier = "standard"
+
+
+class FactChallengeEntry(BaseModel):
+    """One structured counter-evidence or boundary-condition record attached to a PaperFact."""
+
+    challenge_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
+    challenge_type: ChallengeType = "scope_boundary"
+    source_scope: Literal["in_library", "external_abstract"] = "in_library"
+    trigger: ChallengeTrigger = "initial"
+    detected_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+    paper_id: str | None = None
+    title: str
+    citation_short: str = ""
+    doi: str = ""
+    openalex_id: str = ""
+    publication_year: int | None = None
+    study_design: CausalStrength = "correlational"
+    sample_size: str = ""
+    is_preprint: bool = False
+    open_access_url: str = ""
+    why_it_challenges: str = ""
+    why_they_differ: str = ""
+    relative_strength: RelativeStrength = "comparable"
+    evidence_snippet: str = ""
+    grounding_probability: float = 0.0
+
+    @field_validator("study_design", mode="before")
+    @classmethod
+    def _v_challenge_design(cls, value: object) -> str:
+        return _normalize_study_design(value)
+
+
+class ChallengeCheckLog(BaseModel):
+    """Lightweight append-only audit entry recording each challenge/sweep pass on a fact."""
+
+    checked_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+    trigger: ChallengeTrigger = "initial"
+    scope: ChallengeScope = "library_only"
+    candidates_scanned: int = 0
+    new_challenges_added: int = 0
+    previous_status: ChallengeStatus = "unchallenged"
+    new_status: ChallengeStatus = "unchallenged"
+    note: str = ""
+
+
+class FactWatchEntry(BaseModel):
+    """Scheduled temporal re-challenge pointer stored under ``PK = FACT_WATCH#DUE``."""
+
+    fact_id: str
+    paper_id: str
+    due_at_ms: int
+    challenge_tier: ChallengeTier = "standard"
+    source_doi: str = ""
+    source_openalex_id: str = ""
+    last_challenged_at_ms: int | None = None
+
+
 class PaperFact(BaseModel):
     """Plain-English, paper-backed research fact with structured context subsections."""
 
@@ -1035,6 +1117,19 @@ class PaperFact(BaseModel):
     superseded_by_fact_id: str | None = None
     contradicting_paper_ids: list[str] = Field(default_factory=list)
     revision_note: str = ""
+    # 5-stage + temporal adversarial challenge fields (all optional/defaulted for backward compatibility)
+    falsifiability: FalsifiabilityFrame | None = None
+    source_doi: str = ""
+    source_openalex_id: str = ""
+    challenge_status: ChallengeStatus = "unchallenged"
+    challenge_scope: ChallengeScope = "none"
+    challenge_version: int = Field(default=0, ge=0)
+    challenges: list[FactChallengeEntry] = Field(default_factory=list)
+    reconciled_takeaway: str = ""
+    last_challenged_at_ms: int | None = None
+    next_challenge_after_ms: int | None = None
+    status_changed_at_ms: int | None = None
+    challenge_history: list[ChallengeCheckLog] = Field(default_factory=list)
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
 
     _defaults_ensured: bool = PrivateAttr(default=False)
@@ -1132,6 +1227,7 @@ class PaperFact(BaseModel):
                 "key_caveat": truncate_at_word_boundary(self.key_caveat, 420),
                 "evidence_quote": truncate_at_word_boundary(self.evidence_quote, 380),
                 "revision_note": truncate_at_word_boundary(self.revision_note, 360),
+                "reconciled_takeaway": truncate_at_word_boundary(self.reconciled_takeaway, 600),
                 "study_design_label": design_label,
                 "visual_theme": theme,
                 "topics": clean_topics[:8],
@@ -1165,6 +1261,7 @@ class UserInterestProfile(BaseModel):
 
     interests: list[UserInterest] = Field(default_factory=list)
     saved_fact_ids: list[str] = Field(default_factory=list)
+    saved_fact_versions: dict[str, int] = Field(default_factory=dict)
     liked_fact_ids: list[str] = Field(default_factory=list)
     dismissed_fact_ids: list[str] = Field(default_factory=list)
     updated_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
@@ -1177,6 +1274,7 @@ class FeedFactCard(PaperFact):
     matched_interests: list[str] = Field(default_factory=list)
     saved: bool = False
     liked: bool = False
+    evidence_updated: bool = False
     visual_image_url: str = ""
 
 
@@ -1417,18 +1515,29 @@ def rank_feed_facts(
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
 
+    saved_versions = profile.saved_fact_versions or {}
+
     def _to_card(total_score: float, fact: PaperFact, matched_labels: list[str]) -> FeedFactCard:
         visual_url = (
             f"/api/papers/{fact.paper_id}/visuals/{fact.visual_asset_id}"
             if fact.visual_asset_id
             else ""
         )
+        is_saved = fact.fact_id in saved_set
+        is_liked = fact.fact_id in liked_set
+        seen_version = saved_versions.get(fact.fact_id)
+        evidence_updated = bool(
+            (is_saved or is_liked)
+            and seen_version is not None
+            and fact.challenge_version > seen_version
+        )
         return FeedFactCard(
             **fact.model_dump(),
             relevance_score=total_score,
             matched_interests=list(dict.fromkeys(matched_labels))[:3],
-            saved=fact.fact_id in saved_set,
-            liked=fact.fact_id in liked_set,
+            saved=is_saved,
+            liked=is_liked,
+            evidence_updated=evidence_updated,
             visual_image_url=visual_url,
         )
 
@@ -1489,6 +1598,23 @@ class FactStore(ABC):
     @abstractmethod
     def delete_facts_for_paper(self, paper_id: str) -> int:
         raise NotImplementedError
+
+    def schedule_fact_watch(self, entry: FactWatchEntry) -> FactWatchEntry:
+        """Schedule or reschedule a fact on the ``FACT_WATCH#DUE`` temporal challenge watchlist."""
+        return entry
+
+    def list_due_fact_watches(
+        self,
+        *,
+        now_ms: int | None = None,
+        limit: int = 50,
+    ) -> list[FactWatchEntry]:
+        """Return scheduled watchlist entries due at or before ``now_ms``."""
+        return []
+
+    def remove_fact_watch(self, fact_id: str) -> bool:
+        """Remove a fact from the temporal challenge watchlist."""
+        return False
 
 
 class LocalFactStore(FactStore):
@@ -1587,7 +1713,65 @@ class LocalFactStore(FactStore):
             path = self._paper_path(paper_id)
             if path.is_file():
                 path.unlink()
+            for fact in existing:
+                self.remove_fact_watch(fact.fact_id)
             return len(existing)
+
+    def _watch_path(self) -> Path:
+        return self._root / "_fact_watchlist.json"
+
+    def _load_watch_map(self) -> dict[str, dict[str, object]]:
+        import json
+
+        path = self._watch_path()
+        if not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_watch_map(self, data: dict[str, dict[str, object]]) -> None:
+        import json
+
+        self._watch_path().write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def schedule_fact_watch(self, entry: FactWatchEntry) -> FactWatchEntry:
+        with self._lock:
+            data = self._load_watch_map()
+            data[entry.fact_id] = entry.model_dump()
+            self._save_watch_map(data)
+        return entry
+
+    def list_due_fact_watches(
+        self,
+        *,
+        now_ms: int | None = None,
+        limit: int = 50,
+    ) -> list[FactWatchEntry]:
+        cutoff = now_ms if now_ms is not None else int(time.time() * 1000)
+        with self._lock:
+            data = self._load_watch_map()
+        due: list[FactWatchEntry] = []
+        for raw in data.values():
+            try:
+                entry = FactWatchEntry.model_validate(raw)
+            except Exception:
+                continue
+            if entry.due_at_ms <= cutoff:
+                due.append(entry)
+        due.sort(key=lambda e: (e.due_at_ms, e.fact_id))
+        return due[: max(1, limit)]
+
+    def remove_fact_watch(self, fact_id: str) -> bool:
+        with self._lock:
+            data = self._load_watch_map()
+            if fact_id not in data:
+                return False
+            data.pop(fact_id, None)
+            self._save_watch_map(data)
+            return True
 
 
 class DynamoDBFactStore(FactStore):
@@ -1760,7 +1944,68 @@ class DynamoDBFactStore(FactStore):
         with self._table.batch_writer() as batch:
             for item in items:
                 batch.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
+        for item in items:
+            fid = str(item.get("fact_id") or "")
+            if fid:
+                self.remove_fact_watch(fid)
         return len(items)
+
+    def schedule_fact_watch(self, entry: FactWatchEntry) -> FactWatchEntry:
+        """Schedule or reschedule a fact under ``PK = FACT_WATCH#DUE`` (O(1) remove+put via GSI1)."""
+        self.remove_fact_watch(entry.fact_id)
+        sk = f"DUE#{int(entry.due_at_ms):013d}#{entry.fact_id}"
+        self._table.put_item(
+            Item={
+                "PK": "FACT_WATCH#DUE",
+                "SK": sk,
+                "GSI1PK": f"FACT_WATCH_ID#{entry.fact_id}",
+                "GSI1SK": "WATCH",
+                "fact_id": entry.fact_id,
+                "paper_id": entry.paper_id,
+                "due_at_ms": int(entry.due_at_ms),
+                "payload": entry.model_dump_json(),
+            }
+        )
+        return entry
+
+    def list_due_fact_watches(
+        self,
+        *,
+        now_ms: int | None = None,
+        limit: int = 50,
+    ) -> list[FactWatchEntry]:
+        cutoff = now_ms if now_ms is not None else int(time.time() * 1000)
+        cap = max(1, min(int(limit), 200))
+        resp = self._table.query(
+            KeyConditionExpression=Key("PK").eq("FACT_WATCH#DUE")
+            & Key("SK").lte(f"DUE#{cutoff:013d}~"),
+            ScanIndexForward=True,
+            Limit=cap,
+        )
+        out: list[FactWatchEntry] = []
+        for item in resp.get("Items") or []:
+            payload = item.get("payload")
+            if isinstance(payload, str) and payload:
+                try:
+                    out.append(FactWatchEntry.model_validate_json(payload))
+                except Exception:
+                    continue
+        return out
+
+    def remove_fact_watch(self, fact_id: str) -> bool:
+        target = (fact_id or "").strip()
+        if not target:
+            return False
+        resp = self._table.query(
+            IndexName="GSI1",
+            KeyConditionExpression=Key("GSI1PK").eq(f"FACT_WATCH_ID#{target}"),
+        )
+        items = resp.get("Items") or []
+        if not items:
+            return False
+        for item in items:
+            self._table.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -1939,6 +2184,7 @@ class InterestStore(ABC):
     ) -> UserInterestProfile:
         profile = self.get_profile(user_id)
         saved = list(profile.saved_fact_ids)
+        saved_versions = dict(profile.saved_fact_versions or {})
         liked = list(profile.liked_fact_ids)
         dismissed = list(profile.dismissed_fact_ids)
         topic_delta = 0.0
@@ -1946,26 +2192,38 @@ class InterestStore(ABC):
         if action == "save":
             if fact.fact_id not in saved:
                 saved.insert(0, fact.fact_id)
+            saved_versions[fact.fact_id] = int(fact.challenge_version)
             dismissed = [fid for fid in dismissed if fid != fact.fact_id]
             topic_delta = 0.65
         elif action == "unsave":
             saved = [fid for fid in saved if fid != fact.fact_id]
+            if fact.fact_id not in liked:
+                saved_versions.pop(fact.fact_id, None)
         elif action == "like":
             if fact.fact_id not in liked:
                 liked.insert(0, fact.fact_id)
+            saved_versions[fact.fact_id] = int(fact.challenge_version)
             dismissed = [fid for fid in dismissed if fid != fact.fact_id]
             topic_delta = 0.55
         elif action == "unlike":
             liked = [fid for fid in liked if fid != fact.fact_id]
+            if fact.fact_id not in saved:
+                saved_versions.pop(fact.fact_id, None)
         elif action == "dismiss":
             if fact.fact_id not in dismissed:
                 dismissed.insert(0, fact.fact_id)
             liked = [fid for fid in liked if fid != fact.fact_id]
+            if fact.fact_id not in saved:
+                saved_versions.pop(fact.fact_id, None)
             topic_delta = -0.35
+
+        kept_ids = set(saved[:MAX_FEEDBACK_IDS]) | set(liked[:MAX_FEEDBACK_IDS])
+        trimmed_versions = {k: v for k, v in saved_versions.items() if k in kept_ids}
 
         updated = profile.model_copy(
             update={
                 "saved_fact_ids": saved[:MAX_FEEDBACK_IDS],
+                "saved_fact_versions": trimmed_versions,
                 "liked_fact_ids": liked[:MAX_FEEDBACK_IDS],
                 "dismissed_fact_ids": dismissed[:MAX_FEEDBACK_IDS],
                 "updated_at_ms": int(time.time() * 1000),

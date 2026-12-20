@@ -30,6 +30,7 @@ from paper_core.feed import (
     STUDY_DESIGN_LABELS,
     FactGlossaryTerm,
     FactStore,
+    FalsifiabilityFrame,
     PaperFact,
     _infer_plain_description,
     extract_topics_from_paper,
@@ -595,6 +596,11 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "quasi-experimental designs—NEVER `true` for observational/survey studies, benchmark evaluations, "
     "theoretical reviews, null/no-difference findings, untested responder/subgroup counts, exploratory "
     "correlations, or descriptive adverse-event tallies.\n"
+    "- Provide `falsifiability` on EVERY fact to support downstream adversarial fact checking:\n"
+    "  * `core_proposition`: 1 crisp sentence stating the exact quantitative/directional claim or threshold that could be refuted or narrowed.\n"
+    "  * `scope_conditions`: population, protocol, endpoint, and statistical model assumptions (e.g., 'healthy resistance-training adults; breakpoint regression; fat-free mass only').\n"
+    "  * `adversarial_queries`: 2–3 concise academic search queries specifically designed to surface *contradictory* trials, larger/newer meta-analyses, methodological critiques, null results, or boundary-condition exceptions (NEVER just repeat the paper title).\n"
+    "  * `challenge_tier`: `\"high\"` for causal claims, meta-analyses, hard thresholds/ceilings/plateaus, or broad clinical/practical guidelines; `\"standard\"` for typical empirical findings; `\"low\"` for narrow descriptive counts or dataset-specific observations.\n"
     "- Return STRICT JSON ONLY (an object with keys `paper_analysis` and `facts` containing a list of 2–5 objects), "
     "with no markdown or prose outside JSON."
 )
@@ -1258,7 +1264,9 @@ async def _call_llm_for_analysis_and_facts(
         '"citation_short": "AUTHOR ET AL., JOURNAL, YEAR", '
         '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
-        '"evidence_quote": "verbatim quote (>= 40 chars) from main body of paper_excerpt", "citation_pages": [2], "topics": ["..."]}]}\n\n'
+        '"evidence_quote": "verbatim quote (>= 40 chars) from main body of paper_excerpt", "citation_pages": [2], "topics": ["..."], '
+        '"falsifiability": {"core_proposition": "exact testable claim/threshold", "scope_conditions": "population/model/endpoint scope", '
+        '"adversarial_queries": ["counter-evidence query 1", "boundary/critique query 2"], "challenge_tier": "high|standard|low"}}]}\n\n'
         f"PAPER DATA:\n{json.dumps(user_payload, ensure_ascii=False)}"
     )
 
@@ -1425,6 +1433,29 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             raw_quote=str(item.get("evidence_quote") or ""),
             raw_pages=pages,
         )
+        raw_fals = item.get("falsifiability")
+        if isinstance(raw_fals, dict):
+            raw_tier = str(raw_fals.get("challenge_tier") or "").strip().lower()
+            tier = raw_tier if raw_tier in {"high", "standard", "low"} else (
+                "high" if (proves_causation or design == "meta_analysis") else "standard"
+            )
+            adv_queries = _clean_str_list(raw_fals.get("adversarial_queries"), max_items=3, max_chars=180)
+            core_prop = _clean_truncate(str(raw_fals.get("core_proposition") or claim_text), 300)
+            scope_cond = _clean_truncate(str(raw_fals.get("scope_conditions") or ""), 280)
+            falsifiability = FalsifiabilityFrame(
+                core_proposition=core_prop,
+                scope_conditions=scope_cond,
+                adversarial_queries=adv_queries,
+                challenge_tier=tier,  # type: ignore[arg-type]
+            )
+        else:
+            default_tier = "high" if (proves_causation or design == "meta_analysis") else "standard"
+            falsifiability = FalsifiabilityFrame(
+                core_proposition=_clean_truncate(claim_text, 300),
+                scope_conditions=_clean_truncate(sample_size or framing, 240),
+                adversarial_queries=[],
+                challenge_tier=default_tier,  # type: ignore[arg-type]
+            )
 
         fact = PaperFact(
             paper_id=doc.metadata.paper_id,
@@ -1448,6 +1479,8 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             visual_asset_id=visual_asset_id if idx == 0 else None,
             visual_theme=infer_visual_theme(topics, f"{doc.metadata.title} {claim_text}"),
             verification_status="unverified",
+            falsifiability=falsifiability,
+            source_doi=str(doc.metadata.doi or "").strip(),
         ).ensure_defaults()
         facts.append(fact)
 

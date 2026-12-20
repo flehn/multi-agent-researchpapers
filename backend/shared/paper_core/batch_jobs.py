@@ -958,3 +958,30 @@ def build_cross_paper_synthesis_payload_for_sqs(
             "enqueued_at_ms": int(time.time() * 1000),
         }
     )
+
+
+def build_challenge_facts_payload_for_sqs(
+    *,
+    fact_id: str = "",
+    paper_id: str = "",
+    user_id: str = "background",
+    parent_trace_id: str = "",
+    include_external: bool = True,
+    trigger: str = "initial",
+    delta_only: bool = False,
+) -> str:
+    """Serialize a background adversarial fact-challenge job as an SQS message body."""
+    return json.dumps(
+        {
+            "task_type": "challenge_facts",
+            "fact_id": fact_id,
+            "paper_id": paper_id,
+            "user_id": user_id or "background",
+            "parent_trace_id": parent_trace_id,
+            "include_external": bool(include_external),
+            "trigger": trigger,
+            "delta_only": bool(delta_only),
+            "enqueued_at_ms": int(time.time() * 1000),
+        }
+    )
+

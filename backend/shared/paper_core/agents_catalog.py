@@ -19,6 +19,7 @@ ACTION_DEFAULT_AGENT: dict[str, str] = {
     "ingest_link": "paper_agent",
     "backfill_facts": "fact_extractor",
     "cross_paper_synthesis": "fact_synthesizer",
+    "challenge_facts": "fact_challenger",
     "crawl_references": "reference_crawler_agent",
     "generate_image": "image_generation_agent",
 }
@@ -76,6 +77,8 @@ def extract_agents_from_trace_fields(
             resolved_primary = "fact_extractor"
         elif action == "cross_paper_synthesis" and "fact_synthesizer" in seen:
             resolved_primary = "fact_synthesizer"
+        elif action == "challenge_facts" and "fact_challenger" in seen:
+            resolved_primary = "fact_challenger"
         elif action == "ingest_link" and "paper_download_agent" in seen and "paper_agent" not in seen:
             resolved_primary = "paper_download_agent"
         else:

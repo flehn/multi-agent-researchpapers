@@ -27,12 +27,14 @@ from paper_core.batch_jobs import (
     BatchJobStore,
     DynamoDBBatchJobStore,
     LocalBatchJobStore,
+    build_challenge_facts_payload_for_sqs,
     build_cross_paper_synthesis_payload_for_sqs,
 )
 from paper_core.chats import ChatMessageRecord, ChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore
 from paper_core.feed import (
     BackfillFactsResult,
+    ChallengeTrigger,
     FactStore,
     InterestStore,
     PaperFact,
@@ -97,6 +99,11 @@ from app.agents.download_agent import (
     build_download_prompt,
     build_paper_download_agent,
     run_paper_download_agent,
+)
+from app.agents.fact_challenger import (
+    FACT_CHALLENGER_AGENT_NAME,
+    challenge_paper_facts,
+    challenge_single_fact,
 )
 from app.agents.fact_extractor import (
     CrossPaperSynthesisResult,
@@ -804,12 +811,60 @@ class AgentSystemFactory:
                 latency_ms=synth_ms,
             )
 
+            # Fail-open Stage 3A internal adversarial challenge + bidirectional late-arrival check
+            # on the newly ingested paper's facts (and queue up to 3 high-tier facts for Stage 3B SQS).
+            challenge_checked = 0
+            challenge_updated = 0
+            challenge_reverse = 0
+            external_queued = 0
+            if self.fact_store is not None:
+                try:
+                    fresh_facts = await asyncio.to_thread(self.fact_store.list_facts_for_paper, paper_id)
+                    batch_ch = await challenge_paper_facts(
+                        paper_doc=doc,
+                        paper_facts=fresh_facts,
+                        paper_store=self.paper_store,
+                        fact_store=self.fact_store,
+                        settings=self.settings,
+                        model_factory=self.model_factory,
+                        decision_service=self.decision_service,
+                        include_external=False,
+                        trigger="initial",
+                        http_client=safe_http_client,
+                        use_llm=use_llm,
+                        wm=wm,
+                    )
+                    challenge_checked = batch_ch.facts_checked
+                    challenge_updated = batch_ch.facts_updated
+                    challenge_reverse = batch_ch.existing_facts_challenged
+                    # Queue Stage 3B external challenge via SQS only when SQS is configured (bounded to 3 high-tier facts).
+                    if (self.settings.ingestion_queue_url or "").strip():
+                        for high_fid in batch_ch.external_facts_queued[:3]:
+                            mode = await self._schedule_fact_challenge(
+                                fact_id=high_fid,
+                                user_id=user_id,
+                                parent_trace_id=trace_id,
+                                include_external=True,
+                                trigger="initial",
+                                sqs_only=True,
+                            )
+                            if mode == "sqs":
+                                external_queued += 1
+                except Exception as ch_exc:
+                    logger.warning(
+                        "Post-synthesis internal fact challenge failed for %s: %s",
+                        paper_id,
+                        ch_exc,
+                    )
+
             if record_trace:
                 output_summary = (
                     f"Cross-paper check for '{doc.metadata.title[:90]}': "
                     f"checked {len(result.other_papers_considered)} other paper(s), "
                     f"created {len(result.combined_facts)} combined fact(s), "
-                    f"superseded {len(result.superseded_fact_ids)} fact(s)."
+                    f"superseded {len(result.superseded_fact_ids)} fact(s), "
+                    f"challenged {challenge_checked} fact(s) ({challenge_updated} updated, "
+                    f"{challenge_reverse} older challenged)."
                 )
                 trace_record = self._build_trace_record(
                     wm,
@@ -829,6 +884,10 @@ class AgentSystemFactory:
                         "other_papers_considered_count": len(result.other_papers_considered),
                         "combined_facts_created": len(result.combined_facts),
                         "superseded_facts_count": len(result.superseded_fact_ids),
+                        "facts_challenged": challenge_checked,
+                        "facts_challenge_updated": challenge_updated,
+                        "existing_facts_challenged": challenge_reverse,
+                        "external_challenges_queued": external_queued,
                         "latency_ms": synth_ms,
                     },
                 )
@@ -857,6 +916,218 @@ class AgentSystemFactory:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(self._save_trace, trace_record)
             return result
+
+    async def _schedule_fact_challenge(
+        self,
+        *,
+        fact_id: str = "",
+        paper_id: str = "",
+        user_id: str = "background",
+        parent_trace_id: str = "",
+        include_external: bool = True,
+        trigger: str = "initial",
+        delta_only: bool = False,
+        sqs_only: bool = False,
+    ) -> Literal["sqs", "skipped"]:
+        """Enqueue a bounded ``challenge_facts`` task onto SQS for isolated worker execution."""
+        queue_url = (self.settings.ingestion_queue_url or "").strip()
+        if not queue_url or (not fact_id and not paper_id):
+            return "skipped"
+        sqs = self._get_sqs_client()
+        if sqs is None:
+            return "skipped"
+        body = build_challenge_facts_payload_for_sqs(
+            fact_id=fact_id,
+            paper_id=paper_id,
+            user_id=user_id,
+            parent_trace_id=parent_trace_id,
+            include_external=include_external,
+            trigger=trigger,
+            delta_only=delta_only,
+        )
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(sqs.send_message, QueueUrl=queue_url, MessageBody=body),
+                timeout=3.0,
+            )
+            return "sqs"
+        except Exception as exc:
+            logger.warning(
+                "Failed to enqueue challenge_facts (fact_id=%s paper_id=%s) to SQS: %s",
+                fact_id,
+                paper_id,
+                exc,
+            )
+            return "skipped"
+
+    async def run_challenge_facts(
+        self,
+        *,
+        fact_id: str | None = None,
+        paper_id: str | None = None,
+        user_id: str = "background",
+        parent_trace_id: str = "",
+        include_external: bool = True,
+        trigger: str = "user_requested",
+        delta_only: bool = False,
+        http_client: httpx.AsyncClient | None = None,
+        use_llm: bool = True,
+        record_trace: bool = True,
+    ) -> dict[str, Any]:
+        """Run Stages 3A-4B + Stage 5 watchlist update for one fact or all facts of a paper."""
+        started_ms = int(time.time() * 1000)
+        trace_id = uuid.uuid4().hex[:12]
+        wm = SharedWorkingMemory()
+
+        valid_trigger: ChallengeTrigger = (
+            trigger
+            if trigger in {"initial", "new_library_paper", "scheduled_delta", "user_requested"}
+            else "user_requested"
+        )  # type: ignore[assignment]
+        safe_http_client = (
+            http_client
+            if (http_client is not None and not getattr(http_client, "is_closed", False))
+            else None
+        )
+
+        if self.fact_store is None:
+            return {
+                "facts_checked": 0,
+                "facts_updated": 0,
+                "new_challenges_added": 0,
+                "error": "fact_store_unavailable",
+            }
+
+        target_label = f"fact:{fact_id}" if fact_id else f"paper:{paper_id}"
+        try:
+            t0 = time.perf_counter()
+            if fact_id:
+                fact = await asyncio.to_thread(self.fact_store.get_fact, fact_id)
+                if fact is None:
+                    return {"fact_id": fact_id, "not_found": True, "facts_checked": 0}
+
+                res = await challenge_single_fact(
+                    fact=fact,
+                    paper_store=self.paper_store,
+                    fact_store=self.fact_store,
+                    settings=self.settings,
+                    model_factory=self.model_factory,
+                    decision_service=self.decision_service,
+                    include_external=include_external,
+                    trigger=valid_trigger,
+                    delta_only=delta_only,
+                    http_client=safe_http_client,
+                    use_llm=use_llm,
+                    wm=wm,
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                payload: dict[str, Any] = {
+                    "fact_id": res.fact.fact_id,
+                    "paper_id": res.fact.paper_id,
+                    "facts_checked": 1,
+                    "facts_updated": 1 if (res.new_challenges_added > 0 or res.new_status != res.previous_status) else 0,
+                    "previous_status": res.previous_status,
+                    "new_status": res.new_status,
+                    "candidates_scanned": res.candidates_scanned,
+                    "candidates_shortlisted": res.candidates_shortlisted,
+                    "new_challenges_added": res.new_challenges_added,
+                    "retraction_detected": res.retraction_detected,
+                    "used_external_search": res.used_external_search,
+                    "screening_latency_ms": res.screening_latency_ms,
+                    "latency_ms": latency_ms,
+                    "fact": res.fact.model_dump(mode="json"),
+                }
+                output_summary = (
+                    f"Challenged fact {res.fact.fact_id} ({res.previous_status} -> {res.new_status}): "
+                    f"scanned {res.candidates_scanned}, shortlisted {res.candidates_shortlisted}, "
+                    f"added {res.new_challenges_added} challenge(s)."
+                )
+            else:
+                doc = await self.paper_store.aget(paper_id or "")
+                if doc is None:
+                    return {"paper_id": paper_id, "not_found": True, "facts_checked": 0}
+                paper_facts = await asyncio.to_thread(self.fact_store.list_facts_for_paper, doc.metadata.paper_id)
+                batch = await challenge_paper_facts(
+                    paper_doc=doc,
+                    paper_facts=paper_facts,
+                    paper_store=self.paper_store,
+                    fact_store=self.fact_store,
+                    settings=self.settings,
+                    model_factory=self.model_factory,
+                    decision_service=self.decision_service,
+                    include_external=include_external,
+                    trigger=valid_trigger,
+                    http_client=safe_http_client,
+                    use_llm=use_llm,
+                    wm=wm,
+                )
+                latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+                total_added = sum(int(s.get("new_challenges_added", 0)) for s in batch.summaries)
+                payload = {
+                    "paper_id": batch.paper_id,
+                    "facts_checked": batch.facts_checked,
+                    "facts_updated": batch.facts_updated,
+                    "existing_facts_challenged": batch.existing_facts_challenged,
+                    "new_challenges_added": total_added,
+                    "updated_fact_ids": batch.updated_fact_ids,
+                    "summaries": batch.summaries,
+                    "latency_ms": latency_ms,
+                }
+                output_summary = (
+                    f"Challenged paper {batch.paper_id}: checked {batch.facts_checked} fact(s), "
+                    f"updated {batch.facts_updated}, challenged {batch.existing_facts_challenged} older fact(s)."
+                )
+
+            if record_trace:
+                trace_record = self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="challenge_facts",
+                    status="ok",
+                    started_at_ms=started_ms,
+                    user_id=user_id or "background",
+                    primary_agent=FACT_CHALLENGER_AGENT_NAME,
+                    input_summary=f"challenge_facts:{target_label} (trigger={valid_trigger}, ext={include_external})",
+                    output_summary=output_summary,
+                    metrics={
+                        "fact_id": fact_id or "",
+                        "paper_id": paper_id or "",
+                        "parent_trace_id": parent_trace_id,
+                        "trigger": valid_trigger,
+                        "include_external": include_external,
+                        "delta_only": delta_only,
+                        "facts_checked": payload.get("facts_checked", 0),
+                        "facts_updated": payload.get("facts_updated", 0),
+                        "new_challenges_added": payload.get("new_challenges_added", 0),
+                        "latency_ms": payload.get("latency_ms", 0.0),
+                    },
+                )
+                await asyncio.to_thread(self._save_trace, trace_record)
+            return payload
+        except Exception as exc:
+            logger.warning("run_challenge_facts failed for %s: %s", target_label, exc)
+            if record_trace:
+                trace_record = self._build_trace_record(
+                    wm,
+                    trace_id=trace_id,
+                    action="challenge_facts",
+                    status="error",
+                    started_at_ms=started_ms,
+                    user_id=user_id or "background",
+                    primary_agent=FACT_CHALLENGER_AGENT_NAME,
+                    input_summary=f"challenge_facts:{target_label}",
+                    output_summary=f"Fact challenge failed for {target_label}.",
+                    error=f"{type(exc).__name__}: {exc}",
+                    metrics={
+                        "fact_id": fact_id or "",
+                        "paper_id": paper_id or "",
+                        "parent_trace_id": parent_trace_id,
+                        "trigger": valid_trigger,
+                    },
+                )
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self._save_trace, trace_record)
+            raise
 
     async def _schedule_cross_paper_synthesis(
         self,
@@ -1624,6 +1895,7 @@ class AgentSystemFactory:
             "extract_facts",
             "backfill_facts",
             "cross_paper_synthesis",
+            "challenge_facts",
             "crawl_references",
             "generate_image",
         ],
