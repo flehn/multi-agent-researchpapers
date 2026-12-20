@@ -278,7 +278,7 @@ export const ARCH_NODES: ArchNode[] = [
     id: "mcp_search",
     zone: "compute",
     title: "Paper Search MCP",
-    subtitle: "arXiv · PubMed · Semantic · Crossref",
+    subtitle: "OpenAlex · arXiv · PubMed · Crossref",
     badge: "External MCP",
     icon: "globe",
     x: 546,
@@ -286,16 +286,17 @@ export const ARCH_NODES: ArchNode[] = [
     width: 282,
     height: 92,
     description:
-      "Managed Strands MCPClient wrapping openags/paper-search-mcp (stdio or Streamable HTTP) plus web_fetch for discovering open-access papers across 14+ academic indices.",
+      "Managed Strands MCPClient wrapping openags/paper-search-mcp (stdio or Streamable HTTP) plus web_fetch for discovering open-access papers across OpenAlex, arXiv, PubMed, EuropePMC, PMC, Crossref, and DOAJ.",
     techStack: ["MCPClient", "openags/paper-search-mcp", "ToolFilters", "httpx"],
     endpointsOrTools: [
-      "paper_search_search_arxiv",
-      "paper_search_search_semantic",
-      "paper_search_search_crossref",
       "paper_search_search_openalex",
+      "paper_search_search_arxiv",
+      "paper_search_search_pubmed",
+      "paper_search_search_europepmc",
+      "paper_search_search_crossref",
       "web_fetch",
     ],
-    securityNote: "Curated read-only allowlist; download_scihub and disk-writing tools are unconditionally rejected.",
+    securityNote: "Curated read-only allowlist; download_scihub, disk-writing tools, and unconfigured API-key sources are excluded.",
   },
 
   // Storage & Hybrid Retrieval
@@ -1451,9 +1452,9 @@ data: {
       {
         id: "dl-3",
         title: "Query Academic Databases via paper-search-mcp",
-        summary: "VLM invokes paper_search_search_arxiv & paper_search_search_semantic through MCPClient.",
+        summary: "VLM invokes paper_search_search_arxiv & paper_search_search_openalex through MCPClient.",
         detail:
-          "Strands MCPClient routes the prefixed tool call to openags/paper-search-mcp. ToolFilters enforce a curated read-only allowlist (arXiv, PubMed, Semantic Scholar, OpenAlex, Crossref) and unconditionally block download_scihub.",
+          "Strands MCPClient routes the prefixed tool call to openags/paper-search-mcp. ToolFilters enforce a curated read-only allowlist (OpenAlex, arXiv, PubMed, EuropePMC, Crossref) and unconditionally block download_scihub and unconfigured API-key sources.",
         protocol: "MCP stdio / HTTP",
         latencyMs: 420,
         activeNodes: ["vlm", "runtime", "mcp_search"],
@@ -1481,7 +1482,7 @@ data: {
   "arguments": { "query": "reciprocal rank fusion hybrid RAG", "max_results": 5 },
   "blocked_tools": ["download_scihub"]
 }`,
-        uiStateLabel: "Searching arXiv & Semantic Scholar...",
+        uiStateLabel: "Searching arXiv & OpenAlex...",
         uiStateDetail: "MCP tool running: paper_search_search_arxiv",
         tone: "green",
       },

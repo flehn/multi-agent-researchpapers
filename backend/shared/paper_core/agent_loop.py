@@ -176,10 +176,9 @@ def describe_tool_lineage(tool_name: str, *, sandbox_name: str | None = None) ->
                 "Conversation Context: fetched Markdown returned as toolResult (screened by Gemini Decision 2 Safety Guard)",
             ],
         )
-    if lower.startswith(("paper_search_", "scihub_", "mcp_")):
-        server = "Sci-Hub MCP Server (stdio/HTTP)" if lower.startswith("scihub_") else "Paper Search MCP Server (stdio/HTTP)"
+    if lower.startswith(("paper_search_", "mcp_")):
         return ToolLineageInfo(
-            execution_location=f"External MCP Tool Server ({server}) invoked from AgentCore Runtime",
+            execution_location="External MCP Tool Server (Paper Search MCP Server (stdio/HTTP)) invoked from AgentCore Runtime",
             execution_category="external_mcp_server",
             response_storage=[
                 "McpToolResultCompactorHook: oversized MCP payloads compacted before entering LLM context",

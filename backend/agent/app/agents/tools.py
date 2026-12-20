@@ -755,7 +755,7 @@ def build_ingestion_tools(
         Checks whether the paper already exists in the Knowledge Base (by DOI, arXiv ID,
         URL, or exact title) BEFORE downloading so existing papers are never re-added.
         Pass ``local_pdf_path`` (inside your Stash workspace directory) when another tool
-        such as ``scihub_download_scihub_pdf`` already wrote the PDF file to disk.
+        already wrote the PDF file to disk.
         """
         wm = get_or_create_working_memory(tool_context.invocation_state)
         owner_id = (
@@ -824,7 +824,7 @@ def build_ingestion_tools(
                         f"Paper exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)."
                     )
                 filename = candidate_path.name or "paper.pdf"
-                resolved_source_url = cleaned_url or original_url or f"scihub://{filename}"
+                resolved_source_url = cleaned_url or original_url or f"local://{filename}"
                 doc = parse_paper_bytes(
                     raw_bytes,
                     filename=filename,
@@ -919,7 +919,7 @@ def build_ingestion_tools(
                     "If Page 1 confirms this is a valid research paper, call "
                     "save_paper(paper_key=..., title=..., summary=..., authors=...) IMMEDIATELY on "
                     "your next turn using Page 1/abstract — do NOT call `read` on stash_full_text_path "
-                    "or call lookup_open_access_pdf/scihub_* to collect optional fields (sections, "
+                    "or call lookup_open_access_pdf to collect optional fields (sections, "
                     "limitations, sample_size). Only call `read` if Page 1 looks genuinely corrupted, "
                     "empty, or not like a research paper PDF."
                 )

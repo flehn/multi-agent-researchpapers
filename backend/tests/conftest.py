@@ -52,7 +52,6 @@ def _isolate_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("ENABLE_PAPER_SEARCH_MCP", "false")
-    monkeypatch.setenv("ENABLE_SCIHUB_MCP", "false")
 
 
 def load_bff_create_app() -> Any:

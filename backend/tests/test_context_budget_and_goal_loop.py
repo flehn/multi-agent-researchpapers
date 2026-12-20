@@ -806,7 +806,6 @@ async def test_timeout_persists_chat_turn_with_background_jobs_in_invoke_and_str
         data_dir=str(tmp_path),
         enable_decision_model=False,
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=False,
         enable_image_agent=False,
         enable_goal_completion_check=False,
     )
@@ -817,7 +816,6 @@ async def test_timeout_persists_chat_turn_with_background_jobs_in_invoke_and_str
         chat_store=chats,
         model_factory=StubModelFactory(cfg, orchestrator_responder=timeout_responder),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
 
     # 1. Non-streaming invoke() raises TimeoutError AND persists the chat turn
@@ -923,7 +921,6 @@ async def test_token_budget_auto_compact_and_continue_sync_and_stream_parity(tmp
         data_dir=str(tmp_path),
         enable_decision_model=False,
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=False,
         max_total_tokens=256,
         orchestrator_max_turns=10,
         max_token_budget_continuations=2,
@@ -935,7 +932,6 @@ async def test_token_budget_auto_compact_and_continue_sync_and_stream_parity(tmp
         paper_store=store,
         model_factory=StubModelFactory(cfg, orchestrator_responder=responder_sync),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
     out = await system_sync.invoke(
         "Research creatine cognition studies.",
@@ -952,7 +948,6 @@ async def test_token_budget_auto_compact_and_continue_sync_and_stream_parity(tmp
         paper_store=store,
         model_factory=StubModelFactory(cfg, orchestrator_responder=responder_stream),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
     events = [
         ev

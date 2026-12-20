@@ -361,13 +361,13 @@ async def test_download_and_preview_paper_stages_local_pdf_from_stash_and_reject
 ) -> None:
     cfg = Settings(enable_stash=False, stash_storage_prefix=str(tmp_path / "stash"))
     store = create_local_dynamodb_paper_store(tmp_path / "store")
-    workspace = prepare_stash_workspace(cfg, session_id="scihub-local")
+    workspace = prepare_stash_workspace(cfg, session_id="local-staged")
     wm = SharedWorkingMemory()
     ctx = SimpleNamespace(invocation_state={WORKING_MEMORY_STATE_KEY: wm, "user_id": "user-1"})
 
     try:
-        pdf_bytes = build_multipage_pdf("Sci-Hub Retrieved Paper on Quantum Error Correction", num_pages=2)
-        local_pdf = workspace.papers_dir / "scihub_qec.pdf"
+        pdf_bytes = build_multipage_pdf("Local Staged Paper on Quantum Error Correction", num_pages=2)
+        local_pdf = workspace.papers_dir / "staged_qec.pdf"
         local_pdf.write_bytes(pdf_bytes)
 
         outside_pdf = tmp_path / "outside.pdf"
@@ -377,7 +377,7 @@ async def test_download_and_preview_paper_stages_local_pdf_from_stash_and_reject
             t.tool_name: t
             for t in build_ingestion_tools(
                 store,
-                original_url="https://publisher.example/paywalled/qec",
+                original_url="https://publisher.example/open-access/qec",
                 allow_url_tools=True,
                 added_by_user_id="user-1",
                 stash_workspace=workspace,
@@ -392,7 +392,7 @@ async def test_download_and_preview_paper_stages_local_pdf_from_stash_and_reject
         assert escaped["status"] == "error"
         assert "stash workspace" in escaped["content"][0]["text"].lower()
 
-        # Stages a Sci-Hub-downloaded PDF inside Stash and saves it via save_paper
+        # Stages a locally written PDF inside Stash and saves it via save_paper
         preview = await tools["download_and_preview_paper"]._tool_func(
             ctx,
             local_pdf_path=str(local_pdf),
@@ -410,7 +410,7 @@ async def test_download_and_preview_paper_stages_local_pdf_from_stash_and_reject
                 ctx,
                 paper_key=paper_key,
                 title="Quantum Error Correction",
-                summary="Retrieved via Sci-Hub fallback and staged cleanly.",
+                summary="Locally staged PDF saved cleanly.",
                 doi="10.1038/s41586-024-00001-x",
             )
         )
@@ -423,13 +423,10 @@ async def test_download_and_preview_paper_stages_local_pdf_from_stash_and_reject
 
 
 @pytest.mark.asyncio
-async def test_ingest_link_paywalled_paper_delegates_to_download_agent_when_scihub_mcp_enabled(
+async def test_ingest_link_paywalled_paper_returns_paywalled_when_no_open_access_found(
     tmp_path: Path,
 ) -> None:
     from app.agents.decisions import IngestionGateDecision
-
-    pdf_bytes = build_multipage_pdf("Paywalled Paper Recovered via Fallback", num_pages=2)
-    seen_prompts: list[str] = []
 
     class _PaywallGate:
         async def gate_ingestion(self, **_kwargs: Any) -> IngestionGateDecision:
@@ -458,48 +455,7 @@ async def test_ingest_link_paywalled_paper_delegates_to_download_agent_when_scih
                 ),
                 headers={"content-type": "text/html"},
             )
-        if "scihub.mirror.example/locked123.pdf" in url:
-            return httpx.Response(200, content=pdf_bytes, headers={"content-type": "application/pdf"})
         return httpx.Response(404)
-
-    def download_responder(messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
-        blob = str(messages)
-        seen_prompts.append(blob)
-        if '"saved": true' in blob:
-            return {"text": "Saved via Sci-Hub fallback."}
-        if '"downloaded": true' in blob:
-            return {
-                "tool_calls": [
-                    {
-                        "name": "save_paper",
-                        "input": {"title": "Locked Study", "summary": "Recovered via Sci-Hub fallback."},
-                    }
-                ]
-            }
-        return {
-            "tool_calls": [
-                {
-                    "name": "download_and_preview_paper",
-                    "input": {
-                        "url": "https://scihub.mirror.example/locked123.pdf",
-                        "title": "Locked Study",
-                        "doi": "10.1038/locked123",
-                    },
-                }
-            ]
-        }
-
-    class _DummyMCP:
-        """Minimal ToolProvider stub standing in for an enabled Sci-Hub MCP client."""
-
-        def add_consumer(self, _consumer_id: Any) -> None:
-            return None
-
-        def remove_consumer(self, _consumer_id: Any, **_kwargs: Any) -> None:
-            return None
-
-        async def load_tools(self, **_kwargs: Any) -> list[Any]:
-            return []
 
     cfg = Settings(
         paper_store_backend="local",
@@ -508,16 +464,14 @@ async def test_ingest_link_paywalled_paper_delegates_to_download_agent_when_scih
         enable_download_agent=True,
         download_agent_provider="default",
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=True,
     )
     store = create_local_dynamodb_paper_store(tmp_path / "store")
     system = AgentSystemFactory(
         cfg,
         paper_store=store,
-        model_factory=StubModelFactory(cfg, orchestrator_responder=download_responder),
+        model_factory=StubModelFactory(cfg),
         decision_service=_PaywallGate(),  # type: ignore[arg-type]
         paper_search_mcp_client=None,
-        scihub_mcp_client=_DummyMCP(),  # type: ignore[arg-type]
     )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -527,8 +481,8 @@ async def test_ingest_link_paywalled_paper_delegates_to_download_agent_when_scih
             http_client=client,
         )
 
-    assert result.status == "ingested"
-    assert result.paper is not None
-    assert any("behind a paywall or not accessible" in p.lower() for p in seen_prompts)
+    assert result.status == "paywalled"
+    assert result.paper is None
+    assert "no open-access pdf found" in result.message.lower()
 
 

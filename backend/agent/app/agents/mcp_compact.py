@@ -15,16 +15,23 @@ from typing import Any
 
 from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
 
-from app.agents.mcp import has_semantic_scholar_api_key
+from app.agents.mcp import (
+    has_core_api_key,
+    has_semantic_scholar_api_key,
+    has_unpaywall_email,
+)
 
 logger = logging.getLogger("app.mcp_compact")
 
-# Fast, reliable free sources used when `sources="all"` or omitted without a Semantic Scholar key.
+# Fast, reliable free keyword-search sources used when `sources="all"` or omitted.
+# Excludes credential-gated sources (semantic, core, unpaywall), Anubis-blocked dblp,
+# and bioRxiv/medRxiv (whose MCP endpoints filter by category slug rather than keywords).
 DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES = (
-    "openalex,arxiv,pubmed,crossref,biorxiv,medrxiv,europepmc"
+    "openalex,arxiv,pubmed,crossref,europepmc"
 )
 _FALLBACK_FREE_SOURCES = "openalex,arxiv,pubmed,crossref"
 _SEMANTIC_SOURCE_ALIASES = frozenset({"semantic", "semantic_scholar", "semanticscholar"})
+_BROKEN_SOURCE_ALIASES = frozenset({"dblp"})
 
 # Only compact extreme MCP discovery dumps that exceed this character threshold (~20k tokens).
 MCP_RESULT_COMPACT_THRESHOLD_CHARS = 80_000
@@ -65,20 +72,36 @@ _KEEP_PAPER_FIELDS: tuple[str, ...] = (
 )
 
 
-def sanitize_paper_search_sources(sources: str | None) -> str | None:
-    """Strip unauthenticated Semantic Scholar from ``paper_search_search_papers`` ``sources``.
+def _blocked_sources_for_current_env() -> set[str]:
+    blocked = set(_BROKEN_SOURCE_ALIASES)
+    if not has_semantic_scholar_api_key():
+        blocked |= _SEMANTIC_SOURCE_ALIASES
+    if not has_core_api_key():
+        blocked.add("core")
+    if not has_unpaywall_email():
+        blocked.add("unpaywall")
+    return blocked
 
-    Unauthenticated Semantic Scholar calls share a congested public pool and sleep 15s+ across
-    429 retries per query. When ``SEMANTIC_SCHOLAR_API_KEY`` is configured, ``sources`` is
-    returned untouched.
+
+def sanitize_paper_search_sources(sources: str | None) -> str | None:
+    """Strip unauthenticated or broken sources from ``paper_search_search_papers`` ``sources``.
+
+    Unauthenticated Semantic Scholar and CORE calls stall on 429 rate limits,
+    Unpaywall skips without an email, and DBLP currently returns an anti-bot HTML challenge.
+    When ``sources`` is omitted or ``"all"``, expands to fast verified free sources
+    (plus any configured authenticated sources).
     """
-    if has_semantic_scholar_api_key():
-        return sources
+    blocked = _blocked_sources_for_current_env()
     raw = (sources or "").strip()
     if not raw or raw.lower() == "all":
-        return DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES
+        default_parts = DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES.split(",")
+        if has_semantic_scholar_api_key():
+            default_parts.append("semantic")
+        if has_core_api_key():
+            default_parts.append("core")
+        return ",".join(default_parts)
     parts = [p.strip() for p in raw.split(",") if p.strip()]
-    filtered = [p for p in parts if p.lower() not in _SEMANTIC_SOURCE_ALIASES]
+    filtered = [p for p in parts if p.lower() not in blocked]
     if len(filtered) == len(parts):
         return sources
     return ",".join(filtered) if filtered else _FALLBACK_FREE_SOURCES
@@ -215,8 +238,17 @@ class McpToolResultCompactorHook(HookProvider):
         sanitized = sanitize_paper_search_sources(orig_sources)
         if sanitized != orig_sources:
             tool_use["input"] = {**raw_input, "sources": sanitized}
+            raw_parts = {
+                p.strip().lower()
+                for p in (orig_sources or "").split(",")
+                if p.strip()
+            }
+            explicitly_requested_semantic = bool(
+                (not has_semantic_scholar_api_key())
+                and (raw_parts & _SEMANTIC_SOURCE_ALIASES)
+            )
             tu_id = str(tool_use.get("toolUseId") or "")
-            if tu_id:
+            if tu_id and explicitly_requested_semantic:
                 self._sanitized_tool_ids.add(tu_id)
             logger.info(
                 "mcp_search_sources_sanitized tool=%s before=%s after=%s",

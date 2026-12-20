@@ -358,7 +358,6 @@ def build_reference_crawler_agent(
     added_by_user_id: str | None = None,
     allow_acquire: bool = False,
     model_id_override: str | None = None,
-    scihub_mcp_client: Any = None,
     decision_service: DecisionService | None = None,
 ) -> tuple[Agent, str]:
     """Build the ``reference_crawler_agent`` backed by OpenRouter + Strands Stash + Todos."""
@@ -380,8 +379,6 @@ def build_reference_crawler_agent(
             "added_by_user_id": added_by_user_id,
             "decision_service": decision_service,
         }
-        if scihub_mcp_client is not None:
-            acquire_kwargs["scihub_mcp_client"] = scihub_mcp_client
         tools.append(build_acquire_paper_tool(**acquire_kwargs))
     if settings.enable_web_fetch:
         tools.append(make_web_fetch())

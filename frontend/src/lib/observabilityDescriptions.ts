@@ -711,14 +711,6 @@ export function describeToolCall(
       category: isErr ? "error" : "tool",
     };
   }
-  if (name.startsWith("scihub_")) {
-    const action = name.replace(/^scihub_/, "").replace(/_/g, " ");
-    return {
-      title: `Fallback Paper Lookup (${action})`,
-      summary: "Attempted fallback academic PDF lookup after open-access sources didn't have a copy.",
-      category: isErr ? "error" : "tool",
-    };
-  }
 
   const pretty = name.replace(/_/g, " ");
   const preview = clipText(resultPreview, 90);

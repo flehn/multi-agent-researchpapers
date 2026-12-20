@@ -92,7 +92,6 @@ async def test_chat_only_delegates_downloads_to_paper_download_agent(tmp_path: P
         data_dir=str(tmp_path),
         enable_decision_model=False,
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=False,
         download_agent_provider="default",
     )
     system = AgentSystemFactory(
@@ -102,7 +101,6 @@ async def test_chat_only_delegates_downloads_to_paper_download_agent(tmp_path: P
         batch_job_store=jobs,
         model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(http_handler)) as client:
         out = await system.invoke(
@@ -171,7 +169,6 @@ async def test_enqueue_paper_downloads_sqs_fanout_and_dedup(tmp_path: Path) -> N
         data_dir=str(tmp_path),
         enable_decision_model=False,
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=False,
         ingestion_queue_url="https://sqs.eu-north-1.amazonaws.com/123456789012/test-q",
     )
     system = AgentSystemFactory(
@@ -182,7 +179,6 @@ async def test_enqueue_paper_downloads_sqs_fanout_and_dedup(tmp_path: Path) -> N
         sqs_client=sqs,
         model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
     out = await system.invoke("Download all JEPA papers", user_id="u1", session_id="s-jepa")
 
@@ -246,7 +242,6 @@ async def test_enqueue_paper_downloads_local_background_fallback(tmp_path: Path)
         data_dir=str(tmp_path),
         enable_decision_model=False,
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=False,
         download_agent_provider="default",
         ingestion_queue_url="",
     )
@@ -257,7 +252,6 @@ async def test_enqueue_paper_downloads_local_background_fallback(tmp_path: Path)
         batch_job_store=jobs,
         model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         await system.invoke("Download alpha and beta", user_id="u1", session_id="s-local", http_client=client)
@@ -307,7 +301,6 @@ async def test_reading_list_upload_queues_batch_in_sync_and_stream_parity(tmp_pa
         data_dir=str(tmp_path),
         enable_decision_model=False,
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=False,
         ingestion_queue_url="https://sqs.eu-north-1.amazonaws.com/123456789012/test-q",
     )
     system = AgentSystemFactory(
@@ -318,7 +311,6 @@ async def test_reading_list_upload_queues_batch_in_sync_and_stream_parity(tmp_pa
         sqs_client=sqs,
         model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
 
     sync_res = await system.ingest_upload(
@@ -415,29 +407,54 @@ def test_mcp_tool_result_compactor_trims_oversized_search_payloads() -> None:
 def test_unauthenticated_semantic_scholar_filtered_and_sanitized(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Skip unauthenticated Semantic Scholar to prevent 429 stalls unless an API key is configured."""
+    """Skip unauthenticated/broken MCP sources unless credentials are configured."""
     from app.agents.mcp import build_paper_search_tool_filters
     from app.agents.mcp_compact import (
         DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES,
         sanitize_paper_search_sources,
     )
+    from app.agents.registry import build_agents_overview
     from strands.hooks import BeforeToolCallEvent
 
     monkeypatch.delenv("SEMANTIC_SCHOLAR_API_KEY", raising=False)
+    monkeypatch.delenv("CORE_API_KEY", raising=False)
+    monkeypatch.delenv("UNPAYWALL_EMAIL", raising=False)
+    monkeypatch.delenv("PAPER_SEARCH_MCP_UNPAYWALL_EMAIL", raising=False)
 
-    # 1. Tool filter excludes search_semantic without key
-    filters_no_key = build_paper_search_tool_filters(["search_papers", "search_semantic", "search_openalex"])
-    assert "search_semantic" in filters_no_key["rejected"]
-    assert "search_semantic" not in filters_no_key["allowed"]
+    # 1. Tool filter excludes key-/email-gated tools without credentials
+    filters_no_key = build_paper_search_tool_filters(
+        ["search_papers", "search_semantic", "search_core", "search_unpaywall", "search_openalex"]
+    )
+    for gated in ("search_semantic", "search_core", "search_unpaywall"):
+        assert gated in filters_no_key["rejected"]
+        assert gated not in filters_no_key["allowed"]
     assert "search_openalex" in filters_no_key["allowed"]
 
-    # 2. Source sanitizer strips semantic and expands "all"/empty
-    assert sanitize_paper_search_sources("arxiv,semantic,crossref,openalex") == "arxiv,crossref,openalex"
+    # 2. Source sanitizer strips unauthenticated/broken sources and expands "all"/empty
+    assert sanitize_paper_search_sources("arxiv,semantic,core,unpaywall,dblp,crossref,openalex") == (
+        "arxiv,crossref,openalex"
+    )
     assert sanitize_paper_search_sources("semantic") == "openalex,arxiv,pubmed,crossref"
     assert sanitize_paper_search_sources("all") == DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES
     assert sanitize_paper_search_sources(None) == DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES
+    assert DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES == "openalex,arxiv,pubmed,crossref,europepmc"
 
-    # 3. BeforeToolCallEvent rewrites paper_search_search_papers but never local search_papers
+    # 3. AgentsOverview truthfully marks key-gated tools disabled when credentials are unset
+    overview = build_agents_overview(
+        Settings(enable_paper_search_mcp=True),
+        paper_agent_system_prompt="test",
+        mcp_enabled=True,
+    )
+    paper_tools = {t.name: t for t in overview.agents[0].tools}
+    assert paper_tools["paper_search_search_openalex"].enabled is True
+    assert paper_tools["paper_search_search_semantic"].enabled is False
+    assert "SEMANTIC_SCHOLAR_API_KEY" in paper_tools["paper_search_search_semantic"].disabled_reason
+    assert paper_tools["paper_search_search_core"].enabled is False
+    assert "CORE_API_KEY" in paper_tools["paper_search_search_core"].disabled_reason
+    assert paper_tools["paper_search_search_unpaywall"].enabled is False
+    assert "UNPAYWALL_EMAIL" in paper_tools["paper_search_search_unpaywall"].disabled_reason
+
+    # 4. BeforeToolCallEvent rewrites paper_search_search_papers but never local search_papers
     hook = McpToolResultCompactorHook()
     ev_mcp = BeforeToolCallEvent(
         agent=None,  # type: ignore[arg-type]
@@ -452,7 +469,7 @@ def test_unauthenticated_semantic_scholar_filtered_and_sanitized(
     hook._on_before_tool_call(ev_mcp)
     assert ev_mcp.tool_use["input"]["sources"] == "arxiv,openalex"
 
-    # AfterToolCallEvent attaches semantic_skipped_note so the model does not loop retrying semantic
+    # AfterToolCallEvent attaches semantic_skipped_note when semantic was explicitly requested
     ev_mcp_after = AfterToolCallEvent(
         agent=None,  # type: ignore[arg-type]
         selected_tool=None,
@@ -468,6 +485,33 @@ def test_unauthenticated_semantic_scholar_filtered_and_sanitized(
     after_payload = json.loads(ev_mcp_after.result["content"][0]["text"])
     assert "Do NOT retry with 'semantic'" in after_payload["semantic_skipped_note"]
 
+    # Default sources="all" expands quietly without attaching a noisy semantic_skipped_note
+    ev_default = BeforeToolCallEvent(
+        agent=None,  # type: ignore[arg-type]
+        selected_tool=None,
+        tool_use={
+            "name": "paper_search_search_papers",
+            "toolUseId": "t-mcp-default",
+            "input": {"query": "behavioural science", "sources": "all"},
+        },
+        invocation_state={},
+    )
+    hook._on_before_tool_call(ev_default)
+    assert ev_default.tool_use["input"]["sources"] == DEFAULT_UNAUTHENTICATED_PAPER_SEARCH_SOURCES
+    ev_default_after = AfterToolCallEvent(
+        agent=None,  # type: ignore[arg-type]
+        selected_tool=None,
+        tool_use=ev_default.tool_use,
+        invocation_state={},
+        result={
+            "toolUseId": "t-mcp-default",
+            "status": "success",
+            "content": [{"text": json.dumps({"sources_used": ["openalex"], "papers": []})}],
+        },
+    )
+    hook._on_after_tool_call(ev_default_after)
+    assert "semantic_skipped_note" not in json.loads(ev_default_after.result["content"][0]["text"])
+
     ev_local = BeforeToolCallEvent(
         agent=None,  # type: ignore[arg-type]
         selected_tool=None,
@@ -481,12 +525,19 @@ def test_unauthenticated_semantic_scholar_filtered_and_sanitized(
     hook._on_before_tool_call(ev_local)
     assert ev_local.tool_use["input"] == {"query": "behavioural science", "mode": "semantic"}
 
-    # 4. With SEMANTIC_SCHOLAR_API_KEY set, both search_semantic and sources="semantic" remain intact
+    # 5. With credentials set, semantic/core/unpaywall unlock cleanly
     monkeypatch.setenv("SEMANTIC_SCHOLAR_API_KEY", "test-s2-key")
-    filters_with_key = build_paper_search_tool_filters(["search_papers", "search_semantic"])
-    assert "search_semantic" not in filters_with_key["rejected"]
-    assert "search_semantic" in filters_with_key["allowed"]
-    assert sanitize_paper_search_sources("arxiv,semantic,openalex") == "arxiv,semantic,openalex"
+    monkeypatch.setenv("CORE_API_KEY", "test-core-key")
+    monkeypatch.setenv("UNPAYWALL_EMAIL", "researcher@university.edu")
+    filters_with_key = build_paper_search_tool_filters(
+        ["search_papers", "search_semantic", "search_core", "search_unpaywall"]
+    )
+    for gated in ("search_semantic", "search_core", "search_unpaywall"):
+        assert gated not in filters_with_key["rejected"]
+        assert gated in filters_with_key["allowed"]
+    assert sanitize_paper_search_sources("arxiv,semantic,core,openalex") == (
+        "arxiv,semantic,core,openalex"
+    )
 
 
 @pytest.mark.asyncio
@@ -524,7 +575,6 @@ async def test_limit_total_tokens_emits_clear_fallback_in_invoke_and_stream(tmp_
         data_dir=str(tmp_path),
         enable_decision_model=False,
         enable_paper_search_mcp=False,
-        enable_scihub_mcp=False,
         max_total_tokens=256,
         orchestrator_max_turns=1,
         ingestion_queue_url="https://sqs.eu-north-1.amazonaws.com/123456789012/test-q",
@@ -537,7 +587,6 @@ async def test_limit_total_tokens_emits_clear_fallback_in_invoke_and_stream(tmp_
         sqs_client=sqs,
         model_factory=StubModelFactory(cfg, orchestrator_responder=loop_responder),
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
 
     out_sync = await system.invoke("Queue papers", user_id="u1", session_id="s-limit-sync")

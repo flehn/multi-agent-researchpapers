@@ -761,7 +761,6 @@ def test_answer_sufficiency_and_search_mode_parity_in_endpoints(tmp_path: Path) 
         model_factory=StubModelFactory(cfg, orchestrator_responder=responder),
         decision_service=decision_stub,
         paper_search_mcp_client=None,
-        scihub_mcp_client=None,
     )
     client = TestClient(create_app(settings=cfg, paper_store=store, trace_store=traces, agent_system=system))
 

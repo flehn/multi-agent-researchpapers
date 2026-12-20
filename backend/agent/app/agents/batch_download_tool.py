@@ -29,7 +29,6 @@ from paper_core.batch_jobs import (
 from paper_core.dynamodb_store import DynamoDBPaperStore, normalize_arxiv_id, normalize_doi
 from paper_core.references import candidate_dedup_keys
 from strands import ToolContext, tool
-from strands.tools.mcp import MCPClient
 
 from app.agents.decisions import DecisionService
 from app.agents.download_agent import run_paper_download_agent
@@ -104,7 +103,6 @@ def build_enqueue_paper_downloads_tool(
     track_background_task: Callable[[asyncio.Task[Any]], None] | None = None,
     http_client: httpx.AsyncClient | None = None,
     added_by_user_id: str | None = None,
-    scihub_mcp_client: MCPClient | None = None,
     decision_service: DecisionService | None = None,
     default_source_label: str = "Paper download batch",
 ) -> Any:
@@ -303,7 +301,6 @@ def build_enqueue_paper_downloads_tool(
                                     notes=item.notes,
                                     user_id=user_id,
                                     http_client=http_client,
-                                    scihub_mcp_client=scihub_mcp_client,
                                     decision_service=decision_service,
                                 )
                                 saved_pid = res.saved_paper_ids[0] if res.saved_paper_ids else ""

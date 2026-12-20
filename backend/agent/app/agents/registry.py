@@ -30,7 +30,7 @@ from app.agents.image_agent import (
     IMAGE_GENERATION_AGENT_NAME,
     IMAGE_GENERATION_SYSTEM_PROMPT,
 )
-from app.agents.mcp import SCIHUB_FALLBACK_GUIDANCE, SCIHUB_TOOL_DESCRIPTIONS
+from app.agents.mcp import paper_search_tool_disabled_reason
 from app.agents.reference_crawler_agent import (
     REFERENCE_CRAWLER_AGENT_NAME,
     REFERENCE_CRAWLER_SYSTEM_PROMPT,
@@ -50,7 +50,7 @@ DECISION_MODEL_PROMPT_SUMMARY = (
     "2. Pre-Flight Safety Gate, MCP Router & Skill Selector (`route_and_select_papers`):\n"
     "   - `contains_prompt_injection` + `contains_harmful_behavior`: Rejects adversarial or harmful "
     "user requests/images (p >= 0.85 & conf >= 0.85).\n"
-    "   - `needs_external_search`: Lazily attaches external academic paper-search / Sci-Hub MCP tools "
+    "   - `needs_external_search`: Lazily attaches external academic paper-search MCP tools "
     "(p >= 0.45); library RAG is agentic and triggered on-demand by Main Agent (`paper_agent`) via `search_papers`.\n"
     "   - `needs_skills` + per-skill `skill_<name>`: Scores each bundled/custom AgentSkill and "
     "pre-activates matching skills (p >= 0.55) into Main Agent (`paper_agent`)'s system prompt.\n\n"
@@ -122,7 +122,6 @@ def build_agents_overview(
     paper_agent_system_prompt: str,
     skills: list[Any] | None = None,
     mcp_enabled: bool | None = None,
-    scihub_mcp_enabled: bool | None = None,
 ) -> AgentsOverviewResponse:
     """Build the live catalog of all agents, tools, prompts, skills, plugins, and limits."""
     skill_specs = _serialize_loaded_skills(list(skills or []))
@@ -143,34 +142,6 @@ def build_agents_overview(
         )
     )
     mcp_prefix = settings.paper_search_mcp_prefix.strip() or "paper_search"
-
-    is_scihub_mcp_active = (
-        scihub_mcp_enabled
-        if scihub_mcp_enabled is not None
-        else bool(
-            settings.enable_scihub_mcp
-            and (
-                settings.scihub_mcp_transport == "stdio"
-                or bool(settings.scihub_mcp_url.strip())
-            )
-        )
-    )
-    scihub_prefix = settings.scihub_mcp_prefix.strip() or "scihub"
-    scihub_tool_specs = [
-        AgentToolSpec(
-            name=f"{scihub_prefix}_{scihub_tool}",
-            category="mcp",
-            enabled=is_scihub_mcp_active,
-            disabled_reason="" if is_scihub_mcp_active else "ENABLE_SCIHUB_MCP=false",
-            description=SCIHUB_TOOL_DESCRIPTIONS.get(
-                scihub_tool,
-                f"Fallback Sci-Hub MCP tool `{scihub_tool}` via flehn/sci-hub-mcp-server "
-                f"({settings.scihub_mcp_transport}). {SCIHUB_FALLBACK_GUIDANCE}",
-            ),
-            source="flehn/sci-hub-mcp-server",
-        )
-        for scihub_tool in settings.scihub_mcp_allowed_tools_list
-    ]
 
     # 1. Primary Orchestrator: paper_agent
     paper_agent_tools: list[AgentToolSpec] = [
@@ -361,12 +332,21 @@ def build_agents_overview(
     ]
 
     for mcp_tool in settings.paper_search_mcp_allowed_tools_list:
+        cred_disabled_reason = (
+            paper_search_tool_disabled_reason(mcp_tool) if is_mcp_active else ""
+        )
+        tool_enabled = is_mcp_active and not cred_disabled_reason
+        disabled_reason = (
+            ""
+            if tool_enabled
+            else (cred_disabled_reason or "ENABLE_PAPER_SEARCH_MCP=false")
+        )
         paper_agent_tools.append(
             AgentToolSpec(
                 name=f"{mcp_prefix}_{mcp_tool}",
                 category="mcp",
-                enabled=is_mcp_active,
-                disabled_reason="" if is_mcp_active else "ENABLE_PAPER_SEARCH_MCP=false",
+                enabled=tool_enabled,
+                disabled_reason=disabled_reason,
                 description=(
                     f"External academic paper search MCP tool `{mcp_tool}` via openags/paper-search-mcp "
                     f"({settings.paper_search_mcp_transport})."
@@ -482,7 +462,6 @@ def build_agents_overview(
             description="Read deeper pages from the staged `full_text.md` only if Page 1 looks suspicious.",
             source="strands.vended_tools.read",
         ),
-        *scihub_tool_specs,
     ]
     download_agent = AgentDefinitionSpec(
         agent_id=PAPER_DOWNLOAD_AGENT_NAME,

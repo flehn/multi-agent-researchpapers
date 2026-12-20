@@ -1670,7 +1670,6 @@ dependencies = [
     { name = "pymupdf" },
     { name = "python-multipart" },
     { name = "requests" },
-    { name = "scihub" },
     { name = "strands-agents", extra = ["openai", "web-fetch"] },
     { name = "strands-dynamodb-storage" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1710,7 +1709,6 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.12" },
     { name = "requests", specifier = ">=2.31.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
-    { name = "scihub", specifier = ">=0.0.1" },
     { name = "strands-agents", extras = ["openai", "web-fetch"], specifier = ">=1.69.0" },
     { name = "strands-dynamodb-storage", specifier = ">=0.3.0" },
     { name = "strands-dynamodb-storage", marker = "extra == 'aws'", specifier = ">=0.3.0" },
@@ -2283,15 +2281,6 @@ wheels = [
 ]
 
 [[package]]
-name = "retrying"
-version = "1.4.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/c8/5a/b17e1e257d3e6f2e7758930e1256832c9ddd576f8631781e6a072914befa/retrying-1.4.2.tar.gz", hash = "sha256:d102e75d53d8d30b88562d45361d6c6c934da06fab31bd81c0420acb97a8ba39", size = 11411, upload-time = "2025-08-03T03:35:25.189Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/67/f3/6cd296376653270ac1b423bb30bd70942d9916b6978c6f40472d6ac038e7/retrying-1.4.2-py3-none-any.whl", hash = "sha256:bbc004aeb542a74f3569aeddf42a2516efefcdaff90df0eb38fbfbf19f179f59", size = 10859, upload-time = "2025-08-03T03:35:23.829Z" },
-]
-
-[[package]]
 name = "rich"
 version = "15.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2461,17 +2450,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/49/c5/0a5ce655109cb96b8
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e2/a4/88f9e10498759121060b8050a1554753dfc04df39bbbcc7aad9ecc8d9440/s3transfer-0.19.3-py3-none-any.whl", hash = "sha256:24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553", size = 90252, upload-time = "2026-10-19T19:19:48.309Z" },
 ]
-
-[[package]]
-name = "scihub"
-version = "0.0.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "beautifulsoup4" },
-    { name = "requests" },
-    { name = "retrying" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/79/4f6d3136772b46d2647a8e9ad8b5bad39b2a387ac7ed1c12e854f8939c7a/scihub-0.0.1.tar.gz", hash = "sha256:18464941adc4d865f39678057f83bca05af2440a9bea96e8460691869840892e", size = 4072, upload-time = "2018-09-01T16:16:18.082Z" }
 
 [[package]]
 name = "secretstorage"

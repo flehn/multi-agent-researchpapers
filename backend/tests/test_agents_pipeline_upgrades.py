@@ -921,7 +921,6 @@ async def test_download_agent_retries_fallback_on_limit_turns_and_ingest_link_pa
         download_agent_model_id="primary/free-model",
         download_agent_fallback_model_id="fallback/mini-model",
         enable_decision_model=False,
-        enable_scihub_mcp=False,
         async_fact_extraction=False,
         background_cross_paper_synthesis=False,
     )
