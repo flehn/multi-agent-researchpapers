@@ -130,6 +130,25 @@ fn client_ip_and_origin_secret_and_models() {
         sanitize_url_for_config("https://user:pass@qdrant.example.com:6333/path?k=v"),
         "https://qdrant.example.com:6333/path"
     );
+
+    assert_eq!(
+        paper_qa_bff::config::parse_secret_string(
+            r#"{"OPENROUTER_API_KEY": "sk-or-test-123"}"#,
+            &["openrouter_api_key", "api_key"],
+        ),
+        Some("sk-or-test-123".into())
+    );
+    assert_eq!(
+        paper_qa_bff::config::parse_secret_string(
+            r#"{"CUSTOM_SECRET_FIELD": "sk-single-456"}"#,
+            &["openrouter_api_key", "api_key"],
+        ),
+        Some("sk-single-456".into())
+    );
+    assert_eq!(
+        paper_qa_bff::config::parse_secret_string("PLACEHOLDER_SET_IN_SECRETS_MANAGER", &["api_key"]),
+        None
+    );
 }
 
 #[test]

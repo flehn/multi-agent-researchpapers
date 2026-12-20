@@ -240,6 +240,54 @@ pub struct SecretResolver {
     cache: Arc<RwLock<std::collections::HashMap<String, String>>>,
 }
 
+const PLACEHOLDER_KEY: &str = "PLACEHOLDER_SET_IN_SECRETS_MANAGER";
+
+pub fn parse_secret_string(raw: &str, json_keys: &[&str]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == PLACEHOLDER_KEY {
+        return None;
+    }
+    let resolved = if trimmed.starts_with('{') {
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        else {
+            return None;
+        };
+        let normalized: std::collections::HashMap<String, String> = map
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let s = match v {
+                    serde_json::Value::String(s) => s.trim().to_string(),
+                    other if !other.is_null() => other.to_string().trim().to_string(),
+                    _ => return None,
+                };
+                if s.is_empty() {
+                    None
+                } else {
+                    Some((k.trim().to_ascii_lowercase(), s))
+                }
+            })
+            .collect();
+        let mut selected = None;
+        for k in json_keys {
+            if let Some(val) = normalized.get(&k.to_ascii_lowercase()) {
+                selected = Some(val.clone());
+                break;
+            }
+        }
+        if selected.is_none() && normalized.len() == 1 {
+            selected = normalized.into_values().next();
+        }
+        selected?
+    } else {
+        trimmed.to_string()
+    };
+    if resolved.is_empty() || resolved == PLACEHOLDER_KEY {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
 impl SecretResolver {
     pub fn new(client: Option<aws_sdk_secretsmanager::Client>) -> Self {
         Self {
@@ -255,7 +303,7 @@ impl SecretResolver {
         json_keys: &[&str],
     ) -> Option<String> {
         let trimmed = direct_value.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && trimmed != PLACEHOLDER_KEY {
             return Some(trimmed.to_string());
         }
         let arn = secret_arn.trim();
@@ -272,29 +320,8 @@ impl SecretResolver {
             .send()
             .await
             .ok()?;
-        let raw = out.secret_string()?.trim().to_string();
-        if raw.is_empty() {
-            return None;
-        }
-        let resolved = if raw.starts_with('{') {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let mut found = None;
-                for k in json_keys {
-                    if let Some(s) = val.get(*k).and_then(|v| v.as_str()) {
-                        let st = s.trim();
-                        if !st.is_empty() {
-                            found = Some(st.to_string());
-                            break;
-                        }
-                    }
-                }
-                found.unwrap_or(raw)
-            } else {
-                raw
-            }
-        } else {
-            raw
-        };
+        let raw = out.secret_string()?;
+        let resolved = parse_secret_string(raw, json_keys)?;
         self.cache
             .write()
             .await
