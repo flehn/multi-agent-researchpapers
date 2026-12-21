@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     gemini_model_id: str = GEMINI_NEON_MODEL_ID
     gemini_thinking_level: str = "low"
     gemini_decision_model_id: str = "gemini-decision-2"
+    security_decision_model_id: str = "perplexity/guardian-1-decider"
+    fallback_decision_model_id: str = "typesafe/jev-1.16"
     enable_decision_model: bool = True
     enable_model_input_safety_guard: bool = True
     safety_guard_fail_closed: bool = True
@@ -278,6 +280,8 @@ class Settings(BaseSettings):
                 "gemini_thinking_level": self.gemini_thinking_level,
                 "decision_model_enabled": self.enable_decision_model,
                 "gemini_decision_model_id": self.gemini_decision_model_id,
+                "security_decision_model_id": self.security_decision_model_id,
+                "fallback_decision_model_id": self.fallback_decision_model_id,
                 "decision_capabilities": (
                     "ingestion_gatekeeper, query_router, safety_guard, multimodal_claim_verifier, "
                     "goal_completion, answer_sufficiency_and_suggested_actions"

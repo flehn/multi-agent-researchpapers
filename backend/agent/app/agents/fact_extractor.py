@@ -1512,8 +1512,9 @@ async def _verify_facts_against_evidence_docs(
             )
     except Exception as exc:
         logger.warning(
-            "Decision model fact verification failed for %s: %s",
+            "Decision model fact verification failed for %s (%s): %s",
             context_label,
+            type(exc).__name__,
             exc,
         )
         if wm is not None:

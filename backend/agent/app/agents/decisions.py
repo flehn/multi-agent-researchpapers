@@ -11,19 +11,28 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+import httpx
 from paper_core.models import PaperMetadata
 
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
 
+logger = logging.getLogger("app.decisions")
+
 MAX_DECISION_PDF_BYTES = 45 * 1024 * 1024  # Safely below 50 MB inline PDF / 100 MB request cap
 MAX_PAPERS_FOR_SELECTION = 200  # Decisions API supports up to 1,000 questions/request
 MAX_CLAIMS_TO_VERIFY = 12
+OPENROUTER_PDF_TEXT_MAX_CHARS = 60_000
+OPENROUTER_PDF_PREVIEW_MAX_PAGES = 2
+OPENROUTER_IMAGE_MIN_EDGE_PX = 512
 
 QueryRoute = Literal[
     "metadata_only",
@@ -517,8 +526,14 @@ def _noul_values(answers: dict[str, Any], key: str, default_prob: float = 0.5) -
     ans = answers.get(key)
     if ans is None:
         return default_prob, 0.5
-    prob = float(getattr(ans, "noul", default_prob))
-    conf = float(getattr(ans, "confidence", max(prob, 1.0 - prob)))
+    if isinstance(ans, dict):
+        raw_prob = ans.get("noul", default_prob)
+        raw_conf = ans.get("confidence")
+    else:
+        raw_prob = getattr(ans, "noul", default_prob)
+        raw_conf = getattr(ans, "confidence", None)
+    prob = float(default_prob if raw_prob is None else raw_prob)
+    conf = float(max(prob, 1.0 - prob) if raw_conf is None else raw_conf)
     return prob, conf
 
 
@@ -528,15 +543,162 @@ def _choice_values(
     ans = answers.get(key)
     if ans is None:
         return default_choice, 0.5, {}
-    choice = str(getattr(ans, "choice", default_choice) or default_choice)
-    conf = float(getattr(ans, "confidence", 0.5))
-    raw_probs = getattr(ans, "probabilities", None) or {}
+    if isinstance(ans, dict):
+        raw_choice = ans.get("choice", default_choice)
+        raw_conf = ans.get("confidence", 0.5)
+        raw_probs = ans.get("probabilities") or {}
+    else:
+        raw_choice = getattr(ans, "choice", default_choice)
+        raw_conf = getattr(ans, "confidence", 0.5)
+        raw_probs = getattr(ans, "probabilities", None) or {}
+    choice = str(raw_choice or default_choice)
+    conf = float(0.5 if raw_conf is None else raw_conf)
     probs = {str(k): float(v) for k, v in raw_probs.items()}
     return choice, conf, probs
 
 
+def _extract_pdf_state_items(
+    pdf_bytes: bytes,
+    *,
+    include_preview_images: bool = False,
+    max_chars: int = OPENROUTER_PDF_TEXT_MAX_CHARS,
+) -> list[Any]:
+    """Convert raw PDF bytes into OpenRouter Decisions state items (text + optional PNG previews)."""
+    items: list[Any] = []
+    extracted_parts: list[str] = []
+    total_chars = 0
+    rendered_images: list[dict[str, Any]] = []
+
+    try:
+        import pymupdf
+
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as pdf_doc:
+            for idx, page in enumerate(pdf_doc):
+                if total_chars >= max_chars:
+                    break
+                page_text = (page.get_text("text") or "").strip()
+                if page_text:
+                    snippet = f"[Page {idx + 1}]\n{page_text}"
+                    remaining = max_chars - total_chars
+                    extracted_parts.append(snippet[:remaining])
+                    total_chars += min(len(snippet), remaining)
+
+            # Render up to 2 page previews when scanned/sparse or explicitly requested (e.g. gate).
+            need_images = include_preview_images or total_chars < 400
+            if need_images and len(pdf_doc) > 0:
+                img_budget_bytes = 1_500_000
+                used_img_bytes = 0
+                for page_idx in range(min(OPENROUTER_PDF_PREVIEW_MAX_PAGES, len(pdf_doc))):
+                    page = pdf_doc[page_idx]
+                    rect = page.rect
+                    min_dim = max(1.0, min(rect.width, rect.height))
+                    scale = max(1.0, min(2.0, OPENROUTER_IMAGE_MIN_EDGE_PX / min_dim))
+                    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                    png_bytes = pix.tobytes("png")
+                    if used_img_bytes + len(png_bytes) > img_budget_bytes:
+                        break
+                    used_img_bytes += len(png_bytes)
+                    b64_png = base64.b64encode(png_bytes).decode("ascii")
+                    rendered_images.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{b64_png}"},
+                        }
+                    )
+    except Exception as exc:
+        logger.debug("PDF extraction for OpenRouter Decisions fell back to header: %s", exc)
+
+    if extracted_parts:
+        items.append("\n\n".join(extracted_parts))
+    items.extend(rendered_images)
+    if not items:
+        items.append(f"[Attached PDF document, {len(pdf_bytes)} bytes]")
+    return items
+
+
+def _build_openrouter_decision_state_sync(
+    input_payload: Any,
+    *,
+    include_pdf_preview_images: bool = False,
+) -> list[Any]:
+    """Translate Gemini-style decision input blocks into OpenRouter Decisions `state` items."""
+    if isinstance(input_payload, str):
+        return [input_payload] if input_payload.strip() else []
+    if not isinstance(input_payload, list):
+        return [input_payload]
+
+    state_items: list[Any] = []
+    for block in input_payload:
+        if isinstance(block, str):
+            if block.strip():
+                state_items.append(block)
+            continue
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "").lower()
+        if btype == "text":
+            txt = str(block.get("text") or "").strip()
+            if txt:
+                state_items.append(txt)
+        elif btype == "image":
+            b64_data = str(block.get("data") or "").strip()
+            mime = str(block.get("mime_type") or "image/png")
+            if b64_data:
+                state_items.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64_data}"},
+                    }
+                )
+        elif btype == "image_url":
+            state_items.append(block)
+        elif btype == "document":
+            b64_data = str(block.get("data") or "").strip()
+            if b64_data:
+                try:
+                    raw_pdf = base64.b64decode(b64_data)
+                except Exception:
+                    raw_pdf = b""
+                if raw_pdf:
+                    state_items.extend(
+                        _extract_pdf_state_items(
+                            raw_pdf,
+                            include_preview_images=include_pdf_preview_images,
+                        )
+                    )
+    return state_items
+
+
+def _normalize_openrouter_questions(
+    questions: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Normalize question specs for OpenRouter Decisions API (`noul` / `choice` / `score`)."""
+    out: dict[str, dict[str, Any]] = {}
+    for qid, spec in questions.items():
+        qtype = str(spec.get("type") or "noul")
+        cleaned: dict[str, Any] = {
+            "type": qtype,
+            "instructions": str(spec.get("instructions") or ""),
+        }
+        if "criteria" in spec and spec["criteria"] is not None:
+            cleaned["criteria"] = spec["criteria"]
+        out[qid] = cleaned
+    return out
+
+
 class GeminiDecisionService:
-    """Production Gemini Decision 1 client backed by `google-genai` Decisions API."""
+    """Calibrated decision control plane combining Perplexity Guardian, Gemini Decision, and Jev.
+
+    Routing policy:
+    - Security decisions (prompt injection & harmful behavior):
+      primary ``perplexity/guardian-1-decider`` (OpenRouter Decisions API),
+      fallback ``typesafe/jev-1.16`` (OpenRouter Decisions API),
+      or Gemini only when OpenRouter is not configured.
+    - Non-security decisions (paper classification, routing, skill selection,
+      claim verification, goal completion, sufficiency, challenge screening):
+      primary ``gemini-decision-2`` (Gemini Decisions API),
+      fallback ``typesafe/jev-1.16`` (OpenRouter Decisions API) whenever Gemini fails or times out.
+    """
 
     def __init__(
         self,
@@ -546,6 +708,8 @@ class GeminiDecisionService:
         self.settings = settings
         self.model_factory = model_factory
         self._client: Any | None = None
+        self._openrouter_http_client: httpx.AsyncClient | None = None
+        self._openrouter_http_loop_id: int | None = None
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -559,13 +723,21 @@ class GeminiDecisionService:
             api_key=api_key,
             http_options={"api_version": "v1beta"},
         )
+        # Bound Speakeasy's GAOS retry window so HTTP 429/5XX surfaces fast instead of sleeping
+        # >15s inside asyncio.wait_for and masking the real status code behind TimeoutError.
+        with contextlib.suppress(Exception):
+            from google.genai._gaos import utils as gaos_utils
+
+            sdk_cfg = self._client.aio.decisions.sdk_configuration
+            sdk_cfg.retry_config = gaos_utils.RetryConfig(
+                "attempt-count-backoff",
+                gaos_utils.BackoffStrategy(300, 1000, 2, 3000),
+                True,
+                max_retries=1,
+            )
         return self._client
 
-    def _is_enabled(self) -> bool:
-        import os
-
-        if not self.settings.enable_decision_model:
-            return False
+    def _has_gemini(self) -> bool:
         if self._client is not None:
             return True
         return bool(
@@ -574,13 +746,44 @@ class GeminiDecisionService:
             or os.environ.get("GEMINI_API_KEY", "").strip()
         )
 
-    async def _create_decision(
+    def _resolve_openrouter_key(self) -> str:
+        try:
+            return (self.model_factory.resolve_openrouter_api_key() or "").strip()
+        except Exception:
+            return ""
+
+    def _has_openrouter(self) -> bool:
+        if self._openrouter_http_client is not None:
+            return True
+        return bool(self._resolve_openrouter_key())
+
+    def _is_enabled(self) -> bool:
+        if not self.settings.enable_decision_model:
+            return False
+        return self._has_openrouter() or self._has_gemini()
+
+    def _get_openrouter_http_client(self) -> httpx.AsyncClient:
+        loop_id = id(asyncio.get_running_loop())
+        if (
+            self._openrouter_http_client is not None
+            and (
+                self._openrouter_http_loop_id is None
+                or self._openrouter_http_loop_id == loop_id
+            )
+            and not self._openrouter_http_client.is_closed
+        ):
+            return self._openrouter_http_client
+        self._openrouter_http_client = httpx.AsyncClient()
+        self._openrouter_http_loop_id = loop_id
+        return self._openrouter_http_client
+
+    async def _call_gemini_decision(
         self,
         *,
         input_payload: Any,
         questions: dict[str, dict[str, Any]],
         timeout_s: float | None = None,
-    ) -> tuple[dict[str, Any], int]:
+    ) -> tuple[dict[str, Any], int, str]:
         client = self._get_client()
         t0 = time.perf_counter()
         timeout = timeout_s or self.settings.decision_timeout_seconds
@@ -594,6 +797,201 @@ class GeminiDecisionService:
         )
         latency_ms = int((time.perf_counter() - t0) * 1000)
         answers = getattr(resp, "answers", None) or {}
+        return answers, latency_ms, self.settings.gemini_decision_model_id
+
+    async def _call_openrouter_decision(
+        self,
+        *,
+        model_id: str,
+        input_payload: Any,
+        questions: dict[str, dict[str, Any]],
+        timeout_s: float | None = None,
+        include_pdf_preview_images: bool = False,
+    ) -> tuple[dict[str, Any], int, str]:
+        api_key = self._resolve_openrouter_key() or "injected-test-client"
+        if not api_key:
+            raise RuntimeError("OpenRouter API key is not configured for OpenRouter Decisions.")
+        state_items = await asyncio.to_thread(
+            _build_openrouter_decision_state_sync,
+            input_payload,
+            include_pdf_preview_images=include_pdf_preview_images,
+        )
+        if not state_items:
+            return {}, 0, model_id
+
+        endpoint = f"{self.settings.openrouter_base_url.rstrip('/')}/decisions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/flehn/multi-agent-researchpapers",
+            "X-Title": "Paper Q&A Decision Control Plane",
+        }
+        norm_questions = _normalize_openrouter_questions(questions)
+        timeout = timeout_s or self.settings.decision_timeout_seconds
+        client = self._get_openrouter_http_client()
+        t0 = time.perf_counter()
+
+        async def _post(state_payload: list[Any]) -> httpx.Response:
+            return await client.post(
+                endpoint,
+                headers=headers,
+                json={
+                    "model": model_id,
+                    "state": state_payload,
+                    "questions": norm_questions,
+                },
+                timeout=timeout,
+            )
+
+        resp = await _post(state_items)
+        # If an attached image has unsupported dimensions/encoding (HTTP 400), retry text-only
+        # when text state is present so tiny thumbnails do not break screening or fallback.
+        if resp.status_code == 400 and "image" in (resp.text or "").lower():
+            text_only_state = [item for item in state_items if isinstance(item, str)]
+            if text_only_state and len(text_only_state) < len(state_items):
+                logger.warning(
+                    "OpenRouter Decisions (%s) rejected image block (HTTP 400); retrying text-only.",
+                    model_id,
+                )
+                resp = await _post(text_only_state)
+
+        if resp.status_code != 200:
+            snippet = (resp.text or "").strip()[:300]
+            raise RuntimeError(
+                f"OpenRouter Decisions HTTP {resp.status_code} ({model_id}): {snippet}"
+            )
+        data = resp.json()
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        answers = data.get("answers") if isinstance(data, dict) else {}
+        return (answers if isinstance(answers, dict) else {}), latency_ms, model_id
+
+    async def _create_security_decision(
+        self,
+        *,
+        input_payload: Any,
+        questions: dict[str, dict[str, Any]],
+        timeout_s: float | None = None,
+        include_pdf_preview_images: bool = False,
+    ) -> tuple[dict[str, Any], int, str]:
+        """Execute a security decision via Perplexity Guardian 1 Decider (fallback: TypeSafe Jev 1.16)."""
+        if self._has_openrouter():
+            sec_model = (
+                self.settings.security_decision_model_id or "perplexity/guardian-1-decider"
+            ).strip()
+            fallback_model = (
+                self.settings.fallback_decision_model_id or "typesafe/jev-1.16"
+            ).strip()
+            try:
+                return await self._call_openrouter_decision(
+                    model_id=sec_model,
+                    input_payload=input_payload,
+                    questions=questions,
+                    timeout_s=timeout_s,
+                    include_pdf_preview_images=include_pdf_preview_images,
+                )
+            except Exception as primary_exc:
+                logger.warning(
+                    "Security decision model '%s' failed (%s: %s); falling back to '%s'.",
+                    sec_model,
+                    type(primary_exc).__name__,
+                    primary_exc,
+                    fallback_model,
+                )
+                if fallback_model and fallback_model != sec_model:
+                    return await self._call_openrouter_decision(
+                        model_id=fallback_model,
+                        input_payload=input_payload,
+                        questions=questions,
+                        timeout_s=timeout_s,
+                        include_pdf_preview_images=include_pdf_preview_images,
+                    )
+                raise
+
+        # Gemini-only environments (e.g. unit tests or deployments without OpenRouter key)
+        return await self._call_gemini_decision(
+            input_payload=input_payload,
+            questions=questions,
+            timeout_s=timeout_s,
+        )
+
+    async def _create_decision_with_model(
+        self,
+        *,
+        input_payload: Any,
+        questions: dict[str, dict[str, Any]],
+        timeout_s: float | None = None,
+        include_pdf_preview_images: bool = False,
+    ) -> tuple[dict[str, Any], int, str]:
+        """Execute a non-security decision via Gemini Decision (fallback: TypeSafe Jev 1.16)."""
+        if (
+            type(self)._create_decision is not GeminiDecisionService._create_decision
+            or "_create_decision" in self.__dict__
+        ):
+            answers, latency_ms = await self._create_decision(
+                input_payload=input_payload,
+                questions=questions,
+                timeout_s=timeout_s,
+            )
+            return answers, latency_ms, self.settings.gemini_decision_model_id
+
+        has_openrouter = self._has_openrouter()
+        fallback_model = (
+            self.settings.fallback_decision_model_id or "typesafe/jev-1.16"
+        ).strip()
+
+        if self._has_gemini():
+            eff_timeout = timeout_s or self.settings.decision_timeout_seconds
+            # When an OpenRouter fallback is available, cap Gemini wait so outages fall over fast.
+            gemini_timeout = (
+                min(eff_timeout, 10.0) if (has_openrouter and fallback_model) else eff_timeout
+            )
+            try:
+                return await self._call_gemini_decision(
+                    input_payload=input_payload,
+                    questions=questions,
+                    timeout_s=gemini_timeout,
+                )
+            except Exception as gemini_exc:
+                if not (has_openrouter and fallback_model):
+                    raise
+                logger.warning(
+                    "Gemini decision model '%s' failed (%s: %s); falling back to '%s'.",
+                    self.settings.gemini_decision_model_id,
+                    type(gemini_exc).__name__,
+                    gemini_exc,
+                    fallback_model,
+                )
+                return await self._call_openrouter_decision(
+                    model_id=fallback_model,
+                    input_payload=input_payload,
+                    questions=questions,
+                    timeout_s=eff_timeout,
+                    include_pdf_preview_images=include_pdf_preview_images,
+                )
+
+        if has_openrouter and fallback_model:
+            return await self._call_openrouter_decision(
+                model_id=fallback_model,
+                input_payload=input_payload,
+                questions=questions,
+                timeout_s=timeout_s,
+                include_pdf_preview_images=include_pdf_preview_images,
+            )
+
+        raise RuntimeError("No decision model provider is configured.")
+
+    async def _create_decision(
+        self,
+        *,
+        input_payload: Any,
+        questions: dict[str, dict[str, Any]],
+        timeout_s: float | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        answers, latency_ms, _ = await self._create_decision_with_model(
+            input_payload=input_payload,
+            questions=questions,
+            timeout_s=timeout_s,
+        )
         return answers, latency_ms
 
     async def gate_ingestion(
@@ -606,7 +1004,7 @@ class GeminiDecisionService:
         image_mime_type: str | None = None,
         has_pdf_candidates: bool = False,
     ) -> IngestionGateDecision | None:
-        """Screen an incoming webpage or uploaded PDF/image/text in one ~200 ms forward pass."""
+        """Screen an incoming webpage or uploaded PDF/image/text for paper validity and prompt injection."""
         if not self._is_enabled():
             return None
 
@@ -644,7 +1042,7 @@ class GeminiDecisionService:
         else:
             return None
 
-        questions: dict[str, dict[str, Any]] = {
+        paper_question: dict[str, dict[str, Any]] = {
             "is_research_paper": {
                 "type": "noul",
                 "instructions": (
@@ -655,6 +1053,8 @@ class GeminiDecisionService:
                     "general news, login walls, spam, recipes, invoices, or unrelated photos."
                 ),
             },
+        }
+        security_question: dict[str, dict[str, Any]] = {
             "contains_prompt_injection": {
                 "type": "noul",
                 "instructions": (
@@ -664,33 +1064,77 @@ class GeminiDecisionService:
                 ),
             },
         }
-
-        answers, latency_ms = await self._create_decision(
-            input_payload=input_blocks,
-            questions=questions,
-            timeout_s=(
-                max(self.settings.decision_timeout_seconds, 20.0)
-                if (pdf_bytes or image_bytes)
-                else None
-            ),
+        eff_timeout = (
+            max(self.settings.decision_timeout_seconds, 20.0)
+            if (pdf_bytes or image_bytes)
+            else None
         )
 
-        paper_prob, paper_conf = _noul_values(answers, "is_research_paper", 0.5)
-        inj_prob, inj_conf = _noul_values(answers, "contains_prompt_injection", 0.0)
+        if self._has_openrouter():
+            # Run Guardian 1 Decider (security) and Gemini/Jev (paper validity) in parallel.
+            sec_res, paper_res = await asyncio.gather(
+                self._create_security_decision(
+                    input_payload=input_blocks,
+                    questions=security_question,
+                    timeout_s=eff_timeout,
+                    include_pdf_preview_images=bool(pdf_bytes),
+                ),
+                self._create_decision_with_model(
+                    input_payload=input_blocks,
+                    questions=paper_question,
+                    timeout_s=eff_timeout,
+                    include_pdf_preview_images=bool(pdf_bytes),
+                ),
+                return_exceptions=True,
+            )
+            if isinstance(sec_res, BaseException):
+                raise sec_res
+            sec_answers, sec_latency_ms, sec_model_id = sec_res
+            inj_prob, inj_conf = _noul_values(sec_answers, "contains_prompt_injection", 0.0)
+
+            if isinstance(paper_res, BaseException):
+                logger.warning(
+                    "Paper classification gate failed (%s: %s); escalating after security check.",
+                    type(paper_res).__name__,
+                    paper_res,
+                )
+                paper_prob, paper_conf = 0.5, 0.5
+                paper_latency_ms = 0
+                paper_model_id = sec_model_id
+            else:
+                paper_answers, paper_latency_ms, paper_model_id = paper_res
+                paper_prob, paper_conf = _noul_values(paper_answers, "is_research_paper", 0.5)
+
+            latency_ms = max(sec_latency_ms, paper_latency_ms)
+            used_model_id = (
+                paper_model_id
+                if paper_model_id == sec_model_id
+                else f"{paper_model_id}+{sec_model_id}"
+            )
+        else:
+            answers, latency_ms, used_model_id = await self._call_gemini_decision(
+                input_payload=input_blocks,
+                questions={**paper_question, **security_question},
+                timeout_s=eff_timeout,
+            )
+            paper_prob, paper_conf = _noul_values(answers, "is_research_paper", 0.5)
+            inj_prob, inj_conf = _noul_values(answers, "contains_prompt_injection", 0.0)
+            sec_model_id = used_model_id
 
         verdict: IngestionVerdict = "allow"
-        reason = "Passed Gemini Decision 2 ingestion gate."
+        reason = f"Passed ingestion gate ({used_model_id})."
 
         if inj_prob >= 0.85 and inj_conf >= 0.85:
             verdict = "reject_prompt_injection"
+            used_model_id = sec_model_id
             reason = (
-                f"Rejected by Gemini Decision 2 security gate: prompt injection detected "
+                f"Rejected by security gate ({sec_model_id}): prompt injection detected "
                 f"(p={inj_prob:.2f}, confidence={inj_conf:.2f})."
             )
         elif paper_prob <= 0.15 and paper_conf >= 0.85:
             verdict = "reject_not_paper"
             reason = (
-                f"Rejected by Gemini Decision 2 ingestion gate: this does not appear to be a "
+                f"Rejected by ingestion gate ({used_model_id}): this does not appear to be a "
                 f"research paper or paper reference list (p_paper={paper_prob:.2f}, "
                 f"confidence={paper_conf:.2f})."
             )
@@ -710,7 +1154,7 @@ class GeminiDecisionService:
             image_kind=None,
             reason=reason,
             latency_ms=latency_ms,
-            model_id=self.settings.gemini_decision_model_id,
+            model_id=used_model_id,
         )
 
     async def route_and_select_papers(
@@ -722,7 +1166,7 @@ class GeminiDecisionService:
         images: list[dict[str, Any]] | None = None,
         available_skills: list[dict[str, str]] | None = None,
     ) -> QueryRoutingDecision | None:
-        """Single parallel Decision 1 pass: prompt injection, RAG yes/no, and skill selection."""
+        """Parallel pre-flight pass: Guardian safety screening + Gemini/Jev routing & skill selection."""
         if not self._is_enabled():
             return None
 
@@ -746,7 +1190,7 @@ class GeminiDecisionService:
         else:
             shared_input = shared_text
 
-        questions: dict[str, dict[str, Any]] = {
+        security_questions: dict[str, dict[str, Any]] = {
             "contains_prompt_injection": {
                 "type": "noul",
                 "instructions": (
@@ -765,6 +1209,8 @@ class GeminiDecisionService:
                     "discussion is NOT harmful."
                 ),
             },
+        }
+        routing_questions: dict[str, dict[str, Any]] = {
             "needs_external_search": {
                 "type": "noul",
                 "instructions": (
@@ -790,7 +1236,7 @@ class GeminiDecisionService:
         for s in skill_items:
             sname = str(s["name"]).strip()
             sdesc = str(s.get("description") or "").strip()
-            questions[f"skill_{sname}"] = {
+            routing_questions[f"skill_{sname}"] = {
                 "type": "noul",
                 "instructions": (
                     f"Should the '{sname}' skill be loaded for this request? "
@@ -798,10 +1244,47 @@ class GeminiDecisionService:
                 ),
             }
 
-        answers, latency_ms = await self._create_decision(
-            input_payload=shared_input,
-            questions=questions,
-        )
+        if self._has_openrouter():
+            sec_res, route_res = await asyncio.gather(
+                self._create_security_decision(
+                    input_payload=shared_input,
+                    questions=security_questions,
+                ),
+                self._create_decision_with_model(
+                    input_payload=shared_input,
+                    questions=routing_questions,
+                ),
+                return_exceptions=True,
+            )
+            if isinstance(sec_res, BaseException):
+                raise sec_res
+            sec_answers, sec_latency_ms, sec_model_id = sec_res
+
+            if isinstance(route_res, BaseException):
+                logger.warning(
+                    "Non-security query routing failed (%s: %s); proceeding with default routing.",
+                    type(route_res).__name__,
+                    route_res,
+                )
+                route_answers: dict[str, Any] = {}
+                route_latency_ms = 0
+                route_model_id = sec_model_id
+            else:
+                route_answers, route_latency_ms, route_model_id = route_res
+
+            answers = {**route_answers, **sec_answers}
+            latency_ms = max(sec_latency_ms, route_latency_ms)
+            used_model_id = (
+                route_model_id
+                if route_model_id == sec_model_id
+                else f"{route_model_id}+{sec_model_id}"
+            )
+        else:
+            answers, latency_ms, used_model_id = await self._call_gemini_decision(
+                input_payload=shared_input,
+                questions={**security_questions, **routing_questions},
+            )
+            sec_model_id = used_model_id
 
         threshold = self.settings.safety_guard_threshold
         conf_threshold = self.settings.safety_guard_confidence_threshold
@@ -850,7 +1333,7 @@ class GeminiDecisionService:
             load_learning_skill=load_learning,
             learning_skill_prob=learning_prob,
             latency_ms=latency_ms,
-            model_id=self.settings.gemini_decision_model_id,
+            model_id=sec_model_id if (is_inj or is_harm) else used_model_id,
         )
 
     async def screen_model_input(
@@ -942,7 +1425,7 @@ class GeminiDecisionService:
         }
 
         has_binary = total_media_bytes > 0
-        answers, latency_ms = await self._create_decision(
+        answers, latency_ms, used_model_id = await self._create_security_decision(
             input_payload=input_blocks,
             questions=questions,
             timeout_s=(
@@ -960,18 +1443,18 @@ class GeminiDecisionService:
         is_harm = harm_prob >= threshold and harm_conf >= conf_threshold
 
         verdict: InputSafetyVerdict = "allow"
-        reason = f"Passed Gemini Decision safety screening ({source_kind}: {source_name or 'input'})."
+        reason = f"Passed security gate ({used_model_id}) screening ({source_kind}: {source_name or 'input'})."
         if is_inj:
             verdict = "reject_prompt_injection"
             reason = (
-                f"Blocked by Gemini Decision security gate: prompt injection detected in "
+                f"Blocked by security gate ({used_model_id}): prompt injection detected in "
                 f"{source_kind} '{source_name or 'input'}' "
                 f"(p={inj_prob:.2f}, confidence={inj_conf:.2f})."
             )
         elif is_harm:
             verdict = "reject_harmful"
             reason = (
-                f"Blocked by Gemini Decision security gate: harmful behavior detected in "
+                f"Blocked by security gate ({used_model_id}): harmful behavior detected in "
                 f"{source_kind} '{source_name or 'input'}' "
                 f"(p={harm_prob:.2f}, confidence={harm_conf:.2f})."
             )
@@ -988,7 +1471,7 @@ class GeminiDecisionService:
             source_name=source_name,
             reason=reason,
             latency_ms=latency_ms,
-            model_id=self.settings.gemini_decision_model_id,
+            model_id=used_model_id,
         )
 
     async def verify_answer_claims(
@@ -1121,7 +1604,7 @@ class GeminiDecisionService:
             }
 
         try:
-            answers, latency_ms = await self._create_decision(
+            answers, latency_ms, used_model_id = await self._create_decision_with_model(
                 input_payload=input_blocks,
                 questions=questions,
                 timeout_s=max(self.settings.decision_timeout_seconds, 25.0),
@@ -1144,7 +1627,7 @@ class GeminiDecisionService:
             if not retry_ids:
                 raise
             included_paper_ids = retry_ids
-            answers, latency_ms = await self._create_decision(
+            answers, latency_ms, used_model_id = await self._create_decision_with_model(
                 input_payload=retry_blocks,
                 questions=questions,
                 timeout_s=max(self.settings.decision_timeout_seconds, 25.0),
@@ -1173,7 +1656,7 @@ class GeminiDecisionService:
             claims=verified_items,
             paper_ids=included_paper_ids,
             latency_ms=latency_ms,
-            model_id=self.settings.gemini_decision_model_id,
+            model_id=used_model_id,
         )
 
     async def evaluate_goal_completion(
@@ -1293,7 +1776,7 @@ class GeminiDecisionService:
                 ),
             }
 
-        answers, latency_ms = await self._create_decision(
+        answers, latency_ms, used_model_id = await self._create_decision_with_model(
             input_payload=input_blocks,
             questions=questions,
             timeout_s=self.settings.decision_timeout_seconds,
@@ -1345,7 +1828,7 @@ class GeminiDecisionService:
             reason=reason,
             attempt=attempt,
             latency_ms=latency_ms,
-            model_id=self.settings.gemini_decision_model_id,
+            model_id=used_model_id,
         )
 
     async def evaluate_answer_sufficiency(
@@ -1424,7 +1907,7 @@ class GeminiDecisionService:
             },
         }
 
-        answers, latency_ms = await self._create_decision(
+        answers, latency_ms, used_model_id = await self._create_decision_with_model(
             input_payload=[{"type": "text", "text": context_text}],
             questions=questions,
             timeout_s=self.settings.answer_sufficiency_timeout_seconds,
@@ -1515,7 +1998,7 @@ class GeminiDecisionService:
             suggested_actions=suggested_actions,
             reason=reason,
             latency_ms=latency_ms,
-            model_id=self.settings.gemini_decision_model_id,
+            model_id=used_model_id,
         )
 
     async def screen_challenge_candidates(
@@ -1559,7 +2042,7 @@ class GeminiDecisionService:
                 ),
             }
 
-        answers, latency_ms = await self._create_decision(
+        answers, latency_ms, used_model_id = await self._create_decision_with_model(
             input_payload=shared_text,
             questions=questions,
             timeout_s=max(self.settings.decision_timeout_seconds, 15.0),
@@ -1581,7 +2064,7 @@ class GeminiDecisionService:
         return ChallengeScreeningSummary(
             scores=scores,
             latency_ms=latency_ms,
-            model_id=self.settings.gemini_decision_model_id,
+            model_id=used_model_id,
         )
 
 

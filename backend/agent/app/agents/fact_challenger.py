@@ -671,7 +671,12 @@ async def _screen_candidates_stage_3c(
             min_tension_prob=DEFAULT_TENSION_MIN_PROB,
         )
     except Exception as exc:
-        logger.warning("Stage 3C challenge screening failed for fact=%s: %s", fact.fact_id, exc)
+        logger.warning(
+            "Stage 3C challenge screening failed for fact=%s (%s): %s",
+            fact.fact_id,
+            type(exc).__name__,
+            exc,
+        )
         return [*integrity_alerts, *normal_candidates[:MAX_ADJUDICATION_CANDIDATES]], 0
 
     if summary is None:

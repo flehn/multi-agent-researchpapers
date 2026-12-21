@@ -450,7 +450,7 @@ class ModelInputSafetyGuardHook(HookProvider):
             err_msg = f"{type(exc).__name__}: {exc}"
             if self.settings.safety_guard_fail_closed:
                 reason = (
-                    "Request blocked by Gemini Decision security gate: safety screening failed "
+                    "Request blocked by security gate: safety screening failed "
                     f"before model call ({type(exc).__name__})."
                 )
                 if wm is not None:

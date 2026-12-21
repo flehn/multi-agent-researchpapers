@@ -882,15 +882,21 @@ def build_agents_overview(
     # 8. Control Plane: decision_model
     decision_agent = AgentDefinitionSpec(
         agent_id="decision_model",
-        display_name="Gemini Decision 2 Control Plane",
+        display_name="Decision Control Plane (Guardian + Gemini + Jev)",
         role="control_plane",
         summary=(
-            "Zero-output-token calibrated probability control plane powering pre-ingestion screening, "
-            "prompt-injection defense, RAG/skill routing, challenge tension screening, and multimodal PDF claim verification."
+            "Zero-output-token calibrated probability control plane: Perplexity Guardian 1 Decider "
+            "for all security/prompt-injection/harmful-behavior gates, Gemini Decision 2 for routing, "
+            "paper classification, challenge screening, and claim verification, with TypeSafe Jev 1.16 "
+            "as automatic OpenRouter Decisions fallback."
         ),
         enabled=settings.enable_decision_model,
-        model_id=settings.gemini_decision_model_id,
-        provider="gemini",
+        model_id=(
+            f"security={settings.security_decision_model_id}, "
+            f"general={settings.gemini_decision_model_id}, "
+            f"fallback={settings.fallback_decision_model_id}"
+        ),
+        provider="openrouter+gemini",
         actions=[
             "ask",
             "ingest_upload",
@@ -901,32 +907,32 @@ def build_agents_overview(
             "challenge_facts",
         ],
         invoked_by=[
-            "Pre-ingestion gatekeeper",
-            "Pre-flight query router & skill selector",
-            "In-loop ModelInputSafetyGuardHook (every tool output & unscreened model input)",
-            "Adversarial fact-challenge tension screener & grounding verifier",
-            "Post-answer & post-fact claim verifier",
-            "Post-answer sufficiency & suggested follow-up action evaluator",
+            "Pre-ingestion gatekeeper (Guardian for prompt-injection + Gemini/Jev for paper check)",
+            "Pre-flight query router & skill selector (Guardian for safety + Gemini/Jev for routing)",
+            "In-loop ModelInputSafetyGuardHook (Guardian primary, Jev fallback — every tool output & unscreened model input)",
+            "Adversarial fact-challenge tension screener & grounding verifier (Gemini primary, Jev fallback)",
+            "Post-answer & post-fact claim verifier (Gemini primary, Jev fallback)",
+            "Post-answer sufficiency & suggested follow-up action evaluator (Gemini primary, Jev fallback)",
         ],
         system_prompt=DECISION_MODEL_PROMPT_SUMMARY,
         dynamic_prompt_notes=[
             "Dynamically generates one `skill_<name>` binary probability question per loaded AgentSkill.",
-            "In-loop `ModelInputSafetyGuardHook` screens tool / `python_repl` / MCP results and unscreened model inputs (fail-closed by default).",
-            "Non-security routing/verification paths fail open with explicit `*Fallback` trace events if the Decisions API is unavailable.",
+            "All security decisions (prompt injection & harmful behavior) route to `perplexity/guardian-1-decider` on OpenRouter Decisions API with `typesafe/jev-1.16` fallback (fail-closed by default).",
+            "Non-security routing, classification, and verification decisions route to `gemini-decision-2` with automatic fallback to `typesafe/jev-1.16` if Gemini fails or times out.",
         ],
         tools=[
             AgentToolSpec(
                 name="gate_ingestion",
                 category="control_plane",
                 enabled=settings.enable_decision_model,
-                description="Screens incoming PDFs, webpages, and images for genuine research paper status and prompt injection.",
+                description="Screens incoming PDFs, webpages, and images for prompt injection (Guardian) and genuine research paper status (Gemini / Jev fallback).",
                 source="app.agents.decisions.GeminiDecisionService.gate_ingestion",
             ),
             AgentToolSpec(
                 name="route_and_select_papers",
                 category="control_plane",
                 enabled=settings.enable_decision_model,
-                description="Single parallel pass scoring prompt injection, harmful behavior, RAG on/off, and per-skill relevance probabilities.",
+                description="Parallel pass scoring prompt injection & harmful behavior (Guardian) alongside external search & per-skill relevance probabilities (Gemini / Jev fallback).",
                 source="app.agents.decisions.GeminiDecisionService.route_and_select_papers",
             ),
             AgentToolSpec(
@@ -936,21 +942,21 @@ def build_agents_overview(
                 disabled_reason=""
                 if (settings.enable_decision_model and settings.enable_model_input_safety_guard)
                 else "ENABLE_MODEL_INPUT_SAFETY_GUARD=false",
-                description="Screens every tool / python_repl / MCP output and unscreened model input for direct/indirect prompt injection and harmful behavior before it reaches the LLM.",
+                description="Screens every tool / python_repl / MCP output and unscreened model input via Perplexity Guardian 1 Decider (Jev 1.16 fallback) before it reaches the LLM.",
                 source="app.agents.decisions.GeminiDecisionService.screen_model_input",
             ),
             AgentToolSpec(
                 name="screen_challenge_candidates",
                 category="control_plane",
                 enabled=settings.enable_decision_model,
-                description="Batched zero-output-token screening of candidate counter-evidence abstracts/passages against a research fact.",
+                description="Batched zero-output-token screening of candidate counter-evidence abstracts/passages against a research fact (Gemini / Jev fallback).",
                 source="app.agents.decisions.GeminiDecisionService.screen_challenge_candidates",
             ),
             AgentToolSpec(
                 name="verify_answer_claims",
                 category="control_plane",
                 enabled=settings.enable_decision_model,
-                description="Batched multimodal entailment verifying up to 12 factual claims directly against raw PDFs.",
+                description="Batched multimodal entailment verifying up to 12 factual claims against source PDFs (Gemini / Jev fallback).",
                 source="app.agents.decisions.GeminiDecisionService.verify_answer_claims",
             ),
             AgentToolSpec(
@@ -965,7 +971,7 @@ def build_agents_overview(
                 description=(
                     "Evaluates whether the user's question was sufficiently answered or lacked "
                     "library coverage, and proposes one-click Search Internet / Search Academic "
-                    "Papers follow-up buttons."
+                    "Papers follow-up buttons (Gemini / Jev fallback)."
                 ),
                 source="app.agents.decisions.GeminiDecisionService.evaluate_answer_sufficiency",
             ),
@@ -975,9 +981,15 @@ def build_agents_overview(
             "Scores relevance of every loaded AgentSkill in a single pre-flight pass to pre-activate "
             "matching skills on Main Agent (`paper_agent`)."
         ),
-        plugins=["Gemini Decisions API (v1beta/decisions)", "ModelInputSafetyGuardHook"],
+        plugins=[
+            "OpenRouter Decisions API (perplexity/guardian-1-decider + typesafe/jev-1.16)",
+            "Gemini Decisions API (v1beta/decisions)",
+            "ModelInputSafetyGuardHook",
+        ],
         limits={
             "timeout_seconds": settings.decision_timeout_seconds,
+            "security_decision_model_id": settings.security_decision_model_id,
+            "fallback_decision_model_id": settings.fallback_decision_model_id,
             "safety_guard_threshold": settings.safety_guard_threshold,
             "safety_guard_confidence_threshold": settings.safety_guard_confidence_threshold,
             "safety_guard_fail_closed": settings.safety_guard_fail_closed,
