@@ -57,13 +57,16 @@ import {
   getApiCallLogs,
   normalizeMainModelId,
   getChat,
-  getIngestionJob,
   listChats,
   listIngestionJobs,
   listPapers,
   subscribeApiCallLogs,
   uploadPaperStream,
 } from "./lib/api";
+import {
+  mergePolledBatchJobs,
+  startBatchJobPolling,
+} from "./lib/batchJobPolling";
 import {
   clearSession,
   expireSession,
@@ -1012,7 +1015,7 @@ export function App() {
   useEffect(() => {
     if (cognitoReady && !accessToken) return;
     let cancelled = false;
-    listIngestionJobs(accessToken, 5)
+    listIngestionJobs(accessToken, 20)
       .then((jobs) => {
         if (cancelled) return;
         const activeOrRecent = jobs.filter(
@@ -1033,48 +1036,37 @@ export function App() {
     };
   }, [accessToken, cognitoReady]);
 
-  const activeBatchJobIds = useMemo(
+  const activeBatchJobCount = useMemo(
     () =>
-      batchJobs
-        .filter((j) => j.status === "queued" || j.status === "running")
-        .map((j) => j.job_id)
-        .join(","),
+      batchJobs.filter((j) => j.status === "queued" || j.status === "running").length,
     [batchJobs]
   );
 
-  // Poll active batch jobs every 3 seconds and refresh papers as new ones finish saving.
+  // Poll active batch/crawl jobs with one single listIngestionJobs request on a
+  // non-overlapping timer (paused when tab is hidden) so large crawl queues
+  // never fan out into N simultaneous BFF Lambda invocations.
   useEffect(() => {
-    if (!activeBatchJobIds) return;
-    const ids = activeBatchJobIds.split(",").filter(Boolean);
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      void Promise.all(
-        ids.map((id) => getIngestionJob(id, accessToken).catch(() => null))
-      ).then((updatedList) => {
-        if (cancelled) return;
-        const valid = updatedList.filter((j): j is BatchIngestionJob => j !== null);
-        if (valid.length === 0) return;
+    if (activeBatchJobCount === 0) return;
+    const seenSavedCounts = new Map<string, number>();
+    return startBatchJobPolling({
+      activeJobCount: activeBatchJobCount,
+      fetchJobs: (limit) => listIngestionJobs(accessToken, limit),
+      onJobs: (fresh) => {
         let savedIncreased = false;
-        setBatchJobs((prev) =>
-          prev.map((existing) => {
-            const fresh = valid.find((u) => u.job_id === existing.job_id);
-            if (!fresh) return existing;
-            if (fresh.saved_count > existing.saved_count) {
-              savedIncreased = true;
-            }
-            return fresh;
-          })
-        );
+        for (const job of fresh) {
+          const prevSaved = seenSavedCounts.get(job.job_id);
+          if (prevSaved !== undefined && job.saved_count > prevSaved) {
+            savedIncreased = true;
+          }
+          seenSavedCounts.set(job.job_id, job.saved_count);
+        }
+        setBatchJobs((prev) => mergePolledBatchJobs(prev, fresh).next);
         if (savedIncreased) {
           void refreshPapers(accessToken);
         }
-      });
-    }, 3000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [activeBatchJobIds, accessToken, refreshPapers]);
+      },
+    });
+  }, [activeBatchJobCount, accessToken, refreshPapers]);
 
   async function handleFileUpload(file: File | undefined) {
     if (!file || ingesting) return;
