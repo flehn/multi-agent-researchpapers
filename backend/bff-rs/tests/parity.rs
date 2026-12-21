@@ -695,3 +695,19 @@ async fn unsigned_jwt_rejected_without_cognito_pool_unless_dev_opt_in() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[test]
+fn origin_check_enforces_by_default_and_allows_in_report_mode() {
+    let mut cfg = BffConfig::from_env();
+    cfg.origin_verify_secret = "edge-secret".into();
+    cfg.origin_verify_report_only = false;
+    let missing = axum::http::HeaderMap::new();
+    assert!(paper_qa_bff::auth::check_origin(&missing, &cfg).is_err());
+
+    let mut ok = axum::http::HeaderMap::new();
+    ok.insert("x-origin-verify", "edge-secret".parse().unwrap());
+    assert!(paper_qa_bff::auth::check_origin(&ok, &cfg).is_ok());
+
+    cfg.origin_verify_report_only = true;
+    assert!(paper_qa_bff::auth::check_origin(&missing, &cfg).is_ok());
+}

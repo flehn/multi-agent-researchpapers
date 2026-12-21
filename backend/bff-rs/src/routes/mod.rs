@@ -22,7 +22,7 @@ use tokio::sync::RwLock;
 use crate::agentcore::AgentCoreProxy;
 use crate::auth::{
     AuthenticatedUser, CognitoJwtVerifier, SlidingWindowRateLimiter, extract_client_ip,
-    has_bearer_auth, rate_limit_429_response, verify_origin_secret,
+    check_origin, has_bearer_auth, rate_limit_429_response,
 };
 use crate::config::BffConfig;
 use crate::ddb_storage::{AdminService, AgentStorageClient, SessionsClient};
@@ -55,7 +55,7 @@ pub struct AppState {
 
 impl AppState {
     pub async fn authenticate(&self, headers: &HeaderMap) -> ApiResult<AuthenticatedUser> {
-        verify_origin_secret(headers, &self.cfg.origin_verify_secret)?;
+        check_origin(headers, &self.cfg)?;
         let auth_header = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
@@ -66,7 +66,7 @@ impl AppState {
         &self,
         headers: &HeaderMap,
     ) -> ApiResult<Option<AuthenticatedUser>> {
-        verify_origin_secret(headers, &self.cfg.origin_verify_secret)?;
+        check_origin(headers, &self.cfg)?;
         let auth_header = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())

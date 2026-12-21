@@ -33,7 +33,7 @@ async fn main() {
         .compact()
         .init();
 
-    let cfg = Arc::new(BffConfig::from_env());
+    let mut cfg = BffConfig::from_env();
     if cfg.agent_runtime_arn.is_empty() {
         tracing::error!("AGENT_RUNTIME_ARN must be configured for the Edge BFF service.");
         std::process::exit(1);
@@ -56,6 +56,22 @@ async fn main() {
     let s3 = S3Client::new(&shared_aws);
     let secrets_client = SecretsClient::new(&shared_aws);
     let secrets = SecretResolver::new(Some(secrets_client));
+
+    // Fail closed: if an origin-verify secret ARN is configured it must resolve, otherwise
+    // the BFF would silently stop checking that traffic came through CloudFront.
+    if !cfg.origin_verify_secret_arn.is_empty() {
+        match secrets
+            .resolve(&cfg.origin_verify_secret, &cfg.origin_verify_secret_arn, &["value", "secret"])
+            .await
+        {
+            Some(value) => cfg.origin_verify_secret = value,
+            None => {
+                tracing::error!("ORIGIN_VERIFY_SECRET_ARN is set but the secret could not be read.");
+                std::process::exit(1);
+            }
+        }
+    }
+    let cfg = Arc::new(cfg);
 
     let cognito = if cfg.cognito_user_pool_id.is_empty() {
         None

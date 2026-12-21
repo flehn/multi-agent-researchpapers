@@ -79,7 +79,9 @@ class PlatformConfig:
     auth_callback_urls: tuple[str, ...] = ("https://localhost:5173",)
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
     cors_allowed_origins: tuple[str, ...] = ()
-    origin_verify_secret: str = ""
+    # "report" logs requests that skip CloudFront; "enforce" rejects them (403).
+    # Roll out as report first, confirm the header arrives, then switch to enforce.
+    origin_verify_mode: str = "report"
 
     agent_image_uri: str = ""
     bff_image_uri: str = ""
@@ -261,7 +263,12 @@ class PlatformConfig:
                 scope.node.try_get_context("cors_allowed_origins"),
                 (),
             ),
-            origin_verify_secret=str(scope.node.try_get_context("origin_verify_secret") or ""),
+            origin_verify_mode=(
+                "enforce"
+                if str(scope.node.try_get_context("origin_verify_mode") or "report").strip().lower()
+                == "enforce"
+                else "report"
+            ),
             agent_image_uri=str(scope.node.try_get_context("agent_image_uri") or ""),
             bff_image_uri=str(scope.node.try_get_context("bff_image_uri") or ""),
             admin_emails=str(scope.node.try_get_context("admin_emails") or "").strip(),

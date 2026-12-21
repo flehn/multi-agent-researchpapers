@@ -12,7 +12,7 @@ use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
-use crate::auth::verify_origin_secret;
+use crate::auth::check_origin;
 use crate::error::{ApiError, ApiResult};
 use crate::feed::ensure_fact_defaults;
 use crate::routes::AppState;
@@ -1152,7 +1152,7 @@ pub async fn get_fact_og_image(
     headers: HeaderMap,
     Path(fact_id): Path<String>,
 ) -> ApiResult<Response> {
-    verify_origin_secret(&headers, &state.cfg.origin_verify_secret)?;
+    check_origin(&headers, &state.cfg)?;
     let Some(fact) = find_public_fact(&state, &fact_id).await? else {
         return Err(ApiError::not_found(format!("Fact '{fact_id}' not found.")));
     };
@@ -1180,7 +1180,7 @@ pub async fn get_fact_share_page(
     headers: HeaderMap,
     Path(fact_id): Path<String>,
 ) -> ApiResult<Response> {
-    verify_origin_secret(&headers, &state.cfg.origin_verify_secret)?;
+    check_origin(&headers, &state.cfg)?;
     let public_origin = resolve_public_origin(&headers, &state.cfg.public_base_url);
     let spa_template = state
         .spa_html_cache

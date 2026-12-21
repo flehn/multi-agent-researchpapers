@@ -270,6 +270,18 @@ pub fn has_bearer_auth(headers: &HeaderMap) -> bool {
     extract_bearer_token(auth).is_some()
 }
 
+/// Origin check driven by config: enforces the shared CloudFront header, or only logs a
+/// mismatch while `ORIGIN_VERIFY_MODE=report` during rollout.
+pub fn check_origin(headers: &HeaderMap, cfg: &BffConfig) -> ApiResult<()> {
+    match verify_origin_secret(headers, &cfg.origin_verify_secret) {
+        Err(_) if cfg.origin_verify_report_only => {
+            tracing::warn!("Request without a valid X-Origin-Verify header (report-only mode).");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 pub fn verify_origin_secret(headers: &HeaderMap, expected: &str) -> ApiResult<()> {
     let expected = expected.trim();
     if expected.is_empty() {
