@@ -135,6 +135,19 @@ Static deployment settings live in `infra/cdk.json`. The deployment workflow ove
 cd infra && npx aws-cdk bootstrap && npx aws-cdk deploy --all
 ```
 
+### Upgrading figures of stored papers
+
+Figures are cropped once, at ingestion. After improving extraction, bump
+`PDF_VISUAL_EXTRACTION_VERSION` in `paper_core/parser.py`, deploy, then upgrade stored PDFs with AWS
+credentials that can invoke the agent runtime (`AgentRuntimeArn` stack output). Only visuals change:
+text chunks and verified facts stay indexed, and unchanged visuals are not embedded again.
+
+```bash
+uv run python scripts/backfill_pdf_visuals.py --runtime-arn "$ARN"                         # count only
+uv run python scripts/backfill_pdf_visuals.py --runtime-arn "$ARN" --apply --max-papers 5  # trial
+uv run python scripts/backfill_pdf_visuals.py --runtime-arn "$ARN" --apply                 # all, resumable
+```
+
 ### CloudFront rollout
 
 When the frontend uses a Lambda API without an explicit origin secret, CDK creates a

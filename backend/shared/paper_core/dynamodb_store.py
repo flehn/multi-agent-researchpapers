@@ -55,7 +55,10 @@ from paper_core.local_adapters import (
     make_local_vector_search_adapter,
 )
 from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata, PaperVisualAsset
-from paper_core.parser import extract_pdf_visual_assets_and_blocks
+from paper_core.parser import (
+    PDF_VISUAL_EXTRACTION_VERSION,
+    extract_pdf_visual_assets_and_blocks,
+)
 from paper_core.rag_evals import (
     RagEvalSearchStore,
     RagSearchHit,
@@ -1673,6 +1676,8 @@ class DynamoDBPaperStore(PaperStore):
                     page_blocks = blocks_by_page.get(page.page_number)
                     if page_blocks:
                         page.blocks = page_blocks
+                # Extraction ran (it returns no blocks when the PDF can't be read).
+                meta.visual_extraction_version = PDF_VISUAL_EXTRACTION_VERSION
         elif meta.has_raw_image and raw_bytes:
             mime: str = "image/jpeg" if meta.content_type == "image/jpeg" else "image/png"
             digest = hashlib.sha256(raw_bytes).hexdigest()[:8]
@@ -1753,22 +1758,104 @@ class DynamoDBPaperStore(PaperStore):
         visual_bytes_by_id = await self._persist_visual_assets(doc, raw_bytes=html_bytes)
         if not visual_bytes_by_id:
             return 0
+        return await self._replace_paper_visuals(
+            doc, visual_bytes_by_id, old_assets=[], on_progress=on_progress
+        )
 
-        await self._index_paper_vectors(
-            doc,
-            raw_bytes=html_bytes,
-            visual_bytes_by_id=visual_bytes_by_id,
-            on_progress=on_progress,
+    async def _replace_paper_visuals(
+        self,
+        doc: PaperDocument,
+        visual_bytes_by_id: dict[str, tuple[PaperVisualAsset, bytes]],
+        *,
+        old_assets: list[PaperVisualAsset],
+        on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None = None,
+    ) -> int:
+        """Swap a stored paper's visual vectors and catalog entries, leaving everything else alone.
+
+        Text chunks and verified-fact vectors are not touched, and unchanged visuals are not
+        re-embedded. Metadata is written last, so an interrupted upgrade is simply retried.
+        Old image blobs are kept because saved chats still link to them.
+        """
+        paper_id = doc.metadata.paper_id
+        old_keys = {self._memory_key_for(self._visual_passage_text(doc, a)) for a in old_assets}
+        items: list[tuple[PaperVisualAsset, bytes | None]] = list(visual_bytes_by_id.values())
+        new_keys = {self._memory_key_for(self._visual_passage_text(doc, a)) for a, _ in items}
+
+        embedded = await self._embed_visual_passages(
+            doc, items, skip_keys=old_keys, strict_multimodal=True, on_progress=on_progress
+        )
+        await self._upsert_passages(paper_id, embedded)
+        await self._delete_passages(paper_id, sorted(old_keys - new_keys))
+
+        # Re-read before writing: owners or analysis may have changed while we were extracting,
+        # and a paper deleted in the meantime must not be resurrected.
+        fresh_doc = await self.aget(paper_id)
+        fresh_meta = await self.aget_meta(paper_id)
+        if fresh_doc is None or fresh_meta is None:
+            await self._delete_passages(paper_id, sorted(new_keys))
+            return 0
+        blocks_by_page = {p.page_number: p.blocks for p in doc.pages}
+        for page in fresh_doc.pages:
+            page.blocks = blocks_by_page.get(page.page_number, page.blocks)
+        fresh_doc.visual_assets = [asset for asset, _ in items]
+        for meta in (fresh_doc.metadata, fresh_meta):
+            meta.visual_asset_count = len(items)
+            meta.visual_extraction_version = doc.metadata.visual_extraction_version
+        await self.catalog_storage.write(
+            self._doc_key(paper_id), fresh_doc.model_dump_json().encode("utf-8")
         )
         await self.catalog_storage.write(
-            self._doc_key(meta.paper_id),
-            doc.model_dump_json().encode("utf-8"),
+            self._meta_key(paper_id), fresh_meta.model_dump_json().encode("utf-8")
         )
+        self._library_mutation_version += 1
+        return len(items)
+
+    async def _upsert_passages(
+        self, paper_id: str, entries: list[tuple[str, str, dict[str, Any], list[float]]]
+    ) -> None:
+        """Add indexed passages to a paper without replacing its existing ones."""
+        if not entries:
+            return
+        if self.search_engine is not None:
+            await self.search_engine.upsert_chunks(
+                [
+                    SearchChunk(key=k, paper_id=paper_id, content=t, vector=v, metadata=m)
+                    for k, t, m, v in entries
+                ]
+            )
+            return
+        await _gather_bounded(
+            (
+                self.memory_storage.write(k, t.encode("utf-8"), vector=v, metadata=m)
+                for k, t, m, v in entries
+            ),
+            limit=DDB_FANOUT_CONCURRENCY,
+        )
+        await self._update_memkeys(paper_id, add=[k for k, _, _, _ in entries])
+
+    async def _delete_passages(self, paper_id: str, keys: list[str]) -> None:
+        """Remove specific indexed passages. Errors propagate so the caller can retry."""
+        if not keys:
+            return
+        if self.search_engine is not None:
+            delete_keys_fn = getattr(self.search_engine, "delete_keys", None)
+            if callable(delete_keys_fn):
+                await delete_keys_fn(keys)
+            return
+        for key in keys:
+            await self.memory_storage.delete(key)
+        await self._update_memkeys(paper_id, remove=keys)
+
+    async def _update_memkeys(
+        self, paper_id: str, *, add: list[str] | None = None, remove: list[str] | None = None
+    ) -> None:
+        raw = await self.catalog_storage.read(self._memkeys_key(paper_id))
+        keys = json.loads(raw.decode("utf-8")) if raw else []
+        dropped = set(remove or [])
+        merged = [k for k in dict.fromkeys([*keys, *(add or [])]) if k not in dropped]
         await self.catalog_storage.write(
-            self._meta_key(meta.paper_id),
-            meta.model_dump_json().encode("utf-8"),
+            self._memkeys_key(paper_id), json.dumps(merged).encode("utf-8")
         )
-        return len(visual_bytes_by_id)
 
     async def abackfill_pdf_visuals(
         self,
@@ -1777,49 +1864,84 @@ class DynamoDBPaperStore(PaperStore):
         raw_bytes: bytes | None = None,
         on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None = None,
     ) -> int:
-        """Re-extract PDF visual assets in place when a legacy paper holds uncropped ``pN_fig_*`` assets.
+        """Re-extract a PDF's visuals in place if an older extractor version produced them.
 
-        Legacy Pass 3 generated unindexed ``p{page}_fig_{8hex}`` asset IDs using a global drawing
-        union that often captured whole pages. Clustered extraction emits indexed
-        ``p{page}_fig{idx}_{8hex}`` IDs, so this method upgrades legacy PDFs once and becomes a
-        no-op on subsequent deduplication hits.
+        Runs once per paper and extractor version, and returns the number of visuals now stored
+        (0 when nothing was upgraded, or when the PDF has no visuals).
         """
+        meta = await self.aget_meta(paper_id)
+        if meta is None or not self.needs_pdf_visual_backfill(meta):
+            return 0
         doc = await self.aget(paper_id)
         if doc is None:
             return 0
-        meta = doc.metadata
-        if not meta.has_raw_pdf:
-            return 0
-        has_legacy_figure_page = any(
-            a.kind == "figure_page" and bool(re.match(r"^p\d+_fig_[0-9a-f]{8}$", a.asset_id))
-            for a in (doc.visual_assets or [])
-        )
-        if not has_legacy_figure_page:
-            return 0
-
         pdf_bytes = raw_bytes if raw_bytes else await self.aget_raw_bytes(paper_id)
         if not pdf_bytes:
             return 0
 
+        old_assets = list(doc.visual_assets or [])
+        doc.metadata.visual_extraction_version = 0
         visual_bytes_by_id = await self._persist_visual_assets(doc, raw_bytes=pdf_bytes)
-        if not visual_bytes_by_id:
+        if doc.metadata.visual_extraction_version != PDF_VISUAL_EXTRACTION_VERSION:
+            logger.warning("PDF visual backfill could not read paper '%s'; keeping its visuals.", paper_id)
             return 0
+        return await self._replace_paper_visuals(
+            doc, visual_bytes_by_id, old_assets=old_assets, on_progress=on_progress
+        )
 
-        await self._index_paper_vectors(
-            doc,
-            raw_bytes=pdf_bytes,
-            visual_bytes_by_id=visual_bytes_by_id,
-            on_progress=on_progress,
-        )
-        await self.catalog_storage.write(
-            self._doc_key(meta.paper_id),
-            doc.model_dump_json().encode("utf-8"),
-        )
-        await self.catalog_storage.write(
-            self._meta_key(meta.paper_id),
-            meta.model_dump_json().encode("utf-8"),
-        )
-        return len(visual_bytes_by_id)
+    @staticmethod
+    def needs_pdf_visual_backfill(meta: PaperMetadata) -> bool:
+        return meta.has_raw_pdf and meta.visual_extraction_version < PDF_VISUAL_EXTRACTION_VERSION
+
+    async def abackfill_pdf_visuals_batch(
+        self,
+        *,
+        paper_ids: list[str] | None = None,
+        after_paper_id: str = "",
+        limit: int = 5,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Upgrade up to ``limit`` outdated PDFs in paper-ID order; resume with ``next_cursor``."""
+        ids = sorted(set(paper_ids) if paper_ids else await self.alist_paper_ids())
+        ids = [pid for pid in ids if pid > after_paper_id]
+        summary: dict[str, Any] = {
+            "papers_scanned": 0,
+            "papers_outdated": 0,
+            "papers_upgraded": 0,
+            "visuals_stored": 0,
+            "errors": [],
+            "next_cursor": "",
+            "dry_run": dry_run,
+        }
+        page = 50
+        for start in range(0, len(ids), page):
+            batch = ids[start : start + page]
+            metas = await _gather_bounded(
+                (self.aget_meta(pid) for pid in batch), limit=DDB_FANOUT_CONCURRENCY
+            )
+            for pid, meta in zip(batch, metas, strict=True):
+                if not dry_run and summary["papers_outdated"] >= limit:
+                    return summary
+                summary["papers_scanned"] += 1
+                summary["next_cursor"] = pid
+                if meta is None or not self.needs_pdf_visual_backfill(meta):
+                    continue
+                summary["papers_outdated"] += 1
+                if dry_run:
+                    continue
+                try:
+                    stored = await self.abackfill_pdf_visuals(pid)
+                    updated = await self.aget_meta(pid)
+                    if updated is not None and self.needs_pdf_visual_backfill(updated):
+                        summary["errors"].append(f"{pid}: PDF missing or unreadable")
+                        continue
+                    summary["papers_upgraded"] += 1
+                    summary["visuals_stored"] += stored
+                except Exception as exc:
+                    logger.warning("PDF visual backfill failed for paper '%s'.", pid, exc_info=True)
+                    summary["errors"].append(f"{pid}: {type(exc).__name__}")
+        summary["next_cursor"] = ""
+        return summary
 
     async def aget_visual_bytes(self, paper_id: str, asset_id: str) -> tuple[bytes, str] | None:
         """Retrieve raw PNG/JPEG bytes and MIME type for an extracted paper figure/graph."""
@@ -1847,6 +1969,91 @@ class DynamoDBPaperStore(PaperStore):
                 await maybe_coro
         except Exception:
             logger.debug("Progress callback failed; ignoring.", exc_info=True)
+
+    async def _embed_visual_passages(
+        self,
+        document: PaperDocument,
+        visual_items: list[tuple[PaperVisualAsset, bytes | None]],
+        *,
+        skip_keys: set[str],
+        multimodal_unavailable: bool = False,
+        strict_multimodal: bool = False,
+        on_multimodal_failure: Callable[[], None] | None = None,
+        on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None = None,
+    ) -> list[tuple[str, str, dict[str, Any], list[float]]]:
+        """Embed visuals not in ``skip_keys``, falling back to caption text unless ``strict_multimodal``."""
+        base_meta = self._base_memory_metadata(document)
+        multimodal_fn = getattr(self.embedder, "embed_multimodal", None)
+        seen_keys = set(skip_keys)
+        pending_visuals: list[tuple[str, str, dict[str, Any], PaperVisualAsset, bytes | None]] = []
+        for asset, img_bytes in visual_items:
+            vtext = self._visual_passage_text(document, asset)
+            vkey = self._memory_key_for(vtext)
+            if vkey in seen_keys:
+                continue
+            seen_keys.add(vkey)
+            vmeta = {
+                **base_meta,
+                "chunk_type": "visual_figure",
+                "asset_id": asset.asset_id,
+                "page_number": asset.page_number,
+                "visual_kind": asset.kind,
+                "mime_type": asset.mime_type,
+                "caption": asset.caption,
+                "width": asset.width,
+                "height": asset.height,
+            }
+            pending_visuals.append((vkey, vtext, vmeta, asset, img_bytes))
+
+        if not pending_visuals:
+            return []
+        await self._notify_progress(
+            on_progress,
+            "embedding",
+            f"Embedding {len(pending_visuals)} visual {'asset' if len(pending_visuals) == 1 else 'assets'}...",
+            88,
+        )
+
+        async def _embed_visual(
+            entry: tuple[str, str, dict[str, Any], PaperVisualAsset, bytes | None],
+        ) -> tuple[str, str, dict[str, Any], list[float]]:
+            nonlocal multimodal_unavailable
+            vkey, vtext, vmeta, asset, img_bytes = entry
+            if img_bytes and callable(multimodal_fn) and not multimodal_unavailable:
+                try:
+                    vec = await multimodal_fn(
+                        text=vtext,
+                        image_bytes=img_bytes,
+                        image_mime_type=asset.mime_type,
+                        purpose="document",
+                    )
+                except Exception:
+                    if strict_multimodal:
+                        raise
+                    multimodal_unavailable = True
+                    logger.warning(
+                        "Multimodal embedding failed for visual '%s'; falling back to caption text.",
+                        asset.asset_id,
+                        exc_info=True,
+                    )
+                    if on_multimodal_failure is not None:
+                        on_multimodal_failure()
+                    vec = await self.embedder.embed(vtext, purpose="document")
+            else:
+                vec = await self.embedder.embed(vtext, purpose="document")
+            return vkey, vtext, vmeta, vec
+
+        # Probe first visual item before parallel fan-out so multimodal outages fail in 1 call.
+        first_result = await _embed_visual(pending_visuals[0])
+        rest_results = (
+            await _gather_bounded(
+                (_embed_visual(item) for item in pending_visuals[1:]),
+                limit=VISUAL_EMBED_CONCURRENCY,
+            )
+            if len(pending_visuals) > 1
+            else []
+        )
+        return [first_result, *rest_results]
 
     async def _index_paper_vectors(
         self,
@@ -1936,7 +2143,6 @@ class DynamoDBPaperStore(PaperStore):
 
         # Embed every extracted PDF figure/graph/chart (and uploaded image) via multimodal embeddings
         # with bounded concurrency (Semaphore(6)) after probing the first item for provider availability.
-        base_meta = self._base_memory_metadata(document)
         visual_passages: list[tuple[str, str, dict[str, Any]]] = []
         visual_items: list[tuple[PaperVisualAsset, bytes | None]] = []
         if visual_bytes_by_id:
@@ -1949,74 +2155,16 @@ class DynamoDBPaperStore(PaperStore):
             for asset, loaded in zip(document.visual_assets, loaded_list, strict=True):
                 visual_items.append((asset, loaded[0] if loaded else None))
 
-        seen_keys = {k for k, _, _ in passages}
-        pending_visuals: list[tuple[str, str, dict[str, Any], PaperVisualAsset, bytes | None]] = []
-        for asset, img_bytes in visual_items:
-            vtext = self._visual_passage_text(document, asset)
-            vkey = self._memory_key_for(vtext)
-            if vkey in seen_keys:
-                continue
-            seen_keys.add(vkey)
-            vmeta = {
-                **base_meta,
-                "chunk_type": "visual_figure",
-                "asset_id": asset.asset_id,
-                "page_number": asset.page_number,
-                "visual_kind": asset.kind,
-                "mime_type": asset.mime_type,
-                "caption": asset.caption,
-                "width": asset.width,
-                "height": asset.height,
-            }
-            pending_visuals.append((vkey, vtext, vmeta, asset, img_bytes))
-
-        if pending_visuals:
-            await self._notify_progress(
-                on_progress,
-                "embedding",
-                f"Embedding {len(pending_visuals)} visual {'asset' if len(pending_visuals) == 1 else 'assets'}...",
-                88,
-            )
-
-            async def _embed_visual(
-                entry: tuple[str, str, dict[str, Any], PaperVisualAsset, bytes | None],
-            ) -> tuple[str, str, dict[str, Any], list[float]]:
-                nonlocal multimodal_unavailable
-                vkey, vtext, vmeta, asset, img_bytes = entry
-                if img_bytes and callable(multimodal_fn) and not multimodal_unavailable:
-                    try:
-                        vec = await multimodal_fn(
-                            text=vtext,
-                            image_bytes=img_bytes,
-                            image_mime_type=asset.mime_type,
-                            purpose="document",
-                        )
-                    except Exception:
-                        multimodal_unavailable = True
-                        logger.warning(
-                            "Multimodal embedding failed for visual '%s'; falling back to caption text.",
-                            asset.asset_id,
-                            exc_info=True,
-                        )
-                        _record_multimodal_warning()
-                        vec = await self.embedder.embed(vtext, purpose="document")
-                else:
-                    vec = await self.embedder.embed(vtext, purpose="document")
-                return vkey, vtext, vmeta, vec
-
-            # Probe first visual item before parallel fan-out so multimodal outages fail in 1 call.
-            first_result = await _embed_visual(pending_visuals[0])
-            rest_results = (
-                await _gather_bounded(
-                    (_embed_visual(item) for item in pending_visuals[1:]),
-                    limit=VISUAL_EMBED_CONCURRENCY,
-                )
-                if len(pending_visuals) > 1
-                else []
-            )
-            for vkey, vtext, vmeta, vec in (first_result, *rest_results):
-                vectors_by_key[vkey] = vec
-                visual_passages.append((vkey, vtext, vmeta))
+        for vkey, vtext, vmeta, vec in await self._embed_visual_passages(
+            document,
+            visual_items,
+            skip_keys={k for k, _, _ in passages},
+            multimodal_unavailable=multimodal_unavailable,
+            on_multimodal_failure=_record_multimodal_warning,
+            on_progress=on_progress,
+        ):
+            vectors_by_key[vkey] = vec
+            visual_passages.append((vkey, vtext, vmeta))
 
         all_indexed = [*passages, *visual_passages]
         written_keys: list[str] = [key for key, _, _ in all_indexed]

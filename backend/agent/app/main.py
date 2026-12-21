@@ -94,6 +94,7 @@ class InvocationRequest(BaseModel):
         "acquire_paper",
         "extract_facts",
         "backfill_facts",
+        "backfill_visuals",
         "cross_paper_synthesis",
         "challenge_facts",
         "crawl_references",
@@ -148,6 +149,7 @@ class InvocationResponse(BaseModel):
     ingested_papers: list[PaperMetadata] = Field(default_factory=list)
     ingestion: IngestionResult | None = None
     backfill: BackfillFactsResult | None = None
+    visual_backfill: dict[str, Any] | None = None
     cross_paper_synthesis: dict[str, Any] | None = None
     challenge_facts: dict[str, Any] | None = None
     crawl_result: dict[str, Any] | None = None
@@ -525,6 +527,24 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 backfill=summary,
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "backfill_visuals":
+            visual_summary = await system.paper_store.abackfill_pdf_visuals_batch(
+                paper_ids=payload.paper_ids,
+                after_paper_id=str(payload.metadata.get("cursor") or ""),
+                limit=max(1, min(int(payload.metadata.get("limit") or 5), 20)),
+                dry_run=bool(payload.metadata.get("dry_run", False)),
+            )
+            return InvocationResponse(
+                response=(
+                    f"Upgraded visuals for {visual_summary['papers_upgraded']} of "
+                    f"{visual_summary['papers_outdated']} outdated paper(s)."
+                ),
+                session_id=session_id,
+                model_id=cfg.active_model_id,
+                visual_backfill=visual_summary,
                 timestamp_ms=int(time.time() * 1000),
             )
 

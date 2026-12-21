@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pymupdf
 import pytest
-from paper_core.dynamodb_store import create_local_dynamodb_paper_store
+from paper_core.dynamodb_store import DynamoDBPaperStore, create_local_dynamodb_paper_store
 from paper_core.models import PaperVisualAsset
 from paper_core.parser import extract_pdf_visual_assets_and_blocks, parse_paper_bytes
 
@@ -290,49 +293,146 @@ def test_crop_contained_in_another_crop_is_dropped(monkeypatch: pytest.MonkeyPat
     assert [a.bbox for a in _extract(doc)] == [[64.0, 64.0, 528.0, 357.0]]
 
 
-@pytest.mark.asyncio
-async def test_abackfill_pdf_visuals_upgrades_legacy_figure_page_once(tmp_path: Path) -> None:
+async def _save_legacy_paper(store: DynamoDBPaperStore) -> str:
+    """Save a paper, then rewrite it as an old extractor stored it: one full-page figure."""
     pdf_bytes = _build_two_column_page1_with_rules_and_stacked_chart()
-    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
     doc = parse_paper_bytes(pdf_bytes, filename="swarms.pdf", content_type="application/pdf")
     doc.metadata.added_by_user_ids = ["user-1"]
     saved = await store.asave(doc, raw_bytes=pdf_bytes, raw_filename="swarms.pdf")
     paper_id = saved.metadata.paper_id
+    assert await store.abackfill_pdf_visuals(paper_id) == 0  # New papers are already current.
 
-    # Freshly ingested PDFs already have indexed p1_fig1_* IDs -> backfill is a no-op.
-    assert await store.abackfill_pdf_visuals(paper_id) == 0
-
-    # Simulate a legacy paper stored before clustered vector cropping (unindexed p1_fig_<8hex>).
     loaded = await store.aget(paper_id)
     assert loaded is not None
-    loaded.visual_assets = [
-        PaperVisualAsset(
-            asset_id="p1_fig_deadbeef",
-            paper_id=paper_id,
-            page_number=1,
-            kind="figure_page",
-            mime_type="image/png",
-            width=800,
-            height=1024,
-            caption="Figure 1. Swarm gains depend on task headroom.",
-            bbox=[0.0, 0.0, 612.0, 792.0],
-        )
+    old_keys = [
+        store._memory_key_for(store._visual_passage_text(loaded, a)) for a in loaded.visual_assets
     ]
-    await store.catalog_storage.write(
-        store._doc_key(paper_id),
-        loaded.model_dump_json().encode("utf-8"),
+    await store._delete_passages(paper_id, old_keys)
+    legacy = PaperVisualAsset(
+        asset_id="p1_fig_deadbeef",
+        paper_id=paper_id,
+        page_number=1,
+        kind="figure_page",
+        mime_type="image/png",
+        width=800,
+        height=1024,
+        caption="Figure 1. Swarm gains depend on task headroom.",
+        bbox=[0.0, 0.0, 612.0, 792.0],
     )
+    embedded = await store._embed_visual_passages(loaded, [(legacy, None)], skip_keys=set())
+    await store._upsert_passages(paper_id, embedded)
+    await store.catalog_storage.write(store._visual_key(paper_id, legacy.asset_id), b"old-image")
+    loaded.visual_assets = [legacy]
+    loaded.metadata.visual_extraction_version = 0
+    for key, model in (
+        (store._doc_key(paper_id), loaded),
+        (store._meta_key(paper_id), loaded.metadata),
+    ):
+        await store.catalog_storage.write(key, model.model_dump_json().encode("utf-8"))
+    return paper_id
 
-    upgraded_count = await store.abackfill_pdf_visuals(paper_id)
-    assert upgraded_count == 1
+
+async def _memkeys(store: DynamoDBPaperStore, paper_id: str) -> set[str]:
+    raw = await store.catalog_storage.read(store._memkeys_key(paper_id))
+    assert raw is not None
+    return set(json.loads(raw))
+
+
+@pytest.mark.asyncio
+async def test_backfill_replaces_only_visuals_and_runs_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    paper_id = await _save_legacy_paper(store)
+    fact = SimpleNamespace(fact_id="f1", claim_text="Swarms help when tasks have headroom.")
+    assert await store.aindex_facts_for_paper(paper_id, [fact]) == 1
+    fact_keys_raw = await store.catalog_storage.read(store._fact_memkeys_key(paper_id))
+    assert fact_keys_raw is not None
+    before = await _memkeys(store, paper_id)
+
+    async def _no_text_reembedding(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("backfill must not re-embed text")
+
+    monkeypatch.setattr(store, "_embed_passages", _no_text_reembedding)
+    # An owner added after the document was written must survive the upgrade.
+    await store.aadd_owner_if_missing(paper_id, "user-2")
+
+    assert await store.abackfill_pdf_visuals(paper_id) == 1
 
     upgraded = await store.aget(paper_id)
-    assert upgraded is not None
-    assert upgraded.metadata.added_by_user_ids == ["user-1"]
-    assert len(upgraded.visual_assets) == 1
-    assert upgraded.visual_assets[0].asset_id.startswith("p1_fig1_")
-    assert upgraded.visual_assets[0].bbox[0] >= 292.0
-    assert upgraded.visual_assets[0].bbox[3] <= 466.0
+    meta = await store.aget_meta(paper_id)
+    assert upgraded is not None and meta is not None
+    (fig,) = upgraded.visual_assets
+    assert fig.asset_id.startswith("p1_fig1_")
+    assert fig.bbox[0] >= 292.0 and fig.bbox[3] <= 466.0
+    assert meta.added_by_user_ids == ["user-1", "user-2"]
 
-    # Second call is a strict no-op once upgraded.
+    after = await _memkeys(store, paper_id)
+    assert len(before - after) == 1 and len(after - before) == 1
+    # Verified facts stay indexed, and images linked from saved chats still load.
+    assert await store.catalog_storage.read(store._fact_memkeys_key(paper_id)) == fact_keys_raw
+    for key in json.loads(fact_keys_raw):
+        assert await store.memory_storage.read(key) is not None
+    assert await store.aget_visual_bytes(paper_id, "p1_fig_deadbeef") is not None
+
     assert await store.abackfill_pdf_visuals(paper_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_backfill_keeps_visuals_when_pdf_is_unreadable(tmp_path: Path) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    paper_id = await _save_legacy_paper(store)
+    await store.catalog_storage.write(store._raw_key(paper_id), b"not a pdf")
+
+    summary = await store.abackfill_pdf_visuals_batch()
+    assert summary["papers_upgraded"] == 0
+    assert summary["errors"] == [f"{paper_id}: PDF missing or unreadable"]
+    doc = await store.aget(paper_id)
+    assert doc is not None and doc.visual_assets[0].asset_id == "p1_fig_deadbeef"
+
+
+@pytest.mark.asyncio
+async def test_backfill_batch_dry_run_then_apply(tmp_path: Path) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path, dimensions=64)
+    paper_id = await _save_legacy_paper(store)
+
+    dry = await store.abackfill_pdf_visuals_batch(dry_run=True)
+    assert (dry["papers_outdated"], dry["papers_upgraded"]) == (1, 0)
+    doc = await store.aget(paper_id)
+    assert doc is not None and doc.visual_assets[0].asset_id == "p1_fig_deadbeef"
+
+    applied = await store.abackfill_pdf_visuals_batch(limit=1)
+    assert (applied["papers_upgraded"], applied["errors"]) == (1, [])
+    assert (await store.abackfill_pdf_visuals_batch())["papers_outdated"] == 0
+
+
+def test_backfill_script_follows_cursor_and_honours_max_papers() -> None:
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "backfill_pdf_visuals.py"
+    spec = importlib.util.spec_from_file_location("backfill_pdf_visuals", path)
+    assert spec is not None and spec.loader is not None
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    sent: list[dict[str, Any]] = []
+
+    class FakeClient:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            meta = json.loads(kwargs["payload"])["metadata"]
+            sent.append(meta)
+            batch = {
+                "papers_outdated": meta["limit"],
+                "papers_upgraded": meta["limit"],
+                "visuals_stored": 1,
+                "errors": [],
+                "next_cursor": f"c{len(sent)}",
+            }
+            return {"response": io.BytesIO(json.dumps({"visual_backfill": batch}).encode())}
+
+    totals = script.run(FakeClient(), "arn", apply=True, batch_size=5, max_papers=7)
+    assert [(m["limit"], m["cursor"], m["dry_run"]) for m in sent] == [
+        (5, "", False),
+        (2, "c1", False),
+    ]
+    assert totals["papers_upgraded"] == 7

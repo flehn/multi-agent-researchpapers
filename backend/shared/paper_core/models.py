@@ -416,6 +416,7 @@ class PaperMetadata(BaseModel):
     has_raw_pdf: bool = False
     has_raw_image: bool = False
     visual_asset_count: int = 0
+    visual_extraction_version: int = 0
     raw_size_bytes: int = 0
     raw_storage_key: str | None = None
     document_storage_key: str | None = None
