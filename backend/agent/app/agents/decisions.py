@@ -28,7 +28,6 @@ from app.config import Settings
 logger = logging.getLogger("app.decisions")
 
 MAX_DECISION_PDF_BYTES = 45 * 1024 * 1024  # Safely below 50 MB inline PDF / 100 MB request cap
-MAX_PAPERS_FOR_SELECTION = 200  # Decisions API supports up to 1,000 questions/request
 MAX_CLAIMS_TO_VERIFY = 12
 OPENROUTER_PDF_TEXT_MAX_CHARS = 60_000
 OPENROUTER_PDF_PREVIEW_MAX_PAGES = 2
@@ -535,26 +534,6 @@ def _noul_values(answers: dict[str, Any], key: str, default_prob: float = 0.5) -
     prob = float(default_prob if raw_prob is None else raw_prob)
     conf = float(max(prob, 1.0 - prob) if raw_conf is None else raw_conf)
     return prob, conf
-
-
-def _choice_values(
-    answers: dict[str, Any], key: str, default_choice: str
-) -> tuple[str, float, dict[str, float]]:
-    ans = answers.get(key)
-    if ans is None:
-        return default_choice, 0.5, {}
-    if isinstance(ans, dict):
-        raw_choice = ans.get("choice", default_choice)
-        raw_conf = ans.get("confidence", 0.5)
-        raw_probs = ans.get("probabilities") or {}
-    else:
-        raw_choice = getattr(ans, "choice", default_choice)
-        raw_conf = getattr(ans, "confidence", 0.5)
-        raw_probs = getattr(ans, "probabilities", None) or {}
-    choice = str(raw_choice or default_choice)
-    conf = float(0.5 if raw_conf is None else raw_conf)
-    probs = {str(k): float(v) for k, v in raw_probs.items()}
-    return choice, conf, probs
 
 
 def _extract_pdf_state_items(

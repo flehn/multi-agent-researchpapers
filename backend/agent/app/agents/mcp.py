@@ -13,28 +13,6 @@ from strands.tools.mcp.mcp_client import ToolFilters
 
 from app.config import Settings
 
-# Curated default read-only academic search tools from openags/paper-search-mcp (v0.1.4+).
-# Excludes disk-writing download_* / read_*_paper tools (our agent uses
-# download_and_preview_paper -> save_paper into DynamoDBStorage/S3), broken/anti-bot
-# scrapers (dblp, google_scholar, ssrn, citeseerx, openaire, zenodo, hal), and
-# category-only date-feed endpoints (biorxiv, medrxiv).
-# Credential-gated tools (search_semantic, search_core, search_unpaywall) are
-# automatically excluded by build_paper_search_tool_filters() unless configured.
-DEFAULT_PAPER_SEARCH_ALLOWED_TOOLS: tuple[str, ...] = (
-    "search_papers",
-    "search_openalex",
-    "search_arxiv",
-    "search_pubmed",
-    "search_europepmc",
-    "search_pmc",
-    "search_crossref",
-    "get_crossref_paper_by_doi",
-    "search_doaj",
-    "search_semantic",
-    "search_core",
-    "search_unpaywall",
-)
-
 # Always block paywall-bypassing tools on openags/paper-search-mcp regardless of allowlist overrides.
 ALWAYS_REJECTED_PAPER_SEARCH_TOOLS: tuple[str, ...] = ("download_scihub",)
 

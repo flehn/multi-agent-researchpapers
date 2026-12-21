@@ -588,27 +588,6 @@ def extract_pdf_visual_assets_and_blocks(
     return extracted, blocks_by_page
 
 
-def extract_pdf_visual_assets(
-    raw_bytes: bytes,
-    *,
-    paper_id: str = "",
-    pages: list[PaperPage] | None = None,
-    max_assets: int = MAX_VISUAL_ASSETS_PER_PAPER,
-    min_width: int = MIN_EXTRACTED_IMAGE_WIDTH,
-    min_height: int = MIN_EXTRACTED_IMAGE_HEIGHT,
-) -> list[tuple[PaperVisualAsset, bytes]]:
-    """Extract embedded raster figures, cropped tables, and vector-drawn charts from a PDF."""
-    extracted, _ = extract_pdf_visual_assets_and_blocks(
-        raw_bytes,
-        paper_id=paper_id,
-        pages=pages,
-        max_assets=max_assets,
-        min_width=min_width,
-        min_height=min_height,
-    )
-    return extracted
-
-
 def _extract_pdf_pages(raw_bytes: bytes) -> tuple[str | None, int, list[PaperPage]]:
     """Extract page-numbered text and metadata from a PDF via PyMuPDF.
 
