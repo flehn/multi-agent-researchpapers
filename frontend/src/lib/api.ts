@@ -2489,7 +2489,17 @@ export interface Bm25QueryAnalysis {
   unique_tokens?: string[];
   removed_stopwords?: string[];
   expanded_sub_tokens?: string[];
-  matched_terms?: { term: string; df: number; corpus_tf: number; idf: number }[];
+  sparse_bucket_count?: number;
+  sparse_indices?: number[];
+  matched_terms?: {
+    term: string;
+    tf?: number;
+    bucket_id?: number;
+    weight?: number;
+    df?: number;
+    corpus_tf?: number;
+    idf?: number;
+  }[];
   oov_terms?: string[];
   corpus_doc_count?: number;
   load_ms?: number;
@@ -2546,19 +2556,6 @@ export interface RagEvalDocument extends PaperMetadata {
   in_sync: boolean;
 }
 
-export interface RagEvalChunkBm25 {
-  doc_len: number;
-  unique_terms: number;
-  avg_doc_len: number;
-  length_ratio: number;
-  length_norm: number;
-  raw_token_count: number;
-  removed_stopwords_count: number;
-  expanded_sub_tokens_count: number;
-  top_terms: { term: string; tf: number; df: number; idf: number; bm25_weight: number }[];
-  tokens_preview: string[];
-}
-
 export interface RagEvalChunk {
   key: string;
   full_key: string;
@@ -2581,7 +2578,6 @@ export interface RagEvalChunk {
   compressed: boolean;
   s3_offloaded: boolean;
   lexical_indexed: boolean;
-  bm25?: RagEvalChunkBm25 | null;
 }
 
 export interface RagEvalDatabaseStructure {
@@ -2644,17 +2640,12 @@ export interface RagEvalBm25Index {
   load_latency_ms: number;
   search_engine_stats?: Record<string, unknown>;
   parameters: {
-    k1?: number;
-    b?: number;
     idf_formula?: string;
     score_formula?: string;
     analyzer?: string;
     fields?: string;
     hybrid_mode?: string;
-    hybrid_pipeline?: string;
-    hybrid_pipeline_active?: boolean;
     tokenizer_regex?: string;
-    sub_token_splitting?: string;
     stopword_count?: number;
     stopwords_sample?: string[];
   };
@@ -2663,20 +2654,7 @@ export interface RagEvalBm25Index {
     deleted_count?: number;
     store_size_bytes?: number;
     indexed_papers?: number;
-    vocab_size: number;
-    total_tokens: number;
-    avg_doc_len: number;
-    min_doc_len: number;
-    max_doc_len: number;
   };
-  top_terms: {
-    term: string;
-    df: number;
-    doc_pct: number;
-    corpus_tf: number;
-    idf: number;
-    paper_ids: string[];
-  }[];
 }
 
 export interface RagEvalOverview {
