@@ -26,10 +26,10 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 
 ## Open Issues
 
-### ISS-20261221-gemini-decision-timeouts — `gemini-decision-2` calls routinely time out and slow background jobs
+### ISS-20261221-gemini-spending-cap — Gemini project is over its monthly spending cap, so `gemini-decision-2` never runs
 - **Severity:** P2
-- **Status:** open
+- **Status:** open (needs the owner: Google AI Studio billing)
 - **Area:** agent
-- **Found:** 2026-12-21 (prod CloudWatch, 18:19Z–21:49Z)
-- **Symptoms & evidence:** AgentCore runtime logs show 739 `Gemini decision model 'gemini-decision-2' failed (TimeoutError: ); falling back to 'typesafe/jev-1.16'` warnings in 3.5 h, about 10 per `cross_paper_synthesis` run. `_create_decision_with_model` waits up to 10 s for Gemini before each fallback; those runs average 142 s.
-- **Next steps / hypotheses:** Check whether any Gemini decision calls succeed in prod, then fix the cause (unverified: quota, latency or payload size) or skip Gemini for a cooldown after consecutive timeouts.
+- **Found:** 2026-12-21 (3,546 failures in prod CloudWatch, 07:00Z–22:00Z)
+- **Symptoms & evidence:** `POST /v1beta/decisions` returns 429 "Your project has exceeded its monthly spending cap" (seen with a development key; prod shows the same symptom). The latest 120 prod traces hold 210 `typesafe/jev-1.16` fallback decisions and no `gemini-decision-2` ones. SDK retries used to hide the 429 behind a 10 s `TimeoutError`; they are now disabled.
+- **Next steps / hypotheses:** Owner raises the cap at https://aistudio.google.com/spend or makes `typesafe/jev-1.16` the primary model. Confirm the prod key hits the same cap from the `Gemini decision model ... failed` warnings, which now include the real error.
