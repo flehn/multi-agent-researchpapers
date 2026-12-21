@@ -1054,7 +1054,7 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
             citation_pages=grounded_pages,
             topics=base_topics,
             visual_asset_id=visual_asset_id if idx == 0 else None,
-            visual_theme=infer_visual_theme(base_topics, f"{doc.metadata.title} {clean}"),
+            visual_theme=infer_visual_theme(base_topics, clean, title=doc.metadata.title),
             verification_status="unverified",
         ).ensure_defaults()
         facts.append(fact)
@@ -1460,7 +1460,7 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             citation_pages=derived_pages,
             topics=topics[:6],
             visual_asset_id=visual_asset_id if idx == 0 else None,
-            visual_theme=infer_visual_theme(topics, f"{doc.metadata.title} {claim_text}"),
+            visual_theme=infer_visual_theme(topics, claim_text, title=doc.metadata.title),
             verification_status="unverified",
             falsifiability=falsifiability,
             source_doi=str(doc.metadata.doi or "").strip(),
@@ -2225,7 +2225,7 @@ async def synthesize_cross_paper_facts(
             evidence_quote=resolved_quote,
             citation_pages=resolved_pages,
             topics=topics[:6],
-            visual_theme=infer_visual_theme(topics, f"{new_doc.metadata.title} {claim_text}"),
+            visual_theme=infer_visual_theme(topics, claim_text, title=new_doc.metadata.title),
             verification_status="unverified",
             fact_status=fact_status,  # type: ignore[arg-type]
             version=next_version,

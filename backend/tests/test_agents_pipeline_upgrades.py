@@ -374,6 +374,63 @@ def test_feed_visual_theme_citations_glossary_and_paginated_get_fact() -> None:
     )
     assert infer_visual_theme(["Neuroscience"], "Hippocampal synaptic plasticity during sleep in human brain cortex") == "neuroscience"
 
+    # Regression: VLA/robotics findings with "Behavior Cloning" or "Working Memory" must classify as
+    # AI (not psychology/health or neuroscience) and override stale stored visual_theme values.
+    vla_context_fact = PaperFact(
+        fact_id="f-vla-context",
+        paper_id="p-vla-1",
+        paper_title="ContextVLA: Vision-Language-Action Model with Amortized Multi-Frame Context",
+        claim_text=(
+            "On Simpler-WidowX, pi0 with ContextVLA scored 56.2% when keeping the compressed "
+            "context token versus 49.0% when discarding it, with compression at VLM block 2."
+        ),
+        topics=["Ablation Studies", "Vision Language Action Models", "Robotics", "Behavior Cloning"],
+        visual_theme="psychology",
+        verification_status="verified",
+    ).ensure_defaults()
+    assert vla_context_fact.visual_theme == "ai"
+
+    vla_memory_fact = PaperFact(
+        fact_id="f-vla-memory",
+        paper_id="p-vla-2",
+        paper_title="Resolving State Ambiguity in Robot Manipulation via Adaptive Working Memory Recoding",
+        claim_text=(
+            "Across PAM and VLM4VLA tests, weakening the vision encoder sharply lowered robot "
+            "success: PAM fell from 0.91 with ViT-Base to 0.72 with ViT-Small DINOv2."
+        ),
+        topics=["Robot Manipulation", "Vision Encoder", "Vision Language Action Models", "Working Memory"],
+        visual_theme="neuroscience",
+        verification_status="verified",
+    ).ensure_defaults()
+    assert vla_memory_fact.visual_theme == "ai"
+
+    # Real neuroscience & psychology findings stay in their domains (e.g. brain glutathione, drift diffusion anxiety)
+    assert (
+        infer_visual_theme(
+            ["Multiple Sclerosis", "Neurodegeneration", "Magnetic Resonance Spectroscopy"],
+            "Glutathione to creatine ratio declined in cortical gray matter.",
+            title="Lower levels of glutathione in the brains of secondary progressive multiple sclerosis patients",
+        )
+        == "neuroscience"
+    )
+    assert (
+        infer_visual_theme(
+            ["Computational Psychiatry", "Drift Diffusion Models", "Anxiety"],
+            "Anxious participants showed lower confidence under drift diffusion modeling.",
+            title="Gender and anxiety reveal distinct computational sources of underconfidence",
+        )
+        == "psychology"
+    )
+
+    from paper_core.feed import UserInterestProfile, rank_feed_facts
+
+    profile = UserInterestProfile()
+    assert rank_feed_facts([vla_context_fact, vla_memory_fact], profile, category="health") == []
+    assert rank_feed_facts([vla_context_fact, vla_memory_fact], profile, category="neuroscience") == []
+    ai_ranked = rank_feed_facts([vla_context_fact, vla_memory_fact], profile, category="ai")
+    assert {card.fact_id for card in ai_ranked} == {"f-vla-context", "f-vla-memory"}
+    assert all(card.category == "ai" for card in ai_ranked)
+
     # Corporate/team authors & clean truncation without unclosed parens
     assert format_short_citation(authors=["Gemma Team"], journal="arXiv (v2", publication_year=2025) == "GEMMA TEAM, ARXIV, 2025"
     assert format_short_citation(authors=["Google DeepMind", "Jane Doe"], publication_year=2024) == "GOOGLE DEEPMIND ET AL., 2024"

@@ -156,13 +156,13 @@ pub async fn get_feed(
         filtered_facts = snap
             .facts
             .iter()
+            .map(|f| crate::feed::ensure_fact_defaults(f.clone()))
             .filter(|f| {
                 f.get("visual_theme")
                     .and_then(|v| v.as_str())
                     .map(|s| s.eq_ignore_ascii_case(&cleaned_theme))
                     .unwrap_or(false)
             })
-            .cloned()
             .collect();
         &filtered_facts
     } else {

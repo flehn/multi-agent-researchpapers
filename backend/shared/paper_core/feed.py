@@ -82,6 +82,94 @@ STUDY_DESIGN_LABELS: dict[str, str] = {
 # "gene" in "general", "rag" in "storage", "cell" in "excellent", etc.).
 _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
     (
+        "ai",
+        (
+            r"\bllm(?:s)?\b",
+            r"\blanguage model(?:s|ing)?\b",
+            r"\bvision[- ]language(?:[- ]action)?\b",
+            r"\bvla(?:s)?\b",
+            r"\bvlm(?:s)?\b",
+            r"\btransformer(?:s)?\b",
+            r"\bmachine learning\b",
+            r"\bdeep learning\b",
+            r"\breinforcement learning\b",
+            r"\bimitation learning\b",
+            r"\bbehavio(?:u)?r(?:al)? cloning\b",
+            r"\bself[- ]?supervised\b",
+            r"\brepresentation learning\b",
+            r"\bcontrastive learning\b",
+            r"\bmulti-?agent\b",
+            r"\bagentic\b",
+            r"\bai agent(?:s)?\b",
+            r"\bcoding agent(?:s)?\b",
+            r"\bretrieval(?:-augmented)?\b",
+            r"\brag\b",
+            r"\bembedding(?:s)?\b",
+            r"\b(?:denoising|latent|score[- ]based|text[- ]to[- ]image|video|action)\s+diffusion\b",
+            r"\bdiffusion polic(?:y|ies)\b",
+            r"\bneural network(?:s)?\b",
+            r"\bdeep neural\b",
+            r"\bconvolutional\b",
+            r"\bcnn(?:s)?\b",
+            r"\brnn(?:s)?\b",
+            r"\blstm(?:s)?\b",
+            r"\bgated recurrent\b",
+            r"\bstate space model(?:s)?\b",
+            r"\bmamba\b",
+            r"\befficientnet\b",
+            r"\bwavenet\b",
+            r"\bresnet\b",
+            r"\bvit(?:[- ](?:base|small|large|huge))?\b",
+            r"\bdinov?2?\b",
+            r"\bsiglip\b",
+            r"\bpaligemma\b",
+            r"\bclip\b",
+            r"\bjepa\b",
+            r"\bgpt(?:[- ]?\d)?\b",
+            r"\bbert\b",
+            r"\bllama\b",
+            r"\bqwen\b",
+            r"\brobot(?:s|ic|ics)?\b",
+            r"\bvisuomotor\b",
+            r"\bembodied (?:ai|reasoning|agent(?:s)?)\b",
+            r"\bhumanoid\b",
+            r"\bbimanual\b",
+            r"\bworld model(?:s)?\b",
+            r"\b(?:libero|simplerenv|simpler[- ]widowx|calvin|aloha|open[- ]x[- ]embodiment|droid)\b",
+            r"\bvision encoder(?:s)?\b",
+            r"\bvisual encoder(?:s)?\b",
+            r"\bcomputer vision\b",
+            r"\bimage (?:classification|segmentation|synthesis|recognition|generation)\b",
+            r"\bvideo (?:classification|segmentation|action|pretraining|generation)\b",
+            r"\bobject (?:detection|recognition)\b",
+            r"\baction recognition\b",
+            r"\b(?:imagenet|cifar|kinetics)\b",
+            r"\bspeech (?:synthesis|recognition)\b",
+            r"\baudio generation\b",
+            r"\bgenerative model(?:s)?\b",
+            r"\bfoundation model(?:s)?\b",
+            r"\bpre[- ]?train(?:ing|ed)\b",
+            r"\bfine[- ]?tun(?:ing|ed)\b",
+            r"\b(?:self|cross|axial|sliding window)[- ]attention\b",
+            r"\battention sink(?:s)?\b",
+            r"\bkv cache\b",
+            r"\bcontext window\b",
+            r"\bchain[- ]of[- ]thought\b",
+            r"\b(?:grpo|rlhf|dpo)\b",
+            r"\bzero[- ]offload\b",
+            r"\b(?:adam optimizer|sgd|back-?prop(?:agation)?|gradient (?:boosting|descent|vanishing))\b",
+            r"\b(?:xgboost|random forest(?:s)?|deep ensemble(?:s)?)\b",
+            r"\bconformal (?:inference|prediction)\b",
+            r"\b(?:natural language|mmlu|mt[- ]?bench|winogrande|piqa)\b",
+            r"\bartificial intelligence\b",
+            r"\bai\b",
+            r"\bnlp\b",
+            r"\bmultimodal\b",
+            r"\bquantization\b",
+            r"\btoken(?:s|izer|ization)?\b",
+        ),
+    ),
+    (
         "nutrition",
         (
             r"\bnutrition(?:al)?\b",
@@ -107,6 +195,10 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
             r"\bcaffeine\b",
             r"\bcreatine\b",
             r"\bomega-?[369]?\b",
+            r"\bmagnesium\b",
+            r"\bsodium\b",
+            r"\bpolyphenol(?:s)?\b",
+            r"\banthocyanin(?:s)?\b",
         ),
     ),
     (
@@ -116,9 +208,11 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
             r"\bbrain(?:s)?\b",
             r"\bneuronal\b",
             r"\bneuron(?:s)?\b",
+            r"\bneural (?:underpinnings|systems?|circuits?|correlates?|activity|mechanisms?|pathways?|basis)\b",
             r"\bcognitive\b",
             r"\bcognition\b",
             r"\bsleep\b",
+            r"\binsomnia\b",
             r"\b(?:episodic|working|long-term|spatial)\s+memory\b",
             r"\bdopamine\b",
             r"\bserotonin\b",
@@ -127,11 +221,24 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
             r"\bcortical\b",
             r"\bhippocamp(?:us|al)\b",
             r"\bprefrontal\b",
+            r"\bamygdala\b",
+            r"\bstriat(?:um|al)\b",
+            r"\binsula\b",
+            r"\bcerebr(?:al|ovascular|ellum)\b",
+            r"\bbasal ganglia\b",
+            r"\bconnectom(?:e|ics)\b",
             r"\balzheimer(?:'s)?\b",
-            r"\bneuro(?:logy|logical|imaging|degenerat\w*|plastic\w*)\b",
+            r"\bdementia\b",
+            r"\bneuro(?:logy|logical|imaging|degenerat\w*|plastic\w*|biolog\w*|anatom\w*|protect\w*|trophic|economic\w*|dynamic\w*|psychiatr\w*)\b",
             r"\bcircadian\b",
             r"\bfmri\b",
+            r"\bfnirs\b",
             r"\beeg\b",
+            r"\belectroencephalograph(?:y|ic)\b",
+            r"\bmagnetoencephalograph(?:y|ic)\b",
+            r"\bpolysomnograph(?:y|ic)\b",
+            r"\bmultiple sclerosis\b",
+            r"\binteroception\b",
         ),
     ),
     (
@@ -141,6 +248,12 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
             r"\bclinical\b",
             r"\bpatient(?:s)?\b",
             r"\bcardiovascular\b",
+            r"\bcardiopulmonary\b",
+            r"\bheart rate\b",
+            r"\bhrv\b",
+            r"\bblood pressure\b",
+            r"\bstroke\b",
+            r"\bsauna\b",
             r"\bcancer\b",
             r"\boncology\b",
             r"\btherap(?:y|ies|eutic)\b",
@@ -148,57 +261,25 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
             r"\bvaccine(?:s)?\b",
             r"\blongevity\b",
             r"\baging\b",
+            r"\bageing\b",
             r"\bbiomarker(?:s)?\b",
             r"\bhospital(?:s)?\b",
             r"\bmortality\b",
             r"\bdisease(?:s)?\b",
             r"\bdiabetes\b",
             r"\bhypertension\b",
+            r"\bobesity\b",
+            r"\boverweight\b",
             r"\bimmun(?:e|ity|ology|otherapy)\b",
             r"\bhealth(?:care)?\b",
             r"\bexercise\b",
+            r"\bresistance training\b",
             r"\bvo2\b",
-        ),
-    ),
-    (
-        "ai",
-        (
-            r"\bllm(?:s)?\b",
-            r"\blanguage model(?:s)?\b",
-            r"\btransformer(?:s)?\b",
-            r"\bmachine learning\b",
-            r"\bdeep learning\b",
-            r"\breinforcement learning\b",
-            r"\bmulti-?agent\b",
-            r"\bagent(?:s|ic)?\b",
-            r"\bretrieval(?:-augmented)?\b",
-            r"\brag\b",
-            r"\bembedding(?:s)?\b",
-            r"\bdiffusion model(?:s)?\b",
-            r"\bneural network(?:s)?\b",
-            r"\bdeep neural\b",
-            r"\bconvolutional\b",
-            r"\bcnn(?:s)?\b",
-            r"\brnn(?:s)?\b",
-            r"\blstm(?:s)?\b",
-            r"\befficientnet\b",
-            r"\bwavenet\b",
-            r"\bresnet\b",
-            r"\bcomputer vision\b",
-            r"\bspeech synthesis\b",
-            r"\baudio generation\b",
-            r"\bgenerative model(?:s)?\b",
-            r"\bfoundation model(?:s)?\b",
-            r"\bpretrain(?:ing|ed)\b",
-            r"\bfine-?tun(?:ing|ed)\b",
-            r"\bbenchmark(?:s)?\b",
-            r"\bartificial intelligence\b",
-            r"\bai\b",
-            r"\bnlp\b",
-            r"\bimage classification\b",
-            r"\bobject detection\b",
-            r"\bmultimodal\b",
-            r"\bquantization\b",
+            r"\bepidemiolog(?:y|ical)\b",
+            r"\bautonomic nervous\b",
+            r"\bphotoplethysmograph(?:y|ic)\b",
+            r"\belectrocardiograph(?:y|ic)\b",
+            r"\becg\b",
         ),
     ),
     (
@@ -206,6 +287,7 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
         (
             r"\bclimate\b",
             r"\bcarbon\b",
+            r"\bgreenhouse gas\b",
             r"\bsolar\b",
             r"\bbattery\b",
             r"\brenewable(?:s)?\b",
@@ -221,17 +303,25 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
         "psychology",
         (
             r"\bpsycholog(?:y|ical)\b",
-            r"\bbehavioral\b",
-            r"\bbehavio(?:u)?r(?:s)?\b",
+            r"\bpsychiatr(?:y|ic)\b",
+            r"\bpsychometric\b",
+            r"\bbehavioral (?:science|economics|therapy|health|intervention)\b",
             r"\bhabit(?:s)?\b",
             r"\bstress\b",
             r"\banxiety\b",
             r"\bdepression\b",
+            r"\bdepressive\b",
             r"\bwell-?being\b",
             r"\bmotivation\b",
-            r"\bdecision making\b",
             r"\bmindfulness\b",
+            r"\bbreathwork\b",
+            r"\bslow breathing\b",
             r"\bmental health\b",
+            r"\badhd\b",
+            r"\bptsd\b",
+            r"\bmisophonia\b",
+            r"\bmetacognit(?:ion|ive)\b",
+            r"\bemotion(?:al|s)?\b",
         ),
     ),
     (
@@ -262,6 +352,7 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
             r"\bastrophysics\b",
             r"\bsemiconductor(?:s)?\b",
             r"\bthermodynamic(?:s)?\b",
+            r"\bhilbert space\b",
         ),
     ),
 )
@@ -620,15 +711,27 @@ def _is_corporate_author(author: str) -> bool:
     return any(tok in _CORPORATE_AUTHOR_WORDS for tok in tokens)
 
 
-def infer_visual_theme(topics: list[str], text: str = "") -> VisualTheme:
-    """Pick an atmospheric Qualia-style editorial visual theme using word-boundary regexes."""
-    haystack = " ".join([*(topics or []), text or ""])
+def infer_visual_theme(
+    topics: list[str], text: str = "", *, title: str = ""
+) -> VisualTheme:
+    """Pick an editorial visual theme using word-boundary regexes.
+
+    Paper title and extracted topics carry 2x weight relative to claim text so a
+    paper's domain is not overridden by incidental words in a single finding.
+    """
+    primary = " ".join([*(topics or []), title or ""])
+    secondary = text or ""
     best_theme: VisualTheme = "editorial"
-    best_hits = 0
+    best_score = 0
     for theme, patterns in _COMPILED_THEME_PATTERNS:
-        hits = sum(1 for pat in patterns if pat.search(haystack))
-        if hits > best_hits:
-            best_hits = hits
+        score = 0
+        for pat in patterns:
+            if pat.search(primary):
+                score += 2
+            elif secondary and pat.search(secondary):
+                score += 1
+        if score > best_score:
+            best_score = score
             best_theme = theme
     return best_theme
 
@@ -1176,9 +1279,16 @@ class PaperFact(BaseModel):
         design_label = self.study_design_label.strip() or STUDY_DESIGN_LABELS.get(
             self.study_design, "Research Study"
         )
-        theme = self.visual_theme
-        if theme == "editorial":
-            theme = infer_visual_theme(self.topics, f"{self.paper_title} {self.claim_text}")
+        has_signal_text = bool(
+            any(t.strip() for t in self.topics)
+            or self.paper_title.strip()
+            or self.claim_text.strip()
+        )
+        theme = (
+            infer_visual_theme(self.topics, self.claim_text, title=self.paper_title)
+            if has_signal_text
+            else self.visual_theme
+        )
         clean_topics: list[str] = []
         seen: set[str] = set()
         for t in self.topics:
