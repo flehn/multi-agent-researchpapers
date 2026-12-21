@@ -539,6 +539,7 @@ export function App() {
     resolveFactIdFromLocation()
   );
   const [challengedFact, setChallengedFact] = useState<FeedFactCard | null>(null);
+  const [loadedFact, setLoadedFact] = useState<FeedFactCard | null>(null);
   const returnFactIdRef = useRef<string | null>(null);
   const [selectedModelId, setSelectedModelIdState] = useState<string>(() => readInitialModelId());
   const setSelectedModelId = useCallback((nextModelId: string) => {
@@ -780,6 +781,7 @@ export function App() {
     setMessages([]);
     setPendingImages([]);
     setChallengedFact(null);
+    setLoadedFact(null);
     setSessionNotebooks({});
     setSessionState({});
     setSessionStash({});
@@ -798,6 +800,7 @@ export function App() {
       setLoading(false);
       setError(null);
       setChallengedFact(null);
+      setLoadedFact(null);
       setLoadingChatId(targetSessionId);
       try {
         const detail = await getChat(targetSessionId, accessToken);
@@ -1303,6 +1306,22 @@ export function App() {
 
     const effectivePaperIds = paperIdsOverride ?? selectedPaperIds;
     const effectiveSessionId = options?.sessionIdOverride ?? sessionId;
+    const effectiveMetadata: Record<string, unknown> | undefined =
+      loadedFact && !metadata?.challenge_mode
+        ? {
+            ...(metadata ?? {}),
+            loaded_fact: {
+              fact_id: loadedFact.fact_id,
+              claim_text: loadedFact.claim_text,
+              paper_id: loadedFact.paper_id,
+              paper_title: loadedFact.paper_title,
+              study_design_label: loadedFact.study_design_label,
+              sample_size: loadedFact.sample_size,
+              key_caveat: loadedFact.key_caveat,
+              evidence_quote: loadedFact.evidence_quote,
+            },
+          }
+        : metadata;
     const displayText =
       trimmed ||
       `Analyze ${attachedImages.length} attached image${attachedImages.length > 1 ? "s" : ""}`;
@@ -1356,7 +1375,7 @@ export function App() {
         paperIds: effectivePaperIds,
         modelId: selectedModelId,
         deepMode,
-        metadata,
+        metadata: effectiveMetadata,
         images: attachedImages.map(({ filename, content_type, data_b64 }) => ({
           filename,
           content_type,
@@ -1445,6 +1464,34 @@ export function App() {
     await submitQuestion(prompt, pendingImages);
   }
 
+  function handleLoadPapersIntoChat(paperIds: string[]) {
+    const uniqueIds = Array.from(
+      new Set(paperIds.map((id) => id.trim()).filter(Boolean))
+    );
+    setChallengedFact(null);
+    setLoadedFact(null);
+    setSelectedPaperIds(uniqueIds);
+    setView("workspace");
+    setTimeout(() => questionInputRef.current?.focus(), 60);
+  }
+
+  function handleLoadFactIntoChat(fact: FeedFactCard) {
+    const authConfigured = cognitoReady || isDirectCognitoConfigured();
+    if (authConfigured && !accessToken) {
+      returnFactIdRef.current = fact.fact_id;
+      setView("login");
+      return;
+    }
+    const factPaperIds = Array.from(
+      new Set([fact.paper_id, ...(fact.supporting_paper_ids ?? [])].map((id) => id.trim()).filter(Boolean))
+    );
+    setChallengedFact(null);
+    setLoadedFact(fact);
+    setSelectedPaperIds(factPaperIds);
+    setView("workspace");
+    setTimeout(() => questionInputRef.current?.focus(), 60);
+  }
+
   function handleChallengeFactInChat(fact: FeedFactCard) {
     const authConfigured = cognitoReady || isDirectCognitoConfigured();
     if (authConfigured && !accessToken) {
@@ -1460,6 +1507,7 @@ export function App() {
     setLiveContextBudget(null);
     setLiveGoalCompletion(null);
     setSelectedPaperIds([]);
+    setLoadedFact(null);
     setChallengedFact(fact);
     setView("workspace");
 
@@ -1512,6 +1560,8 @@ export function App() {
     setPapers([]);
     setChats([]);
     setMessages([]);
+    setChallengedFact(null);
+    setLoadedFact(null);
     setSessionNotebooks({});
     setSessionState({});
     setSessionStash({});
@@ -1766,18 +1816,7 @@ export function App() {
             }
             openPaperAtPage(pid, page, quote);
           }}
-          onAskAgentAboutFact={(fact: FeedFactCard) => {
-            if (isGuest) {
-              returnFactIdRef.current = fact.fact_id;
-              setView("login");
-              return;
-            }
-            setChallengedFact(null);
-            setSelectedPaperIds([fact.paper_id]);
-            setView("workspace");
-            const deepDivePrompt = `Explain this finding from "${fact.paper_title}" in plain English, including the methodology, strength of evidence, and practical limitations: "${fact.claim_text}"`;
-            void submitQuestion(deepDivePrompt, [], [fact.paper_id]);
-          }}
+          onAskAgentAboutFact={handleLoadFactIntoChat}
           onChallengeFactInChat={handleChallengeFactInChat}
         />
       ) : view === "feed" || view === "admin" ? (
@@ -1793,17 +1832,7 @@ export function App() {
             }
             openPaperAtPage(pid, page, quote);
           }}
-          onAskAgentAboutFact={(fact: FeedFactCard) => {
-            if (isGuest) {
-              setView("login");
-              return;
-            }
-            setChallengedFact(null);
-            setSelectedPaperIds([fact.paper_id]);
-            setView("workspace");
-            const deepDivePrompt = `Explain this finding from "${fact.paper_title}" in plain English, including the methodology, strength of evidence, and practical limitations: "${fact.claim_text}"`;
-            void submitQuestion(deepDivePrompt, [], [fact.paper_id]);
-          }}
+          onAskAgentAboutFact={handleLoadFactIntoChat}
           onChallengeFactInChat={handleChallengeFactInChat}
         />
       ) : view === "papers" ? (
@@ -1847,11 +1876,7 @@ export function App() {
             onTogglePaperSelection={togglePaperSelection}
             onClearSelection={() => setSelectedPaperIds([])}
             onOpenPaper={(pid) => openPaperAtPage(pid)}
-            onAskPapers={(pids) => {
-              setSelectedPaperIds(pids);
-              setView("workspace");
-              setTimeout(() => questionInputRef.current?.focus(), 60);
-            }}
+            onAskPapers={handleLoadPapersIntoChat}
             onDeletePaper={handleDeletePaper}
           />
         )
@@ -2041,7 +2066,10 @@ export function App() {
                   <button
                     type="button"
                     className="text-toggle-btn"
-                    onClick={() => setSelectedPaperIds([])}
+                    onClick={() => {
+                      setSelectedPaperIds([]);
+                      setLoadedFact(null);
+                    }}
                   >
                     Clear selection
                   </button>
@@ -2105,6 +2133,124 @@ export function App() {
                     ×
                   </button>
                 </div>
+              </div>
+            )}
+
+            {!challengedFact && (loadedFact || selectedPaperIds.length > 0) && (
+              <div
+                className="chat-loaded-context-banner"
+                role="status"
+                aria-label="Loaded chat context"
+              >
+                {loadedFact ? (
+                  <>
+                    <div className="chat-loaded-context-body">
+                      <span className="chat-loaded-context-kicker">
+                        Loaded finding into context
+                      </span>
+                      <p className="chat-loaded-context-title">“{loadedFact.claim_text}”</p>
+                      {loadedFact.paper_title && (
+                        <span className="chat-loaded-context-sub">
+                          Paper loaded: {loadedFact.paper_title} · Ask anything below
+                        </span>
+                      )}
+                    </div>
+                    <div className="chat-loaded-context-actions">
+                      <button
+                        type="button"
+                        className="btn secondary btn-sm"
+                        onClick={() => openFactDetail(loadedFact.fact_id)}
+                      >
+                        View finding
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label="Remove loaded finding from context"
+                        onClick={() => {
+                          setLoadedFact(null);
+                          setSelectedPaperIds([]);
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </>
+                ) : selectedPaperIds.length === 1 ? (
+                  (() => {
+                    const pid = selectedPaperIds[0];
+                    const paperObj = papers.find((p) => p.paper_id === pid);
+                    const paperTitle = paperObj?.title || pid;
+                    return (
+                      <>
+                        <div className="chat-loaded-context-body">
+                          <span className="chat-loaded-context-kicker">
+                            Loaded paper into context
+                          </span>
+                          <p className="chat-loaded-context-title">“{paperTitle}”</p>
+                          <span className="chat-loaded-context-sub">
+                            Ask anything about this paper below
+                          </span>
+                        </div>
+                        <div className="chat-loaded-context-actions">
+                          <button
+                            type="button"
+                            className="btn secondary btn-sm"
+                            onClick={() => openPaperAtPage(pid)}
+                          >
+                            Open paper
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            aria-label="Remove loaded paper from context"
+                            onClick={() => setSelectedPaperIds([])}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </>
+                    );
+                  })()
+                ) : (
+                  <>
+                    <div className="chat-loaded-context-body">
+                      <span className="chat-loaded-context-kicker">
+                        Loaded {selectedPaperIds.length} papers into context
+                      </span>
+                      <div className="chat-loaded-paper-chips">
+                        {selectedPaperIds.map((pid) => {
+                          const paperTitle =
+                            papers.find((p) => p.paper_id === pid)?.title || pid;
+                          return (
+                            <span key={pid} className="chat-loaded-paper-chip">
+                              <span className="chat-loaded-paper-chip-label">{paperTitle}</span>
+                              <button
+                                type="button"
+                                className="chat-loaded-paper-chip-remove"
+                                aria-label={`Remove ${paperTitle} from context`}
+                                onClick={() =>
+                                  setSelectedPaperIds((prev) => prev.filter((id) => id !== pid))
+                                }
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="chat-loaded-context-actions">
+                      <button
+                        type="button"
+                        className="btn secondary btn-sm"
+                        onClick={() => setSelectedPaperIds([])}
+                      >
+                        Clear all
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
@@ -2399,7 +2545,22 @@ export function App() {
                   ref={questionInputRef}
                   rows={1}
                   className="composer-textarea"
-                  placeholder="Ask a question about your papers..."
+                  placeholder={
+                    loadedFact
+                      ? "Ask anything about this loaded finding..."
+                      : selectedPaperIds.length === 1
+                        ? (() => {
+                            const title = papers.find(
+                              (p) => p.paper_id === selectedPaperIds[0]
+                            )?.title;
+                            return title
+                              ? `Ask anything about "${title.length > 48 ? `${title.slice(0, 47).trimEnd()}…` : title}"...`
+                              : "Ask anything about this loaded paper...";
+                          })()
+                        : selectedPaperIds.length > 1
+                          ? `Ask anything about the ${selectedPaperIds.length} loaded papers...`
+                          : "Ask a question about your papers..."
+                  }
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={handleComposerKeyDown}
@@ -2825,9 +2986,10 @@ export function App() {
             setViewingPaperQuote("");
           }}
           onAskAboutPaper={(pid) => {
-            setSelectedPaperIds([pid]);
-            setView("workspace");
-            setTimeout(() => questionInputRef.current?.focus(), 60);
+            setViewingPaperId(null);
+            setViewingPaperPage(undefined);
+            setViewingPaperQuote("");
+            handleLoadPapersIntoChat([pid]);
           }}
         />
       )}
