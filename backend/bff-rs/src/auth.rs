@@ -322,6 +322,8 @@ struct RateLimiterInner {
 }
 
 #[derive(Clone)]
+/// In-memory, per-process limiter. On Lambda every concurrent execution environment has its
+/// own counters (reset on cold start), so this damps abuse but is not a global quota.
 pub struct SlidingWindowRateLimiter {
     limit: usize,
     window: Duration,
