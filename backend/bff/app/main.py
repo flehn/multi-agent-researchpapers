@@ -83,6 +83,7 @@ from paper_core.feed import (
     LocalInterestStore,
     PaperFact,
     UserInterestProfile,
+    compute_available_domains,
     extract_topics_from_paper,
     rank_feed_facts,
 )
@@ -2704,6 +2705,7 @@ def create_app(
         response: Response,
         topic: str | None = None,
         theme: str | None = None,
+        domain: str | None = None,
         category: FeedCategory | None = None,
         q: str | None = None,
         saved_only: bool = False,
@@ -2753,6 +2755,11 @@ def create_app(
         effective_include_unverified = (
             include_unverified if include_unverified is not None else (verified_count == 0)
         )
+        available_domains = compute_available_domains(
+            all_facts,
+            include_unverified=effective_include_unverified,
+            include_superseded=include_superseded,
+        )
 
         candidate_facts = all_facts
         cleaned_theme = (theme or "").strip().lower()
@@ -2766,6 +2773,7 @@ def create_app(
         ranked_all = rank_feed_facts(
             candidate_facts,
             profile,
+            domain=domain,
             category=category,
             topic_filter=topic,
             query=q,
@@ -2782,6 +2790,7 @@ def create_app(
         return PaginatedFeedResponse(
             items=page_items,
             profile=profile,
+            available_domains=available_domains,
             total_verified_facts=verified_count,
             papers_total=len(all_paper_ids),
             papers_with_facts=papers_with_facts,

@@ -12,9 +12,9 @@ use crate::agentcore::normalize_runtime_session_id;
 use crate::ddb_storage::default_interest_profile;
 use crate::error::{ApiError, ApiResult};
 use crate::feed::{
-    FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
-    encode_feed_cursor, extract_topics_from_paper, rank_feed_facts, remove_interest_from_profile,
-    update_interest_in_profile,
+    FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals,
+    compute_available_domains, decode_feed_cursor, encode_feed_cursor, extract_topics_from_paper,
+    rank_feed_facts, remove_interest_from_profile, update_interest_in_profile,
 };
 use crate::routes::AppState;
 
@@ -22,6 +22,7 @@ use crate::routes::AppState;
 pub struct FeedQuery {
     pub topic: Option<String>,
     pub theme: Option<String>,
+    pub domain: Option<String>,
     pub category: Option<FeedCategory>,
     pub q: Option<String>,
     #[serde(default)]
@@ -149,6 +150,11 @@ pub async fn get_feed(
         .filter(|pid| papers_with_facts_ids.contains(pid.as_str()))
         .count();
     let effective_include_unverified = query.include_unverified.unwrap_or(verified_count == 0);
+    let available_domains = compute_available_domains(
+        &snap.facts,
+        effective_include_unverified,
+        query.include_superseded,
+    );
 
     let cleaned_theme = query.theme.as_deref().unwrap_or("").trim().to_ascii_lowercase();
     let filtered_facts: Vec<Value>;
@@ -156,13 +162,13 @@ pub async fn get_feed(
         filtered_facts = snap
             .facts
             .iter()
-            .map(|f| crate::feed::ensure_fact_defaults(f.clone()))
             .filter(|f| {
                 f.get("visual_theme")
                     .and_then(|v| v.as_str())
                     .map(|s| s.eq_ignore_ascii_case(&cleaned_theme))
                     .unwrap_or(false)
             })
+            .cloned()
             .collect();
         &filtered_facts
     } else {
@@ -175,6 +181,7 @@ pub async fn get_feed(
         candidates,
         &profile,
         &RankFeedOptions {
+            domain: query.domain.as_deref(),
             category: query.category,
             topic_filter: query.topic.as_deref(),
             query: query.q.as_deref(),
@@ -197,6 +204,7 @@ pub async fn get_feed(
     let body = json!({
         "items": page_items,
         "profile": profile,
+        "available_domains": available_domains,
         "total_verified_facts": verified_count,
         "papers_total": snap.paper_ids.len(),
         "papers_with_facts": papers_with_facts,

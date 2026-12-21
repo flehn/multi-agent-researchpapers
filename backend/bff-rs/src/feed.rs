@@ -162,295 +162,181 @@ fn query_term_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[a-z0-9]+").expect("valid regex"))
 }
 
-fn compiled_theme_patterns() -> &'static Vec<(&'static str, Vec<Regex>)> {
-    static PATS: OnceLock<Vec<(&'static str, Vec<Regex>)>> = OnceLock::new();
-    PATS.get_or_init(|| {
-        let defs: &[(&str, &[&str])] = &[
-            (
-                "ai",
-                &[
-                    r"\bllm(?:s)?\b",
-                    r"\blanguage model(?:s|ing)?\b",
-                    r"\bvision[- ]language(?:[- ]action)?\b",
-                    r"\bvla(?:s)?\b",
-                    r"\bvlm(?:s)?\b",
-                    r"\btransformer(?:s)?\b",
-                    r"\bmachine learning\b",
-                    r"\bdeep learning\b",
-                    r"\breinforcement learning\b",
-                    r"\bimitation learning\b",
-                    r"\bbehavio(?:u)?r(?:al)? cloning\b",
-                    r"\bself[- ]?supervised\b",
-                    r"\brepresentation learning\b",
-                    r"\bcontrastive learning\b",
-                    r"\bmulti-?agent\b",
-                    r"\bagentic\b",
-                    r"\bai agent(?:s)?\b",
-                    r"\bcoding agent(?:s)?\b",
-                    r"\bretrieval(?:-augmented)?\b",
-                    r"\brag\b",
-                    r"\bembedding(?:s)?\b",
-                    r"\b(?:denoising|latent|score[- ]based|text[- ]to[- ]image|video|action)\s+diffusion\b",
-                    r"\bdiffusion polic(?:y|ies)\b",
-                    r"\bneural network(?:s)?\b",
-                    r"\bdeep neural\b",
-                    r"\bconvolutional\b",
-                    r"\bcnn(?:s)?\b",
-                    r"\brnn(?:s)?\b",
-                    r"\blstm(?:s)?\b",
-                    r"\bgated recurrent\b",
-                    r"\bstate space model(?:s)?\b",
-                    r"\bmamba\b",
-                    r"\befficientnet\b",
-                    r"\bwavenet\b",
-                    r"\bresnet\b",
-                    r"\bvit(?:[- ](?:base|small|large|huge))?\b",
-                    r"\bdinov?2?\b",
-                    r"\bsiglip\b",
-                    r"\bpaligemma\b",
-                    r"\bclip\b",
-                    r"\bjepa\b",
-                    r"\bgpt(?:[- ]?\d)?\b",
-                    r"\bbert\b",
-                    r"\bllama\b",
-                    r"\bqwen\b",
-                    r"\brobot(?:s|ic|ics)?\b",
-                    r"\bvisuomotor\b",
-                    r"\bembodied (?:ai|reasoning|agent(?:s)?)\b",
-                    r"\bhumanoid\b",
-                    r"\bbimanual\b",
-                    r"\bworld model(?:s)?\b",
-                    r"\b(?:libero|simplerenv|simpler[- ]widowx|calvin|aloha|open[- ]x[- ]embodiment|droid)\b",
-                    r"\bvision encoder(?:s)?\b",
-                    r"\bvisual encoder(?:s)?\b",
-                    r"\bcomputer vision\b",
-                    r"\bimage (?:classification|segmentation|synthesis|recognition|generation)\b",
-                    r"\bvideo (?:classification|segmentation|action|pretraining|generation)\b",
-                    r"\bobject (?:detection|recognition)\b",
-                    r"\baction recognition\b",
-                    r"\b(?:imagenet|cifar|kinetics)\b",
-                    r"\bspeech (?:synthesis|recognition)\b",
-                    r"\baudio generation\b",
-                    r"\bgenerative model(?:s)?\b",
-                    r"\bfoundation model(?:s)?\b",
-                    r"\bpre[- ]?train(?:ing|ed)\b",
-                    r"\bfine[- ]?tun(?:ing|ed)\b",
-                    r"\b(?:self|cross|axial|sliding window)[- ]attention\b",
-                    r"\battention sink(?:s)?\b",
-                    r"\bkv cache\b",
-                    r"\bcontext window\b",
-                    r"\bchain[- ]of[- ]thought\b",
-                    r"\b(?:grpo|rlhf|dpo)\b",
-                    r"\bzero[- ]offload\b",
-                    r"\b(?:adam optimizer|sgd|back-?prop(?:agation)?|gradient (?:boosting|descent|vanishing))\b",
-                    r"\b(?:xgboost|random forest(?:s)?|deep ensemble(?:s)?)\b",
-                    r"\bconformal (?:inference|prediction)\b",
-                    r"\b(?:natural language|mmlu|mt[- ]?bench|winogrande|piqa)\b",
-                    r"\bartificial intelligence\b",
-                    r"\bai\b",
-                    r"\bnlp\b",
-                    r"\bmultimodal\b",
-                    r"\bquantization\b",
-                    r"\btoken(?:s|izer|ization)?\b",
-                ],
-            ),
-            (
-                "nutrition",
-                &[
-                    r"\bnutrition(?:al)?\b",
-                    r"\bprotein(?:s)?\b",
-                    r"\bdiet(?:s|ary)?\b",
-                    r"\bmeal(?:s)?\b",
-                    r"\bglucose\b",
-                    r"\bblood sugar\b",
-                    r"\bglycemic\b",
-                    r"\bmetabolic\b",
-                    r"\bmetabolism\b",
-                    r"\bfasting\b",
-                    r"\bmicronutrient(?:s)?\b",
-                    r"\bvitamin(?:s)?\b",
-                    r"\bsupplement(?:s|ation)?\b",
-                    r"\bgut\b",
-                    r"\bmicrobiome\b",
-                    r"\bfiber\b",
-                    r"\bcalorie(?:s|ic)?\b",
-                    r"\blipid(?:s)?\b",
-                    r"\binsulin\b",
-                    r"\bfood(?:s)?\b",
-                    r"\bcaffeine\b",
-                    r"\bcreatine\b",
-                    r"\bomega-?[369]?\b",
-                    r"\bmagnesium\b",
-                    r"\bsodium\b",
-                    r"\bpolyphenol(?:s)?\b",
-                    r"\banthocyanin(?:s)?\b",
-                ],
-            ),
-            (
-                "neuroscience",
-                &[
-                    r"\bneuroscience\b",
-                    r"\bbrain(?:s)?\b",
-                    r"\bneuronal\b",
-                    r"\bneuron(?:s)?\b",
-                    r"\bneural (?:underpinnings|systems?|circuits?|correlates?|activity|mechanisms?|pathways?|basis)\b",
-                    r"\bcognitive\b",
-                    r"\bcognition\b",
-                    r"\bsleep\b",
-                    r"\binsomnia\b",
-                    r"\b(?:episodic|working|long-term|spatial)\s+memory\b",
-                    r"\bdopamine\b",
-                    r"\bserotonin\b",
-                    r"\bsynap(?:se|ses|tic)\b",
-                    r"\bcortex\b",
-                    r"\bcortical\b",
-                    r"\bhippocamp(?:us|al)\b",
-                    r"\bprefrontal\b",
-                    r"\bamygdala\b",
-                    r"\bstriat(?:um|al)\b",
-                    r"\binsula\b",
-                    r"\bcerebr(?:al|ovascular|ellum)\b",
-                    r"\bbasal ganglia\b",
-                    r"\bconnectom(?:e|ics)\b",
-                    r"\balzheimer(?:'s)?\b",
-                    r"\bdementia\b",
-                    r"\bneuro(?:logy|logical|imaging|degenerat\w*|plastic\w*|biolog\w*|anatom\w*|protect\w*|trophic|economic\w*|dynamic\w*|psychiatr\w*)\b",
-                    r"\bcircadian\b",
-                    r"\bfmri\b",
-                    r"\bfnirs\b",
-                    r"\beeg\b",
-                    r"\belectroencephalograph(?:y|ic)\b",
-                    r"\bmagnetoencephalograph(?:y|ic)\b",
-                    r"\bpolysomnograph(?:y|ic)\b",
-                    r"\bmultiple sclerosis\b",
-                    r"\binteroception\b",
-                ],
-            ),
-            (
-                "medicine",
-                &[
-                    r"\b(?:medicine|medical|fitness)\b",
-                    r"\bclinical\b",
-                    r"\bpatient(?:s)?\b",
-                    r"\bcardiovascular\b",
-                    r"\bcardiopulmonary\b",
-                    r"\bheart rate\b",
-                    r"\bhrv\b",
-                    r"\bblood pressure\b",
-                    r"\bstroke\b",
-                    r"\bsauna\b",
-                    r"\bcancer\b",
-                    r"\boncology\b",
-                    r"\btherap(?:y|ies|eutic)\b",
-                    r"\bdrug(?:s)?\b",
-                    r"\bvaccine(?:s)?\b",
-                    r"\blongevity\b",
-                    r"\baging\b",
-                    r"\bageing\b",
-                    r"\bbiomarker(?:s)?\b",
-                    r"\bhospital(?:s)?\b",
-                    r"\bmortality\b",
-                    r"\bdisease(?:s)?\b",
-                    r"\bdiabetes\b",
-                    r"\bhypertension\b",
-                    r"\bobesity\b",
-                    r"\boverweight\b",
-                    r"\bimmun(?:e|ity|ology|otherapy)\b",
-                    r"\bhealth(?:care)?\b",
-                    r"\bexercise\b",
-                    r"\bresistance training\b",
-                    r"\bvo2\b",
-                    r"\bepidemiolog(?:y|ical)\b",
-                    r"\bautonomic nervous\b",
-                    r"\bphotoplethysmograph(?:y|ic)\b",
-                    r"\belectrocardiograph(?:y|ic)\b",
-                    r"\becg\b",
-                ],
-            ),
-            (
-                "climate",
-                &[
-                    r"\bclimate\b",
-                    r"\bcarbon\b",
-                    r"\bgreenhouse gas\b",
-                    r"\bsolar\b",
-                    r"\bbattery\b",
-                    r"\brenewable(?:s)?\b",
-                    r"\benergy\b",
-                    r"\bemission(?:s)?\b",
-                    r"\bocean(?:s|ic)?\b",
-                    r"\batmospher(?:e|ic)\b",
-                    r"\becology\b",
-                    r"\bsustainability\b",
-                ],
-            ),
-            (
-                "psychology",
-                &[
-                    r"\bpsycholog(?:y|ical)\b",
-                    r"\bpsychiatr(?:y|ic)\b",
-                    r"\bpsychometric\b",
-                    r"\bbehavioral (?:science|economics|therapy|health|intervention)\b",
-                    r"\bhabit(?:s)?\b",
-                    r"\bstress\b",
-                    r"\banxiety\b",
-                    r"\bdepression\b",
-                    r"\bdepressive\b",
-                    r"\bwell-?being\b",
-                    r"\bmotivation\b",
-                    r"\bmindfulness\b",
-                    r"\bbreathwork\b",
-                    r"\bslow breathing\b",
-                    r"\bmental health\b",
-                    r"\badhd\b",
-                    r"\bptsd\b",
-                    r"\bmisophonia\b",
-                    r"\bmetacognit(?:ion|ive)\b",
-                    r"\bemotion(?:al|s)?\b",
-                ],
-            ),
-            (
-                "biology",
-                &[
-                    r"\bgenomic(?:s)?\b",
-                    r"\bgene(?:s|tic|tics)?\b",
-                    r"\bcrispr\b",
-                    r"\brna\b",
-                    r"\bdna\b",
-                    r"\bcells?\b",
-                    r"\bcellular\b",
-                    r"\bprotein folding\b",
-                    r"\bmolecular\b",
-                    r"\bmicrobiology\b",
-                    r"\bevolutionary\b",
-                    r"\bbiolog(?:y|ical)\b",
-                ],
-            ),
-            (
-                "physics",
-                &[
-                    r"\bquantum\b",
-                    r"\bphysics\b",
-                    r"\bmaterial(?:s)?\s+science\b",
-                    r"\bsuperconduct(?:or|ors|ivity|ing)\b",
-                    r"\bphoton(?:s|ic|ics)?\b",
-                    r"\bastrophysics\b",
-                    r"\bsemiconductor(?:s)?\b",
-                    r"\bthermodynamic(?:s)?\b",
-                    r"\bhilbert space\b",
-                ],
-            ),
-        ];
-        defs.iter()
-            .map(|(theme, pats)| {
-                let compiled = pats
-                    .iter()
-                    .map(|p| Regex::new(&format!("(?i){p}")).expect("valid theme regex"))
-                    .collect();
-                (*theme, compiled)
-            })
-            .collect()
-    })
+pub const CANONICAL_DOMAINS: &[(&str, &str)] = &[
+    ("ai", "AI & Robotics"),
+    ("neuroscience", "Neuroscience"),
+    ("nutrition", "Nutrition & Metabolism"),
+    ("medicine", "Medicine & Clinical"),
+    ("psychology", "Psychology & Behavior"),
+    ("biology", "Biology & Genetics"),
+    ("physics", "Physics & Engineering"),
+    ("climate", "Climate & Energy"),
+    ("economics", "Economics & Policy"),
+    ("other", "Other"),
+];
+
+pub fn normalize_domain_slug(raw: &str) -> Option<&'static str> {
+    let cleaned = raw
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match cleaned.as_str() {
+        "ai" | "ai & robotics" | "ai and robotics" | "artificial intelligence"
+        | "machine learning" | "robotics" | "computer science" => Some("ai"),
+        "neuroscience" | "neuro" => Some("neuroscience"),
+        "nutrition" | "nutrition & metabolism" | "nutrition and metabolism" | "metabolism" => {
+            Some("nutrition")
+        }
+        "medicine" | "medicine & clinical" | "medicine and clinical" | "clinical" | "health" => {
+            Some("medicine")
+        }
+        "psychology" | "psychology & behavior" | "psychology and behavior"
+        | "behavioral science" => Some("psychology"),
+        "biology" | "biology & genetics" | "biology and genetics" | "genetics"
+        | "biotechnology" => Some("biology"),
+        "physics" | "physics & engineering" | "physics and engineering" | "engineering"
+        | "materials science" | "chemistry" => Some("physics"),
+        "climate" | "climate & energy" | "climate and energy" | "energy" | "environment" => {
+            Some("climate")
+        }
+        "economics" | "economics & policy" | "economics and policy" | "policy"
+        | "social science" => Some("economics"),
+        "other" | "others" | "editorial" => Some("other"),
+        _ => None,
+    }
+}
+
+pub fn normalize_domains(raw_domains: &[String], fallback_theme: Option<&str>) -> Vec<String> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for item in raw_domains {
+        if let Some(slug) = normalize_domain_slug(item)
+            && !out.contains(&slug)
+        {
+            out.push(slug);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if out.len() > 1 {
+        out.retain(|d| *d != "other");
+    }
+    if out.is_empty()
+        && let Some(fb) = fallback_theme.and_then(normalize_domain_slug)
+    {
+        out.push(fb);
+    }
+    if out.is_empty() {
+        out.push("other");
+    }
+    out.into_iter().take(2).map(str::to_string).collect()
+}
+
+pub fn primary_visual_theme(domains: &[String], fallback: &str) -> &'static str {
+    for item in domains {
+        if let Some(slug) = normalize_domain_slug(item) {
+            match slug {
+                "nutrition" => return "nutrition",
+                "medicine" => return "medicine",
+                "neuroscience" => return "neuroscience",
+                "ai" => return "ai",
+                "climate" => return "climate",
+                "psychology" => return "psychology",
+                "biology" => return "biology",
+                "physics" => return "physics",
+                _ => {}
+            }
+        }
+    }
+    match fallback.trim().to_ascii_lowercase().as_str() {
+        "nutrition" => "nutrition",
+        "medicine" => "medicine",
+        "neuroscience" => "neuroscience",
+        "ai" => "ai",
+        "climate" => "climate",
+        "psychology" => "psychology",
+        "biology" => "biology",
+        "physics" => "physics",
+        _ => "editorial",
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedDomainCount {
+    pub slug: String,
+    pub label: String,
+    pub count: usize,
+}
+
+pub fn compute_available_domains(
+    facts: &[Value],
+    include_unverified: bool,
+    include_superseded: bool,
+) -> Vec<FeedDomainCount> {
+    let mut counts: HashMap<&'static str, usize> = HashMap::new();
+    for fact in facts {
+        let vstatus = fact
+            .get("verification_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unverified");
+        if vstatus == "rejected" || (!include_unverified && vstatus != "verified") {
+            continue;
+        }
+        let fstatus = fact
+            .get("fact_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        if fstatus == "superseded" && !include_superseded {
+            continue;
+        }
+        let mut counted_any = false;
+        if let Some(arr) = fact.get("domains").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(slug) = item.as_str().and_then(normalize_domain_slug) {
+                    *counts.entry(slug).or_insert(0) += 1;
+                    counted_any = true;
+                }
+            }
+        }
+        if !counted_any {
+            let fb = fact
+                .get("visual_theme")
+                .and_then(|v| v.as_str())
+                .and_then(normalize_domain_slug)
+                .unwrap_or("other");
+            *counts.entry(fb).or_insert(0) += 1;
+        }
+    }
+
+    let mut items: Vec<(usize, FeedDomainCount)> = CANONICAL_DOMAINS
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(slug, label))| {
+            let count = *counts.get(slug).unwrap_or(&0);
+            if count == 0 {
+                return None;
+            }
+            Some((
+                idx,
+                FeedDomainCount {
+                    slug: slug.to_string(),
+                    label: label.to_string(),
+                    count,
+                },
+            ))
+        })
+        .collect();
+    items.sort_by(|(idx_a, a), (idx_b, b)| {
+        let a_other = usize::from(a.slug == "other");
+        let b_other = usize::from(b.slug == "other");
+        a_other
+            .cmp(&b_other)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| idx_a.cmp(idx_b))
+    });
+    items.into_iter().map(|(_, item)| item).collect()
 }
 
 pub fn encode_feed_cursor(offset: usize) -> String {
@@ -539,37 +425,6 @@ pub fn prettify_topic_label(raw: &str) -> String {
     cut.trim_end_matches([' ', ',', ';', ':', '-']).to_string()
 }
 
-pub fn infer_visual_theme_with_title(topics: &[String], title: &str, text: &str) -> String {
-    let mut primary = topics.join(" ");
-    if !title.is_empty() {
-        if !primary.is_empty() {
-            primary.push(' ');
-        }
-        primary.push_str(title);
-    }
-    let mut best_theme = "editorial";
-    let mut best_score = 0usize;
-    for (theme, pats) in compiled_theme_patterns() {
-        let mut score = 0usize;
-        for pat in pats {
-            if !primary.is_empty() && pat.is_match(&primary) {
-                score += 2;
-            } else if !text.is_empty() && pat.is_match(text) {
-                score += 1;
-            }
-        }
-        if score > best_score {
-            best_score = score;
-            best_theme = theme;
-        }
-    }
-    best_theme.to_string()
-}
-
-pub fn infer_visual_theme(topics: &[String], text: &str) -> String {
-    infer_visual_theme_with_title(topics, "", text)
-}
-
 pub fn extract_topics_from_paper(paper: &Value) -> Vec<String> {
     let mut topics = Vec::new();
     let mut seen = HashSet::new();
@@ -651,8 +506,8 @@ pub fn ensure_fact_defaults(mut fact: Value) -> Value {
         );
     }
 
-    let topics: Vec<String> = obj
-        .get("topics")
+    let raw_domains: Vec<String> = obj
+        .get("domains")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -661,30 +516,15 @@ pub fn ensure_fact_defaults(mut fact: Value) -> Value {
         })
         .unwrap_or_default();
 
-    let paper_title = obj
-        .get("paper_title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let claim_text = obj
-        .get("claim_text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let theme = obj
+    let stored_theme = obj
         .get("visual_theme")
         .and_then(|v| v.as_str())
-        .unwrap_or("editorial");
-    let has_signal_text = topics.iter().any(|t| !t.trim().is_empty())
-        || !paper_title.trim().is_empty()
-        || !claim_text.trim().is_empty();
-    if has_signal_text {
-        let inferred = infer_visual_theme_with_title(&topics, &paper_title, &claim_text);
-        obj.insert("visual_theme".into(), Value::String(inferred));
-    } else if theme.is_empty() {
-        obj.insert("visual_theme".into(), Value::String("editorial".into()));
-    }
+        .unwrap_or("editorial")
+        .to_string();
+    let domains = normalize_domains(&raw_domains, Some(&stored_theme));
+    let theme = primary_visual_theme(&domains, &stored_theme);
+    obj.insert("domains".into(), json!(domains));
+    obj.insert("visual_theme".into(), Value::String(theme.to_string()));
 
     if !obj.contains_key("fact_status") {
         obj.insert("fact_status".into(), Value::String("active".into()));
@@ -867,7 +707,7 @@ fn score_fact_search_match(fact: &Value, query: &str) -> f64 {
     (score * 10_000.0).round() / 10_000.0
 }
 
-/// Derived from the existing visual theme, matching paper_core.feed.feed_category.
+/// Derived from canonical domains/visual_theme, matching paper_core.feed.feed_category.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum FeedCategory {
@@ -878,17 +718,75 @@ pub enum FeedCategory {
 }
 
 impl FeedCategory {
-    pub(crate) fn from_fact(fact: &Value) -> Self {
-        match fact.get("visual_theme").and_then(Value::as_str) {
-            Some("nutrition" | "medicine" | "psychology") => Self::Health,
-            Some("ai") => Self::Ai,
-            Some("neuroscience") => Self::Neuroscience,
+    fn from_domain_slug(slug: &str) -> Self {
+        match slug {
+            "nutrition" | "medicine" | "psychology" => Self::Health,
+            "ai" => Self::Ai,
+            "neuroscience" => Self::Neuroscience,
             _ => Self::Others,
         }
     }
+
+    pub(crate) fn from_fact(fact: &Value) -> Self {
+        if let Some(first) = fact
+            .get("domains")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .and_then(normalize_domain_slug)
+        {
+            return Self::from_domain_slug(first);
+        }
+        match fact.get("visual_theme").and_then(Value::as_str) {
+            Some(vt) => Self::from_domain_slug(vt),
+            None => Self::Others,
+        }
+    }
+
+    pub(crate) fn matches_fact(self, fact: &Value) -> bool {
+        if let Some(arr) = fact.get("domains").and_then(|v| v.as_array()) {
+            let mut saw_any = false;
+            for item in arr {
+                if let Some(slug) = item.as_str().and_then(normalize_domain_slug) {
+                    saw_any = true;
+                    if Self::from_domain_slug(slug) == self {
+                        return true;
+                    }
+                }
+            }
+            if saw_any {
+                return false;
+            }
+        }
+        Self::from_fact(fact) == self
+    }
+}
+
+fn fact_matches_domain(fact: &Value, domain_slug: &str) -> bool {
+    if let Some(arr) = fact.get("domains").and_then(|v| v.as_array()) {
+        let mut saw_any = false;
+        for item in arr {
+            if let Some(slug) = item.as_str().and_then(normalize_domain_slug) {
+                saw_any = true;
+                if slug == domain_slug {
+                    return true;
+                }
+            }
+        }
+        if saw_any {
+            return false;
+        }
+    }
+    let fb = fact
+        .get("visual_theme")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_domain_slug)
+        .unwrap_or("other");
+    fb == domain_slug
 }
 
 pub struct RankFeedOptions<'a> {
+    pub domain: Option<&'a str>,
     pub category: Option<FeedCategory>,
     pub topic_filter: Option<&'a str>,
     pub query: Option<&'a str>,
@@ -901,6 +799,16 @@ pub struct RankFeedOptions<'a> {
 
 pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<'_>) -> Vec<Value> {
     let now = opts.now_ms;
+    let raw_domain = opts.domain.unwrap_or("").trim().to_ascii_lowercase();
+    let domain_filter = if !raw_domain.is_empty() && raw_domain != "all" {
+        match normalize_domain_slug(&raw_domain) {
+            Some(slug) => Some(slug),
+            None => return Vec::new(),
+        }
+    } else {
+        None
+    };
+
     let str_set = |field: &str| -> HashSet<String> {
         profile
             .get(field)
@@ -976,19 +884,22 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         || (!muted_slugs.is_empty() && !opts.saved_only && cleaned_query.is_empty());
     let need_tokens = !filter_tokens.is_empty() || !active_interest_specs.is_empty();
 
-    let mut scored: Vec<(f64, i64, Value, Vec<String>)> = Vec::new();
+    let mut scored: Vec<(f64, i64, usize, Vec<String>)> = Vec::new();
 
-    for raw_fact in facts {
-        let fact = ensure_fact_defaults(raw_fact.clone());
-        if opts.category.is_some_and(|group| FeedCategory::from_fact(&fact) != group) {
+    for (idx, fact) in facts.iter().enumerate() {
+        if let Some(dom) = domain_filter
+            && !fact_matches_domain(fact, dom)
+        {
+            continue;
+        }
+        if opts.category.is_some_and(|group| !group.matches_fact(fact)) {
             continue;
         }
         let fid = fact
             .get("fact_id")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if dismissed_set.contains(&fid) && !opts.saved_only {
+            .unwrap_or("");
+        if dismissed_set.contains(fid) && !opts.saved_only {
             continue;
         }
         let fstatus = fact
@@ -1008,12 +919,12 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         if !opts.include_unverified && vstatus != "verified" {
             continue;
         }
-        if opts.saved_only && !saved_set.contains(&fid) {
+        if opts.saved_only && !saved_set.contains(fid) {
             continue;
         }
 
         let query_score = if !cleaned_query.is_empty() {
-            let qs = score_fact_search_match(&fact, &cleaned_query);
+            let qs = score_fact_search_match(fact, &cleaned_query);
             if qs <= 0.0 {
                 continue;
             }
@@ -1028,6 +939,16 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
                 for t in arr {
                     if let Some(ts) = t.as_str() {
                         let sl = normalize_topic_slug(ts);
+                        if !sl.is_empty() {
+                            s.insert(sl);
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = fact.get("domains").and_then(|v| v.as_array()) {
+                for d in arr {
+                    if let Some(ds) = d.as_str() {
+                        let sl = normalize_topic_slug(ds);
                         if !sl.is_empty() {
                             s.insert(sl);
                         }
@@ -1127,7 +1048,7 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
             .unwrap_or(0);
         let age_days = ((now - created_at_ms) as f64 / 86_400_000.0).max(0.0);
         let freshness_score = 0.5_f64.powf(age_days / 21.0) * 0.85;
-        let saved_boost = if saved_set.contains(&fid) { 0.25 } else { 0.0 };
+        let saved_boost = if saved_set.contains(fid) { 0.25 } else { 0.0 };
 
         let raw_total = if !cleaned_query.is_empty() {
             query_score + (interest_score * 0.25) + rigor_score + freshness_score + saved_boost
@@ -1136,16 +1057,17 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         };
         let total_score = (raw_total * 10_000.0).round() / 10_000.0;
 
-        scored.push((total_score, created_at_ms, fact, matched_labels));
+        scored.push((total_score, created_at_ms, idx, matched_labels));
     }
 
     // Match the descending DynamoDB sort key even when a batch shares one timestamp.
     scored.sort_by(|a, b| {
         b.1.cmp(&a.1)
-            .then_with(|| b.2["fact_id"].as_str().cmp(&a.2["fact_id"].as_str()))
+            .then_with(|| facts[b.2]["fact_id"].as_str().cmp(&facts[a.2]["fact_id"].as_str()))
     });
 
-    let to_card = |total_score: f64, mut fact: Value, matched_labels: Vec<String>| -> Value {
+    let to_card = |total_score: f64, idx: usize, matched_labels: Vec<String>| -> Value {
+        let mut fact = ensure_fact_defaults(facts[idx].clone());
         let mut dedup_matched = Vec::new();
         let mut seen = HashSet::new();
         for l in matched_labels {
@@ -1196,7 +1118,7 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
     scored
         .into_iter()
         .take(opts.limit)
-        .map(|(score, _, fact, labels)| to_card(score, fact, labels))
+        .map(|(score, _, idx, labels)| to_card(score, idx, labels))
         .collect()
 }
 

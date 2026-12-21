@@ -245,9 +245,57 @@ export interface FactChallengeEntry {
 }
 
 export type FeedCategory = "health" | "ai" | "neuroscience" | "others";
+export type FeedDomain =
+  | "ai"
+  | "neuroscience"
+  | "nutrition"
+  | "medicine"
+  | "psychology"
+  | "biology"
+  | "physics"
+  | "climate"
+  | "economics"
+  | "other";
+
+export const FEED_DOMAIN_LABELS: Record<FeedDomain, string> = {
+  ai: "AI & Robotics",
+  neuroscience: "Neuroscience",
+  nutrition: "Nutrition & Metabolism",
+  medicine: "Medicine & Clinical",
+  psychology: "Psychology & Behavior",
+  biology: "Biology & Genetics",
+  physics: "Physics & Engineering",
+  climate: "Climate & Energy",
+  economics: "Economics & Policy",
+  other: "Other",
+};
+
+export interface FeedDomainCount {
+  slug: FeedDomain;
+  label: string;
+  count: number;
+}
+
+export function formatFactDomains(fact: {
+  domains?: string[];
+  visual_theme?: string;
+  category?: string;
+}): string {
+  const raw = Array.isArray(fact.domains) && fact.domains.length > 0
+    ? fact.domains
+    : fact.visual_theme && fact.visual_theme !== "editorial"
+      ? [fact.visual_theme]
+      : ["other"];
+  const labels = raw
+    .slice(0, 2)
+    .map((slug) => FEED_DOMAIN_LABELS[slug as FeedDomain] ?? slug)
+    .filter(Boolean);
+  return labels.length > 0 ? labels.join(" · ") : "Other";
+}
 
 export interface FeedFactCard {
   category: FeedCategory;
+  domains?: FeedDomain[];
   fact_id: string;
   paper_id: string;
   paper_title: string;
@@ -300,6 +348,7 @@ export interface FeedFactCard {
 export interface FeedResponse {
   items: FeedFactCard[];
   profile: UserInterestProfile;
+  available_domains?: FeedDomainCount[];
   total_verified_facts: number;
   papers_total: number;
   papers_with_facts: number;
@@ -2743,6 +2792,7 @@ export async function getFeed(
   token: string | null,
   opts?: {
     topic?: string | null;
+    domain?: string | null;
     category?: FeedCategory | null;
     theme?: string | null;
     query?: string | null;
@@ -2754,6 +2804,7 @@ export async function getFeed(
 ): Promise<FeedResponse> {
   const params = new URLSearchParams();
   if (opts?.topic) params.set("topic", opts.topic);
+  if (opts?.domain) params.set("domain", opts.domain);
   if (opts?.category) params.set("category", opts.category);
   if (opts?.theme) params.set("theme", opts.theme);
   if (opts?.query && opts.query.trim()) params.set("q", opts.query.trim());

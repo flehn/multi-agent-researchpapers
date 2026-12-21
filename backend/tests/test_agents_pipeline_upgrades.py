@@ -48,8 +48,10 @@ from paper_core.feed import (
     LocalFactStore,
     PaperFact,
     _enrich_fact_glossary,
+    compute_available_domains,
     format_short_citation,
-    infer_visual_theme,
+    normalize_domains,
+    primary_visual_theme,
 )
 from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata, PaperPage
 from paper_core.references import extract_reference_candidates
@@ -363,19 +365,14 @@ async def test_fact_extractor_hit_content_fix_paper_scoped_lookup_and_verificati
 
 
 def test_feed_visual_theme_citations_glossary_and_paginated_get_fact() -> None:
-    # Word-boundary visual themes: avoid false substring matches & ML->neuroscience mislabels
-    assert infer_visual_theme([], "Maintaining general storage rules across daily tables") == "editorial"
-    assert (
-        infer_visual_theme(
-            ["Convolutional Neural Networks"],
-            "EfficientNet and WaveNet deep neural network audio generation with GPU memory savings",
-        )
-        == "ai"
-    )
-    assert infer_visual_theme(["Neuroscience"], "Hippocampal synaptic plasticity during sleep in human brain cortex") == "neuroscience"
+    # Canonical domain normalization (pure lookup, zero regexes)
+    assert normalize_domains(["AI & Robotics", "Neuroscience"]) == ["ai", "neuroscience"]
+    assert normalize_domains(["unknown-domain"], fallback_theme="nutrition") == ["nutrition"]
+    assert normalize_domains([], fallback_theme="editorial") == ["other"]
+    assert primary_visual_theme(["economics"]) == "editorial"
+    assert primary_visual_theme(["ai", "neuroscience"]) == "ai"
 
-    # Regression: VLA/robotics findings with "Behavior Cloning" or "Working Memory" must classify as
-    # AI (not psychology/health or neuroscience) and override stale stored visual_theme values.
+    # LLM-assigned domains are preserved deterministically on read (no regex override)
     vla_context_fact = PaperFact(
         fact_id="f-vla-context",
         paper_id="p-vla-1",
@@ -385,51 +382,60 @@ def test_feed_visual_theme_citations_glossary_and_paginated_get_fact() -> None:
             "context token versus 49.0% when discarding it, with compression at VLM block 2."
         ),
         topics=["Ablation Studies", "Vision Language Action Models", "Robotics", "Behavior Cloning"],
+        domains=["ai"],
+        verification_status="verified",
+    ).ensure_defaults()
+    assert vla_context_fact.domains == ["ai"]
+    assert vla_context_fact.visual_theme == "ai"
+
+    # Multi-label fact spanning AI + Neuroscience matches both domain filters
+    bridge_fact = PaperFact(
+        fact_id="f-ai-neuro",
+        paper_id="p-bridge-1",
+        paper_title="Decoding fMRI Brain Scans with Multimodal Language Models",
+        claim_text="Multimodal LLMs decoded visual concepts from cortical fMRI recordings.",
+        topics=["LLMs", "fMRI", "Brain Decoding"],
+        domains=["ai", "neuroscience"],
+        verification_status="verified",
+    ).ensure_defaults()
+    assert bridge_fact.domains == ["ai", "neuroscience"]
+    assert bridge_fact.visual_theme == "ai"
+
+    # Legacy fact with only visual_theme falls back deterministically without regexes
+    legacy_psych_fact = PaperFact(
+        fact_id="f-legacy-psych",
+        paper_id="p-psych-1",
+        paper_title="Gender and anxiety reveal distinct computational sources of underconfidence",
+        claim_text="Anxious participants showed lower confidence under drift diffusion modeling.",
+        topics=["Computational Psychiatry", "Anxiety"],
         visual_theme="psychology",
         verification_status="verified",
     ).ensure_defaults()
-    assert vla_context_fact.visual_theme == "ai"
-
-    vla_memory_fact = PaperFact(
-        fact_id="f-vla-memory",
-        paper_id="p-vla-2",
-        paper_title="Resolving State Ambiguity in Robot Manipulation via Adaptive Working Memory Recoding",
-        claim_text=(
-            "Across PAM and VLM4VLA tests, weakening the vision encoder sharply lowered robot "
-            "success: PAM fell from 0.91 with ViT-Base to 0.72 with ViT-Small DINOv2."
-        ),
-        topics=["Robot Manipulation", "Vision Encoder", "Vision Language Action Models", "Working Memory"],
-        visual_theme="neuroscience",
-        verification_status="verified",
-    ).ensure_defaults()
-    assert vla_memory_fact.visual_theme == "ai"
-
-    # Real neuroscience & psychology findings stay in their domains (e.g. brain glutathione, drift diffusion anxiety)
-    assert (
-        infer_visual_theme(
-            ["Multiple Sclerosis", "Neurodegeneration", "Magnetic Resonance Spectroscopy"],
-            "Glutathione to creatine ratio declined in cortical gray matter.",
-            title="Lower levels of glutathione in the brains of secondary progressive multiple sclerosis patients",
-        )
-        == "neuroscience"
-    )
-    assert (
-        infer_visual_theme(
-            ["Computational Psychiatry", "Drift Diffusion Models", "Anxiety"],
-            "Anxious participants showed lower confidence under drift diffusion modeling.",
-            title="Gender and anxiety reveal distinct computational sources of underconfidence",
-        )
-        == "psychology"
-    )
+    assert legacy_psych_fact.domains == ["psychology"]
+    assert legacy_psych_fact.visual_theme == "psychology"
 
     from paper_core.feed import UserInterestProfile, rank_feed_facts
 
     profile = UserInterestProfile()
-    assert rank_feed_facts([vla_context_fact, vla_memory_fact], profile, category="health") == []
-    assert rank_feed_facts([vla_context_fact, vla_memory_fact], profile, category="neuroscience") == []
-    ai_ranked = rank_feed_facts([vla_context_fact, vla_memory_fact], profile, category="ai")
-    assert {card.fact_id for card in ai_ranked} == {"f-vla-context", "f-vla-memory"}
-    assert all(card.category == "ai" for card in ai_ranked)
+    all_facts = [vla_context_fact, bridge_fact, legacy_psych_fact]
+    assert {c.fact_id for c in rank_feed_facts(all_facts, profile, domain="ai")} == {
+        "f-vla-context",
+        "f-ai-neuro",
+    }
+    assert {c.fact_id for c in rank_feed_facts(all_facts, profile, domain="neuroscience")} == {
+        "f-ai-neuro"
+    }
+    assert {c.fact_id for c in rank_feed_facts(all_facts, profile, domain="psychology")} == {
+        "f-legacy-psych"
+    }
+    assert rank_feed_facts(all_facts, profile, domain="climate") == []
+
+    avail = compute_available_domains(all_facts)
+    assert [(d.slug, d.count) for d in avail] == [
+        ("ai", 2),
+        ("neuroscience", 1),
+        ("psychology", 1),
+    ]
 
     # Corporate/team authors & clean truncation without unclosed parens
     assert format_short_citation(authors=["Gemma Team"], journal="arXiv (v2", publication_year=2025) == "GEMMA TEAM, ARXIV, 2025"

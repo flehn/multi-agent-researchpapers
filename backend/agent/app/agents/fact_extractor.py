@@ -35,10 +35,11 @@ from paper_core.feed import (
     _infer_plain_description,
     extract_topics_from_paper,
     format_short_citation,
-    infer_visual_theme,
+    normalize_domains,
     normalize_topic_list,
     normalize_topic_slug,
     prettify_topic_label,
+    primary_visual_theme,
     truncate_at_word_boundary,
 )
 from paper_core.models import PaperAnalysis, PaperDocument, _normalize_study_design
@@ -601,6 +602,16 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "  * `scope_conditions`: population, protocol, endpoint, and statistical model assumptions (e.g., 'healthy resistance-training adults; breakpoint regression; fat-free mass only').\n"
     "  * `adversarial_queries`: 2–3 concise academic search queries specifically designed to surface *contradictory* trials, larger/newer meta-analyses, methodological critiques, null results, or boundary-condition exceptions (NEVER just repeat the paper title).\n"
     "  * `challenge_tier`: `\"high\"` for causal claims, meta-analyses, hard thresholds/ceilings/plateaus, or broad clinical/practical guidelines; `\"standard\"` for typical empirical findings; `\"low\"` for narrow descriptive counts or dataset-specific observations.\n"
+    "- Provide `domains` on EVERY fact (and optionally on `paper_analysis` as a default): 1–2 canonical broad "
+    "domain slugs chosen STRICTLY from `[\"ai\", \"neuroscience\", \"nutrition\", \"medicine\", \"psychology\", "
+    "\"biology\", \"physics\", \"climate\", \"economics\", \"other\"]` (ordered primary first). Use `\"ai\"` for "
+    "machine learning, LLMs, computer vision, VLA, and robotics; `\"neuroscience\"` for brain, sleep, cognition, "
+    "and neuroimaging; `\"nutrition\"` for diet, supplements, glycemic/metabolic health, and microbiome; `\"medicine\"` "
+    "for clinical trials, cardiovascular/exercise/longevity/disease; `\"psychology\"` for mental health, stress, "
+    "behavior, and emotion; `\"biology\"` for genetics, cellular/molecular biology, and biotech; `\"physics\"` for "
+    "physics, materials, chemistry, and engineering; `\"climate\"` for climate, ecology, and energy; `\"economics\"` "
+    "for economics, policy, and social sciences; `\"other\"` only if none fit. Include 2 domains only when the "
+    "finding genuinely spans two fields (e.g., `[\"ai\", \"neuroscience\"]` for LLMs decoding fMRI).\n"
     "- Return STRICT JSON ONLY (an object with keys `paper_analysis` and `facts` containing a list of 2–5 objects), "
     "with no markdown or prose outside JSON."
 )
@@ -647,6 +658,8 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "only supersede single-paper facts when the combined fact fully captures and explicitly includes that exact finding).\n"
     "- `revision_note`: 1 clear plain-English sentence explaining what the new paper adds, strengthens, "
     "narrows, or challenges compared with the earlier paper(s).\n"
+    "- `domains`: 1–2 canonical broad domain slugs chosen STRICTLY from `[\"ai\", \"neuroscience\", \"nutrition\", "
+    "\"medicine\", \"psychology\", \"biology\", \"physics\", \"climate\", \"economics\", \"other\"]`.\n"
     "- Return STRICT JSON ONLY: `{\"combined_facts\": [...]}`."
 )
 
@@ -1053,8 +1066,9 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
             evidence_quote=grounded_quote or _clean_truncate(sentence, 360),
             citation_pages=grounded_pages,
             topics=base_topics,
+            domains=["other"],
             visual_asset_id=visual_asset_id if idx == 0 else None,
-            visual_theme=infer_visual_theme(base_topics, clean, title=doc.metadata.title),
+            visual_theme="editorial",
             verification_status="unverified",
         ).ensure_defaults()
         facts.append(fact)
@@ -1249,6 +1263,7 @@ async def _call_llm_for_analysis_and_facts(
         '"summary": "2-4 plain-English sentences covering objective, method, main results, and significance", '
         '"key_findings": ["concrete finding 1", "concrete finding 2", "concrete finding 3"], '
         '"topics": ["Topic One", "Topic Two", "Topic Three"], '
+        '"domains": ["ai"], '
         '"study_type": "Randomized Controlled Trial|Meta-Analysis|Observational Study|Benchmark / Simulation|Quasi-Experimental|Case Study|Review / Theory", '
         '"sample_size": "concrete sample/dataset/trial count or empty string", '
         '"main_approach": "1-2 clear sentences summarizing methodology or system design", '
@@ -1265,6 +1280,7 @@ async def _call_llm_for_analysis_and_facts(
         '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
         '"evidence_quote": "verbatim quote (>= 40 chars) from main body of paper_excerpt", "citation_pages": [2], "topics": ["..."], '
+        '"domains": ["ai"], '
         '"falsifiability": {"core_proposition": "exact testable claim/threshold", "scope_conditions": "population/model/endpoint scope", '
         '"adversarial_queries": ["counter-evidence query 1", "boundary/critique query 2"], "challenge_tier": "high|standard|low"}}]}\n\n'
         f"PAPER DATA:\n{json.dumps(user_payload, ensure_ascii=False)}"
@@ -1312,7 +1328,12 @@ def _parse_glossary_items(raw_glossary: Any) -> list[FactGlossaryTerm]:
     return glossary
 
 
-def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]]) -> list[PaperFact]:
+def _coerce_candidate_facts(
+    doc: PaperDocument,
+    raw_items: list[dict[str, Any]],
+    *,
+    paper_domains: list[str] | None = None,
+) -> list[PaperFact]:
     analysis = doc.metadata.analysis
     base_topics = extract_topics_from_paper(doc.metadata)
     visual_asset_id = doc.visual_assets[0].asset_id if doc.visual_assets else None
@@ -1440,6 +1461,14 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
                 challenge_tier=default_tier,  # type: ignore[arg-type]
             )
 
+        raw_item_domains = item.get("domains")
+        raw_domain_list = (
+            [str(d) for d in raw_item_domains]
+            if isinstance(raw_item_domains, list) and raw_item_domains
+            else list(paper_domains or [])
+        )
+        domains = normalize_domains(raw_domain_list)
+
         fact = PaperFact(
             paper_id=doc.metadata.paper_id,
             paper_title=doc.metadata.title,
@@ -1459,8 +1488,9 @@ def _coerce_candidate_facts(doc: PaperDocument, raw_items: list[dict[str, Any]])
             evidence_quote=validated_quote,
             citation_pages=derived_pages,
             topics=topics[:6],
+            domains=domains,
             visual_asset_id=visual_asset_id if idx == 0 else None,
-            visual_theme=infer_visual_theme(topics, claim_text, title=doc.metadata.title),
+            visual_theme=primary_visual_theme(domains),
             verification_status="unverified",
             falsifiability=falsifiability,
             source_doi=str(doc.metadata.doi or "").strip(),
@@ -1647,7 +1677,14 @@ async def extract_and_verify_paper_facts(
             )
             working_doc = doc.model_copy(update={"metadata": updated_meta})
         if raw_items:
-            candidates = _coerce_candidate_facts(working_doc, raw_items)
+            raw_paper_domains = (
+                [str(d) for d in raw_analysis.get("domains", [])]
+                if isinstance(raw_analysis, dict) and isinstance(raw_analysis.get("domains"), list)
+                else None
+            )
+            candidates = _coerce_candidate_facts(
+                working_doc, raw_items, paper_domains=raw_paper_domains
+            )
 
     if len(candidates) < MIN_FACTS_PER_PAPER:
         fallback = _build_fallback_facts(working_doc)
@@ -2056,7 +2093,7 @@ async def synthesize_cross_paper_facts(
         '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
         '"evidence_quote": "verbatim quote copied from input evidence_quote or related_paper_passages (never copy claim_text)", '
-        '"topics": ["..."]}]}\n\n'
+        '"topics": ["..."], "domains": ["ai"]}]}\n\n'
         f"SYNTHESIS INPUT:\n{json.dumps(synthesis_payload, ensure_ascii=False)}"
     )
 
@@ -2203,6 +2240,19 @@ async def synthesize_cross_paper_facts(
             primary_paper_id=new_pid,
         )
 
+        raw_synth_domains = item.get("domains")
+        inherited_domains = [
+            d
+            for f in (*eligible_new_facts, *related_facts)
+            for d in (f.domains or [])
+            if d != "other"
+        ]
+        synth_domains = normalize_domains(
+            [str(d) for d in raw_synth_domains]
+            if isinstance(raw_synth_domains, list) and raw_synth_domains
+            else inherited_domains,
+        )
+
         combined_fact = PaperFact(
             paper_id=new_pid,
             paper_title=new_doc.metadata.title,
@@ -2225,7 +2275,8 @@ async def synthesize_cross_paper_facts(
             evidence_quote=resolved_quote,
             citation_pages=resolved_pages,
             topics=topics[:6],
-            visual_theme=infer_visual_theme(topics, claim_text, title=new_doc.metadata.title),
+            domains=synth_domains,
+            visual_theme=primary_visual_theme(synth_domains),
             verification_status="unverified",
             fact_status=fact_status,  # type: ignore[arg-type]
             version=next_version,

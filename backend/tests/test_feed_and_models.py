@@ -257,7 +257,12 @@ async def test_fact_extraction_verification_backfill_and_hybrid_rag_indexing(tmp
         doc, settings=cfg, model_factory=ModelProviderFactory(cfg), decision_service=verifier, use_llm=False
     )
     assert 2 <= len(extracted) <= 5
-    assert all(f.verification_status == "verified" and f.visual_theme == "nutrition" for f in extracted)
+    assert all(
+        f.verification_status == "verified"
+        and f.domains == ["other"]
+        and f.visual_theme == "editorial"
+        for f in extracted
+    )
     assert verifier.calls
 
     system = AgentSystemFactory(
@@ -313,6 +318,7 @@ def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
         evidence_rating=5,
         proves_causation=True,
         topics=["Nutrition", "Blood Sugar"],
+        domains=["nutrition"],
         verification_status="verified",
         verification_probability=0.95,
     )
@@ -325,6 +331,7 @@ def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
         study_design="benchmark_simulation",
         evidence_rating=4,
         topics=["Large Language Models", "AI"],
+        domains=["ai"],
         verification_status="verified",
         verification_probability=0.91,
     )
@@ -334,6 +341,7 @@ def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
         paper_title="Protein Preload",
         claim_text="Hallucinated claim.",
         topics=["Nutrition"],
+        domains=["nutrition"],
         verification_status="rejected",
         verification_probability=0.1,
     )
@@ -366,11 +374,21 @@ def test_feed_groups_saved_search_and_stable_timestamp_ties(tmp_path: Path) -> N
             paper_id="paper",
             paper_title="Study",
             topics=[topic],
+            domains=[domain],
             claim_text="Shared finding",
             verification_status="verified",
             created_at_ms=1000,
         )
-        for idx, topic in enumerate(["Medicine", "Psychology", "Brain", "Physics", "AI", "Nutrition"])
+        for idx, (topic, domain) in enumerate(
+            [
+                ("Medicine", "medicine"),
+                ("Psychology", "psychology"),
+                ("Brain", "neuroscience"),
+                ("Physics", "physics"),
+                ("AI", "ai"),
+                ("Nutrition", "nutrition"),
+            ]
+        )
     ]
     profile = LocalInterestStore(tmp_path).get_profile("reader")
     profile.saved_fact_ids = ["f-0", "f-1", "f-2"]
@@ -385,6 +403,7 @@ def test_feed_groups_saved_search_and_stable_timestamp_ties(tmp_path: Path) -> N
         assert all(card.category == group for card in cards)
     cards = rank_feed_facts(facts, profile, category="health", saved_only=True, query="shared")
     assert [card.fact_id for card in cards] == ["f-1", "f-0"]
+    assert [card.fact_id for card in rank_feed_facts(facts, profile, domain="nutrition")] == ["f-5"]
 
 
 def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> None:
@@ -428,8 +447,9 @@ def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> No
 
     feed_data = agent_client.get("/feed").json()
     assert feed_data["total_verified_facts"] >= 2 and feed_data["papers_needing_backfill"] == 0
-    assert agent_client.get("/feed?category=health").json()["items"][0]["category"] == "health"
-    assert agent_client.get("/feed?category=ai").json()["items"] == []
+    assert feed_data["available_domains"] == [{"slug": "other", "label": "Other", "count": feed_data["total_verified_facts"]}]
+    assert agent_client.get("/feed?domain=other").json()["items"][0]["domains"] == ["other"]
+    assert agent_client.get("/feed?domain=ai").json()["items"] == []
     first_id = feed_data["items"][0]["fact_id"]
     assert first_id in agent_client.post(f"/feed/{first_id}/feedback", json={"action": "save"}).json()["saved_fact_ids"]
 

@@ -1,6 +1,5 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
-  FeedCategory,
   FeedFactCard,
   PaperDocumentPage,
   PaperDocumentView,
@@ -9,6 +8,7 @@ import {
   PaperRelatedFactCard,
   fetchPaperFileBlob,
   fetchVisualAssetBlobUrl,
+  formatFactDomains,
   getPaperDocument,
   getPaperFacts,
 } from "../lib/api";
@@ -26,13 +26,6 @@ interface PaperViewerProps {
   onAskFact?: (fact: FeedFactCard) => void;
   onChallengeFact?: (fact: FeedFactCard) => void;
 }
-
-const VIEWER_CATEGORY_LABELS: Record<FeedCategory, string> = {
-  health: "Health",
-  ai: "AI",
-  neuroscience: "Neuroscience",
-  others: "Others",
-};
 
 function viewerEvidenceBadge(rating: number): { label: string; tone: "strong" | "moderate" | "low" } {
   if (rating >= 4) return { label: "Strong Evidence", tone: "strong" };
@@ -973,11 +966,9 @@ export function PaperViewer({
                       return (
                         <article key={fact.fact_id} className="viewer-fact-card">
                           <div className="viewer-fact-badges">
-                            {fact.category && (
-                              <span className="viewer-fact-category">
-                                {VIEWER_CATEGORY_LABELS[fact.category] ?? fact.category}
-                              </span>
-                            )}
+                            <span className="viewer-fact-category">
+                              {formatFactDomains(fact)}
+                            </span>
                             <span className={`viewer-fact-pill ${ev.tone}`}>{ev.label}</span>
                             {roleBadge && (
                               <span className={`viewer-fact-pill ${roleBadge.tone}`}>

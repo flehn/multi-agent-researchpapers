@@ -25,9 +25,9 @@ use paper_qa_bff::ddb_storage::{
     recompute_batch_job_summary, sanitize_paper_for_user, split_agent_storage_key,
 };
 use paper_qa_bff::feed::{
-    FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
-    encode_feed_cursor, infer_visual_theme, normalize_topic_slug, prettify_topic_label,
-    rank_feed_facts,
+    FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals,
+    compute_available_domains, decode_feed_cursor, encode_feed_cursor, normalize_domains,
+    normalize_topic_slug, prettify_topic_label, rank_feed_facts,
 };
 use paper_qa_bff::qdrant::encode_sparse_vector;
 use paper_qa_bff::reading_list::{
@@ -181,7 +181,12 @@ fn feed_cursor_chronology_categories_and_feedback() {
 
     assert_eq!(normalize_topic_slug("Large Language Models (LLMs)"), "large-language-models-llms");
     assert_eq!(prettify_topic_label("llm_rag-evals"), "LLM RAG Evals");
-    assert_eq!(infer_visual_theme(&["blood sugar".into()], "post-meal glucose peak"), "nutrition");
+    assert_eq!(
+        normalize_domains(&["AI & Robotics".into(), "Neuroscience".into()], None),
+        vec!["ai".to_string(), "neuroscience".to_string()]
+    );
+    assert_eq!(normalize_domains(&[], Some("nutrition")), vec!["nutrition".to_string()]);
+    assert_eq!(normalize_domains(&[], Some("editorial")), vec!["other".to_string()]);
 
     let now = 1_750_000_000_000i64;
     let facts = vec![
@@ -195,6 +200,8 @@ fn feed_cursor_chronology_categories_and_feedback() {
             "verification_status": "verified",
             "verification_probability": 0.95,
             "topics": ["Nutrition", "Glucose"],
+            "domains": ["nutrition"],
+            "visual_theme": "nutrition",
             "created_at_ms": now,
         }),
         json!({
@@ -207,6 +214,8 @@ fn feed_cursor_chronology_categories_and_feedback() {
             "verification_status": "verified",
             "verification_probability": 0.9,
             "topics": ["Nutrition"],
+            "domains": ["nutrition"],
+            "visual_theme": "nutrition",
             "created_at_ms": now - 1000,
         }),
         json!({
@@ -219,13 +228,23 @@ fn feed_cursor_chronology_categories_and_feedback() {
             "verification_status": "verified",
             "verification_probability": 0.92,
             "topics": ["AI", "Transformers"],
+            "domains": ["ai"],
+            "visual_theme": "ai",
             "created_at_ms": now - 2000,
         }),
     ];
 
+    let avail = compute_available_domains(&facts, false, false);
+    assert_eq!(avail.len(), 2);
+    assert_eq!(avail[0].slug, "nutrition");
+    assert_eq!(avail[0].count, 2);
+    assert_eq!(avail[1].slug, "ai");
+    assert_eq!(avail[1].count, 1);
+
     let mut prof = default_interest_profile();
     prof = apply_topic_signals(&prof, &["Nutrition".into()], "explicit", 2.0, Some(true), Some(false));
     let mut opts = RankFeedOptions {
+        domain: None,
         category: None,
         topic_filter: None,
         query: None,
@@ -249,18 +268,12 @@ fn feed_cursor_chronology_categories_and_feedback() {
     assert_eq!(rank_feed_facts(&facts, &prof, &opts)[0]["fact_id"], "f3");
 
     let mut mixed = facts.clone();
-    mixed[0]["paper_title"] = json!("Cardiovascular Clinical Trial");
-    mixed[0]["claim_text"] = json!("Regular exercise lowered blood pressure in clinical patients.");
-    mixed[0]["topics"] = json!(["Cardiovascular", "Exercise"]);
+    mixed[0]["domains"] = json!(["medicine"]);
     mixed[0]["visual_theme"] = json!("medicine");
-    mixed[1]["paper_title"] = json!("Breathwork and Mental Health Meta-Analysis");
-    mixed[1]["claim_text"] = json!("Slow breathing reduced stress and anxiety symptoms.");
-    mixed[1]["topics"] = json!(["Breathwork", "Anxiety"]);
+    mixed[1]["domains"] = json!(["psychology"]);
     mixed[1]["visual_theme"] = json!("psychology");
     mixed[2]["created_at_ms"] = json!(now);
-    mixed[2]["paper_title"] = json!("Hippocampal Sleep Consolidation");
-    mixed[2]["claim_text"] = json!("Sleep strengthens synaptic plasticity in the human brain cortex.");
-    mixed[2]["topics"] = json!(["Neuroscience", "Sleep"]);
+    mixed[2]["domains"] = json!(["neuroscience"]);
     mixed[2]["visual_theme"] = json!("neuroscience");
     opts.category = None;
     // The pinned health interest cannot override the ID tie-breaker.
@@ -270,45 +283,29 @@ fn feed_cursor_chronology_categories_and_feedback() {
     opts.category = Some(FeedCategory::Health);
     opts.limit = 10;
     assert_eq!(rank_feed_facts(&mixed, &prof, &opts).len(), 2);
-    mixed[2]["paper_title"] = json!("Superconducting Quantum Materials");
-    mixed[2]["claim_text"] = json!("Quantum superconductivity persists in photonic lattices.");
-    mixed[2]["topics"] = json!(["Physics", "Quantum"]);
+    mixed[2]["domains"] = json!(["physics"]);
     mixed[2]["visual_theme"] = json!("physics");
     opts.category = Some(FeedCategory::Others);
     assert_eq!(rank_feed_facts(&mixed, &prof, &opts)[0]["category"], "others");
 
-    // Regression: stale stored visual_theme on VLA/robotics papers must reclassify to AI
-    // and never leak into Health or Neuroscience category filters.
-    let stale_vla = vec![
-        json!({
-            "fact_id": "vla-health-stale",
-            "paper_id": "p-vla-1",
-            "paper_title": "ContextVLA: Vision-Language-Action Model with Amortized Multi-Frame Context",
-            "claim_text": "On Simpler-WidowX, ContextVLA scored 56.2% with compression at VLM block 2.",
-            "topics": ["Ablation Studies", "Vision Language Action Models", "Robotics", "Behavior Cloning"],
-            "visual_theme": "psychology",
-            "verification_status": "verified",
-            "created_at_ms": now,
-        }),
-        json!({
-            "fact_id": "vla-neuro-stale",
-            "paper_id": "p-vla-2",
-            "paper_title": "Resolving State Ambiguity in Robot Manipulation via Adaptive Working Memory Recoding",
-            "claim_text": "Across PAM and VLM4VLA tests, ViT-Base outperformed ViT-Small DINOv2 on robot tasks.",
-            "topics": ["Robot Manipulation", "Vision Encoder", "Vision Language Action Models", "Working Memory"],
-            "visual_theme": "neuroscience",
-            "verification_status": "verified",
-            "created_at_ms": now - 10,
-        }),
-    ];
-    opts.category = Some(FeedCategory::Health);
-    assert!(rank_feed_facts(&stale_vla, &prof, &opts).is_empty());
-    opts.category = Some(FeedCategory::Neuroscience);
-    assert!(rank_feed_facts(&stale_vla, &prof, &opts).is_empty());
-    opts.category = Some(FeedCategory::Ai);
-    let ai_reclassified = rank_feed_facts(&stale_vla, &prof, &opts);
-    assert_eq!(ai_reclassified.len(), 2);
-    assert!(ai_reclassified.iter().all(|f| f["visual_theme"] == "ai" && f["category"] == "ai"));
+    // Multi-label LLM-assigned domains match both domains without read-time regex overrides.
+    let multi_label = vec![json!({
+        "fact_id": "vla-neuro-bridge",
+        "paper_id": "p-bridge-1",
+        "paper_title": "Decoding fMRI Brain Scans with Multimodal Language Models",
+        "claim_text": "Multimodal LLMs decoded visual concepts from cortical fMRI recordings.",
+        "topics": ["LLMs", "fMRI"],
+        "domains": ["ai", "neuroscience"],
+        "verification_status": "verified",
+        "created_at_ms": now,
+    })];
+    opts.category = None;
+    opts.domain = Some("ai");
+    assert_eq!(rank_feed_facts(&multi_label, &prof, &opts).len(), 1);
+    opts.domain = Some("neuroscience");
+    assert_eq!(rank_feed_facts(&multi_label, &prof, &opts).len(), 1);
+    opts.domain = Some("medicine");
+    assert!(rank_feed_facts(&multi_label, &prof, &opts).is_empty());
 
     let prof_after = apply_fact_feedback(&prof, &facts[0], "save");
     assert_eq!(prof_after["saved_fact_ids"], json!(["f1"]));
@@ -814,6 +811,7 @@ fn list_related_facts_for_paper_orders_roles_and_excludes_inactive() {
             "paper_title": "Target Protein Trial",
             "claim_text": "Protein before carbs lowered glucose spikes.",
             "topics": ["Nutrition", "Glucose"],
+            "domains": ["nutrition"],
             "verification_status": "verified",
             "created_at_ms": 3000,
         }),

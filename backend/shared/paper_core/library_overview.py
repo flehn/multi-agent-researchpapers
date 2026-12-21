@@ -25,8 +25,9 @@ from paper_core.feed import (
     FactStore,
     PaperFact,
     extract_topics_from_paper,
-    infer_visual_theme,
+    normalize_domains,
     normalize_topic_slug,
+    primary_visual_theme,
 )
 from paper_core.models import PaperMetadata, sanitize_paper_for_user
 
@@ -75,10 +76,10 @@ def _is_cross_paper_synthesis(fact: PaperFact) -> bool:
 
 
 def _paper_theme_and_topics(paper: PaperMetadata) -> tuple[str, list[str]]:
-    """Derive canonical visual theme and display topics for a paper metadata record."""
+    """Derive canonical visual theme and display topics for a paper metadata record (zero regex)."""
     topics = extract_topics_from_paper(paper)
-    summary_text = paper.analysis.summary if paper.analysis and paper.analysis.summary else ""
-    theme = infer_visual_theme(topics, summary_text, title=paper.title)
+    domains = normalize_domains(topics)
+    theme = primary_visual_theme(domains)
     return str(theme), topics
 
 

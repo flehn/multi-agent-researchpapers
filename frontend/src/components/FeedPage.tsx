@@ -2,9 +2,11 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import {
   BackfillFactsResult,
   ChallengeType,
+  FEED_DOMAIN_LABELS,
   FactChallengeEntry,
   FactGlossaryTerm,
-  FeedCategory,
+  FeedDomain,
+  FeedDomainCount,
   FeedFactCard,
   FeedResponse,
   UserInterest,
@@ -13,6 +15,7 @@ import {
   backfillFeedFacts,
   buildFactShareUrl,
   deleteInterest,
+  formatFactDomains,
   getFeed,
   sendFactFeedback,
 } from "../lib/api";
@@ -28,14 +31,6 @@ interface FeedPageProps {
 }
 
 const FEED_PAGE_SIZE = 16;
-// Keep the topic buttons in the requested display order, using the API category keys.
-const CATEGORY_LABELS: Record<FeedCategory, string> = {
-  health: "Health",
-  ai: "AI",
-  neuroscience: "Neuroscience",
-  others: "Others",
-};
-const CATEGORIES = Object.keys(CATEGORY_LABELS) as FeedCategory[];
 const factDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
 function evidenceBadgeMeta(rating: number): {
@@ -331,7 +326,8 @@ export function FeedPage({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [category, setCategory] = useState<FeedCategory | null>(null);
+  const [domain, setDomain] = useState<FeedDomain | null>(null);
+  const [availableDomains, setAvailableDomains] = useState<FeedDomainCount[]>([]);
   const [activeTopic, setActiveTopic] = useState<string | null>(null);
   const [savedOnly, setSavedOnly] = useState(false);
   const [factQuery, setFactQuery] = useState("");
@@ -371,14 +367,14 @@ export function FeedPage({
   }, [factQuery]);
 
   const filters = useMemo(() => ({
-    category,
+    domain,
     topic: activeTopic,
     query: debouncedFactQuery || null,
     savedOnly: !isGuest && savedOnly,
     limit: FEED_PAGE_SIZE,
-  }), [category, activeTopic, debouncedFactQuery, isGuest, savedOnly]);
+  }), [domain, activeTopic, debouncedFactQuery, isGuest, savedOnly]);
 
-  // A backfill can finish after the reader switches categories.
+  // A backfill can finish after the reader switches domains.
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
 
@@ -391,6 +387,9 @@ export function FeedPage({
       const data = await getFeed(accessTokenRef.current, filtersRef.current);
       if (seq !== loadSeqRef.current) return;
       setFeed(data);
+      if (Array.isArray(data.available_domains)) {
+        setAvailableDomains(data.available_domains);
+      }
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load feed.");
@@ -584,9 +583,9 @@ export function FeedPage({
     [feed]
   );
 
-  const selectCategory = (next: FeedCategory | null) => {
-    if (category === next) return;
-    setCategory(next);
+  const selectDomain = (next: FeedDomain | null) => {
+    if (domain === next) return;
+    setDomain(next);
     setFeed(null);
   };
 
@@ -670,15 +669,23 @@ export function FeedPage({
             </div>
           </div>
 
-          <div className="feed-categories" role="group" aria-label="Filter by topic">
-            {[null, ...CATEGORIES].map((group) => (
+          <div className="feed-categories" role="group" aria-label="Filter by domain">
+            <button
+              key="all"
+              type="button"
+              aria-pressed={domain === null}
+              onClick={() => selectDomain(null)}
+            >
+              All
+            </button>
+            {availableDomains.map((dom) => (
               <button
-                key={group ?? "all"}
+                key={dom.slug}
                 type="button"
-                aria-pressed={category === group}
-                onClick={() => selectCategory(group)}
+                aria-pressed={domain === dom.slug}
+                onClick={() => selectDomain(dom.slug)}
               >
-                {group ? CATEGORY_LABELS[group] : "All"}
+                {dom.label} ({dom.count})
               </button>
             ))}
           </div>
@@ -818,22 +825,22 @@ export function FeedPage({
                 ? "Searching..."
                 : trimmedFactQuery
                   ? `No findings matching "${trimmedFactQuery}".`
-                  : category
-                    ? `No ${savedOnly ? "saved " : ""}findings in ${CATEGORY_LABELS[category]} for these filters.`
+                  : domain
+                    ? `No ${savedOnly ? "saved " : ""}findings in ${FEED_DOMAIN_LABELS[domain] ?? domain} for these filters.`
                     : savedOnly
                       ? "No saved findings yet."
                       : activeTopic
                         ? `No findings for "${activeTopic}".`
                         : "No verified findings yet."}
             </p>
-            {(trimmedFactQuery || activeTopic || category) && (
+            {(trimmedFactQuery || activeTopic || domain) && (
               <button
                 type="button"
                 className="btn secondary"
                 onClick={() => {
                   setFactQuery("");
                   setActiveTopic(null);
-                  selectCategory(null);
+                  selectDomain(null);
                 }}
               >
                 Reset filters
@@ -896,7 +903,7 @@ export function FeedPage({
                   <article key={fact.fact_id} className="simple-feed-card">
                     <div className="simple-feed-card-top">
                       <div className="feed-card-byline">
-                        <span>{CATEGORY_LABELS[fact.category]}</span>
+                        <span>{formatFactDomains(fact)}</span>
                         {Number.isFinite(added.getTime()) && fact.created_at_ms > 0 && (
                           <time dateTime={added.toISOString()}>
                             Added {factDate.format(added)}

@@ -55,6 +55,18 @@ RelativeStrength = Literal["stronger", "comparable", "weaker", "different_scope"
 ChallengeScope = Literal["none", "library_only", "library_and_external"]
 ChallengeTier = Literal["high", "standard", "low"]
 FeedCategory = Literal["health", "ai", "neuroscience", "others"]
+FeedDomain = Literal[
+    "ai",
+    "neuroscience",
+    "nutrition",
+    "medicine",
+    "psychology",
+    "biology",
+    "physics",
+    "climate",
+    "economics",
+    "other",
+]
 VisualTheme = Literal[
     "nutrition",
     "medicine",
@@ -67,6 +79,84 @@ VisualTheme = Literal[
     "editorial",
 ]
 
+CANONICAL_DOMAINS: tuple[tuple[FeedDomain, str], ...] = (
+    ("ai", "AI & Robotics"),
+    ("neuroscience", "Neuroscience"),
+    ("nutrition", "Nutrition & Metabolism"),
+    ("medicine", "Medicine & Clinical"),
+    ("psychology", "Psychology & Behavior"),
+    ("biology", "Biology & Genetics"),
+    ("physics", "Physics & Engineering"),
+    ("climate", "Climate & Energy"),
+    ("economics", "Economics & Policy"),
+    ("other", "Other"),
+)
+
+DOMAIN_LABELS: dict[str, str] = dict(CANONICAL_DOMAINS)
+_VALID_DOMAINS: frozenset[str] = frozenset(DOMAIN_LABELS.keys())
+_VALID_VISUAL_THEMES: frozenset[str] = frozenset(
+    {
+        "nutrition",
+        "medicine",
+        "neuroscience",
+        "ai",
+        "climate",
+        "psychology",
+        "biology",
+        "physics",
+        "editorial",
+    }
+)
+
+_DOMAIN_ALIASES: dict[str, FeedDomain] = {
+    "ai": "ai",
+    "ai & robotics": "ai",
+    "ai and robotics": "ai",
+    "artificial intelligence": "ai",
+    "machine learning": "ai",
+    "robotics": "ai",
+    "computer science": "ai",
+    "neuroscience": "neuroscience",
+    "neuro": "neuroscience",
+    "nutrition": "nutrition",
+    "nutrition & metabolism": "nutrition",
+    "nutrition and metabolism": "nutrition",
+    "metabolism": "nutrition",
+    "medicine": "medicine",
+    "medicine & clinical": "medicine",
+    "medicine and clinical": "medicine",
+    "clinical": "medicine",
+    "health": "medicine",
+    "psychology": "psychology",
+    "psychology & behavior": "psychology",
+    "psychology and behavior": "psychology",
+    "behavioral science": "psychology",
+    "biology": "biology",
+    "biology & genetics": "biology",
+    "biology and genetics": "biology",
+    "genetics": "biology",
+    "biotechnology": "biology",
+    "physics": "physics",
+    "physics & engineering": "physics",
+    "physics and engineering": "physics",
+    "engineering": "physics",
+    "materials science": "physics",
+    "chemistry": "physics",
+    "climate": "climate",
+    "climate & energy": "climate",
+    "climate and energy": "climate",
+    "energy": "climate",
+    "environment": "climate",
+    "economics": "economics",
+    "economics & policy": "economics",
+    "economics and policy": "economics",
+    "policy": "economics",
+    "social science": "economics",
+    "other": "other",
+    "others": "other",
+    "editorial": "other",
+}
+
 STUDY_DESIGN_LABELS: dict[str, str] = {
     "meta_analysis": "Meta-Analysis",
     "causal_experiment": "Randomized Trial",
@@ -77,290 +167,66 @@ STUDY_DESIGN_LABELS: dict[str, str] = {
     "theoretical_review": "Review / Theory",
 }
 
-# Each entry is (theme, tuple of regex patterns matched with re.IGNORECASE).
-# Whole-word boundaries prevent false substring matches ("ai" in "maintaining",
-# "gene" in "general", "rag" in "storage", "cell" in "excellent", etc.).
-_THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
-    (
-        "ai",
-        (
-            r"\bllm(?:s)?\b",
-            r"\blanguage model(?:s|ing)?\b",
-            r"\bvision[- ]language(?:[- ]action)?\b",
-            r"\bvla(?:s)?\b",
-            r"\bvlm(?:s)?\b",
-            r"\btransformer(?:s)?\b",
-            r"\bmachine learning\b",
-            r"\bdeep learning\b",
-            r"\breinforcement learning\b",
-            r"\bimitation learning\b",
-            r"\bbehavio(?:u)?r(?:al)? cloning\b",
-            r"\bself[- ]?supervised\b",
-            r"\brepresentation learning\b",
-            r"\bcontrastive learning\b",
-            r"\bmulti-?agent\b",
-            r"\bagentic\b",
-            r"\bai agent(?:s)?\b",
-            r"\bcoding agent(?:s)?\b",
-            r"\bretrieval(?:-augmented)?\b",
-            r"\brag\b",
-            r"\bembedding(?:s)?\b",
-            r"\b(?:denoising|latent|score[- ]based|text[- ]to[- ]image|video|action)\s+diffusion\b",
-            r"\bdiffusion polic(?:y|ies)\b",
-            r"\bneural network(?:s)?\b",
-            r"\bdeep neural\b",
-            r"\bconvolutional\b",
-            r"\bcnn(?:s)?\b",
-            r"\brnn(?:s)?\b",
-            r"\blstm(?:s)?\b",
-            r"\bgated recurrent\b",
-            r"\bstate space model(?:s)?\b",
-            r"\bmamba\b",
-            r"\befficientnet\b",
-            r"\bwavenet\b",
-            r"\bresnet\b",
-            r"\bvit(?:[- ](?:base|small|large|huge))?\b",
-            r"\bdinov?2?\b",
-            r"\bsiglip\b",
-            r"\bpaligemma\b",
-            r"\bclip\b",
-            r"\bjepa\b",
-            r"\bgpt(?:[- ]?\d)?\b",
-            r"\bbert\b",
-            r"\bllama\b",
-            r"\bqwen\b",
-            r"\brobot(?:s|ic|ics)?\b",
-            r"\bvisuomotor\b",
-            r"\bembodied (?:ai|reasoning|agent(?:s)?)\b",
-            r"\bhumanoid\b",
-            r"\bbimanual\b",
-            r"\bworld model(?:s)?\b",
-            r"\b(?:libero|simplerenv|simpler[- ]widowx|calvin|aloha|open[- ]x[- ]embodiment|droid)\b",
-            r"\bvision encoder(?:s)?\b",
-            r"\bvisual encoder(?:s)?\b",
-            r"\bcomputer vision\b",
-            r"\bimage (?:classification|segmentation|synthesis|recognition|generation)\b",
-            r"\bvideo (?:classification|segmentation|action|pretraining|generation)\b",
-            r"\bobject (?:detection|recognition)\b",
-            r"\baction recognition\b",
-            r"\b(?:imagenet|cifar|kinetics)\b",
-            r"\bspeech (?:synthesis|recognition)\b",
-            r"\baudio generation\b",
-            r"\bgenerative model(?:s)?\b",
-            r"\bfoundation model(?:s)?\b",
-            r"\bpre[- ]?train(?:ing|ed)\b",
-            r"\bfine[- ]?tun(?:ing|ed)\b",
-            r"\b(?:self|cross|axial|sliding window)[- ]attention\b",
-            r"\battention sink(?:s)?\b",
-            r"\bkv cache\b",
-            r"\bcontext window\b",
-            r"\bchain[- ]of[- ]thought\b",
-            r"\b(?:grpo|rlhf|dpo)\b",
-            r"\bzero[- ]offload\b",
-            r"\b(?:adam optimizer|sgd|back-?prop(?:agation)?|gradient (?:boosting|descent|vanishing))\b",
-            r"\b(?:xgboost|random forest(?:s)?|deep ensemble(?:s)?)\b",
-            r"\bconformal (?:inference|prediction)\b",
-            r"\b(?:natural language|mmlu|mt[- ]?bench|winogrande|piqa)\b",
-            r"\bartificial intelligence\b",
-            r"\bai\b",
-            r"\bnlp\b",
-            r"\bmultimodal\b",
-            r"\bquantization\b",
-            r"\btoken(?:s|izer|ization)?\b",
-        ),
-    ),
-    (
-        "nutrition",
-        (
-            r"\bnutrition(?:al)?\b",
-            r"\bprotein(?:s)?\b",
-            r"\bdiet(?:s|ary)?\b",
-            r"\bmeal(?:s)?\b",
-            r"\bglucose\b",
-            r"\bblood sugar\b",
-            r"\bglycemic\b",
-            r"\bmetabolic\b",
-            r"\bmetabolism\b",
-            r"\bfasting\b",
-            r"\bmicronutrient(?:s)?\b",
-            r"\bvitamin(?:s)?\b",
-            r"\bsupplement(?:s|ation)?\b",
-            r"\bgut\b",
-            r"\bmicrobiome\b",
-            r"\bfiber\b",
-            r"\bcalorie(?:s|ic)?\b",
-            r"\blipid(?:s)?\b",
-            r"\binsulin\b",
-            r"\bfood(?:s)?\b",
-            r"\bcaffeine\b",
-            r"\bcreatine\b",
-            r"\bomega-?[369]?\b",
-            r"\bmagnesium\b",
-            r"\bsodium\b",
-            r"\bpolyphenol(?:s)?\b",
-            r"\banthocyanin(?:s)?\b",
-        ),
-    ),
-    (
-        "neuroscience",
-        (
-            r"\bneuroscience\b",
-            r"\bbrain(?:s)?\b",
-            r"\bneuronal\b",
-            r"\bneuron(?:s)?\b",
-            r"\bneural (?:underpinnings|systems?|circuits?|correlates?|activity|mechanisms?|pathways?|basis)\b",
-            r"\bcognitive\b",
-            r"\bcognition\b",
-            r"\bsleep\b",
-            r"\binsomnia\b",
-            r"\b(?:episodic|working|long-term|spatial)\s+memory\b",
-            r"\bdopamine\b",
-            r"\bserotonin\b",
-            r"\bsynap(?:se|ses|tic)\b",
-            r"\bcortex\b",
-            r"\bcortical\b",
-            r"\bhippocamp(?:us|al)\b",
-            r"\bprefrontal\b",
-            r"\bamygdala\b",
-            r"\bstriat(?:um|al)\b",
-            r"\binsula\b",
-            r"\bcerebr(?:al|ovascular|ellum)\b",
-            r"\bbasal ganglia\b",
-            r"\bconnectom(?:e|ics)\b",
-            r"\balzheimer(?:'s)?\b",
-            r"\bdementia\b",
-            r"\bneuro(?:logy|logical|imaging|degenerat\w*|plastic\w*|biolog\w*|anatom\w*|protect\w*|trophic|economic\w*|dynamic\w*|psychiatr\w*)\b",
-            r"\bcircadian\b",
-            r"\bfmri\b",
-            r"\bfnirs\b",
-            r"\beeg\b",
-            r"\belectroencephalograph(?:y|ic)\b",
-            r"\bmagnetoencephalograph(?:y|ic)\b",
-            r"\bpolysomnograph(?:y|ic)\b",
-            r"\bmultiple sclerosis\b",
-            r"\binteroception\b",
-        ),
-    ),
-    (
-        "medicine",
-        (
-            r"\b(?:medicine|medical|fitness)\b",
-            r"\bclinical\b",
-            r"\bpatient(?:s)?\b",
-            r"\bcardiovascular\b",
-            r"\bcardiopulmonary\b",
-            r"\bheart rate\b",
-            r"\bhrv\b",
-            r"\bblood pressure\b",
-            r"\bstroke\b",
-            r"\bsauna\b",
-            r"\bcancer\b",
-            r"\boncology\b",
-            r"\btherap(?:y|ies|eutic)\b",
-            r"\bdrug(?:s)?\b",
-            r"\bvaccine(?:s)?\b",
-            r"\blongevity\b",
-            r"\baging\b",
-            r"\bageing\b",
-            r"\bbiomarker(?:s)?\b",
-            r"\bhospital(?:s)?\b",
-            r"\bmortality\b",
-            r"\bdisease(?:s)?\b",
-            r"\bdiabetes\b",
-            r"\bhypertension\b",
-            r"\bobesity\b",
-            r"\boverweight\b",
-            r"\bimmun(?:e|ity|ology|otherapy)\b",
-            r"\bhealth(?:care)?\b",
-            r"\bexercise\b",
-            r"\bresistance training\b",
-            r"\bvo2\b",
-            r"\bepidemiolog(?:y|ical)\b",
-            r"\bautonomic nervous\b",
-            r"\bphotoplethysmograph(?:y|ic)\b",
-            r"\belectrocardiograph(?:y|ic)\b",
-            r"\becg\b",
-        ),
-    ),
-    (
-        "climate",
-        (
-            r"\bclimate\b",
-            r"\bcarbon\b",
-            r"\bgreenhouse gas\b",
-            r"\bsolar\b",
-            r"\bbattery\b",
-            r"\brenewable(?:s)?\b",
-            r"\benergy\b",
-            r"\bemission(?:s)?\b",
-            r"\bocean(?:s|ic)?\b",
-            r"\batmospher(?:e|ic)\b",
-            r"\becology\b",
-            r"\bsustainability\b",
-        ),
-    ),
-    (
-        "psychology",
-        (
-            r"\bpsycholog(?:y|ical)\b",
-            r"\bpsychiatr(?:y|ic)\b",
-            r"\bpsychometric\b",
-            r"\bbehavioral (?:science|economics|therapy|health|intervention)\b",
-            r"\bhabit(?:s)?\b",
-            r"\bstress\b",
-            r"\banxiety\b",
-            r"\bdepression\b",
-            r"\bdepressive\b",
-            r"\bwell-?being\b",
-            r"\bmotivation\b",
-            r"\bmindfulness\b",
-            r"\bbreathwork\b",
-            r"\bslow breathing\b",
-            r"\bmental health\b",
-            r"\badhd\b",
-            r"\bptsd\b",
-            r"\bmisophonia\b",
-            r"\bmetacognit(?:ion|ive)\b",
-            r"\bemotion(?:al|s)?\b",
-        ),
-    ),
-    (
-        "biology",
-        (
-            r"\bgenomic(?:s)?\b",
-            r"\bgene(?:s|tic|tics)?\b",
-            r"\bcrispr\b",
-            r"\brna\b",
-            r"\bdna\b",
-            r"\bcells?\b",
-            r"\bcellular\b",
-            r"\bprotein folding\b",
-            r"\bmolecular\b",
-            r"\bmicrobiology\b",
-            r"\bevolutionary\b",
-            r"\bbiolog(?:y|ical)\b",
-        ),
-    ),
-    (
-        "physics",
-        (
-            r"\bquantum\b",
-            r"\bphysics\b",
-            r"\bmaterial(?:s)?\s+science\b",
-            r"\bsuperconduct(?:or|ors|ivity|ing)\b",
-            r"\bphoton(?:s|ic|ics)?\b",
-            r"\bastrophysics\b",
-            r"\bsemiconductor(?:s)?\b",
-            r"\bthermodynamic(?:s)?\b",
-            r"\bhilbert space\b",
-        ),
-    ),
-)
 
-_COMPILED_THEME_PATTERNS: tuple[tuple[VisualTheme, tuple[re.Pattern[str], ...]], ...] = tuple(
-    (theme, tuple(re.compile(pat, re.IGNORECASE) for pat in patterns))
-    for theme, patterns in _THEME_KEYWORDS
-)
+def normalize_domain_slug(raw: str | None) -> FeedDomain | None:
+    """Map a raw domain label or slug to a canonical FeedDomain via exact lookup (zero regex)."""
+    cleaned = " ".join((raw or "").strip().lower().split())
+    if not cleaned:
+        return None
+    if cleaned in _DOMAIN_ALIASES:
+        return _DOMAIN_ALIASES[cleaned]
+    if cleaned in _VALID_DOMAINS:
+        return cleaned  # type: ignore[return-value]
+    return None
+
+
+def normalize_domains(
+    raw_domains: list[str] | tuple[str, ...] | None = None,
+    *,
+    fallback_theme: str | None = None,
+    max_items: int = 2,
+) -> list[FeedDomain]:
+    """Normalize 1-2 canonical domains with pure lookup and legacy visual_theme fallback."""
+    out: list[FeedDomain] = []
+    seen: set[str] = set()
+    for item in raw_domains or ():
+        slug = normalize_domain_slug(str(item))
+        if slug and slug not in seen:
+            seen.add(slug)
+            out.append(slug)
+            if len(out) >= max_items:
+                break
+    if len(out) > 1 and "other" in out:
+        out = [d for d in out if d != "other"]
+    if not out and fallback_theme:
+        fb = normalize_domain_slug(fallback_theme)
+        if fb:
+            out.append(fb)
+    if not out:
+        out.append("other")
+    return out[:max_items]
+
+
+def primary_visual_theme(
+    domains: list[str] | tuple[str, ...] | None = None,
+    *,
+    fallback: str = "editorial",
+) -> VisualTheme:
+    """Derive a valid VisualTheme deterministically from canonical domains (zero regex)."""
+    for item in domains or ():
+        slug = normalize_domain_slug(str(item))
+        if slug and slug in _VALID_VISUAL_THEMES:
+            return slug  # type: ignore[return-value]
+    cleaned_fb = (fallback or "").strip().lower()
+    if cleaned_fb in _VALID_VISUAL_THEMES:
+        return cleaned_fb  # type: ignore[return-value]
+    return "editorial"
+
+
+def domain_label(slug: str) -> str:
+    """Return the human-readable label for a canonical domain slug."""
+    norm = normalize_domain_slug(slug)
+    return DOMAIN_LABELS.get(norm or "other", "Other")
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -709,31 +575,6 @@ def _is_corporate_author(author: str) -> bool:
     if not tokens:
         return False
     return any(tok in _CORPORATE_AUTHOR_WORDS for tok in tokens)
-
-
-def infer_visual_theme(
-    topics: list[str], text: str = "", *, title: str = ""
-) -> VisualTheme:
-    """Pick an editorial visual theme using word-boundary regexes.
-
-    Paper title and extracted topics carry 2x weight relative to claim text so a
-    paper's domain is not overridden by incidental words in a single finding.
-    """
-    primary = " ".join([*(topics or []), title or ""])
-    secondary = text or ""
-    best_theme: VisualTheme = "editorial"
-    best_score = 0
-    for theme, patterns in _COMPILED_THEME_PATTERNS:
-        score = 0
-        for pat in patterns:
-            if pat.search(primary):
-                score += 2
-            elif secondary and pat.search(secondary):
-                score += 1
-        if score > best_score:
-            best_score = score
-            best_theme = theme
-    return best_theme
 
 
 def format_short_citation(
@@ -1210,6 +1051,7 @@ class PaperFact(BaseModel):
     evidence_quote: str = ""
     citation_pages: list[int] = Field(default_factory=list)
     topics: list[str] = Field(default_factory=list)
+    domains: list[FeedDomain] = Field(default_factory=list)
     visual_asset_id: str | None = None
     visual_theme: VisualTheme = "editorial"
     verification_status: FactVerificationStatus = "unverified"
@@ -1246,6 +1088,22 @@ class PaperFact(BaseModel):
     def _v_design(cls, value: object) -> str:
         return _normalize_study_design(value)
 
+    @field_validator("domains", mode="before")
+    @classmethod
+    def _v_domains(cls, value: object) -> list[FeedDomain]:
+        if not isinstance(value, (list, tuple)):
+            return []
+        out: list[FeedDomain] = []
+        seen: set[str] = set()
+        for item in value:
+            slug = normalize_domain_slug(str(item))
+            if slug and slug not in seen:
+                seen.add(slug)
+                out.append(slug)
+                if len(out) >= 2:
+                    break
+        return out
+
     @field_validator("evidence_rating", mode="before")
     @classmethod
     def _v_rating(cls, value: object) -> int:
@@ -1258,6 +1116,8 @@ class PaperFact(BaseModel):
     def get_match_slugs(self) -> frozenset[str]:
         if self._cached_slugs is None:
             slugs = {normalize_topic_slug(t) for t in self.topics}
+            for d in self.domains:
+                slugs.add(normalize_topic_slug(d))
             slugs.add(normalize_topic_slug(self.visual_theme))
             slugs.discard("")
             self._cached_slugs = frozenset(slugs)
@@ -1273,22 +1133,14 @@ class PaperFact(BaseModel):
         return self._cached_tokens
 
     def ensure_defaults(self) -> PaperFact:
-        """Normalize derived display fields like study_design_label, provenance, glossary, and visual_theme."""
+        """Normalize derived display fields, canonical domains, and visual_theme (zero regex)."""
         if self._defaults_ensured:
             return self
         design_label = self.study_design_label.strip() or STUDY_DESIGN_LABELS.get(
             self.study_design, "Research Study"
         )
-        has_signal_text = bool(
-            any(t.strip() for t in self.topics)
-            or self.paper_title.strip()
-            or self.claim_text.strip()
-        )
-        theme = (
-            infer_visual_theme(self.topics, self.claim_text, title=self.paper_title)
-            if has_signal_text
-            else self.visual_theme
-        )
+        domains = normalize_domains(self.domains, fallback_theme=self.visual_theme)
+        theme = primary_visual_theme(domains, fallback=self.visual_theme)
         clean_topics: list[str] = []
         seen: set[str] = set()
         for t in self.topics:
@@ -1341,6 +1193,7 @@ class PaperFact(BaseModel):
                 "revision_note": truncate_at_word_boundary(self.revision_note, 360),
                 "reconciled_takeaway": truncate_at_word_boundary(self.reconciled_takeaway, 600),
                 "study_design_label": design_label,
+                "domains": domains,
                 "visual_theme": theme,
                 "topics": clean_topics[:8],
                 "supporting_paper_ids": supporting_ids,
@@ -1379,8 +1232,8 @@ class UserInterestProfile(BaseModel):
     updated_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
 
 
-def feed_category(theme: VisualTheme) -> FeedCategory:
-    """Group existing themes without rewriting stored facts."""
+def feed_category(theme: VisualTheme | str) -> FeedCategory:
+    """Group canonical domain/theme into legacy 4-bucket FeedCategory for backward compatibility."""
     if theme in {"nutrition", "medicine", "psychology"}:
         return "health"
     if theme == "ai":
@@ -1388,6 +1241,55 @@ def feed_category(theme: VisualTheme) -> FeedCategory:
     if theme == "neuroscience":
         return "neuroscience"
     return "others"
+
+
+def fact_matches_category(fact: PaperFact, category: FeedCategory) -> bool:
+    """Return True if any of the fact's canonical domains (or visual_theme) maps to ``category``."""
+    domains = fact.domains or normalize_domains(None, fallback_theme=fact.visual_theme)
+    return any(feed_category(d) == category for d in domains)
+
+
+class FeedDomainCount(BaseModel):
+    """Domain pill metadata returned in GET /api/feed for dynamic filter rendering."""
+
+    slug: FeedDomain
+    label: str
+    count: int = 0
+
+
+def compute_available_domains(
+    facts: list[PaperFact],
+    *,
+    include_unverified: bool = False,
+    include_superseded: bool = False,
+) -> list[FeedDomainCount]:
+    """Count visible facts per canonical domain, sorted by count descending with 'other' last."""
+    counts: dict[str, int] = {}
+    for raw_fact in facts:
+        fact = raw_fact.ensure_defaults()
+        if fact.verification_status == "rejected":
+            continue
+        if not include_unverified and fact.verification_status != "verified":
+            continue
+        if fact.fact_status == "superseded" and not include_superseded:
+            continue
+        for dom in fact.domains:
+            counts[dom] = counts.get(dom, 0) + 1
+
+    order_index = {slug: idx for idx, (slug, _) in enumerate(CANONICAL_DOMAINS)}
+    items = [
+        FeedDomainCount(slug=slug, label=DOMAIN_LABELS[slug], count=counts[slug])
+        for slug, _ in CANONICAL_DOMAINS
+        if counts.get(slug, 0) > 0
+    ]
+    items.sort(
+        key=lambda item: (
+            1 if item.slug == "other" else 0,
+            -item.count,
+            order_index.get(item.slug, 999),
+        )
+    )
+    return items
 
 
 class FeedFactCard(PaperFact):
@@ -1403,7 +1305,7 @@ class FeedFactCard(PaperFact):
     @computed_field
     @property
     def category(self) -> FeedCategory:
-        return feed_category(self.visual_theme)
+        return feed_category(self.domains[0] if self.domains else self.visual_theme)
 
 
 class FeedResponse(BaseModel):
@@ -1411,6 +1313,7 @@ class FeedResponse(BaseModel):
 
     items: list[FeedFactCard] = Field(default_factory=list)
     profile: UserInterestProfile = Field(default_factory=UserInterestProfile)
+    available_domains: list[FeedDomainCount] = Field(default_factory=list)
     total_verified_facts: int = 0
     papers_total: int = 0
     papers_with_facts: int = 0
@@ -1531,6 +1434,7 @@ def rank_feed_facts(
     facts: list[PaperFact],
     profile: UserInterestProfile,
     *,
+    domain: str | None = None,
     category: FeedCategory | None = None,
     topic_filter: str | None = None,
     query: str | None = None,
@@ -1546,11 +1450,17 @@ def rank_feed_facts(
     liked_set = set(profile.liked_fact_ids)
     dismissed_set = set(profile.dismissed_fact_ids)
     muted_slugs = {i.slug for i in profile.interests if i.muted}
+    raw_domain = (domain or "").strip().lower()
+    domain_filter = normalize_domain_slug(raw_domain) if raw_domain and raw_domain != "all" else None
+    has_invalid_domain = bool(raw_domain and raw_domain != "all" and domain_filter is None)
     filter_slug = normalize_topic_slug(topic_filter or "")
     filter_tokens = _tokenize_for_match(topic_filter or "") if filter_slug else set()
     cleaned_query = " ".join((query or "").split())
 
-    # Precompute active interest weights and token sets once per request (avoids O(N*M) regex work).
+    if has_invalid_domain:
+        return []
+
+    # Precompute active interest weights and token sets once per request.
     active_interest_specs: list[tuple[str, str, float, set[str]]] = []
     for interest in profile.interests:
         if interest.muted:
@@ -1573,7 +1483,9 @@ def rank_feed_facts(
     scored: list[tuple[float, int, PaperFact, list[str]]] = []
     for raw_fact in facts:
         fact = raw_fact.ensure_defaults()
-        if category and feed_category(fact.visual_theme) != category:
+        if domain_filter and domain_filter not in fact.domains:
+            continue
+        if category and not fact_matches_category(fact, category):
             continue
         fid = fact.fact_id
         if fid in dismissed_set and not saved_only:
