@@ -1410,6 +1410,15 @@
   background: #f6f9fb;
 }
 
+.queue-node-card.crawl {
+  border-color: #7c4d21;
+}
+
+.queue-node-card.crawl.active {
+  background: #fdf9f4;
+  box-shadow: 0 0 0 2px rgba(124, 77, 33, 0.2);
+}
+
 .queue-node-card.dlq {
   border-color: #8e2c32;
 }
@@ -1433,6 +1442,11 @@
   border-radius: 6px;
   background: #eff3f6;
   color: #274059;
+}
+
+.queue-service-tag.crawl {
+  background: #f9efe4;
+  color: #7c4d21;
 }
 
 .queue-service-tag.dlq {

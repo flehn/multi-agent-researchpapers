@@ -58,7 +58,16 @@ export function MessageQueuesPage({ accessToken }: Props) {
     null;
 
   const mainQueue = queues.find((q) => q.queue_id === "ingestion_queue");
+  const crawlQueue = queues.find((q) => q.queue_id === "reference_crawl_queue");
   const dlqQueue = queues.find((q) => q.queue_id === "ingestion_dlq");
+
+  const extractMaxConcurrency = (note?: string | null): string | null => {
+    if (!note) return null;
+    const m = note.match(/max_concurrency=(\d+)/);
+    return m ? m[1] : null;
+  };
+  const mainConcurrency = extractMaxConcurrency(mainQueue?.concurrency_note) ?? "3";
+  const crawlConcurrency = extractMaxConcurrency(crawlQueue?.concurrency_note) ?? "2";
 
   return (
     <div className="admin-queues-page">
@@ -67,9 +76,9 @@ export function MessageQueuesPage({ accessToken }: Props) {
           <span className="admin-kicker">Messaging Infrastructure · SQS, DLQ &amp; Pub/Sub Audit</span>
           <h2>Message Queues &amp; Async Event Flow</h2>
           <p className="muted">
-            Live topology of all provisioned queues (SQS, DLQ) and messaging services (SNS,
-            EventBridge, DynamoDB Streams), including queue depths, timeout invariants, and every
-            event schema carried across the platform.
+            Live topology of all provisioned queues (fast-lane SQS, dedicated reference-crawl SQS,
+            and shared DLQ) and messaging services (SNS, EventBridge, DynamoDB Streams), including
+            queue depths, timeout invariants, and every event schema carried across the platform.
           </p>
         </div>
         <div className="admin-header-actions">
@@ -113,23 +122,23 @@ export function MessageQueuesPage({ accessToken }: Props) {
               <div className="queue-flow-col">
                 <span className="queue-flow-kicker">Producers</span>
                 <div className="queue-flow-box">
-                  <strong>Edge BFF (ECS Fargate)</strong>
+                  <strong>Edge BFF (Rust Lambda)</strong>
                   <span>/papers/ingest-async, /ingest-batch, /crawl-references</span>
                 </div>
                 <div className="queue-flow-box">
                   <strong>AgentCore Runtime</strong>
-                  <span>enqueue_paper_downloads, extract_facts, cross_paper_synthesis</span>
+                  <span>enqueue_paper_downloads, extract_facts, cross_paper_synthesis, challenge_facts</span>
                 </div>
                 <div className="queue-flow-box">
                   <strong>Worker Self Fan-Out</strong>
-                  <span>Staggered acquire_paper &amp; next-hop crawl_references</span>
+                  <span>Staggered acquire_paper &amp; next-hop crawl_references → Crawl Queue</span>
                 </div>
               </div>
 
               <div className="queue-flow-arrow" aria-hidden="true">→</div>
 
               <div className="queue-flow-col center">
-                <span className="queue-flow-kicker">Primary Queue (Amazon SQS)</span>
+                <span className="queue-flow-kicker">SQS Queues (Fast Lane + Reference Crawl Lane)</span>
                 {mainQueue && (
                   <button
                     type="button"
@@ -141,7 +150,9 @@ export function MessageQueuesPage({ accessToken }: Props) {
                     onClick={() => setSelectedQueueId("ingestion_queue")}
                   >
                     <div className="queue-node-top">
-                      <span className="queue-service-tag sqs">SQS Standard</span>
+                      <span className="queue-service-tag sqs">
+                        SQS Fast Lane · {mainConcurrency} Workers
+                      </span>
                       <span className={`queue-status-pill ${mainQueue.status}`}>
                         {mainQueue.status === "active" ? "Active" : "Local Mode"}
                       </span>
@@ -162,14 +173,62 @@ export function MessageQueuesPage({ accessToken }: Props) {
                       </div>
                     </div>
                     <span className="queue-node-foot">
-                      4 event types · Visibility {mainQueue.configured_visibility_timeout_s ?? 360}s ·
-                      Retention {formatRetention(mainQueue.live_metrics.retention_period_s, mainQueue.configured_retention_days)}
+                      {mainQueue.event_types.length} event types · Visibility{" "}
+                      {mainQueue.configured_visibility_timeout_s ?? 360}s · Retention{" "}
+                      {formatRetention(
+                        mainQueue.live_metrics.retention_period_s,
+                        mainQueue.configured_retention_days
+                      )}
+                    </span>
+                  </button>
+                )}
+
+                {crawlQueue && (
+                  <button
+                    type="button"
+                    className={
+                      selectedQueue?.queue_id === "reference_crawl_queue"
+                        ? "queue-node-card crawl active"
+                        : "queue-node-card crawl"
+                    }
+                    onClick={() => setSelectedQueueId("reference_crawl_queue")}
+                  >
+                    <div className="queue-node-top">
+                      <span className="queue-service-tag crawl">
+                        SQS Crawl Lane · {crawlConcurrency} Workers
+                      </span>
+                      <span className={`queue-status-pill ${crawlQueue.status}`}>
+                        {crawlQueue.status === "active" ? "Active" : "Local Mode"}
+                      </span>
+                    </div>
+                    <strong>{crawlQueue.name}</strong>
+                    <div className="queue-metrics-mini">
+                      <div>
+                        <span>Visible</span>
+                        <strong>{crawlQueue.live_metrics.messages_visible ?? "—"}</strong>
+                      </div>
+                      <div>
+                        <span>In-Flight</span>
+                        <strong>{crawlQueue.live_metrics.messages_in_flight ?? "—"}</strong>
+                      </div>
+                      <div>
+                        <span>Delayed</span>
+                        <strong>{crawlQueue.live_metrics.messages_delayed ?? "—"}</strong>
+                      </div>
+                    </div>
+                    <span className="queue-node-foot">
+                      Unlimited pending crawls · Visibility{" "}
+                      {crawlQueue.configured_visibility_timeout_s ?? 360}s · Retention{" "}
+                      {formatRetention(
+                        crawlQueue.live_metrics.retention_period_s,
+                        crawlQueue.configured_retention_days
+                      )}
                     </span>
                   </button>
                 )}
 
                 <div className="queue-dlq-branch">
-                  <span className="queue-dlq-arrow">↳ Redrive after 3 failed receives</span>
+                  <span className="queue-dlq-arrow">↳ Shared redrive after 3 failed receives</span>
                   {dlqQueue && (
                     <button
                       type="button"
@@ -209,11 +268,13 @@ export function MessageQueuesPage({ accessToken }: Props) {
                 <span className="queue-flow-kicker">Consumer &amp; Execution</span>
                 <div className="queue-flow-box consumer">
                   <strong>Batch Ingestion Worker (Lambda)</strong>
-                  <span>batch_size=1 · max_concurrency=10 · partial batch failures</span>
+                  <span>
+                    batch_size=1 · {mainConcurrency} fast-lane + {crawlConcurrency} crawl workers · partial batch failures
+                  </span>
                 </div>
                 <div className="queue-flow-box">
                   <strong>AgentCore Runtime Actions</strong>
-                  <span>acquire_paper · crawl_references · extract_facts · cross_paper_synthesis</span>
+                  <span>acquire_paper · crawl_references · extract_facts · cross_paper_synthesis · challenge_facts</span>
                 </div>
                 <div className="queue-flow-box">
                   <strong>Idempotency State (DynamoDB)</strong>
