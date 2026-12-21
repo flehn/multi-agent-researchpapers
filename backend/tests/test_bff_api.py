@@ -1115,6 +1115,8 @@ def test_bff_active_crawl_cap_defaults_auto_crawl_override_and_config(
             "max_refs_per_paper": 200,
             "max_active_jobs_per_user": 2,
             "max_active_jobs_global": 3,
+            "worker_max_concurrency": 2,
+            "unlimited_pending_jobs": False,
         }
         assert cfg["storage_and_sessions"]["search_engine_backend"] == "qdrant"
         assert "reranker_provider" not in cfg["storage_and_sessions"]

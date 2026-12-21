@@ -19,7 +19,9 @@ pub struct BffConfig {
 
     pub ingestion_queue_url: String,
     pub ingestion_dlq_url: String,
+    pub reference_crawl_queue_url: String,
     pub async_ingestion_max_concurrency: usize,
+    pub crawl_worker_max_concurrency: usize,
     pub auto_crawl_references: bool,
     pub crawl_max_depth: i64,
     pub crawl_max_papers: i64,
@@ -141,12 +143,21 @@ fn env_csv(key: &str) -> Vec<String> {
 
 impl BffConfig {
     pub fn from_env() -> Self {
-        let crawl_per_user = env_usize("CRAWL_MAX_ACTIVE_JOBS", 2).max(1);
-        let crawl_global = env_usize(
-            "CRAWL_MAX_ACTIVE_JOBS_GLOBAL",
-            (crawl_per_user + 1).max(3),
-        )
-        .max(crawl_per_user);
+        // 0 = unlimited pending crawl jobs (queued in dedicated SQS queue, drained by bounded workers).
+        let crawl_per_user = env_usize("CRAWL_MAX_ACTIVE_JOBS", 0);
+        let crawl_global = if let Ok(raw) = env::var("CRAWL_MAX_ACTIVE_JOBS_GLOBAL")
+            && let Ok(parsed) = raw.trim().parse::<usize>()
+        {
+            if crawl_per_user > 0 && parsed > 0 {
+                parsed.max(crawl_per_user)
+            } else {
+                parsed
+            }
+        } else if crawl_per_user == 0 {
+            0
+        } else {
+            (crawl_per_user + 1).max(3)
+        };
 
         let nemotron_api_key = env_str("OPENROUTER_API_KEY", "");
         let nemotron_api_key = if nemotron_api_key.is_empty() {
@@ -178,7 +189,9 @@ impl BffConfig {
 
             ingestion_queue_url: env_str("INGESTION_QUEUE_URL", ""),
             ingestion_dlq_url: env_str("INGESTION_DLQ_URL", ""),
-            async_ingestion_max_concurrency: env_usize("ASYNC_INGESTION_MAX_CONCURRENCY", 10),
+            reference_crawl_queue_url: env_str("REFERENCE_CRAWL_QUEUE_URL", ""),
+            async_ingestion_max_concurrency: env_usize("ASYNC_INGESTION_MAX_CONCURRENCY", 3),
+            crawl_worker_max_concurrency: env_usize("CRAWL_WORKER_MAX_CONCURRENCY", 2).clamp(2, 50),
             auto_crawl_references: env_bool("AUTO_CRAWL_REFERENCES", true),
             crawl_max_depth: env_i64("CRAWL_MAX_DEPTH", 1).clamp(1, 6),
             crawl_max_papers: env_i64("CRAWL_MAX_PAPERS", 200).clamp(1, 500),

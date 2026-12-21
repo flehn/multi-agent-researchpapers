@@ -78,7 +78,7 @@ async fn main() {
     } else {
         Some(CognitoClient::new(&shared_aws))
     };
-    let sqs = if cfg.ingestion_queue_url.is_empty() {
+    let sqs = if cfg.ingestion_queue_url.is_empty() && cfg.reference_crawl_queue_url.is_empty() {
         None
     } else {
         Some(SqsClient::new(&shared_aws))

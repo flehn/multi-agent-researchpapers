@@ -179,12 +179,15 @@ fn schema_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn build_message_queues_overview(
     environment: &str,
     aws_region: &str,
     ingestion_queue_url: &str,
     ingestion_dlq_url: &str,
+    reference_crawl_queue_url: &str,
     max_concurrency: usize,
+    crawl_max_concurrency: usize,
     sqs_client: Option<&SqsClient>,
     sessions: &SessionsClient,
 ) -> MessageQueuesOverviewResponse {
@@ -194,13 +197,22 @@ pub async fn build_message_queues_overview(
     };
     let prefix = format!("paper-qa-{env_label}");
     let main_url = ingestion_queue_url.trim().to_string();
+    let crawl_url = reference_crawl_queue_url.trim().to_string();
     let dlq_url = derive_dlq_url(&main_url, ingestion_dlq_url);
     let is_sqs_active = !main_url.is_empty();
+    let is_crawl_sqs_active = !crawl_url.is_empty();
 
-    let (main_metrics, dlq_metrics) = tokio::join!(
+    let (main_metrics, crawl_metrics, dlq_metrics) = tokio::join!(
         async {
             if is_sqs_active {
                 read_sqs_attributes(sqs_client, &main_url).await
+            } else {
+                QueueLiveMetrics::default()
+            }
+        },
+        async {
+            if is_crawl_sqs_active {
+                read_sqs_attributes(sqs_client, &crawl_url).await
             } else {
                 QueueLiveMetrics::default()
             }
@@ -219,12 +231,11 @@ pub async fn build_message_queues_overview(
     let main_events = vec![
         QueueEventTypeSpec {
             task_type: "acquire_paper".into(),
-            display_name: "Acquire & Ingest Paper".into(),
-            description: "Downloads, verifies Page 1 via Gemini Decision 2, parses PDF/text, chunks & embeds into Qdrant Cloud + DynamoDB + S3, and saves a single research paper. Used for single async uploads/links, reading-list batch items, and recursive citation-crawl hops.".into(),
+            display_name: "Acquire & Ingest Paper (Fast Lane)".into(),
+            description: "Downloads, verifies Page 1 via Gemini Decision 2, parses PDF/text, chunks & embeds into Qdrant Cloud + DynamoDB + S3, and saves a single research paper for direct async uploads/links and reading-list batch items without waiting behind long reference-crawl backlogs.".into(),
             producers: vec![
                 "Edge BFF (Rust Lambda — /papers/ingest-async, /papers/ingest-batch)".into(),
                 "AgentCore Runtime (enqueue_paper_downloads tool)".into(),
-                "Batch Ingestion Worker Lambda (staggered 12s fan-out from crawl_references)".into(),
             ],
             consumer: worker_name.clone(),
             target_agent: "paper_download_agent".into(),
@@ -232,8 +243,8 @@ pub async fn build_message_queues_overview(
             idempotency: "O(1) library duplicate check (DOI/arXiv/title) + conditional DynamoDB ITEM# status update + atomic active_count release on failed/rejected/paywalled/duplicate terminal states.".into(),
             retry_policy: "Transient AWS/LLM throttling errors return batchItemFailures for SQS retry (up to 3 receives before DLQ). Non-transient paper failures mark the job item failed and ack the message.".into(),
             chains_to: vec![
-                "crawl_references (when depth < max_depth)".into(),
-                "extract_facts (on newly saved paper)".into(),
+                "extract_facts (on newly saved paper via ingestion_queue)".into(),
+                "crawl_references (when depth < max_depth via reference_crawl_queue)".into(),
             ],
             payload_schema: schema_map(&[
                 ("task_type", "\"acquire_paper\""),
@@ -244,33 +255,8 @@ pub async fn build_message_queues_overview(
                 ("title", "string (paper title)"),
                 ("authors", "string (optional authors)"),
                 ("doi", "string (optional DOI)"),
-                ("depth", "int (0 for seed/batch, 1..N for crawled refs)"),
-                ("job_type", "\"batch_download\" | \"reference_crawl\""),
-            ]),
-        },
-        QueueEventTypeSpec {
-            task_type: "crawl_references".into(),
-            display_name: "Crawl Paper References".into(),
-            description: "Extracts cited papers from a newly ingested seed paper using reference_crawler_agent, filters out papers already in the shared library, atomically deduplicates against BATCHJOB_DEDUP#<job_id>, reserves active_count budget slots, persists ITEM# rows, and fans out staggered acquire_paper SQS messages.".into(),
-            producers: vec![
-                "Edge BFF (auto-crawl after paper upload/link, or manual /papers/{id}/crawl-references)".into(),
-                "Batch Ingestion Worker Lambda (next hop after acquire_paper saves a paper at depth < max_depth)".into(),
-            ],
-            consumer: worker_name.clone(),
-            target_agent: "reference_crawler_agent".into(),
-            target_action: "crawl_references".into(),
-            idempotency: "Atomic claim via PK=BATCHJOB_CRAWLED#<job_id> (ConditionExpression: attribute_not_exists) + PK=BATCHJOB_DEDUP#<job_id> per normalized DOI/arXiv/URL/title + cancellation/budget short-circuit.".into(),
-            retry_policy: "Releases claim on transient failures so SQS retry can re-run cleanly; marks skipped on cancelled/budget-exhausted jobs; max 3 receives before DLQ.".into(),
-            chains_to: vec!["acquire_paper (1 staggered SQS message per newly discovered paper)".into()],
-            payload_schema: schema_map(&[
-                ("task_type", "\"crawl_references\""),
-                ("job_id", "string (BatchIngestionJob ID)"),
-                ("paper_id", "string (seed paper ID)"),
-                ("user_id", "string (Cognito sub)"),
-                ("depth", "int (current hop depth)"),
-                ("max_depth", "int (configured hop cap, default 1)"),
-                ("max_papers", "int (job paper budget, default 200)"),
-                ("max_refs_per_paper", "int (per-paper ref cap, default 200)"),
+                ("depth", "int (0 for seed/batch)"),
+                ("job_type", "\"batch_download\""),
             ]),
         },
         QueueEventTypeSpec {
@@ -341,11 +327,71 @@ pub async fn build_message_queues_overview(
         },
     ];
 
+    let crawl_events = vec![
+        QueueEventTypeSpec {
+            task_type: "crawl_references".into(),
+            display_name: "Crawl Paper References".into(),
+            description: "Extracts cited papers from a newly ingested seed paper using reference_crawler_agent, filters out papers already in the shared library, atomically deduplicates against BATCHJOB_DEDUP#<job_id>, reserves active_count budget slots, persists ITEM# rows, and fans out staggered acquire_paper messages onto this dedicated crawl queue. Unlimited crawl jobs can be queued without skipping.".into(),
+            producers: vec![
+                "Edge BFF (auto-crawl after paper upload/link, or manual /papers/{id}/crawl-references)".into(),
+                "Batch Ingestion Worker Lambda (next hop after acquire_paper saves a paper at depth < max_depth)".into(),
+            ],
+            consumer: worker_name.clone(),
+            target_agent: "reference_crawler_agent".into(),
+            target_action: "crawl_references".into(),
+            idempotency: "Atomic claim via PK=BATCHJOB_CRAWLED#<job_id> (ConditionExpression: attribute_not_exists) + PK=BATCHJOB_DEDUP#<job_id> per normalized DOI/arXiv/URL/title + cancellation/budget short-circuit.".into(),
+            retry_policy: "Releases claim on transient failures so SQS retry can re-run cleanly; marks skipped on cancelled/budget-exhausted jobs; max 3 receives before shared DLQ.".into(),
+            chains_to: vec!["acquire_paper (1 staggered message on reference_crawl_queue per newly discovered paper)".into()],
+            payload_schema: schema_map(&[
+                ("task_type", "\"crawl_references\""),
+                ("job_id", "string (BatchIngestionJob ID)"),
+                ("paper_id", "string (seed paper ID)"),
+                ("user_id", "string (Cognito sub)"),
+                ("depth", "int (current hop depth)"),
+                ("max_depth", "int (configured hop cap, default 1)"),
+                ("max_papers", "int (job paper budget, default 200)"),
+                ("max_refs_per_paper", "int (per-paper ref cap, default 200)"),
+            ]),
+        },
+        QueueEventTypeSpec {
+            task_type: "acquire_paper".into(),
+            display_name: "Acquire Crawled Reference Paper".into(),
+            description: "Downloads, verifies Page 1 via Gemini Decision 2, parses PDF/text, chunks & embeds into Qdrant Cloud + DynamoDB + S3 for a paper discovered by crawl_references. Runs on the dedicated 2-worker crawl lane so deep backlogs never block fast-lane fact extraction or new uploads.".into(),
+            producers: vec![
+                "Batch Ingestion Worker Lambda (staggered 12s fan-out from crawl_references)".into(),
+            ],
+            consumer: worker_name.clone(),
+            target_agent: "paper_download_agent".into(),
+            target_action: "acquire_paper".into(),
+            idempotency: "O(1) library duplicate check (DOI/arXiv/title) + conditional DynamoDB ITEM# status update + atomic active_count release on failed/rejected/paywalled/duplicate terminal states.".into(),
+            retry_policy: "Transient AWS/LLM throttling errors return batchItemFailures for SQS retry (up to 3 receives before shared DLQ). Non-transient paper failures mark the job item failed and ack the message.".into(),
+            chains_to: vec![
+                "crawl_references (when depth < max_depth on reference_crawl_queue)".into(),
+                "extract_facts (on newly saved paper via fast-lane ingestion_queue)".into(),
+            ],
+            payload_schema: schema_map(&[
+                ("task_type", "\"acquire_paper\""),
+                ("job_id", "string (BatchIngestionJob ID)"),
+                ("item_id", "string (BatchPaperItem ID)"),
+                ("user_id", "string (Cognito sub)"),
+                ("url", "string (optional PDF or landing URL)"),
+                ("title", "string (paper title)"),
+                ("authors", "string (optional authors)"),
+                ("doi", "string (optional DOI)"),
+                ("depth", "int (1..N for crawled references)"),
+                ("job_type", "\"reference_crawl\""),
+            ]),
+        },
+    ];
+
     let dlq_events = vec![QueueEventTypeSpec {
         task_type: "dead_letter_message".into(),
-        display_name: "Failed Ingestion / Worker Message (3+ Retries)".into(),
-        description: "Any SQS message from the primary ingestion queue (acquire_paper, crawl_references, extract_facts, cross_paper_synthesis, or challenge_facts) that failed processing 3 consecutive times (for example due to persistent downstream outage, malformed payload, or repeated Lambda timeouts). Retained for 14 days for forensic inspection and replay.".into(),
-        producers: vec![format!("Amazon SQS Redrive Policy ({prefix}-ingestion-queue after maxReceiveCount=3)")],
+        display_name: "Failed Ingestion / Crawl Message (3+ Retries)".into(),
+        description: "Any SQS message from the fast-lane ingestion queue or dedicated reference crawl queue (acquire_paper, crawl_references, extract_facts, cross_paper_synthesis, or challenge_facts) that failed processing 3 consecutive times (for example due to persistent downstream outage, malformed payload, or repeated Lambda timeouts). Retained for 14 days for forensic inspection and replay.".into(),
+        producers: vec![
+            format!("Amazon SQS Redrive Policy ({prefix}-ingestion-queue after maxReceiveCount=3)"),
+            format!("Amazon SQS Redrive Policy ({prefix}-reference-crawl-queue after maxReceiveCount=3)"),
+        ],
         consumer: "Manual operator inspection / redrive (no automated consumer)".into(),
         target_agent: "n/a".into(),
         target_action: "n/a".into(),
@@ -365,7 +411,7 @@ pub async fn build_message_queues_overview(
             service: "SQS".into(),
             kind: "sqs_standard".into(),
             status: if is_sqs_active { "active" } else { "local_fallback" }.into(),
-            description: "Primary asynchronous work queue decoupling long-running and fan-out paper tasks (single-paper downloads, reading-list batches, recursive reference crawls, async fact extraction, and cross-paper synthesis) from user HTTP/SSE requests.".into(),
+            description: "Fast-lane asynchronous work queue for single-paper uploads/links, reading-list batches, async fact extraction, cross-paper synthesis, and adversarial fact challenges — isolated from reference-crawl backlogs.".into(),
             queue_url: main_url,
             encryption: "SQS-managed SSE + HTTPS enforced (enforce_ssl=True)".into(),
             configured_visibility_timeout_s: Some(360),
@@ -375,27 +421,52 @@ pub async fn build_message_queues_overview(
             producers: vec![
                 "Edge BFF (Rust Lambda)".into(),
                 "AgentCore Runtime (paper_agent / tools)".into(),
-                worker_name.clone(),
+                "Fact Challenge Delta Sweeper Lambda".into(),
             ],
-            consumers: vec![worker_name],
+            consumers: vec![worker_name.clone()],
             concurrency_note: format!("EventSourceMapping: batch_size=1, max_concurrency={max_concurrency}, report_batch_item_failures=True (partial batch retry)."),
             event_types: main_events,
             live_metrics: main_metrics,
+        },
+        MessageQueueSpec {
+            queue_id: "reference_crawl_queue".into(),
+            name: format!("{prefix}-reference-crawl-queue"),
+            service: "SQS".into(),
+            kind: "sqs_standard".into(),
+            status: if is_crawl_sqs_active { "active" } else { "local_fallback" }.into(),
+            description: format!("Dedicated unbounded backlog queue for reference-crawl jobs and crawl-discovered paper acquisitions. Accepts unlimited pending crawl jobs (14-day retention) and drains them steadily through {crawl_max_concurrency} concurrent Lambda workers without starving fast-lane ingestion or fact extraction."),
+            queue_url: crawl_url,
+            encryption: "SQS-managed SSE + HTTPS enforced (enforce_ssl=True)".into(),
+            configured_visibility_timeout_s: Some(360),
+            configured_retention_days: Some(14),
+            configured_max_receive_count: Some(3),
+            dlq_id: Some("ingestion_dlq".into()),
+            producers: vec![
+                "Edge BFF (auto-crawl & manual /papers/{id}/crawl-references)".into(),
+                worker_name.clone(),
+            ],
+            consumers: vec![worker_name],
+            concurrency_note: format!("EventSourceMapping: batch_size=1, max_concurrency={crawl_max_concurrency}, report_batch_item_failures=True — unlimited pending jobs queued in SQS (14-day retention)."),
+            event_types: crawl_events,
+            live_metrics: crawl_metrics,
         },
         MessageQueueSpec {
             queue_id: "ingestion_dlq".into(),
             name: format!("{prefix}-ingestion-dlq"),
             service: "SQS".into(),
             kind: "sqs_dlq".into(),
-            status: if is_sqs_active { "active" } else { "local_fallback" }.into(),
-            description: "Dead-Letter Queue capturing any ingestion, crawl, fact-extraction, or synthesis message that failed 3 consecutive processing attempts. Monitors for retry storms and allows safe manual replay after root-cause fixes.".into(),
+            status: if is_sqs_active || is_crawl_sqs_active { "active" } else { "local_fallback" }.into(),
+            description: "Shared Dead-Letter Queue capturing any fast-lane ingestion or reference-crawl message that failed 3 consecutive processing attempts. Monitors for retry storms and allows safe manual replay after root-cause fixes.".into(),
             queue_url: dlq_url,
             encryption: "SQS-managed SSE + HTTPS enforced (enforce_ssl=True)".into(),
             configured_visibility_timeout_s: None,
             configured_retention_days: Some(14),
             configured_max_receive_count: None,
             dlq_id: None,
-            producers: vec![format!("Redrive policy from {prefix}-ingestion-queue (maxReceiveCount=3)")],
+            producers: vec![
+                format!("Redrive policy from {prefix}-ingestion-queue (maxReceiveCount=3)"),
+                format!("Redrive policy from {prefix}-reference-crawl-queue (maxReceiveCount=3)"),
+            ],
             consumers: vec!["Operator inspection & redrive (no automated consumer)".into()],
             concurrency_note: "Zero automated polling; zero idle compute cost.".into(),
             event_types: dlq_events,

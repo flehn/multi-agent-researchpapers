@@ -93,6 +93,23 @@ class _FakeSqsClient:
                     "QueueArn": "arn:aws:sqs:eu-north-1:123456789012:paper-qa-prod-ingestion-dlq",
                 }
             }
+        if QueueUrl.endswith("-reference-crawl-queue"):
+            return {
+                "Attributes": {
+                    "ApproximateNumberOfMessages": "125",
+                    "ApproximateNumberOfMessagesNotVisible": "2",
+                    "ApproximateNumberOfMessagesDelayed": "14",
+                    "VisibilityTimeout": "360",
+                    "MessageRetentionPeriod": "1209600",
+                    "RedrivePolicy": json.dumps(
+                        {
+                            "deadLetterTargetArn": "arn:aws:sqs:eu-north-1:123456789012:paper-qa-prod-ingestion-dlq",
+                            "maxReceiveCount": 3,
+                        }
+                    ),
+                    "QueueArn": "arn:aws:sqs:eu-north-1:123456789012:paper-qa-prod-reference-crawl-queue",
+                }
+            }
         return {
             "Attributes": {
                 "ApproximateNumberOfMessages": "4",
@@ -340,6 +357,7 @@ def _sample_multi_iteration_trace() -> ExecutionTraceRecord:
 def test_admin_stealth_and_user_promotion_flow(tmp_path: Path, monkeypatch: Any) -> None:
     monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-ingestion-queue")
     monkeypatch.setenv("INGESTION_DLQ_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-ingestion-dlq")
+    monkeypatch.setenv("REFERENCE_CRAWL_QUEUE_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-reference-crawl-queue")
     monkeypatch.setenv("ENVIRONMENT", "prod")
 
     store = create_local_dynamodb_paper_store(tmp_path / "papers")
@@ -451,13 +469,20 @@ def test_admin_stealth_and_user_promotion_flow(tmp_path: Path, monkeypatch: Any)
     assert queues_by_id["ingestion_queue"]["live_metrics"]["messages_visible"] == 4
     assert queues_by_id["ingestion_queue"]["live_metrics"]["messages_in_flight"] == 2
     assert queues_by_id["ingestion_queue"]["live_metrics"]["messages_delayed"] == 3
+    assert queues_by_id["reference_crawl_queue"]["status"] == "active"
+    assert queues_by_id["reference_crawl_queue"]["live_metrics"]["messages_visible"] == 125
+    assert queues_by_id["reference_crawl_queue"]["live_metrics"]["messages_in_flight"] == 2
+    assert queues_by_id["reference_crawl_queue"]["live_metrics"]["retention_period_s"] == 1209600
     assert queues_by_id["ingestion_dlq"]["live_metrics"]["messages_visible"] == 1
     assert {ev["task_type"] for ev in queues_by_id["ingestion_queue"]["event_types"]} == {
         "acquire_paper",
-        "crawl_references",
         "extract_facts",
         "cross_paper_synthesis",
         "challenge_facts",
+    }
+    assert {ev["task_type"] for ev in queues_by_id["reference_crawl_queue"]["event_types"]} == {
+        "crawl_references",
+        "acquire_paper",
     }
     assert queues_by_id["sns_topics"]["status"] == "not_provisioned"
     assert len(q_data["timeout_chain"]) == 4

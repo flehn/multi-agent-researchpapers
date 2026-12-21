@@ -857,3 +857,58 @@ fn list_related_facts_for_paper_orders_roles_and_excludes_inactive() {
     assert_eq!(items[0]["category"], "health");
 }
 
+#[tokio::test]
+async fn queues_overview_includes_dedicated_reference_crawl_queue() {
+    let shared_aws = aws_config::defaults(BehaviorVersion::latest())
+        .region(aws_config::Region::new("eu-north-1"))
+        .load()
+        .await;
+    let ddb = DdbClient::new(&shared_aws);
+    let mut cfg = BffConfig::from_env();
+    cfg.sessions_table_name = String::new();
+    let sessions = SessionsClient::new(ddb, &cfg);
+
+    let overview = paper_qa_bff::queues::build_message_queues_overview(
+        "prod",
+        "eu-north-1",
+        "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-ingestion-queue",
+        "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-ingestion-dlq",
+        "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-reference-crawl-queue",
+        3,
+        2,
+        None,
+        &sessions,
+    )
+    .await;
+
+    assert_eq!(overview.async_mode, "sqs_lambda");
+    let crawl_q = overview
+        .queues
+        .iter()
+        .find(|q| q.queue_id == "reference_crawl_queue")
+        .expect("reference_crawl_queue should be present");
+    assert_eq!(crawl_q.name, "paper-qa-prod-reference-crawl-queue");
+    assert_eq!(crawl_q.status, "active");
+    assert_eq!(crawl_q.configured_retention_days, Some(14));
+    assert!(crawl_q.concurrency_note.contains("max_concurrency=2"));
+    let crawl_tasks: Vec<&str> = crawl_q
+        .event_types
+        .iter()
+        .map(|e| e.task_type.as_str())
+        .collect();
+    assert_eq!(crawl_tasks, vec!["crawl_references", "acquire_paper"]);
+
+    let main_q = overview
+        .queues
+        .iter()
+        .find(|q| q.queue_id == "ingestion_queue")
+        .expect("ingestion_queue should be present");
+    assert!(main_q.concurrency_note.contains("max_concurrency=3"));
+    assert!(
+        main_q
+            .event_types
+            .iter()
+            .all(|e| e.task_type != "crawl_references")
+    );
+}
+

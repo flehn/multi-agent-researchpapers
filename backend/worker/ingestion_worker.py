@@ -1035,9 +1035,11 @@ def process_record(
     agent_runtime_arn: str,
     sqs_client: Any | None = None,
     queue_url: str = "",
+    crawl_queue_url: str = "",
     catalog_table: Any | None = None,
 ) -> None:
     """Process one SQS record (``acquire_paper``, ``crawl_references``, ``extract_facts``, ``cross_paper_synthesis``, or ``challenge_facts``)."""
+    effective_crawl_queue_url = (crawl_queue_url or "").strip() or queue_url
     body = json.loads(record.get("body") or "{}")
     task_type = str(body.get("task_type") or "acquire_paper").strip()
 
@@ -1072,7 +1074,7 @@ def process_record(
             agentcore_client=agentcore_client,
             agent_runtime_arn=agent_runtime_arn,
             sqs_client=sqs_client,
-            queue_url=queue_url,
+            queue_url=effective_crawl_queue_url,
             catalog_table=catalog_table,
         )
         return
@@ -1175,7 +1177,7 @@ def process_record(
             and paper_id
             and depth < max_depth
             and sqs_client
-            and queue_url
+            and effective_crawl_queue_url
             and _job_has_remaining_budget(table, job_id, max_papers)
         ):
             next_hop_msg = json.dumps(
@@ -1193,7 +1195,7 @@ def process_record(
                     "enqueued_at_ms": int(time.time() * 1000),
                 }
             )
-            _send_sqs_messages(sqs_client, queue_url, [next_hop_msg])
+            _send_sqs_messages(sqs_client, effective_crawl_queue_url, [next_hop_msg])
     except Exception as exc:
         logger.exception("Batch ingestion worker failed for job=%s item=%s url=%s", job_id, item_id, url)
         if _is_transient_exception(exc):
@@ -1228,12 +1230,13 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
     table_name = os.environ["DYNAMODB_TABLE_NAME"]
     agent_runtime_arn = os.environ["AGENT_RUNTIME_ARN"]
     queue_url = os.environ.get("INGESTION_QUEUE_URL", "").strip()
+    crawl_queue_url = os.environ.get("REFERENCE_CRAWL_QUEUE_URL", "").strip() or queue_url
     catalog_table_name = os.environ.get("AGENT_STORAGE_TABLE_NAME", "").strip()
 
     table = _get_ddb_table(table_name, region)
     catalog_table = _get_catalog_table(catalog_table_name, region)
     agentcore_client = _get_agentcore_client(region)
-    sqs_client = _get_sqs_client(region) if queue_url else None
+    sqs_client = _get_sqs_client(region) if (queue_url or crawl_queue_url) else None
 
     batch_item_failures: list[dict[str, str]] = []
     for record in event.get("Records", []):
@@ -1246,6 +1249,7 @@ def handler(event: dict[str, Any], _context: Any = None) -> dict[str, Any]:
                 agent_runtime_arn=agent_runtime_arn,
                 sqs_client=sqs_client,
                 queue_url=queue_url,
+                crawl_queue_url=crawl_queue_url,
                 catalog_table=catalog_table,
             )
         except Exception:

@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from paper_core.batch_jobs import BatchIngestionJob, BatchPaperItem, LocalBatchJobStore
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.models import PaperDocument, PaperMetadata, PaperPage
+from paper_core.parser import parse_paper_bytes
 from paper_core.reading_list import is_reading_list_document
 from paper_core.references import candidate_dedup_keys, extract_reference_candidates
 
@@ -952,3 +953,202 @@ def test_sqs_fanout_staggers_bursts_and_retries(monkeypatch: pytest.MonkeyPatch)
     small = _Sqs()
     worker._send_sqs_messages(small, "https://q", ["a", "b"], stagger_seconds=12)
     assert all("DelaySeconds" not in e for e in small.calls[0])
+
+
+def test_unlimited_crawl_queue_and_dedicated_crawl_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CRAWL_MAX_ACTIVE_JOBS=0 allows queuing unlimited crawl jobs onto REFERENCE_CRAWL_QUEUE_URL."""
+    fast_q = "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-ingestion-queue"
+    crawl_q = "https://sqs.eu-north-1.amazonaws.com/123456789012/paper-qa-prod-reference-crawl-queue"
+    monkeypatch.setenv("INGESTION_QUEUE_URL", fast_q)
+    monkeypatch.setenv("REFERENCE_CRAWL_QUEUE_URL", crawl_q)
+    monkeypatch.setenv("CRAWL_MAX_ACTIVE_JOBS", "0")
+    monkeypatch.setenv("CRAWL_WORKER_MAX_CONCURRENCY", "2")
+    monkeypatch.delenv("CRAWL_MAX_ACTIVE_JOBS_GLOBAL", raising=False)
+
+    paper_store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    job_store = LocalBatchJobStore(tmp_path / "jobs")
+    for idx in range(6):
+        doc = parse_paper_bytes(
+            f"Sample research content for paper {idx}.".encode(),
+            filename=f"seed_{idx}.txt",
+        )
+        doc.metadata.paper_id = f"p-unbounded-{idx}"
+        doc.metadata.title = f"Unbounded Seed Paper {idx}"
+        paper_store.save(doc)
+
+    sent_records: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeSqs:
+        def send_message(self, *, QueueUrl: str, MessageBody: str) -> dict[str, str]:
+            sent_records.append((QueueUrl, json.loads(MessageBody)))
+            return {"MessageId": f"m-{len(sent_records)}"}
+
+        def send_message_batch(self, *, QueueUrl: str, Entries: list[dict[str, Any]]) -> dict[str, Any]:
+            for entry in Entries:
+                sent_records.append((QueueUrl, json.loads(entry["MessageBody"])))
+            return {"Successful": [{"Id": e["Id"]} for e in Entries], "Failed": []}
+
+    app = create_bff_app(
+        aws_region="eu-north-1",
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+        require_auth=False,
+        agentcore_client=type("R", (), {"invoke_agent_runtime": lambda self, **kw: {"response": b"{}"}})(),
+        paper_store=paper_store,
+        batch_job_store=job_store,
+        sqs_client=_FakeSqs(),
+    )
+    client = TestClient(app)
+
+    # Queue 6 concurrent crawl jobs back-to-back; none should be skipped or rate-limited (429).
+    for idx in range(6):
+        resp = client.post(
+            f"/api/papers/p-unbounded-{idx}/crawl-references",
+            json={"max_depth": 1, "max_papers": 50, "max_refs_per_paper": 50},
+        )
+        assert resp.status_code == 200, resp.text
+        job = resp.json()
+        assert job["status"] == "running"
+        assert job["max_concurrency"] == 2
+
+    assert len(sent_records) == 6
+    assert all(q_url == crawl_q for q_url, _ in sent_records)
+    assert all(msg["task_type"] == "crawl_references" for _, msg in sent_records)
+
+    # Worker fans out crawl_references -> acquire_paper AND next-hop crawl_references to crawl_queue_url.
+    worker = load_worker_module()
+
+    class _FakeTable:
+        def __init__(self) -> None:
+            self.rows: dict[tuple[str, str], dict[str, Any]] = {
+                ("BATCHJOB#crawl-route-1", "META"): {
+                    "PK": "BATCHJOB#crawl-route-1",
+                    "SK": "META",
+                    "cancelled": False,
+                    "crawled_paper_ids": [],
+                    "job_meta_json": json.dumps(
+                        {
+                            "job_id": "crawl-route-1",
+                            "job_type": "reference_crawl",
+                            "seed_paper_title": "Seed",
+                            "max_depth": 2,
+                            "max_papers": 10,
+                        }
+                    ),
+                }
+            }
+
+        def get_item(self, Key: dict[str, str]) -> dict[str, Any]:
+            row = self.rows.get((Key["PK"], Key["SK"]))
+            return {"Item": row} if row else {}
+
+        def query(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"Items": list(self.rows.values())}
+
+        def update_item(self, **kwargs: Any) -> None:
+            key = kwargs["Key"]
+            row = self.rows.setdefault((key["PK"], key["SK"]), dict(key))
+            vals = kwargs.get("ExpressionAttributeValues", {})
+            if ":cids" in vals:
+                row["crawled_paper_ids"] = vals[":cids"]
+            if ":st" in vals:
+                row["status"] = vals[":st"]
+
+        def batch_writer(self) -> Any:
+            tbl = self
+
+            class _W:
+                def __enter__(self) -> Any:
+                    return self
+
+                def __exit__(self, *_a: Any) -> None:
+                    return None
+
+                def put_item(self, Item: dict[str, Any]) -> None:
+                    tbl.rows[(Item["PK"], Item["SK"])] = Item
+
+            return _W()
+
+    class _WorkerAc:
+        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
+            body = json.loads(kwargs["payload"].decode("utf-8"))
+            if body["action"] == "crawl_references":
+                payload = {
+                    "crawl_result": {
+                        "status": "completed",
+                        "paper_id": body["paper_id"],
+                        "paper_title": "Seed",
+                        "discovered_references": [
+                            {
+                                "title": "Ref Paper A",
+                                "arxiv_id": "2401.11111",
+                                "url": "https://arxiv.org/abs/2401.11111",
+                            }
+                        ],
+                    }
+                }
+                return {"response": io.BytesIO(json.dumps(payload).encode("utf-8"))}
+            payload = {
+                "ingestion": {"status": "ingested", "message": "Saved"},
+                "paper": {"paper_id": "p-hop-1", "title": "Ref Paper A"},
+            }
+            return {"response": io.BytesIO(json.dumps(payload).encode("utf-8"))}
+
+    worker_sent: list[tuple[str, dict[str, Any]]] = []
+
+    class _WorkerSqs:
+        def send_message(self, *, QueueUrl: str, MessageBody: str, **_kw: Any) -> dict[str, str]:
+            worker_sent.append((QueueUrl, json.loads(MessageBody)))
+            return {"MessageId": "wm"}
+
+        def send_message_batch(self, *, QueueUrl: str, Entries: list[dict[str, Any]]) -> dict[str, Any]:
+            for entry in Entries:
+                worker_sent.append((QueueUrl, json.loads(entry["MessageBody"])))
+            return {"Successful": [{"Id": e["Id"]} for e in Entries], "Failed": []}
+
+    table = _FakeTable()
+    arn = "arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa"
+    worker.process_record(
+        {
+            "body": json.dumps(
+                {
+                    "task_type": "crawl_references",
+                    "job_type": "reference_crawl",
+                    "job_id": "crawl-route-1",
+                    "paper_id": "p-unbounded-0",
+                    "paper_title": "Seed",
+                    "user_id": "user-1",
+                    "depth": 0,
+                    "max_depth": 2,
+                    "max_papers": 10,
+                    "max_refs_per_paper": 10,
+                }
+            )
+        },
+        table=table,
+        agentcore_client=_WorkerAc(),
+        agent_runtime_arn=arn,
+        sqs_client=_WorkerSqs(),
+        queue_url=fast_q,
+        crawl_queue_url=crawl_q,
+    )
+    assert len(worker_sent) == 1
+    assert worker_sent[0][0] == crawl_q
+    assert worker_sent[0][1]["task_type"] == "acquire_paper"
+
+    hop_msg = worker_sent[0][1]
+    worker_sent.clear()
+    worker.process_record(
+        {"body": json.dumps(hop_msg)},
+        table=table,
+        agentcore_client=_WorkerAc(),
+        agent_runtime_arn=arn,
+        sqs_client=_WorkerSqs(),
+        queue_url=fast_q,
+        crawl_queue_url=crawl_q,
+    )
+    assert len(worker_sent) == 1
+    assert worker_sent[0][0] == crawl_q
+    assert worker_sent[0][1]["task_type"] == "crawl_references"
+

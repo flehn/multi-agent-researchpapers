@@ -348,37 +348,48 @@ pub async fn start_reference_crawl_job(
     extra_seed_papers: &[(String, String)],
     raise_on_cap: bool,
 ) -> ApiResult<Option<Value>> {
-    let active_user = state
-        .sessions
-        .count_active_jobs(Some(user_id), Some("reference_crawl"))
-        .await
-        .unwrap_or(0);
-    let active_global = state
-        .sessions
-        .count_active_jobs(None, Some("reference_crawl"))
-        .await
-        .unwrap_or(0);
+    let cap_user = state.cfg.crawl_max_active_jobs_per_user;
+    let cap_global = state.cfg.crawl_max_active_jobs_global;
+    if cap_user > 0 || cap_global > 0 {
+        let active_user = if cap_user > 0 {
+            state
+                .sessions
+                .count_active_jobs(Some(user_id), Some("reference_crawl"))
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let active_global = if cap_global > 0 {
+            state
+                .sessions
+                .count_active_jobs(None, Some("reference_crawl"))
+                .await
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
-    if active_user >= state.cfg.crawl_max_active_jobs_per_user
-        || active_global >= state.cfg.crawl_max_active_jobs_global
-    {
-        tracing::warn!(
-            user_id = %user_id,
-            paper_id = %paper_id,
-            active_user = active_user,
-            active_global = active_global,
-            "reference_crawl_skipped_active_cap"
-        );
-        if raise_on_cap {
-            return Err(ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                format!(
-                    "Active reference crawl limit reached ({active_user}/{} for user, {active_global}/{} global). Cancel or wait for an active crawl to finish.",
-                    state.cfg.crawl_max_active_jobs_per_user, state.cfg.crawl_max_active_jobs_global
-                ),
-            ));
+        if (cap_user > 0 && active_user >= cap_user)
+            || (cap_global > 0 && active_global >= cap_global)
+        {
+            tracing::warn!(
+                user_id = %user_id,
+                paper_id = %paper_id,
+                active_user = active_user,
+                active_global = active_global,
+                "reference_crawl_skipped_active_cap"
+            );
+            if raise_on_cap {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "Active reference crawl limit reached ({active_user}/{cap_user} for user, {active_global}/{cap_global} global). Cancel or wait for an active crawl to finish."
+                    ),
+                ));
+            }
+            return Ok(None);
         }
-        return Ok(None);
     }
 
     let eff_depth = max_depth
@@ -437,7 +448,7 @@ pub async fn start_reference_crawl_job(
         "crawled_paper_ids": [],
         "cancelled": false,
         "status": "running",
-        "max_concurrency": state.cfg.async_ingestion_max_concurrency,
+        "max_concurrency": state.cfg.crawl_worker_max_concurrency,
         "skipped_non_paper_count": 0,
         "truncated_count": 0,
         "created_at_ms": ts,
@@ -447,8 +458,14 @@ pub async fn start_reference_crawl_job(
     recompute_batch_job_summary(&mut job);
     state.sessions.create_batch_job(&job).await?;
 
+    let target_queue_url = if !state.cfg.reference_crawl_queue_url.is_empty() {
+        &state.cfg.reference_crawl_queue_url
+    } else {
+        &state.cfg.ingestion_queue_url
+    };
+
     if let Some(sqs) = &state.sqs
-        && !state.cfg.ingestion_queue_url.is_empty()
+        && !target_queue_url.is_empty()
     {
         let bodies: Vec<String> = seeds
             .iter()
@@ -456,7 +473,7 @@ pub async fn start_reference_crawl_job(
             .collect();
         if bodies.len() == 1 {
             sqs.send_message()
-                .queue_url(&state.cfg.ingestion_queue_url)
+                .queue_url(target_queue_url)
                 .message_body(&bodies[0])
                 .send()
                 .await
@@ -476,7 +493,7 @@ pub async fn start_reference_crawl_job(
                 if !entries.is_empty() {
                     let resp = sqs
                         .send_message_batch()
-                        .queue_url(&state.cfg.ingestion_queue_url)
+                        .queue_url(target_queue_url)
                         .set_entries(Some(entries.clone()))
                         .send()
                         .await
@@ -490,7 +507,7 @@ pub async fn start_reference_crawl_job(
                             if failed_ids.contains(entry.id()) {
                                 let _ = sqs
                                     .send_message()
-                                    .queue_url(&state.cfg.ingestion_queue_url)
+                                    .queue_url(target_queue_url)
                                     .message_body(entry.message_body())
                                     .send()
                                     .await;
@@ -504,6 +521,7 @@ pub async fn start_reference_crawl_job(
             job_id = %job_id,
             seed_paper = %primary_id,
             seeds = seeds.len(),
+            dedicated_crawl_queue = !state.cfg.reference_crawl_queue_url.is_empty(),
             "reference_crawl_enqueued_sqs"
         );
     }

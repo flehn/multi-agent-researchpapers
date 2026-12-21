@@ -185,7 +185,9 @@ pub async fn get_admin_queues(
         &state.cfg.aws_region,
         &state.cfg.ingestion_queue_url,
         &state.cfg.ingestion_dlq_url,
+        &state.cfg.reference_crawl_queue_url,
         state.cfg.async_ingestion_max_concurrency,
+        state.cfg.crawl_worker_max_concurrency,
         state.sqs.as_ref(),
         &state.sessions,
     )
@@ -1117,6 +1119,7 @@ pub async fn get_runtime_config(
             "enable_waf": cfg.enable_waf,
             "enable_frontend": cfg.enable_frontend,
             "async_ingestion_queue": if cfg.ingestion_queue_url.is_empty() { "disabled" } else { "enabled" },
+            "reference_crawl_queue": if cfg.reference_crawl_queue_url.is_empty() { "disabled" } else { "enabled" },
             "batch_worker_log_group_name": if cfg.batch_worker_log_group_name.is_empty() { "(not set)" } else { &cfg.batch_worker_log_group_name },
             "bff_read_timeout_s": cfg.bff_read_timeout_s,
             "sse_keepalive_interval_s": cfg.sse_keepalive_interval_s,
@@ -1130,6 +1133,9 @@ pub async fn get_runtime_config(
                 "max_refs_per_paper": cfg.crawl_max_refs_per_paper,
                 "max_active_jobs_per_user": cfg.crawl_max_active_jobs_per_user,
                 "max_active_jobs_global": cfg.crawl_max_active_jobs_global,
+                "worker_max_concurrency": cfg.crawl_worker_max_concurrency,
+                "unlimited_pending_jobs": cfg.crawl_max_active_jobs_per_user == 0
+                    && cfg.crawl_max_active_jobs_global == 0,
             },
         },
         "storage_and_sessions": {

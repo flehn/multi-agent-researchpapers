@@ -464,10 +464,22 @@ def create_app(
     default_crawl_max_depth = max(1, min(int(os.getenv("CRAWL_MAX_DEPTH", "1")), 6))
     default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "200")), 500))
     default_crawl_max_refs = max(1, min(int(os.getenv("CRAWL_MAX_REFS_PER_PAPER", "200")), 500))
-    crawl_max_active_per_user = max(1, int(os.getenv("CRAWL_MAX_ACTIVE_JOBS", "2")))
-    crawl_max_active_global = max(
-        crawl_max_active_per_user,
-        int(os.getenv("CRAWL_MAX_ACTIVE_JOBS_GLOBAL", str(max(3, crawl_max_active_per_user + 1)))),
+    # 0 = unlimited pending crawl jobs (dedicated SQS queue drained by bounded workers).
+    crawl_max_active_per_user = max(0, int(os.getenv("CRAWL_MAX_ACTIVE_JOBS", "0")))
+    raw_crawl_global = os.getenv("CRAWL_MAX_ACTIVE_JOBS_GLOBAL")
+    if raw_crawl_global is not None and raw_crawl_global.strip():
+        parsed_crawl_global = max(0, int(raw_crawl_global.strip()))
+        crawl_max_active_global = (
+            max(crawl_max_active_per_user, parsed_crawl_global)
+            if crawl_max_active_per_user > 0 and parsed_crawl_global > 0
+            else parsed_crawl_global
+        )
+    elif crawl_max_active_per_user == 0:
+        crawl_max_active_global = 0
+    else:
+        crawl_max_active_global = max(3, crawl_max_active_per_user + 1)
+    crawl_worker_max_concurrency = max(
+        2, min(int(os.getenv("CRAWL_WORKER_MAX_CONCURRENCY", "2")), 50)
     )
     bff_read_timeout_s = max(30, int(os.getenv("BFF_READ_TIMEOUT_SECONDS", "300")))
     keepalive_interval_s = (
@@ -514,7 +526,12 @@ def create_app(
         config=BotoConfig(read_timeout=bff_read_timeout_s, connect_timeout=10),
     )
     ingestion_queue_url = os.getenv("INGESTION_QUEUE_URL", "").strip()
-    sqs = sqs_client or (boto3.client("sqs", region_name=region) if ingestion_queue_url else None)
+    reference_crawl_queue_url = os.getenv("REFERENCE_CRAWL_QUEUE_URL", "").strip()
+    sqs = sqs_client or (
+        boto3.client("sqs", region_name=region)
+        if (ingestion_queue_url or reference_crawl_queue_url)
+        else None
+    )
 
     if paper_store is not None:
         store = paper_store
@@ -1749,30 +1766,41 @@ def create_app(
         raise_on_cap: bool = False,
     ) -> BatchIngestionJob | None:
         """Create a durable recursive reference-crawl job and dispatch hop 0 to SQS or local worker."""
-        active_user = batch_jobs.count_active_jobs(user_id=user_id, job_type="reference_crawl")
-        active_global = batch_jobs.count_active_jobs(job_type="reference_crawl")
-        if active_user >= crawl_max_active_per_user or active_global >= crawl_max_active_global:
-            logger.warning(
-                "reference_crawl_skipped_active_cap user_id=%s paper_id=%s "
-                "active_user=%d cap_user=%d active_global=%d cap_global=%d",
-                user_id,
-                paper_id,
-                active_user,
-                crawl_max_active_per_user,
-                active_global,
-                crawl_max_active_global,
+        if crawl_max_active_per_user > 0 or crawl_max_active_global > 0:
+            active_user = (
+                batch_jobs.count_active_jobs(user_id=user_id, job_type="reference_crawl")
+                if crawl_max_active_per_user > 0
+                else 0
             )
-            if raise_on_cap:
-                raise HTTPException(
-                    status_code=429,
-                    detail=(
-                        f"Active reference crawl limit reached "
-                        f"({active_user}/{crawl_max_active_per_user} for user, "
-                        f"{active_global}/{crawl_max_active_global} global). "
-                        f"Cancel or wait for an active crawl to finish."
-                    ),
+            active_global = (
+                batch_jobs.count_active_jobs(job_type="reference_crawl")
+                if crawl_max_active_global > 0
+                else 0
+            )
+            if (crawl_max_active_per_user > 0 and active_user >= crawl_max_active_per_user) or (
+                crawl_max_active_global > 0 and active_global >= crawl_max_active_global
+            ):
+                logger.warning(
+                    "reference_crawl_skipped_active_cap user_id=%s paper_id=%s "
+                    "active_user=%d cap_user=%d active_global=%d cap_global=%d",
+                    user_id,
+                    paper_id,
+                    active_user,
+                    crawl_max_active_per_user,
+                    active_global,
+                    crawl_max_active_global,
                 )
-            return None
+                if raise_on_cap:
+                    raise HTTPException(
+                        status_code=429,
+                        detail=(
+                            f"Active reference crawl limit reached "
+                            f"({active_user}/{crawl_max_active_per_user} for user, "
+                            f"{active_global}/{crawl_max_active_global} global). "
+                            f"Cancel or wait for an active crawl to finish."
+                        ),
+                    )
+                return None
 
         eff_depth = max_depth if max_depth is not None else default_crawl_max_depth
         eff_papers = max_papers if max_papers is not None else default_crawl_max_papers
@@ -1803,11 +1831,12 @@ def create_app(
                 max_depth=eff_depth,
                 max_papers=eff_papers,
                 max_refs_per_paper=eff_refs,
-                max_concurrency=batch_max_concurrency,
+                max_concurrency=crawl_worker_max_concurrency,
                 status="running",
             )
         )
-        if sqs is not None and ingestion_queue_url:
+        target_crawl_queue_url = reference_crawl_queue_url or ingestion_queue_url
+        if sqs is not None and target_crawl_queue_url:
             msg_bodies = [
                 build_crawl_references_payload_for_sqs(
                     job,
@@ -1818,7 +1847,7 @@ def create_app(
                 for sid, stitle in seeds
             ]
             if len(msg_bodies) == 1:
-                sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=msg_bodies[0])
+                sqs.send_message(QueueUrl=target_crawl_queue_url, MessageBody=msg_bodies[0])
             else:
                 for start in range(0, len(msg_bodies), 10):
                     chunk = msg_bodies[start : start + 10]
@@ -1827,26 +1856,27 @@ def create_app(
                             {"Id": f"seed-{start + offset}", "MessageBody": body}
                             for offset, body in enumerate(chunk)
                         ]
-                        resp = sqs.send_message_batch(QueueUrl=ingestion_queue_url, Entries=entries)
+                        resp = sqs.send_message_batch(QueueUrl=target_crawl_queue_url, Entries=entries)
                         failed = (resp or {}).get("Failed") if isinstance(resp, dict) else None
                         if failed:
                             failed_ids = {str(f.get("Id")) for f in failed}
                             for entry in entries:
                                 if entry["Id"] in failed_ids:
                                     sqs.send_message(
-                                        QueueUrl=ingestion_queue_url,
+                                        QueueUrl=target_crawl_queue_url,
                                         MessageBody=entry["MessageBody"],
                                     )
                     else:
                         for body in chunk:
-                            sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=body)
+                            sqs.send_message(QueueUrl=target_crawl_queue_url, MessageBody=body)
             logger.info(
-                "reference_crawl_enqueued_sqs job_id=%s seed_paper=%s seeds=%d max_depth=%d max_papers=%d",
+                "reference_crawl_enqueued_sqs job_id=%s seed_paper=%s seeds=%d max_depth=%d max_papers=%d dedicated_crawl_queue=%s",
                 job.job_id,
                 primary_id,
                 len(seeds),
                 eff_depth,
                 eff_papers,
+                bool(reference_crawl_queue_url),
             )
         else:
             _schedule_local_reference_crawl_worker(
@@ -3343,6 +3373,7 @@ def create_app(
                 "enable_waf": os.getenv("ENABLE_WAF", "true"),
                 "enable_frontend": os.getenv("ENABLE_FRONTEND", "true"),
                 "async_ingestion_queue": "enabled" if ingestion_queue_url else "disabled",
+                "reference_crawl_queue": "enabled" if reference_crawl_queue_url else "disabled",
                 "batch_worker_log_group_name": live_worker_lg or "(not set)",
                 "bff_read_timeout_s": bff_read_timeout_s,
                 "sse_keepalive_interval_s": keepalive_interval_s,
@@ -3356,6 +3387,10 @@ def create_app(
                     "max_refs_per_paper": default_crawl_max_refs,
                     "max_active_jobs_per_user": crawl_max_active_per_user,
                     "max_active_jobs_global": crawl_max_active_global,
+                    "worker_max_concurrency": crawl_worker_max_concurrency,
+                    "unlimited_pending_jobs": (
+                        crawl_max_active_per_user == 0 and crawl_max_active_global == 0
+                    ),
                 },
             },
             "storage_and_sessions": {
@@ -3420,7 +3455,9 @@ def create_app(
         aws_region=region,
         ingestion_queue_url=ingestion_queue_url,
         ingestion_dlq_url=ingestion_dlq_url,
+        reference_crawl_queue_url=reference_crawl_queue_url,
         max_concurrency=batch_max_concurrency,
+        crawl_max_concurrency=crawl_worker_max_concurrency,
     )
 
     return app

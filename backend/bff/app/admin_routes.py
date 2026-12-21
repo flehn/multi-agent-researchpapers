@@ -40,6 +40,8 @@ def register_admin_routes(
     ingestion_queue_url: str,
     ingestion_dlq_url: str,
     max_concurrency: int,
+    reference_crawl_queue_url: str = "",
+    crawl_max_concurrency: int = 2,
 ) -> None:
     """Register session capability check and admin-only console endpoints on the BFF app."""
 
@@ -129,7 +131,9 @@ def register_admin_routes(
             aws_region=aws_region,
             ingestion_queue_url=ingestion_queue_url,
             ingestion_dlq_url=ingestion_dlq_url,
+            reference_crawl_queue_url=reference_crawl_queue_url,
             max_concurrency=max_concurrency,
+            crawl_max_concurrency=crawl_max_concurrency,
             sqs_client=sqs_client,
             batch_jobs=batch_jobs,
         )
