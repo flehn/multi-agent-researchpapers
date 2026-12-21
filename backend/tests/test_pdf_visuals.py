@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 import pytest
@@ -179,6 +180,114 @@ def test_extracts_multiple_vector_figures_on_same_page_with_distinct_captions() 
     assert "Figure 3" in fig_assets[1].caption
     assert fig_assets[1].bbox[1] >= 355.0
     assert fig_assets[1].bbox[3] <= 550.0
+
+
+PROSE = (
+    "In a controlled setting we compare published single-agent and multi-agent optimizers on "
+    "three benchmarks and report the mean difference in test score across several backbones. "
+) * 2
+
+
+def _bars(page: Any, x0: float, y0: float, x1: float, y1: float) -> None:
+    page.draw_line((x0, y1), (x1, y1))
+    page.draw_line((x0, y0), (x0, y1))
+    shape = page.new_shape()
+    for i in range(8):
+        left = x0 + 10 + i * 30
+        shape.draw_rect(pymupdf.Rect(left, y1 - 10 - i * 8, left + 18, y1))
+    shape.finish(color=(0.1, 0.3, 0.7), fill=(0.7, 0.85, 0.95))
+    shape.commit()
+
+
+def _extract(doc: Any) -> list[PaperVisualAsset]:
+    raw = doc.tobytes()
+    doc.close()
+    return [a for a, _ in extract_pdf_visual_assets_and_blocks(raw, paper_id="p")[0]]
+
+
+def test_running_header_above_page_rule_is_not_part_of_the_crop() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((140, 62), "A Running Header Repeated On Every Page", fontsize=8)
+    page.draw_line((62, 66), (533, 66))
+    _bars(page, 90, 86, 400, 230)
+    page.insert_text((62, 262), "Figure 1 | What additional agents buy.", fontsize=9)
+
+    (fig,) = _extract(doc)
+    assert fig.bbox[1] >= 66.0
+    assert fig.bbox[1] <= 86.0
+
+
+def test_table_rules_do_not_become_a_figure() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((62, 90), "Table 2 | Optimized systems.", fontsize=9)
+    # Booktabs-style table: only horizontal rules, all with zero height.
+    for y in (100, 118, 180, 240, 300):
+        page.draw_line((124, y), (470, y))
+    for row in range(10):
+        for col in range(4):
+            page.insert_text((130 + col * 85, 113 + row * 19), f"v{row}{col}", fontsize=8)
+            page.draw_line((130 + col * 85, 116 + row * 19), (150 + col * 85, 116 + row * 19))
+    raw_tables = [[124.0, 100.0, 470.0, 296.0]]
+    drawings = [(tuple(d["rect"]), len(d["items"])) for d in page.get_drawings()]
+    from paper_core.parser import _FIG_ONLY_CAPTION_RE, _TABLE_CAPTION_RE
+    from paper_core.pdf_visuals import find_vector_figure_regions
+
+    regions = find_vector_figure_regions(
+        page_rect=(0.0, 0.0, 595.0, 842.0),
+        raw_drawings=drawings,
+        raw_text_blocks=[],
+        excluded_rects=[tuple(t) for t in raw_tables],
+        fig_caption_re=_FIG_ONLY_CAPTION_RE,
+        table_caption_re=_TABLE_CAPTION_RE,
+    )
+    assert regions == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Table 11 in Appendix C.3).",
+        "Figure 3 shows that latency grows with load.",
+        "Figure 4: A caption whose graphics cannot be located.",
+    ],
+)
+def test_page_without_locatable_graphics_never_becomes_a_full_page_figure(line: str) -> None:
+    doc = pymupdf.open()
+    doc.new_page(width=595, height=842)
+    page = doc.new_page(width=595, height=842)
+    page.insert_textbox(pymupdf.Rect(62, 90, 533, 200), PROSE, fontsize=10)
+    page.insert_text((62, 230), line, fontsize=10)
+    assert _extract(doc) == []
+
+
+def test_sparse_drawing_is_cropped_above_its_caption() -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_textbox(pymupdf.Rect(62, 90, 533, 170), PROSE, fontsize=10)
+    # Too few shapes for clustering to accept on their own.
+    page.draw_rect(pymupdf.Rect(150, 220, 230, 290))
+    page.draw_rect(pymupdf.Rect(330, 220, 410, 290))
+    page.insert_text((150, 320), "Figure 1: Two components of the system.", fontsize=9)
+
+    (fig,) = _extract(doc)
+    assert fig.caption.startswith("Figure 1:")
+    assert fig.bbox[0] <= 150 and fig.bbox[2] >= 410
+    assert fig.bbox[1] >= 170 and fig.bbox[3] <= 320
+
+
+def test_crop_contained_in_another_crop_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    from paper_core import pdf_visuals
+
+    # Simulate label expansion growing the top panel over the bottom one.
+    boxes = iter([(64.0, 64.0, 528.0, 357.0), (64.0, 177.0, 528.0, 357.0)])
+    monkeypatch.setattr(pdf_visuals, "_expand_cluster_with_labels", lambda *_a, **_k: next(boxes))
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    _bars(page, 90, 90, 400, 170)
+    _bars(page, 90, 400, 400, 480)
+    assert [a.bbox for a in _extract(doc)] == [[64.0, 64.0, 528.0, 357.0]]
 
 
 @pytest.mark.asyncio

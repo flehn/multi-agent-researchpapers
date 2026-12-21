@@ -20,11 +20,14 @@ from paper_core.models import (
     PaperPageBlock,
     PaperVisualAsset,
 )
-from paper_core.pdf_visuals import find_vector_figure_regions
+from paper_core.pdf_visuals import find_caption_anchored_regions, find_vector_figure_regions
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB (Gemini API PDF limit)
 LOGICAL_PAGE_CHARS = 3500
 MAX_VISUAL_ASSETS_PER_PAPER = 16
+# Bump when PDF figure extraction improves; papers stamped with a lower version are re-extracted by
+# ``abackfill_pdf_visuals``. Version 0 means "ingested before versioning".
+PDF_VISUAL_EXTRACTION_VERSION = 1
 MIN_EXTRACTED_IMAGE_WIDTH = 120
 MIN_EXTRACTED_IMAGE_HEIGHT = 100
 MAX_VISUAL_ASSET_BYTES = 3 * 1024 * 1024  # 3 MB per extracted visual asset
@@ -354,10 +357,13 @@ def extract_pdf_visual_assets_and_blocks(
 
                 # Pass 2: Embedded raster images (photos, architecture figures, rasterized plots).
                 img_bbox_by_xref: dict[int, tuple[float, float, float, float]] = {}
+                page_image_rects: list[tuple[float, float, float, float]] = []
                 try:
                     for info in page.get_image_info(xrefs=True):
                         x = int(info.get("xref") or 0)
                         b = info.get("bbox")
+                        if b and len(b) == 4:
+                            page_image_rects.append(tuple(float(v) for v in b))
                         if x and b and len(b) == 4 and x not in img_bbox_by_xref:
                             img_bbox_by_xref[x] = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
                 except Exception:
@@ -480,6 +486,17 @@ def extract_pdf_visual_assets_and_blocks(
                         in_references_section=in_references_section,
                     )
 
+                    if not vector_regions and not page_had_figure:
+                        vector_regions = find_caption_anchored_regions(
+                            page_rect=tuple(float(v) for v in page_rect),
+                            raw_drawings=raw_drawing_rects,
+                            image_rects=page_image_rects,
+                            raw_text_blocks=raw_text_blocks,
+                            excluded_rects=excluded_rects,
+                            fig_caption_re=_FIG_ONLY_CAPTION_RE,
+                            table_caption_re=_TABLE_CAPTION_RE,
+                        )
+
                     if vector_regions:
                         for fig_idx, region in enumerate(vector_regions):
                             if len(extracted) >= cap:
@@ -528,58 +545,6 @@ def extract_pdf_visual_assets_and_blocks(
                                     ),
                                 )
                             )
-                    elif not page_had_figure:
-                        has_figure_caption = bool(fig_captions) or (
-                            bool(captions) and not table_rects and not in_references_section
-                        )
-                        if has_figure_caption and not (page_num == 1 and not fig_captions):
-                            full_box = (
-                                float(page_rect.x0),
-                                float(page_rect.y0),
-                                float(page_rect.x1),
-                                float(page_rect.y1),
-                            )
-                            rendered = _render_pdf_clip_png(
-                                page,
-                                full_box,
-                                pymupdf_mod=pymupdf,
-                                dpi=130.0,
-                                max_dim=1024.0,
-                            )
-                            if rendered is not None:
-                                png_bytes, pw, ph = rendered
-                                digest = hashlib.sha256(png_bytes).hexdigest()[:16]
-                                if digest not in seen_hashes:
-                                    seen_hashes.add(digest)
-                                    fig_caption = (
-                                        fig_captions[0]
-                                        if fig_captions
-                                        else (captions[0] if captions else f"Figure/graph page {page_num}")
-                                    )
-                                    asset = PaperVisualAsset(
-                                        asset_id=f"p{page_num}_fig1_{digest[:8]}",
-                                        paper_id=paper_id,
-                                        page_number=page_num,
-                                        kind="figure_page",
-                                        mime_type="image/png",
-                                        width=pw,
-                                        height=ph,
-                                        caption=fig_caption,
-                                        bbox=[round(v, 1) for v in full_box],
-                                    )
-                                    extracted.append((asset, png_bytes))
-                                    if not table_rects and (fig_captions or page_num > 1):
-                                        page_visual_blocks.append(
-                                            (
-                                                float(page_rect.height),
-                                                PaperPageBlock(
-                                                    block_type="figure_image",
-                                                    asset_id=asset.asset_id,
-                                                    caption=fig_caption,
-                                                    bbox=asset.bbox,
-                                                ),
-                                            )
-                                        )
 
                 # Assemble reading-order blocks: non-masked prose paragraphs + inline cropped visuals.
                 ordered_items: list[tuple[float, float, PaperPageBlock]] = []

@@ -30,6 +30,10 @@ _SECTION_HEADING_RE = re.compile(
     r"\d+(?:\.\d+)*\.?\s+[A-Z][^\n]{1,60})$",
     re.IGNORECASE,
 )
+# A real caption ("Figure 1 | What", "Fig. 2: ..."), not a sentence such as "Figure 3 shows ...".
+_FIGURE_CAPTION_START_RE = re.compile(
+    r"^\s*(?:[Ff]igure|FIGURE|[Ff]ig\.?|FIG\.?)\s*\d+[A-Za-z]?\s*(?:[:.|\-–—]|[A-Z])"
+)
 
 
 @dataclass
@@ -51,6 +55,10 @@ def _rect_overlap_ratio(inner: Rect, outer: Rect) -> float:
     inter_area = (ix1 - ix0) * (iy1 - iy0)
     inner_area = max(1e-6, (inner[2] - inner[0]) * (inner[3] - inner[1]))
     return inter_area / inner_area
+
+
+def _pad_rect(r: Rect, pad: float) -> Rect:
+    return (r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad)
 
 
 def _x_overlap(a: Rect, b: Rect) -> float:
@@ -121,7 +129,12 @@ def _filter_figure_drawings(
         if w >= page_w * 0.85 and h >= page_h * 0.80:
             continue
         # Ignore drawings inside already-extracted tables or embedded raster images.
-        if any(_rect_overlap_ratio(dr, ex) >= 0.5 for ex in excluded_rects):
+        # Table rules have zero height, so give them area before measuring overlap, and pad the
+        # excluded box because find_tables() can stop a few points short of the outer rules.
+        if any(
+            _rect_overlap_ratio(_pad_rect(dr, 0.5), _pad_rect(ex, 6.0)) >= 0.5
+            for ex in excluded_rects
+        ):
             continue
         candidates.append((dr, max(1, int(weight))))
 
@@ -378,6 +391,7 @@ def _expand_cluster_with_labels(
     prose_rects: list[Rect],
     matched_caption: TextBlock | None,
     other_cluster_bboxes: list[Rect],
+    separator_rects: list[Rect],
     fig_caption_re: re.Pattern[str],
     table_caption_re: re.Pattern[str],
 ) -> Rect:
@@ -417,6 +431,15 @@ def _expand_cluster_with_labels(
                 left_barrier = max(left_barrier, ob[2] + 2.0)
             elif ob[0] >= cx1:
                 right_barrier = min(right_barrier, ob[0] - 2.0)
+
+    # Page-wide rules that are not part of a plot (running-header/footer/title rules) are hard
+    # vertical boundaries, so header text above such a rule is never mistaken for a plot label.
+    for sr in separator_rects:
+        if _x_overlap(sr, cluster_bbox) > 0.0:
+            if sr[3] <= cy0:
+                top_barrier = max(top_barrier, sr[3] + 2.0)
+            elif sr[1] >= cy1:
+                bottom_barrier = min(bottom_barrier, sr[1] - 2.0)
 
     # Matched caption bounds the vertical edge and hints the figure's column span.
     cap_x0: float | None = None
@@ -477,6 +500,100 @@ def _expand_cluster_with_labels(
     return (final_x0, final_y0, final_x1, final_y1)
 
 
+def _separator_rules(
+    raw_drawings: list[DrawingItem], kept: list[DrawingItem], *, page_rect: Rect
+) -> list[Rect]:
+    """Return page-wide horizontal rules that were rejected as plot content."""
+    min_w = max(1.0, page_rect[2] - page_rect[0]) * 0.50
+    kept_rects = {r for r, _ in kept}
+    return [
+        r
+        for r, _ in raw_drawings
+        if (r[3] - r[1]) <= 4.0 and (r[2] - r[0]) >= min_w and r not in kept_rects
+    ]
+
+
+def find_caption_anchored_regions(
+    *,
+    page_rect: Rect,
+    raw_drawings: list[DrawingItem],
+    image_rects: list[Rect],
+    raw_text_blocks: list[TextBlock],
+    excluded_rects: list[Rect],
+    fig_caption_re: re.Pattern[str],
+    table_caption_re: re.Pattern[str],
+) -> list[VectorFigureRegion]:
+    """Crop graphics sitting directly above a real figure caption.
+
+    Used when neither clustering nor raster extraction found a figure (e.g. sparse drawings or an
+    image split into tiles). Returns nothing rather than a full page when no graphics are found.
+    """
+    page_h = max(1.0, page_rect[3] - page_rect[1])
+    kept = _filter_figure_drawings(
+        raw_drawings, page_rect=page_rect, excluded_rects=excluded_rects
+    )
+    separators = _separator_rules(raw_drawings, kept, page_rect=page_rect)
+    graphics = [r for r, _ in kept] + [
+        r for r in image_rects if (r[3] - r[1]) <= page_h * 0.80
+    ]
+    captions = [(r, t) for r, t in raw_text_blocks if _FIGURE_CAPTION_START_RE.match(t)]
+    prose = [
+        r
+        for r, t in raw_text_blocks
+        if _is_prose_block(r, t, fig_caption_re=fig_caption_re, table_caption_re=table_caption_re)
+    ]
+    barriers = prose + [
+        r
+        for r, t in raw_text_blocks
+        if fig_caption_re.search(t) or table_caption_re.search(t)
+    ]
+
+    regions: list[VectorFigureRegion] = []
+    for cap_rect, cap_text in captions:
+        top = max(
+            (b[3] for b in barriers if b[3] <= cap_rect[1] and _x_overlap(b, cap_rect) > 0.0),
+            default=page_rect[1],
+        )
+        members = [
+            g
+            for g in graphics
+            if g[1] >= top - 4.0 and g[3] <= cap_rect[1] + 6.0 and _x_overlap(g, cap_rect) > 0.0
+        ]
+        if not members:
+            continue
+        bbox = _union_rects(members)
+        # A figure is often wider than its caption: add side-by-side panels that no prose column
+        # separates and that don't sit above another figure's caption.
+        for g in graphics:
+            left, right = (g, bbox) if g[0] <= bbox[0] else (bbox, g)
+            if (
+                g not in members
+                and _y_overlap(g, bbox) >= 0.5 * (g[3] - g[1])
+                and g[1] >= top - 4.0
+                and g[3] <= cap_rect[1] + 6.0
+                and not _has_block_between_horizontally(left, right, prose)
+                and not any(_x_overlap(g, r) > 0.0 for r, _ in captions if r != cap_rect)
+            ):
+                members.append(g)
+        bbox = _union_rects(members)
+        if (bbox[2] - bbox[0]) < 60.0 or not 40.0 <= (bbox[3] - bbox[1]) <= page_h * 0.80:
+            continue
+        expanded = _expand_cluster_with_labels(
+            bbox,
+            page_rect=page_rect,
+            raw_text_blocks=raw_text_blocks,
+            prose_rects=prose,
+            matched_caption=(cap_rect, cap_text),
+            other_cluster_bboxes=[],
+            separator_rects=separators,
+            fig_caption_re=fig_caption_re,
+            table_caption_re=table_caption_re,
+        )
+        regions.append(VectorFigureRegion(expanded, cap_text[:240], len(members)))
+    regions.sort(key=lambda reg: (round(reg.bbox[1], 1), round(reg.bbox[0], 1)))
+    return regions
+
+
 def find_vector_figure_regions(
     *,
     page_rect: Rect,
@@ -498,6 +615,7 @@ def find_vector_figure_regions(
     )
     if not filtered:
         return []
+    separators = _separator_rules(raw_drawings, filtered, page_rect=page_rect)
 
     caption_blocks: list[TextBlock] = [
         (r, t) for r, t in raw_text_blocks if fig_caption_re.search(t)
@@ -552,6 +670,7 @@ def find_vector_figure_regions(
             prose_rects=prose_rects,
             matched_caption=matched,
             other_cluster_bboxes=other_bboxes,
+            separator_rects=separators,
             fig_caption_re=fig_caption_re,
             table_caption_re=table_caption_re,
         )
@@ -566,5 +685,16 @@ def find_vector_figure_regions(
             )
         )
 
+    # Label expansion can grow one cluster over a neighbor; keep only the crop that contains both.
+    regions = [
+        reg
+        for i, reg in enumerate(regions)
+        if not any(
+            _rect_overlap_ratio(reg.bbox, other.bbox) >= 0.9
+            and (_rect_overlap_ratio(other.bbox, reg.bbox) < 0.9 or j < i)
+            for j, other in enumerate(regions)
+            if j != i
+        )
+    ]
     regions.sort(key=lambda reg: (round(reg.bbox[1], 1), round(reg.bbox[0], 1)))
     return regions
