@@ -2,13 +2,15 @@ import {
   ClipboardEvent,
   FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { AdminPanel, AdminSection } from "./components/AdminPanel";
+import type { AdminSection } from "./components/AdminPanel";
 import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
 import { AnswerView } from "./components/AnswerView";
 import { AuthMode, AuthView } from "./components/AuthView";
@@ -78,6 +80,12 @@ import {
   subscribeTokenRefreshed,
 } from "./lib/auth";
 import { cognitoGlobalSignOut } from "./lib/cognitoIdp";
+
+// Admin-only pages (observability, RAG evals, architecture) are ~9k lines; load them on demand
+// so regular users never download them.
+const AdminPanel = lazy(() =>
+  import("./components/AdminPanel").then((m) => ({ default: m.AdminPanel })),
+);
 
 const MAX_CHAT_IMAGES = 4;
 const MAX_CHAT_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -1739,15 +1747,17 @@ export function App() {
           />
         )
       ) : view === "admin" && isAdmin ? (
-        <AdminPanel
-          accessToken={accessToken}
-          cognitoReady={cognitoReady}
-          currentUserId={currentUserId}
-          apiErrorCount={apiErrorCount}
-          initialSection={adminSection}
-          onSectionChange={(sec) => setAdminSection(sec)}
-          onOpenPaper={(pid) => openPaperAtPage(pid)}
-        />
+        <Suspense fallback={<div className="admin-loading">Loading admin console…</div>}>
+          <AdminPanel
+            accessToken={accessToken}
+            cognitoReady={cognitoReady}
+            currentUserId={currentUserId}
+            apiErrorCount={apiErrorCount}
+            initialSection={adminSection}
+            onSectionChange={(sec) => setAdminSection(sec)}
+            onOpenPaper={(pid) => openPaperAtPage(pid)}
+          />
+        </Suspense>
       ) : view === "fact" && activeFactId ? (
         <FactDetailPage
           factId={activeFactId}
