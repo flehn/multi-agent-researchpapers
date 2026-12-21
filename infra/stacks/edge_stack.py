@@ -6,32 +6,19 @@ from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_cloudfront as cloudfront
 from aws_cdk import aws_cloudfront_origins as origins
 from aws_cdk import aws_dynamodb as dynamodb
-from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_ecr as ecr
 from aws_cdk import aws_ecr_assets as ecr_assets
-from aws_cdk import aws_ecs as ecs
-from aws_cdk import aws_elasticloadbalancingv2 as elbv2
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_sqs as sqs
-from aws_cdk import aws_wafv2 as wafv2
 from config import PlatformConfig
 from constructs import Construct
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DOCKER_CONTEXT = REPO_ROOT / "backend"
-BFF_DOCKER_EXCLUDES = [
-    "agent",
-    "tests",
-    "data",
-    "**/__pycache__",
-    "**/*.pyc",
-    ".pytest_cache",
-    ".venv",
-]
 
 
 def _parse_ecr_image_uri(image_uri: str) -> tuple[str, str]:
@@ -47,7 +34,7 @@ def _parse_ecr_image_uri(image_uri: str) -> tuple[str, str]:
 
 
 class EdgeStack(Stack):
-    """Toggleable edge layer: serverless Lambda BFF (default) or ALB/WAF/ECS BFF, plus CloudFront + S3 SPA."""
+    """Edge layer: Rust BFF on Lambda (Function URL behind CloudFront) plus the S3 SPA."""
 
     def __init__(
         self,
@@ -55,14 +42,11 @@ class EdgeStack(Stack):
         construct_id: str,
         *,
         config: PlatformConfig,
-        vpc: ec2.IVpc,
-        alb_sg: ec2.ISecurityGroup,
         sessions_table: dynamodb.ITable,
         agent_storage_table_name: str,
         agent_storage_table_arn: str,
         papers_bucket: s3.IBucket,
         agent_runtime_arn: str,
-        bff_sg: ec2.ISecurityGroup | None = None,
         cognito_user_pool_id: str = "",
         cognito_user_pool_arn: str = "",
         cognito_client_id: str = "",
@@ -72,8 +56,6 @@ class EdgeStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
-        self.alb: elbv2.ApplicationLoadBalancer | None = None
-        self.web_acl: wafv2.CfnWebACL | None = None
         self.bff_function: lambda_.DockerImageFunction | None = None
         self.bff_function_url: lambda_.FunctionUrl | None = None
         self.site_bucket: s3.Bucket | None = None
@@ -97,23 +79,6 @@ class EdgeStack(Stack):
         if config.use_lambda_bff:
             self._build_lambda_bff_layer(
                 config=config,
-                sessions_table=sessions_table,
-                agent_storage_table_name=agent_storage_table_name,
-                agent_storage_table_arn=agent_storage_table_arn,
-                papers_bucket=papers_bucket,
-                agent_runtime_arn=agent_runtime_arn,
-                cognito_user_pool_id=cognito_user_pool_id,
-                cognito_user_pool_arn=cognito_user_pool_arn,
-                cognito_client_id=cognito_client_id,
-                ingestion_queue=ingestion_queue,
-                ingestion_dlq=ingestion_dlq,
-            )
-        elif config.use_ecs_bff:
-            self._build_alb_layer(
-                config=config,
-                vpc=vpc,
-                alb_sg=alb_sg,
-                bff_sg=bff_sg,
                 sessions_table=sessions_table,
                 agent_storage_table_name=agent_storage_table_name,
                 agent_storage_table_arn=agent_storage_table_arn,
@@ -271,7 +236,7 @@ class EdgeStack(Stack):
             "BFF_LOG_GROUP_NAME": bff_log_group_name,
             "BATCH_WORKER_LOG_GROUP_NAME": batch_worker_log_group_name,
             "AGENTCORE_LOG_GROUP_PREFIX": "/aws/bedrock-agentcore/runtimes/",
-            "BFF_COMPUTE_MODE": config.bff_compute_mode,
+            "BFF_COMPUTE_MODE": "lambda",
             "REQUIRE_AUTH_HEADER": "true",
             "COGNITO_USER_POOL_ID": cognito_user_pool_id,
             "COGNITO_CLIENT_ID": cognito_client_id,
@@ -294,15 +259,11 @@ class EdgeStack(Stack):
             "BM25_CANDIDATES": str(config.bm25_candidates),
             "SEARCH_ENGINE_BACKEND": config.search_engine_backend,
             "SEARCH_ENGINE_COLLECTION": config.search_engine_collection,
-            "ENABLE_WAF": str(config.enable_waf and config.use_ecs_bff).lower(),
             "ENABLE_FRONTEND": str(config.enable_frontend).lower(),
             "UNAUTH_RATE_LIMIT_PER_MIN": str(config.waf_unauthenticated_rate_limit),
             "WAF_AUTHENTICATED_RATE_LIMIT": str(config.waf_authenticated_rate_limit),
-            "TRUSTED_PROXY_HOPS": (
-                "1"
-                if config.use_lambda_bff
-                else ("2" if config.enable_frontend else "1")
-            ),
+            # CloudFront -> Lambda Function URL: exactly one trusted proxy hop.
+            "TRUSTED_PROXY_HOPS": "1",
             "ENABLE_AGENTCORE_MEMORY": str(config.enable_agentcore_memory).lower(),
             "AUTO_CRAWL_REFERENCES": str(config.auto_crawl_references).lower(),
             "CRAWL_MAX_DEPTH": str(config.crawl_max_depth),
@@ -431,375 +392,10 @@ class EdgeStack(Stack):
         CfnOutput(self, "BffFunctionUrl", value=self.bff_function_url.url)
         CfnOutput(self, "BffFunctionArn", value=self.bff_function.function_arn)
 
-    def _build_alb_layer(
-        self,
-        *,
-        config: PlatformConfig,
-        vpc: ec2.IVpc,
-        alb_sg: ec2.ISecurityGroup,
-        sessions_table: dynamodb.ITable,
-        agent_storage_table_name: str,
-        agent_storage_table_arn: str,
-        papers_bucket: s3.IBucket,
-        agent_runtime_arn: str,
-        bff_sg: ec2.ISecurityGroup | None = None,
-        cognito_user_pool_id: str = "",
-        cognito_user_pool_arn: str = "",
-        cognito_client_id: str = "",
-        ingestion_queue: sqs.IQueue | None = None,
-        ingestion_dlq: sqs.IQueue | None = None,
-    ) -> None:
-        self.alb = elbv2.ApplicationLoadBalancer(
-            self,
-            "EdgeAlb",
-            load_balancer_name=f"{config.prefix}-alb"[:32],
-            vpc=vpc,
-            internet_facing=True,
-            security_group=alb_sg,
-            drop_invalid_header_fields=True,
-            idle_timeout=Duration.seconds(300),
-        )
-
-        cluster = ecs.Cluster(
-            self,
-            "EdgeCluster",
-            cluster_name=f"{config.prefix}-edge-cluster",
-            vpc=vpc,
-            container_insights_v2=(
-                (
-                    ecs.ContainerInsights.ENHANCED
-                    if config.is_prod
-                    else ecs.ContainerInsights.ENABLED
-                )
-                if config.enable_container_insights
-                else ecs.ContainerInsights.DISABLED
-            ),
-        )
-
-        task_def = ecs.FargateTaskDefinition(
-            self,
-            "BffTaskDef",
-            cpu=config.bff_cpu,
-            memory_limit_mib=config.bff_memory_mib,
-            runtime_platform=ecs.RuntimePlatform(
-                cpu_architecture=ecs.CpuArchitecture.ARM64,
-                operating_system_family=ecs.OperatingSystemFamily.LINUX,
-            ),
-        )
-
-        ecs_log_group_name = f"/aws/ecs/{config.prefix}-bff"
-        log_group = logs.LogGroup(
-            self,
-            "BffLogGroup",
-            log_group_name=ecs_log_group_name,
-            retention=logs.RetentionDays.ONE_MONTH,
-            removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
-        )
-
-        self._grant_bff_permissions(
-            grantee=task_def.task_role,
-            config=config,
-            sessions_table=sessions_table,
-            agent_storage_table_arn=agent_storage_table_arn,
-            papers_bucket=papers_bucket,
-            agent_runtime_arn=agent_runtime_arn,
-            cognito_user_pool_arn=cognito_user_pool_arn,
-            ingestion_queue=ingestion_queue,
-            ingestion_dlq=ingestion_dlq,
-            bff_log_group_name=ecs_log_group_name,
-        )
-
-        if config.bff_image_uri:
-            container_image = ecs.ContainerImage.from_registry(config.bff_image_uri)
-        else:
-            container_image = ecs.ContainerImage.from_asset(
-                str(BACKEND_DOCKER_CONTEXT),
-                file="bff/Dockerfile",
-                platform=ecr_assets.Platform.LINUX_ARM64,
-                exclude=BFF_DOCKER_EXCLUDES,
-            )
-
-        bff_env = self._build_bff_env(
-            config=config,
-            sessions_table=sessions_table,
-            agent_storage_table_name=agent_storage_table_name,
-            papers_bucket=papers_bucket,
-            agent_runtime_arn=agent_runtime_arn,
-            cognito_user_pool_id=cognito_user_pool_id,
-            cognito_client_id=cognito_client_id,
-            ingestion_queue=ingestion_queue,
-            ingestion_dlq=ingestion_dlq,
-            bff_log_group_name=ecs_log_group_name,
-            include_aws_region=True,
-        )
-
-        container = task_def.add_container(
-            "BffContainer",
-            image=container_image,
-            logging=ecs.LogDrivers.aws_logs(stream_prefix="bff", log_group=log_group),
-            environment=bff_env,
-        )
-        container.add_port_mappings(ecs.PortMapping(container_port=8080))
-
-        service = ecs.FargateService(
-            self,
-            "BffService",
-            cluster=cluster,
-            task_definition=task_def,
-            desired_count=config.bff_min_capacity,
-            vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
-            security_groups=[bff_sg] if bff_sg is not None else None,
-        )
-
-        scaling = service.auto_scale_task_count(
-            min_capacity=config.bff_min_capacity,
-            max_capacity=10 if config.is_prod else 4,
-        )
-        scaling.scale_on_cpu_utilization(
-            "CpuScaling",
-            target_utilization_percent=70,
-            scale_in_cooldown=Duration.seconds(60),
-            scale_out_cooldown=Duration.seconds(30),
-        )
-
-        listener = self.alb.add_listener("HttpListener", port=80, open=False)
-        health_check = elbv2.HealthCheck(
-            path="/ping",
-            healthy_http_codes="200",
-            interval=Duration.seconds(30),
-            timeout=Duration.seconds(5),
-        )
-        if config.enable_frontend:
-            # CloudFront only forwards /api/* to the ALB; reject direct scanner probes
-            # (/, /boaform/*, /metrics, etc.) at the ALB before they reach ECS.
-            target_group = elbv2.ApplicationTargetGroup(
-                self,
-                "BffTargetGroup",
-                vpc=vpc,
-                port=8080,
-                protocol=elbv2.ApplicationProtocol.HTTP,
-                targets=[service],
-                health_check=health_check,
-            )
-            listener.add_action(
-                "DefaultDenyDirectAlb",
-                action=elbv2.ListenerAction.fixed_response(
-                    status_code=403,
-                    content_type="text/plain",
-                    message_body="Forbidden",
-                ),
-            )
-            conditions: list[elbv2.ListenerCondition] = [
-                elbv2.ListenerCondition.path_patterns(["/api/*"]),
-            ]
-            if config.origin_verify_secret:
-                conditions.append(
-                    elbv2.ListenerCondition.http_header(
-                        "X-Origin-Verify", [config.origin_verify_secret]
-                    )
-                )
-            listener.add_action(
-                "AllowCloudFrontApiOnly",
-                priority=10,
-                conditions=conditions,
-                action=elbv2.ListenerAction.forward([target_group]),
-            )
-        else:
-            listener.add_targets(
-                "BffTargetGroup",
-                port=8080,
-                protocol=elbv2.ApplicationProtocol.HTTP,
-                targets=[service],
-                health_check=health_check,
-            )
-
-        CfnOutput(self, "AlbDnsName", value=self.alb.load_balancer_dns_name)
-
-        if config.enable_waf:
-            # Behind CloudFront, aggregate by client IP from X-Forwarded-For so users sharing
-            # an edge PoP do not share one bucket; fall back to direct source IP without CloudFront.
-            rate_limit_key_kwargs: dict = (
-                {
-                    "aggregate_key_type": "FORWARDED_IP",
-                    "forwarded_ip_config": wafv2.CfnWebACL.ForwardedIPConfigurationProperty(
-                        header_name="X-Forwarded-For",
-                        fallback_behavior="MATCH",
-                    ),
-                }
-                if config.enable_frontend
-                else {"aggregate_key_type": "IP"}
-            )
-            rate_limit_block_action = wafv2.CfnWebACL.RuleActionProperty(
-                block=wafv2.CfnWebACL.BlockActionProperty(
-                    custom_response=wafv2.CfnWebACL.CustomResponseProperty(
-                        response_code=429,
-                    )
-                )
-            )
-            self.web_acl = wafv2.CfnWebACL(
-                self,
-                "EdgeWebAcl",
-                name=f"{config.prefix}-waf",
-                scope="REGIONAL",
-                default_action=wafv2.CfnWebACL.DefaultActionProperty(allow={}),
-                visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
-                    cloud_watch_metrics_enabled=True,
-                    metric_name=f"{config.safe_underscore_prefix}_waf",
-                    sampled_requests_enabled=True,
-                ),
-                rules=[
-                    wafv2.CfnWebACL.RuleProperty(
-                        name="AWSManagedRulesCommonRuleSet",
-                        priority=1,
-                        override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
-                        statement=wafv2.CfnWebACL.StatementProperty(
-                            managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
-                                vendor_name="AWS",
-                                name="AWSManagedRulesCommonRuleSet",
-                                rule_action_overrides=[
-                                    wafv2.CfnWebACL.RuleActionOverrideProperty(
-                                        name="SizeRestrictions_BODY",
-                                        action_to_use=wafv2.CfnWebACL.RuleActionProperty(
-                                            count={}
-                                        ),
-                                    )
-                                ],
-                            )
-                        ),
-                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
-                            cloud_watch_metrics_enabled=True,
-                            metric_name="CommonRuleSet",
-                            sampled_requests_enabled=True,
-                        ),
-                    ),
-                    wafv2.CfnWebACL.RuleProperty(
-                        name="AWSManagedRulesKnownBadInputsRuleSet",
-                        priority=2,
-                        override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
-                        statement=wafv2.CfnWebACL.StatementProperty(
-                            managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
-                                vendor_name="AWS",
-                                name="AWSManagedRulesKnownBadInputsRuleSet",
-                            )
-                        ),
-                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
-                            cloud_watch_metrics_enabled=True,
-                            metric_name="KnownBadInputs",
-                            sampled_requests_enabled=True,
-                        ),
-                    ),
-                    wafv2.CfnWebACL.RuleProperty(
-                        name="AWSManagedRulesAmazonIpReputationList",
-                        priority=3,
-                        override_action=wafv2.CfnWebACL.OverrideActionProperty(none={}),
-                        statement=wafv2.CfnWebACL.StatementProperty(
-                            managed_rule_group_statement=wafv2.CfnWebACL.ManagedRuleGroupStatementProperty(
-                                vendor_name="AWS",
-                                name="AWSManagedRulesAmazonIpReputationList",
-                            )
-                        ),
-                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
-                            cloud_watch_metrics_enabled=True,
-                            metric_name="AmazonIpReputationList",
-                            sampled_requests_enabled=True,
-                        ),
-                    ),
-                    wafv2.CfnWebACL.RuleProperty(
-                        name="BlockScannerPaths",
-                        priority=4,
-                        action=wafv2.CfnWebACL.RuleActionProperty(block={}),
-                        statement=wafv2.CfnWebACL.StatementProperty(
-                            regex_match_statement=wafv2.CfnWebACL.RegexMatchStatementProperty(
-                                regex_string=r"(/\.(env|git|hg|svn)|/wp-(admin|login|includes|content)|/phpmyadmin|/boaform|/actuator|\.php($|\?))",
-                                field_to_match=wafv2.CfnWebACL.FieldToMatchProperty(uri_path={}),
-                                text_transformations=[
-                                    wafv2.CfnWebACL.TextTransformationProperty(
-                                        priority=0,
-                                        type="URL_DECODE",
-                                    ),
-                                    wafv2.CfnWebACL.TextTransformationProperty(
-                                        priority=1,
-                                        type="LOWERCASE",
-                                    ),
-                                ],
-                            )
-                        ),
-                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
-                            cloud_watch_metrics_enabled=True,
-                            metric_name="BlockScannerPaths",
-                            sampled_requests_enabled=True,
-                        ),
-                    ),
-                    wafv2.CfnWebACL.RuleProperty(
-                        name="RateLimitUnauthenticatedPerIp",
-                        priority=5,
-                        action=rate_limit_block_action,
-                        statement=wafv2.CfnWebACL.StatementProperty(
-                            rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(
-                                limit=config.waf_unauthenticated_rate_limit,
-                                evaluation_window_sec=config.waf_unauthenticated_rate_window_sec,
-                                scope_down_statement=wafv2.CfnWebACL.StatementProperty(
-                                    not_statement=wafv2.CfnWebACL.NotStatementProperty(
-                                        statement=wafv2.CfnWebACL.StatementProperty(
-                                            byte_match_statement=(
-                                                wafv2.CfnWebACL.ByteMatchStatementProperty(
-                                                    field_to_match=(
-                                                        wafv2.CfnWebACL.FieldToMatchProperty(
-                                                            single_header={"Name": "authorization"}
-                                                        )
-                                                    ),
-                                                    positional_constraint="STARTS_WITH",
-                                                    search_string="bearer ",
-                                                    text_transformations=[
-                                                        wafv2.CfnWebACL.TextTransformationProperty(
-                                                            priority=0,
-                                                            type="LOWERCASE",
-                                                        )
-                                                    ],
-                                                )
-                                            )
-                                        )
-                                    )
-                                ),
-                                **rate_limit_key_kwargs,
-                            )
-                        ),
-                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
-                            cloud_watch_metrics_enabled=True,
-                            metric_name="RateLimitUnauthenticatedPerIp",
-                            sampled_requests_enabled=True,
-                        ),
-                    ),
-                    wafv2.CfnWebACL.RuleProperty(
-                        name="RateLimitPerIp",
-                        priority=6,
-                        action=rate_limit_block_action,
-                        statement=wafv2.CfnWebACL.StatementProperty(
-                            rate_based_statement=wafv2.CfnWebACL.RateBasedStatementProperty(
-                                limit=config.waf_authenticated_rate_limit,
-                                evaluation_window_sec=config.waf_authenticated_rate_window_sec,
-                                **rate_limit_key_kwargs,
-                            )
-                        ),
-                        visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
-                            cloud_watch_metrics_enabled=True,
-                            metric_name="RateLimitPerIp",
-                            sampled_requests_enabled=True,
-                        ),
-                    ),
-                ],
-            )
-            wafv2.CfnWebACLAssociation(
-                self,
-                "AlbWafAssociation",
-                resource_arn=self.alb.load_balancer_arn,
-                web_acl_arn=self.web_acl.attr_arn,
-            )
-
     def _build_frontend_layer(self, *, config: PlatformConfig) -> None:
         assert self.site_bucket is not None
 
-        if self.bff_function_url is not None or self.alb is not None:
+        if self.bff_function_url is not None:
             self.preserve_host_function = cloudfront.Function(
                 self,
                 "PreservePublicHostFunction",
@@ -852,40 +448,6 @@ class EdgeStack(Stack):
                     )
                 ],
             )
-        elif self.alb is not None:
-            origin_kwargs: dict = {
-                "protocol_policy": cloudfront.OriginProtocolPolicy.HTTP_ONLY,
-                "read_timeout": Duration.seconds(60),
-            }
-            if config.origin_verify_secret:
-                origin_kwargs["custom_headers"] = {
-                    "X-Origin-Verify": config.origin_verify_secret
-                }
-            alb_origin = origins.LoadBalancerV2Origin(
-                self.alb,
-                **origin_kwargs,
-            )
-            additional_behaviors["/api/*"] = cloudfront.BehaviorOptions(
-                origin=alb_origin,
-                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
-                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
-                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
-            )
-            additional_behaviors["/facts/*"] = cloudfront.BehaviorOptions(
-                origin=alb_origin,
-                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
-                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
-                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
-                function_associations=[
-                    cloudfront.FunctionAssociation(
-                        function=self.preserve_host_function,
-                        event_type=cloudfront.FunctionEventType.VIEWER_REQUEST,
-                    )
-                ],
-            )
-
         self.spa_rewrite_function = cloudfront.Function(
             self,
             "SpaRoutingFunction",

@@ -35,7 +35,6 @@ TINY_PNG_BYTES: bytes = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 )
 
-_CACHED_BFF_CREATE_APP: Any | None = None
 _CACHED_WORKER_MODULE: Any | None = None
 
 
@@ -52,20 +51,6 @@ def _isolate_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("ENABLE_PAPER_SEARCH_MCP", "false")
-
-
-def load_bff_create_app() -> Any:
-    """Load and cache ``backend/bff/app/main.py::create_app`` without re-executing per test file."""
-    global _CACHED_BFF_CREATE_APP
-    if _CACHED_BFF_CREATE_APP is None:
-        bff_path = Path(__file__).resolve().parents[1] / "bff" / "app" / "main.py"
-        spec = importlib.util.spec_from_file_location("bff_main_shared", bff_path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["bff_main_shared"] = mod
-        spec.loader.exec_module(mod)
-        _CACHED_BFF_CREATE_APP = mod.create_app
-    return _CACHED_BFF_CREATE_APP
 
 
 def load_worker_module() -> Any:

@@ -33,11 +33,8 @@ class PlatformConfig:
 
     enable_frontend: bool = True
     enable_alb: bool = True
-    enable_waf: bool = True
     waf_unauthenticated_rate_limit: int = 100
-    waf_unauthenticated_rate_window_sec: int = 60
     waf_authenticated_rate_limit: int = 2000
-    waf_authenticated_rate_window_sec: int = 300
     enable_agentcore_memory: bool = False
     enable_agentcore_gateway: bool = False
     enable_async_ingestion: bool = False
@@ -50,15 +47,10 @@ class PlatformConfig:
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
-    enable_container_insights: bool = False
 
     max_azs: int = 2
     nat_gateways: int = 1
-    bff_compute_mode: str = "lambda"
     bff_lambda_memory_mib: int = 512
-    bff_cpu: int = 512
-    bff_memory_mib: int = 2048
-    bff_min_capacity: int = 1
     agentcore_network_mode: str = "PUBLIC"
     agentcore_idle_session_timeout_sec: int = 180
     agentcore_max_lifetime_sec: int = 3600
@@ -88,7 +80,6 @@ class PlatformConfig:
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
     cors_allowed_origins: tuple[str, ...] = ()
     origin_verify_secret: str = ""
-    cloudfront_prefix_list_id: str = ""
 
     agent_image_uri: str = ""
     bff_image_uri: str = ""
@@ -101,11 +92,7 @@ class PlatformConfig:
 
     @property
     def use_lambda_bff(self) -> bool:
-        return self.enable_alb and self.bff_compute_mode == "lambda"
-
-    @property
-    def use_ecs_bff(self) -> bool:
-        return self.enable_alb and self.bff_compute_mode == "ecs"
+        return self.enable_alb
 
     @property
     def prefix(self) -> str:
@@ -126,35 +113,19 @@ class PlatformConfig:
         search_engine_backend = str(
             scope.node.try_get_context("search_engine_backend") or "qdrant"
         ).lower()
-        raw_bff_mode = str(scope.node.try_get_context("bff_compute_mode") or "lambda").strip().lower()
-        bff_compute_mode = raw_bff_mode if raw_bff_mode in {"lambda", "ecs"} else "lambda"
-
-        valid_waf_windows = {60, 120, 300, 600}
-        raw_unauth_window = int(
-            scope.node.try_get_context("waf_unauthenticated_rate_window_sec") or 60
-        )
-        waf_unauth_window = raw_unauth_window if raw_unauth_window in valid_waf_windows else 60
-        raw_auth_window = int(
-            scope.node.try_get_context("waf_authenticated_rate_window_sec") or 300
-        )
-        waf_auth_window = raw_auth_window if raw_auth_window in valid_waf_windows else 300
-
         return cls(
             project_name=str(scope.node.try_get_context("project_name") or "paper-qa"),
             environment=env_name,
             enable_frontend=_as_bool(scope.node.try_get_context("enable_frontend"), True),
             enable_alb=_as_bool(scope.node.try_get_context("enable_alb"), True),
-            enable_waf=_as_bool(scope.node.try_get_context("enable_waf"), True),
             waf_unauthenticated_rate_limit=max(
                 10,
                 int(scope.node.try_get_context("waf_unauthenticated_rate_limit") or 100),
             ),
-            waf_unauthenticated_rate_window_sec=waf_unauth_window,
             waf_authenticated_rate_limit=max(
                 10,
                 int(scope.node.try_get_context("waf_authenticated_rate_limit") or 2000),
             ),
-            waf_authenticated_rate_window_sec=waf_auth_window,
             enable_agentcore_memory=_as_bool(
                 scope.node.try_get_context("enable_agentcore_memory"), False
             ),
@@ -191,30 +162,17 @@ class PlatformConfig:
             enable_vpc_endpoints=_as_bool(
                 scope.node.try_get_context("enable_vpc_endpoints"), is_prod
             ),
-            enable_container_insights=_as_bool(
-                scope.node.try_get_context("enable_container_insights"), False
-            ),
             max_azs=int(scope.node.try_get_context("max_azs") or (3 if is_prod else 2)),
             nat_gateways=int(
                 scope.node.try_get_context("nat_gateways")
                 if scope.node.try_get_context("nat_gateways") is not None
                 else (2 if is_prod else 1)
             ),
-            bff_compute_mode=bff_compute_mode,
             bff_lambda_memory_mib=max(
                 256,
                 min(
                     10240,
                     int(scope.node.try_get_context("bff_lambda_memory_mib") or 512),
-                ),
-            ),
-            bff_cpu=int(scope.node.try_get_context("bff_cpu") or 512),
-            bff_memory_mib=int(scope.node.try_get_context("bff_memory_mib") or 2048),
-            bff_min_capacity=max(
-                1,
-                int(
-                    scope.node.try_get_context("bff_min_capacity")
-                    or (2 if is_prod else 1)
                 ),
             ),
             agentcore_network_mode=str(
@@ -304,9 +262,6 @@ class PlatformConfig:
                 (),
             ),
             origin_verify_secret=str(scope.node.try_get_context("origin_verify_secret") or ""),
-            cloudfront_prefix_list_id=str(
-                scope.node.try_get_context("cloudfront_prefix_list_id") or ""
-            ),
             agent_image_uri=str(scope.node.try_get_context("agent_image_uri") or ""),
             bff_image_uri=str(scope.node.try_get_context("bff_image_uri") or ""),
             admin_emails=str(scope.node.try_get_context("admin_emails") or "").strip(),

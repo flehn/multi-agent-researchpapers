@@ -17,15 +17,12 @@ from app.config import Settings
 from app.loop.working_memory import SharedWorkingMemory
 from app.stash import prepare_stash_workspace
 from botocore.exceptions import ClientError
-from conftest import load_bff_create_app, load_worker_module
-from fastapi.testclient import TestClient
+from conftest import load_worker_module
 from paper_core.batch_jobs import BatchIngestionJob, BatchPaperItem, LocalBatchJobStore
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.models import PaperDocument, PaperMetadata, PaperPage
 from paper_core.reading_list import is_reading_list_document
 from paper_core.references import candidate_dedup_keys, extract_reference_candidates
-
-create_bff_app = load_bff_create_app()
 
 SAMPLE_PAPER_TEXT = """# Scaling Laws for Neural Language Models
 
@@ -126,87 +123,6 @@ def test_batch_job_store_reading_list_and_reference_crawl_lifecycle(tmp_path: Pa
     cancelled = store.cancel_job(crawl.job_id)
     assert cancelled is not None and cancelled.status == "cancelled" and cancelled.cancelled_count == 3
     assert store.append_items(crawl.job_id, [BatchPaperItem(index=0, url="https://arxiv.org/abs/2401.99999", depth=1)]) == []
-
-
-def test_bff_reading_list_sqs_routing_and_auto_reference_crawl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/q")
-    paper_store = create_local_dynamodb_paper_store(tmp_path / "papers")
-    paper_store.save(
-        PaperDocument(
-            metadata=PaperMetadata(
-                paper_id="existing-1",
-                title="Existing Paper One",
-                source_type="link",
-                source_ref="https://arxiv.org/abs/2401.00001",
-                arxiv_id="2401.00001",
-                content_type="application/pdf",
-                page_count=5,
-                char_count=1000,
-                status="processed",
-            ),
-            full_text="Existing paper.",
-        )
-    )
-
-    sent_batches: list[list[dict[str, Any]]] = []
-    sent_single: list[dict[str, Any]] = []
-
-    class FakeSqs:
-        def send_message_batch(self, *, QueueUrl: str, Entries: list[dict[str, Any]]) -> dict[str, Any]:
-            sent_batches.append(Entries)
-            return {"Successful": [{"Id": e["Id"]} for e in Entries], "Failed": []}
-
-        def send_message(self, *, QueueUrl: str, MessageBody: str) -> dict[str, str]:
-            sent_single.append(json.loads(MessageBody))
-            return {"MessageId": "m-1"}
-
-    class FakeRuntime:
-        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
-            payload = json.loads(kwargs["payload"].decode("utf-8"))
-            assert payload["action"] == "ingest_upload"
-            resp = {
-                "response": "Ingested",
-                "ingestion": {"status": "ingested", "message": "Saved."},
-                "paper": {
-                    "paper_id": "p-uploaded-1",
-                    "title": "Uploaded Seed Paper",
-                    "source_type": "upload",
-                    "source_ref": "seed.pdf",
-                    "content_type": "application/pdf",
-                    "page_count": 5,
-                    "char_count": 4000,
-                },
-            }
-            return {"contentType": "application/json", "response": io.BytesIO(json.dumps(resp).encode("utf-8"))}
-
-    app = create_bff_app(
-        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
-        require_auth=False,
-        agentcore_client=FakeRuntime(),
-        paper_store=paper_store,
-        batch_job_store=LocalBatchJobStore(tmp_path / "jobs"),
-        sqs_client=FakeSqs(),
-        auto_crawl_references=True,
-    )
-    client = TestClient(app)
-
-    # 1. Markdown reading list -> auto-routed to SQS in batches of 10 with upfront dedup (1 dup, 24 queued)
-    md_bytes = "\n".join(f"- [Paper {i}](https://arxiv.org/abs/2401.{i:05d})" for i in range(1, 26)).encode()
-    resp = client.post("/api/papers/upload/stream", files={"file": ("Reading.md", md_bytes, "text/markdown")})
-    assert resp.status_code == 200 and "batch_job_created" in resp.text
-    assert [len(b) for b in sent_batches] == [10, 10, 4]
-
-    # 2. PDF upload auto-triggers reference crawl job and cancel endpoint stops it
-    up = client.post("/api/papers/upload", files={"file": ("seed.pdf", b"%PDF-1.4 fake", "application/pdf")})
-    assert up.status_code == 200 and up.json()["paper_id"] == "p-uploaded-1"
-    assert len(sent_single) == 1 and sent_single[0]["task_type"] == "crawl_references"
-
-    jobs = client.get("/api/ingestion-jobs").json()
-    crawl_job = next(j for j in jobs if j["job_type"] == "reference_crawl")
-    cancel = client.post(f"/api/ingestion-jobs/{crawl_job['job_id']}/cancel")
-    assert cancel.status_code == 200 and cancel.json()["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -379,152 +295,6 @@ def test_lambda_worker_batch_failures_and_multi_hop_reference_crawl() -> None:
     sqs.sent.clear()
     worker.process_record({"body": json.dumps(hop1_msg)}, table=table, agentcore_client=ac, agent_runtime_arn=arn, sqs_client=sqs, queue_url=q_url)
     assert len(sqs.sent) == 1 and sqs.sent[0]["task_type"] == "crawl_references" and sqs.sent[0]["depth"] == 1
-
-
-def test_bff_link_and_multi_paper_auto_crawl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.eu-north-1.amazonaws.com/123456789012/q")
-    monkeypatch.setenv("CRAWL_MAX_ACTIVE_JOBS", "3")
-    paper_store = create_local_dynamodb_paper_store(tmp_path / "papers")
-
-    sent_single: list[dict[str, Any]] = []
-    sent_batches: list[list[dict[str, Any]]] = []
-
-    class FakeSqs:
-        def send_message(self, *, QueueUrl: str, MessageBody: str) -> dict[str, str]:
-            sent_single.append(json.loads(MessageBody))
-            return {"MessageId": "m-single"}
-
-        def send_message_batch(self, *, QueueUrl: str, Entries: list[dict[str, Any]]) -> dict[str, Any]:
-            sent_batches.append([json.loads(e["MessageBody"]) for e in Entries])
-            return {"Successful": [{"Id": e["Id"]} for e in Entries], "Failed": []}
-
-    class FakeRuntime:
-        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
-            payload = json.loads(kwargs["payload"].decode("utf-8"))
-            if payload.get("stream"):
-                if payload["action"] == "ingest_link":
-                    done_ev = {
-                        "type": "done",
-                        "status": "ingested",
-                        "paper": {
-                            "paper_id": "p-link-stream-1",
-                            "title": "Link Stream Paper",
-                            "source_type": "link",
-                            "source_ref": payload["url"],
-                            "content_type": "application/pdf",
-                            "page_count": 12,
-                            "char_count": 8000,
-                        },
-                        "papers": [
-                            {
-                                "paper_id": "p-link-stream-1",
-                                "title": "Link Stream Paper",
-                                "source_type": "link",
-                                "source_ref": payload["url"],
-                                "content_type": "application/pdf",
-                                "page_count": 12,
-                                "char_count": 8000,
-                            }
-                        ],
-                    }
-                    sse = f"event: done\ndata: {json.dumps(done_ev)}\n\n"
-                    return {"contentType": "text/event-stream", "response": io.BytesIO(sse.encode("utf-8"))}
-
-                # Multi-paper upload stream (e.g., screenshot extracting 2 papers + 1 image ignored)
-                done_multi = {
-                    "type": "done",
-                    "status": "ingested",
-                    "paper": {
-                        "paper_id": "p-multi-1",
-                        "title": "First Extracted Paper",
-                        "source_type": "upload",
-                        "source_ref": "img.jpg",
-                        "content_type": "application/pdf",
-                        "page_count": 10,
-                        "char_count": 6000,
-                    },
-                    "papers": [
-                        {
-                            "paper_id": "p-multi-1",
-                            "title": "First Extracted Paper",
-                            "source_type": "upload",
-                            "source_ref": "img.jpg",
-                            "content_type": "application/pdf",
-                            "page_count": 10,
-                            "char_count": 6000,
-                        },
-                        {
-                            "paper_id": "p-multi-2",
-                            "title": "Second Extracted Paper",
-                            "source_type": "upload",
-                            "source_ref": "img.jpg",
-                            "content_type": "application/pdf",
-                            "page_count": 15,
-                            "char_count": 9000,
-                        },
-                        {
-                            "paper_id": "p-img-skip",
-                            "title": "Image Only",
-                            "source_type": "upload",
-                            "source_ref": "img.jpg",
-                            "content_type": "image/jpeg",
-                            "page_count": 1,
-                            "char_count": 100,
-                        },
-                    ],
-                }
-                sse = f"event: done\ndata: {json.dumps(done_multi)}\n\n"
-                return {"contentType": "text/event-stream", "response": io.BytesIO(sse.encode("utf-8"))}
-
-            resp = {
-                "response": "Ingested",
-                "ingestion": {"status": "ingested", "message": "Saved."},
-                "paper": {
-                    "paper_id": "p-link-sync-1",
-                    "title": "Link Sync Paper",
-                    "source_type": "link",
-                    "source_ref": payload["url"],
-                    "content_type": "application/pdf",
-                    "page_count": 10,
-                    "char_count": 5000,
-                },
-            }
-            return {"contentType": "application/json", "response": io.BytesIO(json.dumps(resp).encode("utf-8"))}
-
-    app = create_bff_app(
-        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
-        require_auth=False,
-        agentcore_client=FakeRuntime(),
-        paper_store=paper_store,
-        batch_job_store=LocalBatchJobStore(tmp_path / "jobs"),
-        sqs_client=FakeSqs(),
-        auto_crawl_references=True,
-    )
-    client = TestClient(app)
-
-    # 1. Sync POST /api/papers/link auto-triggers crawl with defaults (depth=1, max_papers=200, max_refs=200)
-    r_sync = client.post("/api/papers/link", json={"url": "https://arxiv.org/pdf/2609.09233"})
-    assert r_sync.status_code == 200 and r_sync.json()["paper_id"] == "p-link-sync-1"
-    assert len(sent_single) == 1
-    assert sent_single[0]["task_type"] == "crawl_references"
-    assert sent_single[0]["paper_id"] == "p-link-sync-1"
-    assert sent_single[0]["max_depth"] == 1 and sent_single[0]["max_papers"] == 200 and sent_single[0]["max_refs_per_paper"] == 200
-
-    # 2. Streaming POST /api/papers/link/stream emits batch_job_created and enqueues crawl_references
-    r_stream = client.post("/api/papers/link/stream", json={"url": "https://www.alphaxiv.org/abs/2612.13801"})
-    assert r_stream.status_code == 200
-    assert "event: batch_job_created" in r_stream.text
-    assert len(sent_single) == 2 and sent_single[1]["paper_id"] == "p-link-stream-1"
-
-    # 3. Multi-paper upload stream creates ONE shared crawl job with hop-0 messages for BOTH PDFs (skipping image)
-    r_multi = client.post("/api/papers/upload/stream", files={"file": ("shot.jpg", b"\xff\xd8\xff", "image/jpeg")})
-    assert r_multi.status_code == 200 and "event: batch_job_created" in r_multi.text
-    assert len(sent_batches) == 1
-    seeded_ids = [m["paper_id"] for m in sent_batches[0]]
-    assert seeded_ids == ["p-multi-1", "p-multi-2"]
-    assert sent_batches[0][0]["job_id"] == sent_batches[0][1]["job_id"]
 
 
 def test_worker_scalable_atomic_dedup_budget_release_and_catalog_precheck() -> None:
@@ -926,6 +696,5 @@ def test_worker_stops_agentcore_sessions_fail_open() -> None:
         agent_runtime_arn=arn,
     )
     assert len(stopped) == 5
-
 
 

@@ -12,7 +12,7 @@ from app.config import Settings
 from app.loop.hooks import AgentLoopTracerPlugin, extract_session_state
 from app.loop.working_memory import SharedWorkingMemory
 from app.main import create_app as create_agent_app
-from conftest import StubModelFactory, latest_turn_prompt_and_results, load_bff_create_app
+from conftest import StubModelFactory, latest_turn_prompt_and_results
 from fastapi.testclient import TestClient
 from paper_core.bm25 import tokenize_detailed
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
@@ -21,8 +21,6 @@ from paper_core.parser import parse_paper_bytes
 from paper_core.timeline import _is_noisy_cloudwatch_line, build_trace_timeline
 from paper_core.traces import DynamoDBTraceStore, ExecutionTraceRecord, LocalTraceStore
 from strands.vended_plugins.skills import Skill
-
-create_bff_app = load_bff_create_app()
 
 DIMS = 2048
 
@@ -182,7 +180,7 @@ def test_traces_capture_skills_thinking_compact_session_state_and_ddb_roundtrip(
     assert reloaded is not None and reloaded.notebooks == rec.notebooks and reloaded.thinking_steps == rec.thinking_steps
 
 
-def test_trace_timeline_merges_cloudwatch_filters_noise_and_serves_bff_endpoint(
+def test_trace_timeline_merges_cloudwatch_and_filters_noise(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Noisy CloudWatch log filtering
@@ -234,25 +232,6 @@ def test_trace_timeline_merges_cloudwatch_filters_noise_and_serves_bff_endpoint(
     tb = [e for e in resp.entries if "StorageError: HTTP 503" in e.event]
     assert len(tb) == 1 and tb[0].details is not None and "Traceback" in tb[0].details
 
-    # BFF endpoint returns merged timeline (200) and 404 for unknown trace
-    trace_store = LocalTraceStore(tmp_path)
-    trace_store.save(trace)
-    monkeypatch.setenv("BFF_LOG_GROUP_NAME", "/aws/ecs/paper-qa-prod-bff")
-    monkeypatch.delenv("AGENTCORE_LOG_GROUP_PREFIX", raising=False)
-    bff_client = TestClient(
-        create_bff_app(
-            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper_qa_prod_runtime-abc",
-            require_auth=False,
-            paper_store=create_local_dynamodb_paper_store(tmp_path),
-            trace_store=trace_store,
-            logs_client=fake_logs,
-        )
-    )
-    body = bff_client.get(f"/api/traces/{trace.trace_id}/timeline").json()
-    assert any(e["source"] == "BFF ECS" and "upload-url" in e["event"] for e in body["entries"])
-    assert any(e["source"] == "Decision 1" for e in body["entries"])
-    assert bff_client.get("/api/traces/nonexistent/timeline").status_code == 404
-
 
 def test_tokenizer_detailed_breakdown() -> None:
     tok = tokenize_detailed("The COVID-19 study showed BRCA1 p<0.05 effects")
@@ -300,70 +279,7 @@ async def test_rag_evals_search_trace_and_lazy_overview(tmp_path: Path) -> None:
     assert full_ov["database_structure"]["retrieval_pipeline"]["reranker"]["enabled"] is False
 
 
-def test_bff_rag_evals_endpoints_and_auth(tmp_path: Path) -> None:
-    from evals.harnesses.in_memory_qdrant import InMemoryQdrantHybridEngine
-
-    store = create_local_dynamodb_paper_store(
-        tmp_path,
-        embedder=_DistractorEmbedder(),
-        search_engine=InMemoryQdrantHybridEngine(),
-    )
-    doc = parse_paper_bytes(b"CRISPR-Cas9 base editing achieved 92% efficiency in T cells.", filename="crispr.txt")
-    doc.metadata.title = "CRISPR Base Editing"
-    doc.metadata.status = "processed"
-    store.save(doc)
-
-    class _RoleVerifier:
-        verifies_cryptographically = True
-
-        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
-            if authorization == "Bearer admin-jwt":
-                return AuthenticatedUser(user_id="admin-1", email="admin@example.com")
-            if authorization == "Bearer user-jwt":
-                return AuthenticatedUser(user_id="user-1", email="user@example.com")
-            raise HTTPException(status_code=401, detail="Unauthorized")
-
-    from fastapi import HTTPException
-    from paper_core.auth import AuthenticatedUser
-
-    bff_client = TestClient(
-        create_bff_app(
-            aws_region="eu-north-1",
-            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
-            require_auth=True,
-            jwt_verifier=_RoleVerifier(),  # type: ignore[arg-type]
-            bootstrap_admin_user_ids={"admin-1"},
-            agentcore_client=type("D", (), {"invoke_agent_runtime": lambda self, **kw: {"response": b"{}"}})(),
-            paper_store=store,
-            trace_store=LocalTraceStore(tmp_path),
-        )
-    )
-
-    assert bff_client.get("/api/rag-evals/overview").status_code == 401
-    assert bff_client.get("/api/rag-evals/searches").status_code == 401
-    assert bff_client.post("/api/rag-evals/search", json={"query": "CRISPR"}).status_code == 401
-    assert bff_client.post("/api/rag-evals/bm25/tokenize", json={"text": "CRISPR"}).status_code == 401
-
-    # Regular signed-in user receives 404 (admin endpoints stay invisible)
-    user_headers = {"Authorization": "Bearer user-jwt"}
-    assert bff_client.get("/api/rag-evals/overview", headers=user_headers).status_code == 404
-    assert bff_client.post("/api/rag-evals/bm25/tokenize", headers=user_headers, json={"text": "CRISPR"}).status_code == 404
-
-    headers = {"Authorization": "Bearer admin-jwt"}
-    tok = bff_client.post("/api/rag-evals/bm25/tokenize", headers=headers, json={"text": "CRISPR-Cas9 in cells"}).json()
-    assert "crispr-cas9" in tok["tokens"] and "in" in tok["removed_stopwords"]
-
-    run = bff_client.post("/api/rag-evals/search", headers=headers, json={"query": "CRISPR-Cas9", "mode": "hybrid", "top_k": 3}).json()
-    assert len(run["vector_results"]) >= 1 and len(run["bm25_results"]) >= 1 and len(run["reranked_results"]) >= 1
-    assert run["reranker_used"] is False and run["latency"]["rerank_ms"] == 0.0
-
-    ov = bff_client.get("/api/rag-evals/overview", headers=headers).json()
-    assert len(ov["documents"]) == 1 and len(ov["chunks"]) >= 2
-    assert len(bff_client.get("/api/rag-evals/searches", headers=headers).json()) == 1
-
-
 def test_agents_overview_catalog_and_trace_agent_filtering(tmp_path: Path) -> None:
-    import json
 
     custom_skill = Skill(
         name="custom-audit",
@@ -488,61 +404,4 @@ def test_agents_overview_catalog_and_trace_agent_filtering(tmp_path: Path) -> No
     assert parent_wm.get_system_prompt() == "Specialist system prompt"
     assert any(e.agent_name == "image_generation_agent" for e in parent_wm.get_trace())
     assert len(parent_wm.get_thinking_steps()) == 1
-
-    # 5. BFF /api/agents proxies action="list_agents", caches result, enforces auth, and filters /api/traces?agent=
-    runtime_calls: list[dict[str, Any]] = []
-
-    class _AgentsFakeRuntime:
-        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
-            payload = json.loads(kwargs["payload"].decode("utf-8"))
-            runtime_calls.append(payload)
-            return {
-                "response": json.dumps(
-                    {"agents_overview": overview}
-                ).encode("utf-8")
-            }
-
-    from fastapi import HTTPException
-    from paper_core.auth import AuthenticatedUser
-
-    class _AgentsRoleVerifier:
-        verifies_cryptographically = True
-
-        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
-            if authorization == "Bearer admin-jwt":
-                return AuthenticatedUser(user_id="admin-1", email="admin@example.com")
-            if authorization == "Bearer user-jwt":
-                return AuthenticatedUser(user_id="user-1", email="user@example.com")
-            raise HTTPException(status_code=401, detail="Unauthorized")
-
-    bff_client = TestClient(
-        create_bff_app(
-            aws_region="eu-north-1",
-            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
-            require_auth=True,
-            jwt_verifier=_AgentsRoleVerifier(),  # type: ignore[arg-type]
-            bootstrap_admin_user_ids={"admin-1"},
-            agentcore_client=_AgentsFakeRuntime(),
-            paper_store=store,
-            trace_store=trace_store,
-        )
-    )
-    assert bff_client.get("/api/agents").status_code == 401
-    assert bff_client.get("/api/agents", headers={"Authorization": "Bearer user-jwt"}).status_code == 404
-    headers = {"Authorization": "Bearer admin-jwt"}
-
-    first = bff_client.get("/api/agents", headers=headers)
-    assert first.status_code == 200
-    assert len(first.json()["agents"]) == len(overview["agents"])
-    assert len(runtime_calls) == 1 and runtime_calls[0]["action"] == "list_agents"
-
-    # Second call uses BFF 60s cache; ?refresh=true bypasses cache
-    assert bff_client.get("/api/agents", headers=headers).status_code == 200
-    assert len(runtime_calls) == 1
-    assert bff_client.get("/api/agents?refresh=true", headers=headers).status_code == 200
-    assert len(runtime_calls) == 2
-
-    bff_filtered = bff_client.get("/api/traces?agent=reference_crawler_agent", headers=headers)
-    assert bff_filtered.status_code == 200
-    assert [t["trace_id"] for t in bff_filtered.json()] == ["legacy-crawl-1"]
 

@@ -32,7 +32,7 @@ on:
         default: true
         type: boolean
       enable_alb:
-        description: "Deploy ALB + WAF + ECS Fargate BFF"
+        description: "Deploy the edge BFF (Rust on Lambda behind CloudFront)"
         required: false
         default: true
         type: boolean
@@ -137,7 +137,7 @@ jobs:
           D_BFF="false"
           D_FE="false"
 
-          if has_match '^(backend/(agent|bff|shared|worker|tests)/|infra/|evals/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci-cd\.yml$)'; then
+          if has_match '^(backend/(agent|shared|worker|tests)/|infra/|evals/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci-cd\.yml$)'; then
             RUN_PY="true"
           fi
           if has_match '^(backend/bff-rs/|\.github/workflows/ci-cd\.yml$)'; then
@@ -152,7 +152,7 @@ jobs:
           if has_match '^(backend/agent/|backend/shared/|backend/\.dockerignore$)'; then
             D_AGENT="true"
           fi
-          if has_match '^(backend/bff/|backend/bff-rs/|backend/shared/|backend/\.dockerignore$)'; then
+          if has_match '^backend/bff-rs/'; then
             D_BFF="true"
           fi
           if has_match '^frontend/'; then
@@ -378,16 +378,11 @@ jobs:
             -c search_engine_url=https://da60186f-7275-4617-bc4f-5831499ad162.eu-central-1-0.aws.cloud.qdrant.io \
             -c search_engine_secret_name=prod_qdrant_api_key_research_papers \
             -c retrieval_mode=hybrid \
-            -c bff_compute_mode=lambda \
             -c bff_lambda_memory_mib=512 \
             -c nat_gateways=0 \
             -c agentcore_network_mode=PUBLIC \
             -c agentcore_idle_session_timeout_sec=180 \
             -c agentcore_max_lifetime_sec=3600 \
-            -c enable_waf=false \
-            -c bff_cpu=512 \
-            -c bff_memory_mib=2048 \
-            -c bff_min_capacity=2 \
             -c crawl_max_depth=1 \
             -c crawl_max_papers=200 \
             -c crawl_max_refs_per_paper=200 \

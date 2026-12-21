@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import json
 from pathlib import Path
 from typing import Any
@@ -20,13 +19,11 @@ from app.agents.models import ModelProviderFactory
 from app.agents.orchestrator import AgentSystemFactory
 from app.config import Settings
 from app.main import create_app
-from conftest import TINY_PNG_BYTES, SequenceStubModel, load_bff_create_app
+from conftest import TINY_PNG_BYTES, SequenceStubModel
 from fastapi.testclient import TestClient
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
-from paper_core.image_store import LocalGeneratedImageStore, S3GeneratedImageStore
+from paper_core.image_store import LocalGeneratedImageStore
 from paper_core.traces import LocalTraceStore
-
-create_bff_app = load_bff_create_app()
 
 
 class _RoleRoutingModelFactory(ModelProviderFactory):
@@ -227,79 +224,6 @@ async def test_main_agent_delegation_and_rest_endpoints(tmp_path: Path) -> None:
 
         rest = client.post("/images/generate", json={"prompt": "Quantum card", "include_b64": True}).json()
         assert rest["image_b64"] == base64.b64encode(TINY_PNG_BYTES).decode("ascii")
-
-
-def test_bff_image_store_path_safety_and_serve_endpoints(tmp_path: Path) -> None:
-    img_store = LocalGeneratedImageStore(tmp_path / "bff-data")
-    storage_key, image_url = img_store.save("img-1-abc123", TINY_PNG_BYTES, "image/png")
-    assert storage_key == "generated-images/img-1-abc123.png" and image_url == "/api/images/img-1-abc123.png"
-    assert img_store.get("../etc/passwd") is None
-
-    # S3GeneratedImageStore round-trip with immutable CacheControl
-    s3_objects: dict[str, tuple[bytes, str]] = {}
-
-    class _FakeS3:
-        def put_object(self, **kwargs: Any) -> dict[str, Any]:
-            assert "immutable" in kwargs["CacheControl"]
-            s3_objects[kwargs["Key"]] = (kwargs["Body"], kwargs["ContentType"])
-            return {}
-
-        def get_object(self, **kwargs: Any) -> dict[str, Any]:
-            body, ctype = s3_objects[kwargs["Key"]]
-            return {"Body": io.BytesIO(body), "ContentType": ctype}
-
-    s3_store = S3GeneratedImageStore("test-bucket", s3_client=_FakeS3())
-    assert s3_store.save("img-2-def456", TINY_PNG_BYTES, "image/webp")[1] == "/api/images/img-2-def456.webp"
-    assert s3_store.get("img-2-def456") == (TINY_PNG_BYTES, "image/webp")
-
-    captured_calls: list[dict[str, Any]] = []
-
-    class _FakeAgentCore:
-        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
-            body = json.loads(kwargs["payload"].decode("utf-8"))
-            captured_calls.append(body)
-            payload = {
-                "response": "Generated.",
-                "session_id": body["session_id"],
-                "model_id": DEFAULT_FLUX_MODEL_ID,
-                "generated_image": {
-                    "status": "generated",
-                    "image_id": "img-1-abc123",
-                    "mime_type": "image/png",
-                    "storage_key": storage_key,
-                    "image_url": image_url,
-                    "image_b64": "",
-                    "image_data_url": "",
-                    "caption": "Card background",
-                    "prompt_used": "Minimalist gradient",
-                    "style": "knowledge_card",
-                    "aspect_ratio": "16:9",
-                    "resolution": "1K",
-                    "attempts": 1,
-                    "quality_score": 5,
-                    "critique": "Clean.",
-                    "message": "Done.",
-                    "flux_model": DEFAULT_FLUX_MODEL_ID,
-                    "critic_model": "gemini-4-neon",
-                    "total_cost_usd": 0.041,
-                    "history": [],
-                },
-                "timestamp_ms": 1,
-            }
-            return {"response": io.BytesIO(json.dumps(payload).encode("utf-8"))}
-
-    bff_app = create_bff_app(
-        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
-        agentcore_client=_FakeAgentCore(),
-        paper_store=create_local_dynamodb_paper_store(tmp_path / "bff-store"),
-        image_store=img_store,
-        require_auth=False,
-    )
-    with TestClient(bff_app) as client:
-        data = client.post("/api/images/generate", json={"prompt": "Black hole card", "style": "knowledge_card"}).json()
-        assert data["image_url"] == image_url and captured_calls[0]["action"] == "generate_image" and captured_calls[0]["include_b64"] is False
-        served = client.get(data["image_url"])
-        assert served.status_code == 200 and served.content == TINY_PNG_BYTES and "immutable" in served.headers["cache-control"]
 
 
 @pytest.mark.asyncio

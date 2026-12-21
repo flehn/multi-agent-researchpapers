@@ -341,7 +341,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
 def test_vpc_security_groups_configured_least_privilege(
     prod_templates: dict[str, Template],
 ) -> None:
-    """Verify least-privilege TCP 8080 BFF security group, zero OpenSearch, and zero NAT Gateways."""
+    """No OpenSearch, no NAT Gateways, and no leftover ALB/ECS BFF security groups or ingress."""
     data_tpl = prod_templates["paper-qa-prod-data"]
     net_tpl = prod_templates["paper-qa-prod-network"]
     data_tpl.resource_count_is("AWS::OpenSearchService::Domain", 0)
@@ -354,24 +354,12 @@ def test_vpc_security_groups_configured_least_privilege(
         if "isolatedSubnet" in k
     )
     assert isolated_cidrs == ["10.0.6.0/24", "10.0.7.0/24", "10.0.8.0/24"]
-    net_tpl.has_resource_properties(
-        "AWS::EC2::SecurityGroup",
-        {"GroupName": "paper-qa-prod-bff-sg"},
-    )
     all_sgs = net_tpl.find_resources("AWS::EC2::SecurityGroup")
-    assert all(
-        sg["Properties"].get("GroupName") != "paper-qa-prod-opensearch-sg"
-        for sg in all_sgs.values()
+    group_names = {sg["Properties"].get("GroupName") for sg in all_sgs.values()}
+    assert group_names.isdisjoint(
+        {"paper-qa-prod-opensearch-sg", "paper-qa-prod-alb-sg", "paper-qa-prod-bff-sg"}
     )
-    ingress_rules = net_tpl.find_resources("AWS::EC2::SecurityGroupIngress")
-    bff_port_8080_rules = [
-        r["Properties"]
-        for r in ingress_rules.values()
-        if r["Properties"].get("FromPort") == 8080
-        and r["Properties"].get("ToPort") == 8080
-        and "SourceSecurityGroupId" in r["Properties"]
-    ]
-    assert len(bff_port_8080_rules) == 1
+    net_tpl.resource_count_is("AWS::EC2::SecurityGroupIngress", 0)
 
 
 def test_cloudfront_spa_function_leaves_api_errors_untouched(
@@ -405,7 +393,6 @@ def test_dynamodb_search_backend_omits_qdrant_keepalive() -> None:
             "project_name": "paper-qa",
             "environment": "dev",
             "search_engine_backend": "dynamodb",
-            "bff_compute_mode": "ecs",
             "agent_image_uri": TEST_AGENT_IMAGE,
             "bff_image_uri": TEST_BFF_IMAGE,
         },
@@ -415,8 +402,8 @@ def test_dynamodb_search_backend_omits_qdrant_keepalive() -> None:
     stacks["paper-qa-dev-data"].resource_count_is("AWS::OpenSearchService::Domain", 0)
     stacks["paper-qa-dev-agentcore"].resource_count_is("AWS::Events::Rule", 0)
     stacks["paper-qa-dev-edge"].has_resource_properties(
-        "AWS::ECS::Service",
-        {"DesiredCount": 1},
+        "AWS::Lambda::Function",
+        {"FunctionName": "paper-qa-dev-bff"},
     )
 
 
@@ -498,17 +485,13 @@ def test_agentcore_runtime_env_vars_stay_within_aws_50_limit(
 
 
 def test_edge_hardening_and_headless_mode_toggles() -> None:
-    """Verify optional CloudFront origin-verify + prefix list lockdown and headless mode toggle."""
+    """Edge BFF runs only as Lambda (no ALB/ECS/WAF) and headless mode drops the edge stack."""
     hardened = build_app(
         context={
             "project_name": "paper-qa",
             "environment": "prod",
             "enable_frontend": True,
             "enable_alb": True,
-            "enable_waf": True,
-            "bff_compute_mode": "ecs",
-            "origin_verify_secret": "cf-origin-secret-token",
-            "cloudfront_prefix_list_id": "pl-3b927c52",
             "agent_image_uri": TEST_AGENT_IMAGE,
             "bff_image_uri": TEST_BFF_IMAGE,
             "auth_callback_urls": ["https://papers.example.com"],
@@ -517,23 +500,15 @@ def test_edge_hardening_and_headless_mode_toggles() -> None:
         env=TEST_ENV,
     )
     h_stacks = {s.stack_name: s for s in hardened.node.children}
-    Template.from_stack(h_stacks["paper-qa-prod-network"]).has_resource_properties(
-        "AWS::EC2::SecurityGroupIngress",
-        {"FromPort": 80, "ToPort": 80, "IpProtocol": "tcp", "SourcePrefixListId": "pl-3b927c52"},
-    )
     edge_tpl = Template.from_stack(h_stacks["paper-qa-prod-edge"])
-    edge_tpl.has_resource_properties(
-        "AWS::ElasticLoadBalancingV2::ListenerRule",
-        {
-            "Priority": 10,
-            "Conditions": Match.array_with(
-                [
-                    {"Field": "path-pattern", "PathPatternConfig": {"Values": ["/api/*"]}},
-                    {"Field": "http-header", "HttpHeaderConfig": {"HttpHeaderName": "X-Origin-Verify", "Values": ["cf-origin-secret-token"]}},
-                ]
-            ),
-        },
-    )
+    for legacy_type in (
+        "AWS::ElasticLoadBalancingV2::LoadBalancer",
+        "AWS::ECS::Service",
+        "AWS::ECS::Cluster",
+        "AWS::WAFv2::WebACL",
+    ):
+        edge_tpl.resource_count_is(legacy_type, 0)
+    edge_tpl.resource_count_is("AWS::Lambda::Url", 1)
 
     headless = build_app(
         context={
@@ -541,7 +516,6 @@ def test_edge_hardening_and_headless_mode_toggles() -> None:
             "environment": "dev",
             "enable_frontend": False,
             "enable_alb": False,
-            "enable_waf": False,
             "agentcore_network_mode": "PUBLIC",
             "agent_image_uri": TEST_AGENT_IMAGE,
         },
@@ -555,20 +529,16 @@ def test_edge_hardening_and_headless_mode_toggles() -> None:
     )
 
 
-def test_waf_rate_limit_overrides_and_direct_alb_ip_mode() -> None:
-    """Direct ALB without CloudFront aggregates by source IP and honors context rate overrides."""
+def test_bff_rate_limit_overrides_reach_lambda_env() -> None:
+    """Rate-limit context overrides are passed to the Lambda BFF, with one trusted proxy hop."""
     app = build_app(
         context={
             "project_name": "paper-qa",
             "environment": "dev",
             "enable_frontend": False,
             "enable_alb": True,
-            "enable_waf": True,
-            "bff_compute_mode": "ecs",
             "waf_unauthenticated_rate_limit": 50,
-            "waf_unauthenticated_rate_window_sec": 60,
             "waf_authenticated_rate_limit": 1500,
-            "waf_authenticated_rate_window_sec": 300,
             "agent_image_uri": TEST_AGENT_IMAGE,
             "bff_image_uri": TEST_BFF_IMAGE,
         },
@@ -577,49 +547,14 @@ def test_waf_rate_limit_overrides_and_direct_alb_ip_mode() -> None:
     edge_tpl = Template.from_stack(
         next(s for s in app.node.children if s.stack_name == "paper-qa-dev-edge")
     )
-    edge_tpl.has_resource_properties(
-        "AWS::WAFv2::WebACL",
-        {
-            "Rules": Match.array_with(
-                [
-                    Match.object_like(
-                        {
-                            "Name": "RateLimitUnauthenticatedPerIp",
-                            "Statement": {
-                                "RateBasedStatement": Match.object_like(
-                                    {
-                                        "Limit": 50,
-                                        "EvaluationWindowSec": 60,
-                                        "AggregateKeyType": "IP",
-                                    }
-                                )
-                            },
-                        }
-                    ),
-                    Match.object_like(
-                        {
-                            "Name": "RateLimitPerIp",
-                            "Statement": {
-                                "RateBasedStatement": Match.object_like(
-                                    {
-                                        "Limit": 1500,
-                                        "EvaluationWindowSec": 300,
-                                        "AggregateKeyType": "IP",
-                                    }
-                                )
-                            },
-                        }
-                    ),
-                ]
-            )
-        },
+    functions = edge_tpl.find_resources(
+        "AWS::Lambda::Function", {"Properties": {"FunctionName": "paper-qa-dev-bff"}}
     )
-    task_defs = edge_tpl.find_resources("AWS::ECS::TaskDefinition")
-    bff_container = next(iter(task_defs.values()))["Properties"]["ContainerDefinitions"][0]
-    bff_env = {entry["Name"]: entry["Value"] for entry in bff_container["Environment"]}
+    bff_env = next(iter(functions.values()))["Properties"]["Environment"]["Variables"]
     assert bff_env["UNAUTH_RATE_LIMIT_PER_MIN"] == "50"
     assert bff_env["WAF_AUTHENTICATED_RATE_LIMIT"] == "1500"
     assert bff_env["TRUSTED_PROXY_HOPS"] == "1"
+    assert bff_env["BFF_COMPUTE_MODE"] == "lambda"
 
 
 def test_admin_group_and_bff_admin_and_sqs_policies(prod_templates: dict[str, Template]) -> None:

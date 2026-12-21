@@ -84,52 +84,11 @@ class NetworkStack(Stack):
             allow_all_outbound=True,
         )
 
-        self.alb_sg = ec2.SecurityGroup(
-            self,
-            "AlbSecurityGroup",
-            vpc=self.vpc,
-            security_group_name=f"{config.prefix}-alb-sg",
-            description="Security group for internet-facing Application Load Balancer",
-            allow_all_outbound=True,
-        )
-        ingress_peer = (
-            ec2.Peer.prefix_list(config.cloudfront_prefix_list_id)
-            if config.cloudfront_prefix_list_id
-            else ec2.Peer.any_ipv4()
-        )
-        ingress_source = "CloudFront origin-facing prefix list" if config.cloudfront_prefix_list_id else "public"
-        self.alb_sg.add_ingress_rule(
-            ingress_peer,
-            ec2.Port.tcp(80),
-            f"Allow HTTP ingress from {ingress_source}",
-        )
-        self.alb_sg.add_ingress_rule(
-            ingress_peer,
-            ec2.Port.tcp(443),
-            f"Allow HTTPS ingress from {ingress_source}",
-        )
-
-        self.bff_sg = ec2.SecurityGroup(
-            self,
-            "BffSecurityGroup",
-            vpc=self.vpc,
-            security_group_name=f"{config.prefix}-bff-sg",
-            description="Security group for ECS Fargate Edge BFF tasks",
-            allow_all_outbound=True,
-        )
-        self.bff_sg.add_ingress_rule(
-            self.alb_sg,
-            ec2.Port.tcp(8080),
-            "Allow HTTP 8080 ingress from Application Load Balancer",
-        )
-
         # Retain legacy VPC/SG cross-stack exports during Phase 1 so AgentCore (PUBLIC)
         # and Edge (Lambda Function URL) can release their imports first; removed in Phase 2
         # alongside nat_gateways=0.
         if config.nat_gateways > 0:
             self.export_value(self.agentcore_sg.security_group_id)
-            self.export_value(self.alb_sg.security_group_id)
-            self.export_value(self.bff_sg.security_group_id)
             self.export_value(self.vpc.vpc_id)
             for subnet in self.vpc.private_subnets:
                 self.export_value(subnet.subnet_id)
@@ -137,4 +96,3 @@ class NetworkStack(Stack):
                 self.export_value(subnet.subnet_id)
 
         CfnOutput(self, "VpcId", value=self.vpc.vpc_id)
-        CfnOutput(self, "BffSecurityGroupId", value=self.bff_sg.security_group_id)

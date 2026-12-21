@@ -21,9 +21,7 @@ from app.agents.models import ModelProviderFactory
 from app.agents.orchestrator import AgentSystemFactory
 from app.config import Settings
 from app.main import create_app as create_agent_app
-from conftest import load_bff_create_app
 from fastapi.testclient import TestClient
-from paper_core.auth import AuthenticatedUser
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.embedder import LocalHashEmbedder
 from paper_core.feed import (
@@ -48,8 +46,6 @@ from paper_core.models import (
     PaperPage,
     normalize_selectable_model_id,
 )
-
-create_bff_app = load_bff_create_app()
 
 
 class _FakeDecisionVerifier:
@@ -353,7 +349,7 @@ def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
     assert [c.fact_id for c in after] == ["f-nutr"] and after[0].saved is True
 
 
-def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> None:
+def test_agent_feed_interests_and_model_switch_api(tmp_path: Path) -> None:
     cfg = Settings(data_dir=str(tmp_path), paper_store_backend="local")
     store = create_local_dynamodb_paper_store(tmp_path)
     fact_store = LocalFactStore(tmp_path)
@@ -396,153 +392,6 @@ def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> No
     assert feed_data["total_verified_facts"] >= 2 and feed_data["papers_needing_backfill"] == 0
     first_id = feed_data["items"][0]["fact_id"]
     assert first_id in agent_client.post(f"/feed/{first_id}/feedback", json={"action": "save"}).json()["saved_fact_ids"]
-
-    # BFF model_id normalization & forwarding + feed/backfill endpoints
-    captured_payloads: list[dict[str, Any]] = []
-
-    class _FakeAgentCoreClient:
-        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
-            body = json.loads(kwargs["payload"].decode("utf-8"))
-            captured_payloads.append(body)
-            if body.get("action") == "backfill_facts":
-                return {
-                    "response": json.dumps(
-                        {
-                            "response": "Backfilled",
-                            "backfill": {
-                                "papers_scanned": 1,
-                                "papers_processed": 1,
-                                "papers_skipped_existing": 0,
-                                "facts_created": 3,
-                                "facts_verified": 3,
-                                "facts_rejected": 0,
-                                "errors": [],
-                            },
-                        }
-                    ).encode()
-                }
-            return {
-                "response": json.dumps(
-                    {"response": "ok", "session_id": body["session_id"], "model_id": body.get("model_id") or DEFAULT_MAIN_MODEL_ID, "timestamp_ms": 1}
-                ).encode()
-            }
-
-    class _StubVerifier:
-        verifies_cryptographically = False
-
-        def authenticate(self, _header: str | None) -> AuthenticatedUser:
-            return AuthenticatedUser(user_id="user-bff-1", email="u@example.com")
-
-    bff_client = TestClient(
-        create_bff_app(
-            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
-            require_auth=False,
-            jwt_verifier=_StubVerifier(),  # type: ignore[arg-type]
-            agentcore_client=_FakeAgentCoreClient(),
-            paper_store=store,
-            fact_store=fact_store,
-            interest_store=interest_store,
-        )
-    )
-    assert bff_client.get("/api/config").json()["model_and_agent"]["active_model_id"] == DEFAULT_MAIN_MODEL_ID
-    inv = bff_client.post(
-        "/api/invocations",
-        json={"prompt": "Summarize", "model_id": "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free"},
-    )
-    assert inv.status_code == 200 and captured_payloads[-1]["model_id"] == NEMOTRON_ULTRA_MODEL_ID
-    assert len(bff_client.get("/api/feed").json()["items"]) >= 2
-    assert bff_client.post("/api/feed/backfill", json={"limit": 5}).json()["facts_verified"] == 3
-
-
-def test_bff_public_feed_access_and_protected_routes(tmp_path: Path) -> None:
-    from fastapi import HTTPException
-
-    store = create_local_dynamodb_paper_store(tmp_path)
-    fact_store = LocalFactStore(tmp_path)
-    interest_store = LocalInterestStore(tmp_path)
-
-    doc = _sample_nutrition_doc()
-    store.save(doc)
-    fact_store.save_facts_for_paper(
-        doc.metadata.paper_id,
-        [
-            PaperFact(
-                fact_id="f-public-1",
-                paper_id=doc.metadata.paper_id,
-                paper_title=doc.metadata.title,
-                framing="In a randomized crossover trial of 48 adults,",
-                claim_text=(
-                    "In a randomized crossover trial of 48 adults, a whey protein preload "
-                    "reduced post-meal glucose peak by 25 mg/dL."
-                ),
-                study_design="causal_experiment",
-                evidence_rating=5,
-                proves_causation=True,
-                topics=["Nutrition", "Blood Sugar"],
-                verification_status="verified",
-                verification_probability=0.96,
-            )
-        ],
-    )
-    interest_store.add_explicit_interest("signed-in-user", "Nutrition", pinned=True)
-
-    class _StrictVerifier:
-        verifies_cryptographically = True
-
-        def authenticate(self, header: str | None) -> AuthenticatedUser:
-            if header == "Bearer valid-user-token":
-                return AuthenticatedUser(user_id="signed-in-user", email="u@example.com")
-            raise HTTPException(status_code=401, detail="Missing Bearer access token.")
-
-    class _DummyRuntime:
-        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
-            return {"response": b"{}"}
-
-    origin_secret = "cf-shared-secret-123"
-    bff_app = create_bff_app(
-        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
-        require_auth=True,
-        origin_verify_secret=origin_secret,
-        jwt_verifier=_StrictVerifier(),  # type: ignore[arg-type]
-        agentcore_client=_DummyRuntime(),
-        paper_store=store,
-        fact_store=fact_store,
-        interest_store=interest_store,
-    )
-    client = TestClient(bff_app)
-
-    # 1. Origin secret is still enforced on public /api/feed
-    assert client.get("/api/feed").status_code == 403
-
-    # 2. Guest visitor with valid origin header gets 200 OK on /api/feed without Bearer token
-    guest_res = client.get("/api/feed", headers={"X-Origin-Verify": origin_secret})
-    assert guest_res.status_code == 200
-    guest_data = guest_res.json()
-    assert guest_data["total_verified_facts"] == 1
-    assert [i["fact_id"] for i in guest_data["items"]] == ["f-public-1"]
-    assert guest_data["profile"]["interests"] == []
-
-    # 3. Topic filtering works for guests
-    topic_res = client.get("/api/feed?topic=Nutrition", headers={"X-Origin-Verify": origin_secret})
-    assert topic_res.status_code == 200 and len(topic_res.json()["items"]) == 1
-
-    # 4. Signed-in user receives personalized interest profile on /api/feed
-    authed_res = client.get(
-        "/api/feed",
-        headers={"X-Origin-Verify": origin_secret, "Authorization": "Bearer valid-user-token"},
-    )
-    assert authed_res.status_code == 200
-    assert [i["label"] for i in authed_res.json()["profile"]["interests"]] == ["Nutrition"]
-
-    # 5. Protected endpoints remain 401 without Bearer token
-    for method, path, body in (
-        ("POST", "/api/feed/backfill", {"limit": 5}),
-        ("POST", "/api/feed/f-public-1/feedback", {"action": "save"}),
-        ("GET", "/api/interests", None),
-        ("GET", "/api/papers", None),
-    ):
-        resp = client.request(method, path, json=body, headers={"X-Origin-Verify": origin_secret})
-        assert resp.status_code == 401, f"{method} {path} should require auth"
 
 
 @pytest.mark.asyncio
@@ -843,24 +692,6 @@ def test_fact_only_search_ranking_and_endpoints(tmp_path: Path) -> None:
     # Does NOT match paper-only title or author citation absent from the fact itself
     assert rank_feed_facts(all_facts, profile, query="UniqueTitleOnly") == []
     assert rank_feed_facts(all_facts, profile, query="BEYERONLY") == []
-
-    # Verify BFF GET /api/feed?q=... works for guests (facts only)
-    store = create_local_dynamodb_paper_store(tmp_path / "store", embedder=LocalHashEmbedder())
-    bff_app = create_bff_app(
-        agent_runtime_arn="arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/test",
-        require_auth=False,
-        paper_store=store,
-        fact_store=fact_store,
-        interest_store=interest_store,
-    )
-    client = TestClient(bff_app)
-    res_match = client.get("/api/feed", params={"q": "blood sugar spikes"})
-    assert res_match.status_code == 200
-    assert [item["fact_id"] for item in res_match.json()["items"]] == ["f-search-2"]
-
-    res_paper_only = client.get("/api/feed", params={"q": "UniqueTitleOnly"})
-    assert res_paper_only.status_code == 200
-    assert res_paper_only.json()["items"] == []
 
 
 @pytest.mark.asyncio

@@ -62,7 +62,7 @@ flowchart TB
 ```
 
 > **Configurable toggles** (in `infra/cdk.json` / `infra/config.py`):
-> - **Serverless Edge BFF** (`bff_compute_mode=lambda` by default, Rust/Axum 512 MiB ARM64 Docker Lambda + AWS Lambda Web Adapter + Function URL `RESPONSE_STREAM` behind CloudFront, `nat_gateways=0`, `agentcore_network_mode=PUBLIC`, 180s AgentCore idle timeout); set `-c bff_compute_mode=ecs -c enable_waf=true -c nat_gateways=1` to run the always-on ECS Fargate + ALB + WAFv2 edge tier instead.
+> - **Serverless Edge BFF** (Rust/Axum 512 MiB ARM64 Docker Lambda + AWS Lambda Web Adapter + Function URL `RESPONSE_STREAM` behind CloudFront, `nat_gateways=0`, `agentcore_network_mode=PUBLIC`, 180s AgentCore idle timeout). This is the only BFF; the former Python/ECS Fargate + ALB + WAFv2 tier has been removed.
 > - **Hybrid search engine** (`search_engine_backend=qdrant` by default) using Qdrant Cloud (`INT8` HNSW dense + IDF sparse hybrid search, `on_disk_payload=true`, API key via AWS Secrets Manager, plus an EventBridge `rate(3 days)` keep-alive Lambda outside VPC); set `-c search_engine_backend=dynamodb` for local dev without an external search engine.
 > - **Async SQS ingestion & fact extraction** (`enable_async_ingestion=true`, `ASYNC_FACT_EXTRACTION=true`) with DLQ, immediate `StopRuntimeSession` cleanup, and bounded reference crawling (`crawl_max_depth=1`, `crawl_max_papers=200`, `crawl_max_refs_per_paper=200`, `crawl_max_active_jobs=2`).
 > - **Isolated Python REPL sandbox** (`SANDBOX_BACKEND=agentcore|docker|ssh`) using AgentCore Code Interpreter, Docker, or SSH.
