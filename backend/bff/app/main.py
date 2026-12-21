@@ -1125,7 +1125,7 @@ def create_app(
         sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=message_body)
         return {"status": "queued", "job_id": job_id}
 
-    def _find_existing_match_map() -> tuple[
+    async def _find_existing_match_map() -> tuple[
         dict[str, PaperMetadata],
         dict[str, PaperMetadata],
         dict[str, PaperMetadata],
@@ -1136,7 +1136,11 @@ def create_app(
         by_url: dict[str, PaperMetadata] = {}
         by_title: dict[str, PaperMetadata] = {}
         try:
-            existing = store.list_papers()
+            existing = (
+                await store.alist_papers()
+                if isinstance(store, DynamoDBPaperStore)
+                else await asyncio.to_thread(store.list_papers)
+            )
         except Exception:
             existing = []
         for meta in existing:
@@ -1239,7 +1243,7 @@ def create_app(
         background_tasks_registry.add(task)
         task.add_done_callback(background_tasks_registry.discard)
 
-    def _create_and_enqueue_batch_job(
+    async def _create_and_enqueue_batch_job(
         *,
         text: str,
         filename: str,
@@ -1253,7 +1257,7 @@ def create_app(
                 detail="No research paper links, DOIs, or arXiv IDs were found in this document.",
             )
 
-        by_doi, by_arxiv, by_url, by_title = _find_existing_match_map()
+        by_doi, by_arxiv, by_url, by_title = await _find_existing_match_map()
         now_ms = int(time.time() * 1000)
         items: list[BatchPaperItem] = []
         queued_items: list[BatchPaperItem] = []
@@ -1428,7 +1432,7 @@ def create_app(
                     await asyncio.to_thread(store.delete_staged_object, payload.s3_key)
         if not text.strip():
             raise HTTPException(status_code=400, detail="Either text or a valid staged s3_key is required.")
-        return _create_and_enqueue_batch_job(
+        return await _create_and_enqueue_batch_job(
             text=text,
             filename=payload.filename,
             user_id=user.user_id,
@@ -1449,7 +1453,7 @@ def create_app(
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
         text = raw_bytes.decode("utf-8", errors="replace")
-        return _create_and_enqueue_batch_job(
+        return await _create_and_enqueue_batch_job(
             text=text,
             filename=file.filename or "reading-list.md",
             user_id=user.user_id,
@@ -1513,7 +1517,7 @@ def create_app(
                 discovered = list(crawl_res.get("discovered_references") or [])
                 resolved_title = str(crawl_res.get("paper_title") or cur_title or "")
 
-                by_doi, by_arxiv, by_url, by_title = _find_existing_match_map()
+                by_doi, by_arxiv, by_url, by_title = await _find_existing_match_map()
                 candidates: list[BatchPaperItem] = []
                 now_ms = int(time.time() * 1000)
                 for raw in discovered:
@@ -2054,7 +2058,11 @@ def create_app(
     ) -> BatchIngestionJob:
         """Start a recursive background reference crawl from an existing library paper."""
         user = _authenticate(authorization, x_origin_verify)
-        doc = store.get(paper_id)
+        doc = (
+            await store.aget(paper_id)
+            if isinstance(store, DynamoDBPaperStore)
+            else await asyncio.to_thread(store.get, paper_id)
+        )
         if doc is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         req = payload or ReferenceCrawlRequest()
@@ -2140,7 +2148,7 @@ def create_app(
                 if is_list:
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(store.delete_staged_object, payload.s3_key)
-                    job = _create_and_enqueue_batch_job(
+                    job = await _create_and_enqueue_batch_job(
                         text=decoded,
                         filename=payload.filename,
                         user_id=user.user_id,
@@ -2184,7 +2192,8 @@ def create_app(
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
-        resp = _invoke_runtime(
+        resp = await asyncio.to_thread(
+            _invoke_runtime,
             {
                 "action": "ingest_upload",
                 "user_id": user.user_id,
@@ -2241,7 +2250,7 @@ def create_app(
                 decoded, filename=filename, content_type=file.content_type
             )
             if is_list:
-                job = _create_and_enqueue_batch_job(
+                job = await _create_and_enqueue_batch_job(
                     text=decoded,
                     filename=filename,
                     user_id=user.user_id,
@@ -2270,7 +2279,8 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> PaperMetadata:
         user = _authenticate(authorization, x_origin_verify)
-        resp = _invoke_runtime(
+        resp = await asyncio.to_thread(
+            _invoke_runtime,
             {
                 "action": "ingest_link",
                 "user_id": user.user_id,
