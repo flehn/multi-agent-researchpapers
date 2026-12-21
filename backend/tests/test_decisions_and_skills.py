@@ -886,3 +886,30 @@ async def test_web_search_tool_extracts_grounding_and_fails_cleanly_without_key(
     assert gen_cfg.thinking_config.include_thoughts is False
 
 
+async def test_gemini_decision_surfaces_rate_limit_without_waiting_for_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 with a long Retry-After must fail at once so the fallback model takes over."""
+    calls = 0
+
+    def rate_limited(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            429,
+            headers={"retry-after": "3600"},
+            json={"error": {"message": "spending cap exceeded", "code": "too_many_requests"}},
+        )
+
+    settings = Settings(gemini_api_key="test-key")
+    service = GeminiDecisionService(settings, ModelProviderFactory(settings))
+    client = service._get_client()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(rate_limited)) as http_client:
+        monkeypatch.setattr(client.aio.decisions.sdk_configuration, "async_client", http_client)
+        with pytest.raises(Exception, match="spending cap exceeded"):
+            await service._call_gemini_decision(
+                input_payload="text",
+                questions={"q": {"type": "noul", "instructions": "Is it?"}},
+                timeout_s=2.0,
+            )
+    assert calls == 1

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextlib
 import logging
 import os
 import re
@@ -702,18 +701,13 @@ class GeminiDecisionService:
             api_key=api_key,
             http_options={"api_version": "v1beta"},
         )
-        # Bound Speakeasy's GAOS retry window so HTTP 429/5XX surfaces fast instead of sleeping
-        # >15s inside asyncio.wait_for and masking the real status code behind TimeoutError.
-        with contextlib.suppress(Exception):
-            from google.genai._gaos import utils as gaos_utils
+        # Disable SDK retries: they sleep for the server's full Retry-After (30 s on a spending-cap
+        # 429), so an instant 429 would surface as our own TimeoutError and delay the fallback.
+        from google.genai._gaos import utils as gaos_utils
 
-            sdk_cfg = self._client.aio.decisions.sdk_configuration
-            sdk_cfg.retry_config = gaos_utils.RetryConfig(
-                "attempt-count-backoff",
-                gaos_utils.BackoffStrategy(300, 1000, 2, 3000),
-                True,
-                max_retries=1,
-            )
+        self._client.aio.decisions.sdk_configuration.retry_config = gaos_utils.RetryConfig(
+            "none", None, False
+        )
         return self._client
 
     def _has_gemini(self) -> bool:
