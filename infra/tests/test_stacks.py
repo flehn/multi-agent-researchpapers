@@ -379,7 +379,7 @@ def test_cloudfront_spa_function_leaves_api_errors_untouched(
 ) -> None:
     """SPA deep-link rewrite runs only on S3 default behavior; /api/* errors are untouched."""
     edge_tpl = prod_templates["paper-qa-prod-edge"]
-    edge_tpl.resource_count_is("AWS::CloudFront::Function", 1)
+    edge_tpl.resource_count_is("AWS::CloudFront::Function", 2)
     edge_tpl.has_resource_properties(
         "AWS::CloudFront::Function",
         {
@@ -815,3 +815,30 @@ def test_prod_agent_changelog_table_and_resource_policy(
     assert "dynamodb:DeleteTable" not in stmt["Action"]
     assert data_tpl.find_outputs("AgentChangelogTableName")
     assert data_tpl.find_outputs("AgentChangelogTableArn")
+
+
+def test_cloudfront_facts_share_behavior_and_frontend_bucket_wiring(
+    prod_templates: dict[str, Template],
+) -> None:
+    """Verify /facts/* routes to BFF with public host preservation and BFF gets FRONTEND_S3_BUCKET."""
+    edge_tpl = prod_templates["paper-qa-prod-edge"]
+
+    bff_fns = edge_tpl.find_resources("AWS::Lambda::Function")
+    bff_fn = next(
+        fn for fn in bff_fns.values() if fn["Properties"].get("FunctionName") == "paper-qa-prod-bff"
+    )
+    bff_env = bff_fn["Properties"]["Environment"]["Variables"]
+    assert "FRONTEND_S3_BUCKET" in bff_env
+
+    edge_tpl.has_resource_properties(
+        "AWS::CloudFront::Function",
+        {"Name": "paper-qa-prod-preserve-host"},
+    )
+
+    dists = edge_tpl.find_resources("AWS::CloudFront::Distribution")
+    dist_cfg = next(iter(dists.values()))["Properties"]["DistributionConfig"]
+    facts_behavior = next(
+        b for b in dist_cfg["CacheBehaviors"] if b["PathPattern"] == "/facts/*"
+    )
+    assert facts_behavior["OriginRequestPolicyId"] == "b689b0a8-53d0-40ab-baf2-68738e2966ac"
+    assert facts_behavior["FunctionAssociations"][0]["EventType"] == "viewer-request"

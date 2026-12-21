@@ -79,6 +79,20 @@ class EdgeStack(Stack):
         self.site_bucket: s3.Bucket | None = None
         self.distribution: cloudfront.Distribution | None = None
         self.spa_rewrite_function: cloudfront.Function | None = None
+        self.preserve_host_function: cloudfront.Function | None = None
+
+        if config.enable_frontend:
+            # Keep construct ID "FrontendBucket" unchanged to preserve the stateful S3 bucket.
+            self.site_bucket = s3.Bucket(
+                self,
+                "FrontendBucket",
+                block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+                encryption=s3.BucketEncryption.S3_MANAGED,
+                enforce_ssl=True,
+                versioned=config.is_prod,
+                removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+                auto_delete_objects=not config.is_prod,
+            )
 
         if config.use_lambda_bff:
             self._build_lambda_bff_layer(
@@ -131,6 +145,8 @@ class EdgeStack(Stack):
     ) -> None:
         sessions_table.grant_read_write_data(grantee)
         papers_bucket.grant_read_write(grantee)
+        if self.site_bucket is not None:
+            self.site_bucket.grant_read(grantee, "index.html")
         sqs_attr_resources: list[str] = []
         if ingestion_queue is not None:
             ingestion_queue.grant_send_messages(grantee)
@@ -315,6 +331,8 @@ class EdgeStack(Stack):
             bff_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
             bff_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if self.site_bucket is not None:
+            bff_env["FRONTEND_S3_BUCKET"] = self.site_bucket.bucket_name
         return bff_env
 
     def _build_lambda_bff_layer(
@@ -779,16 +797,27 @@ class EdgeStack(Stack):
             )
 
     def _build_frontend_layer(self, *, config: PlatformConfig) -> None:
-        self.site_bucket = s3.Bucket(
-            self,
-            "FrontendBucket",
-            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
-            encryption=s3.BucketEncryption.S3_MANAGED,
-            enforce_ssl=True,
-            versioned=config.is_prod,
-            removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
-            auto_delete_objects=not config.is_prod,
-        )
+        assert self.site_bucket is not None
+
+        if self.bff_function_url is not None or self.alb is not None:
+            self.preserve_host_function = cloudfront.Function(
+                self,
+                "PreservePublicHostFunction",
+                function_name=f"{config.prefix}-preserve-host"[:64],
+                comment=(
+                    f"Forward public Host header as X-Forwarded-Host for {config.prefix} share previews"
+                ),
+                runtime=cloudfront.FunctionRuntime.JS_2_0,
+                code=cloudfront.FunctionCode.from_inline(
+                    "function handler(event) {\n"
+                    "  var request = event.request;\n"
+                    "  if (request.headers && request.headers.host && request.headers.host.value) {\n"
+                    "    request.headers['x-forwarded-host'] = { value: request.headers.host.value };\n"
+                    "  }\n"
+                    "  return request;\n"
+                    "}\n"
+                ),
+            )
 
         additional_behaviors: dict[str, cloudfront.BehaviorOptions] = {}
         if self.bff_function_url is not None:
@@ -799,15 +828,29 @@ class EdgeStack(Stack):
                 fn_origin_kwargs["custom_headers"] = {
                     "X-Origin-Verify": config.origin_verify_secret
                 }
+            bff_origin = origins.FunctionUrlOrigin(
+                self.bff_function_url,
+                **fn_origin_kwargs,
+            )
             additional_behaviors["/api/*"] = cloudfront.BehaviorOptions(
-                origin=origins.FunctionUrlOrigin(
-                    self.bff_function_url,
-                    **fn_origin_kwargs,
-                ),
+                origin=bff_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
                 cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+            )
+            additional_behaviors["/facts/*"] = cloudfront.BehaviorOptions(
+                origin=bff_origin,
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
+                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+                function_associations=[
+                    cloudfront.FunctionAssociation(
+                        function=self.preserve_host_function,
+                        event_type=cloudfront.FunctionEventType.VIEWER_REQUEST,
+                    )
+                ],
             )
         elif self.alb is not None:
             origin_kwargs: dict = {
@@ -818,15 +861,29 @@ class EdgeStack(Stack):
                 origin_kwargs["custom_headers"] = {
                     "X-Origin-Verify": config.origin_verify_secret
                 }
+            alb_origin = origins.LoadBalancerV2Origin(
+                self.alb,
+                **origin_kwargs,
+            )
             additional_behaviors["/api/*"] = cloudfront.BehaviorOptions(
-                origin=origins.LoadBalancerV2Origin(
-                    self.alb,
-                    **origin_kwargs,
-                ),
+                origin=alb_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
                 cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
+            )
+            additional_behaviors["/facts/*"] = cloudfront.BehaviorOptions(
+                origin=alb_origin,
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
+                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
+                function_associations=[
+                    cloudfront.FunctionAssociation(
+                        function=self.preserve_host_function,
+                        event_type=cloudfront.FunctionEventType.VIEWER_REQUEST,
+                    )
+                ],
             )
 
         self.spa_rewrite_function = cloudfront.Function(
