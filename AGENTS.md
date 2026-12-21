@@ -52,7 +52,8 @@ Run the checks for every area you touched. CI runs the same gates and will block
 | Retrieval, chunking, embedder, reranker, search engine, `dynamodb_store.py` | `make eval-retrieval` and `make bench-latency` (p95 < 100 ms) |
 | `decisions.py`, routing, gatekeeper, claim verification | `make eval-decisions` |
 | Agent prompts, tools, skills, `orchestrator.py` | `make eval-agent` |
-| `frontend/` | `cd frontend && npm run build` (runs `tsc`, so type errors fail) |
+| `frontend/` | `cd frontend && npm run build && npm test` (`build` runs `tsc`, so type errors fail; tests live in `src/**/__tests__/`) |
+| `backend/bff-rs/` | `cargo clippy --manifest-path backend/bff-rs/Cargo.toml --all-targets -- -D warnings` and `cargo test --manifest-path backend/bff-rs/Cargo.toml` |
 | `infra/` | `make test` (includes `infra/tests/test_stacks.py`) and `make synth` |
 
 Ruff config: `py312`, line length 100, rules `E,F,I,UP,B,SIM`. Fix lint; don't add `noqa` to silence real issues.
@@ -121,13 +122,13 @@ Agents have read access to CloudWatch Logs. Watch them **while** you test as the
 
 | Component | Log group |
 |---|---|
-| BFF (ECS) | `/aws/ecs/paper-qa-prod-bff` |
+| BFF (Lambda) | `/aws/lambda/paper-qa-prod-bff` |
 | AgentCore runtime | under `/aws/bedrock-agentcore/runtimes/` (find it with `aws logs describe-log-groups --log-group-name-prefix /aws/bedrock-agentcore/runtimes/`) |
 | Batch ingestion worker (Lambda) | `/aws/lambda/paper-qa-prod-batch-ingestion-worker` |
 
 ```bash
 # Live tail while you test
-aws logs tail /aws/ecs/paper-qa-prod-bff --since 10m --follow --format short
+aws logs tail /aws/lambda/paper-qa-prod-bff --since 10m --follow --format short
 
 # Errors in the last 30 minutes
 aws logs filter-log-events --log-group-name /aws/lambda/paper-qa-prod-batch-ingestion-worker \
@@ -160,23 +161,24 @@ aws ce get-cost-and-usage --region us-east-1 \
 ```
 
 **When to check:**
-- **Before** pushing any change to `infra/`, instance sizes, task counts, autoscaling, retention, NAT, OpenSearch, or anything that adds an always-on resource. State the expected monthly cost delta in the commit body.
+- **Before** pushing any change to `infra/`, instance sizes, task counts, autoscaling, retention, networking, Qdrant Cloud capacity, or anything that adds an always-on resource. State the expected monthly cost delta in the commit body.
 - **After** such a deploy, check again the next day; Cost Explorer lags.
 - **At the start of a session**, glance at the last 7 days. Report any service whose daily cost jumped more than about 20 % or that is new.
 
-**The biggest cost drivers in this stack.** Change these only deliberately:
+**Costs to check before changing the deployment**
 
 | Resource | Why it costs |
 |---|---|
-| OpenSearch domain | Always-on instances and storage, usually the largest line item |
-| NAT gateways | Hourly charge plus per-GB data processing |
-| ECS Fargate BFF | Min 2 tasks in prod, always on |
-| ALB, WAF, CloudFront | Hourly charges and per-request fees |
-| AgentCore runtime, Bedrock Rerank | Per invocation, scales with traffic and with retries |
+| Qdrant Cloud | Check the cluster plan and usage in Qdrant Cloud separately from AWS Cost Explorer |
+| DynamoDB and S3 | Storage, requests and data transfer for papers, sessions and traces |
+| CloudFront | Requests and data transfer |
+| Lambda BFF | Requests and execution time, including streamed responses |
+| AgentCore runtime | Compute and memory usage, including retries |
 | CloudWatch Logs | Per GB ingested and stored. Set retention and avoid chatty logs |
 | SQS, Lambda | Cheap, unless retry storms multiply the AgentCore and LLM calls behind them |
 
 **Cost rules:**
+- The BFF rate limiter tracks requests per Lambda instance. Each instance has its own counters and cold starts reset them. A global quota would require a shared counter or WAF.
 - Prefer the smallest instance or task size that meets the latency gates. Never raise minimum capacity, instance counts or storage without the user's approval.
 - Every new log group gets a retention period. Never leave it at "never expire".
 - Retries must be bounded: SQS `max_receive_count`, boto `max_attempts`, agent tool quotas. A retry loop is also a cost leak.
@@ -256,10 +258,11 @@ uv run python scripts/agent_changelog.py add \
 
 | Path | What lives there |
 |---|---|
-| `backend/shared/paper_core/` | Shared domain code: models, store, search engine, BM25, embedder, reranker, feed, traces, batch jobs. Used by agent, BFF and worker. |
+| `backend/shared/paper_core/` | Shared models, storage, Qdrant hybrid search, DynamoDB dense search, embeddings, feed, traces and batch jobs. Used by agent, BFF and worker. |
 | `backend/agent/app/` | AgentCore runtime (FastAPI): `/invocations` action dispatch, `AgentSystemFactory` in `agents/orchestrator.py`, sub-agents, tools, decisions, loop hooks. |
 | `backend/agent/skills/<name>/SKILL.md` | Strands AgentSkills pre-activated by the query router. |
-| `backend/bff/app/` | Edge BFF on ECS: auth (Cognito RS256/JWKS), ownership guards, presigned URLs, SSE proxy to AgentCore. |
+| `backend/bff-rs/` | Production Rust/Axum BFF on Lambda. Handles Cognito auth, ownership checks, presigned URLs, Qdrant queries and streaming from AgentCore. |
+| `backend/bff/app/` | Python BFF for local development and the optional ECS deployment. |
 | `backend/worker/` | SQS Lambda: `acquire_paper`, `crawl_references`, `extract_facts`, `cross_paper_synthesis`. |
 | `infra/` | CDK app, stacks, config (`cdk.json` / `config.py`), stack tests. |
 | `evals/` | Retrieval, latency, decision and agent gate harnesses. |
@@ -288,8 +291,8 @@ uv run python scripts/agent_changelog.py add \
 - **New setting:** add it to `backend/agent/app/config.py` (`Settings`, with a safe default), `.env.example`, and, if it's needed in AWS, `infra/config.py` / `infra/cdk.json` and the stack env wiring.
 - **AgentCore Runtime has a hard limit of 50 environment variables** (enforced by `infra/tests/test_stacks.py`). Prefer sensible defaults over new env vars.
 - **Secrets** go only through AWS Secrets Manager (`*_SECRET_ARN`) or GitHub secrets. Never put them in code, `cdk.json`, env defaults, logs or traces.
-- **Never rename CDK construct IDs or stack names of stateful resources** (DynamoDB tables, OpenSearch domain, S3 buckets, Cognito user pool, SQS queues). CloudFormation would replace them and **destroy production data**. If a replacement is truly needed, stop and ask the user.
-- **Mind cost.** This project is deliberately right-sized (NAT gateways, Fargate size, standard GitHub runners). Don't scale up resources or add always-on services without the user's approval. See §4.3 for the cost check.
+- **Never rename CDK construct IDs or stack names of stateful resources** (DynamoDB tables, S3 buckets, Cognito user pool, SQS queues). CloudFormation would replace them and **destroy production data**. If a replacement is truly needed, stop and ask the user.
+- **Mind cost.** This project is deliberately right-sized (Lambda memory, no production NAT gateways, standard GitHub runners). Don't scale up resources or add always-on services without the user's approval. See §4.3 for the cost check.
 - **Changing `infra/` or `.github/workflows/ci-cd.yml` deploys every CDK stack.** Treat these as high-risk pushes and watch the deploy closely.
 
 ---

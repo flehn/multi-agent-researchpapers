@@ -431,12 +431,6 @@ class AwsPaperStore(PaperStore):
             )
         )
 
-    def get_object_bytes(self, s3_key: str) -> bytes:
-        """Read arbitrary staged upload bytes from the Papers S3 bucket."""
-        obj = self._s3.get_object(Bucket=self._bucket_name, Key=s3_key)
-        data = obj["Body"].read()
-        return data if isinstance(data, bytes) else bytes(data)
-
     def delete_object(self, s3_key: str) -> None:
         """Delete a staged object from the Papers S3 bucket."""
         with contextlib.suppress(Exception):

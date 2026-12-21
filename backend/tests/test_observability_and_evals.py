@@ -262,6 +262,8 @@ def test_tokenizer_detailed_breakdown() -> None:
 
 @pytest.mark.asyncio
 async def test_rag_evals_search_trace_and_lazy_overview(tmp_path: Path) -> None:
+    from paper_core.bm25 import STOPWORDS, TOKEN_RE, tokenize
+
     from evals.harnesses.in_memory_qdrant import InMemoryQdrantHybridEngine
 
     store = create_local_dynamodb_paper_store(
@@ -292,6 +294,10 @@ async def test_rag_evals_search_trace_and_lazy_overview(tmp_path: Path) -> None:
     # Lazy overview (include_chunks=False) vs capped overview (chunk_limit=1) vs full overview
     fast_ov = await store.abuild_rag_evals_overview(include_chunks=False, search_limit=5)
     assert fast_ov["chunks"] == [] and fast_ov["total_chunks"] >= 8
+    params = fast_ov["bm25_index"]["parameters"]
+    assert params["tokenizer_regex"] == TOKEN_RE.pattern
+    assert params["stopword_count"] == len(STOPWORDS)
+    assert params["stopwords_sample"] and not tokenize(" ".join(params["stopwords_sample"]))
     capped_ov = await store.abuild_rag_evals_overview(include_chunks=True, chunk_limit=1)
     assert len(capped_ov["chunks"]) == 1 and capped_ov["chunks_truncated"] is True
     full_ov = await store.abuild_rag_evals_overview()

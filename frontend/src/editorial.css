@@ -68,7 +68,6 @@ body {
 .rag-runner-bar input[type="text"],
 .rag-list-head input[type="search"],
 .rag-filter-bar input[type="search"],
-.rag-inline-search,
 .composer input[type="text"],
 .composer textarea,
 .link-form input,
@@ -92,7 +91,6 @@ body {
 .rag-runner-bar input::placeholder,
 .rag-list-head input::placeholder,
 .rag-filter-bar input::placeholder,
-.rag-inline-search::placeholder,
 .composer input[type="text"]::placeholder,
 .composer textarea::placeholder,
 .link-form input::placeholder,
@@ -109,7 +107,6 @@ body {
 .rag-runner-bar input[type="text"]:focus,
 .rag-list-head input[type="search"]:focus,
 .rag-filter-bar input[type="search"]:focus,
-.rag-inline-search:focus,
 .composer input[type="text"]:focus,
 .composer textarea:focus,
 .link-form input:focus,
@@ -122,7 +119,6 @@ body {
 .rag-runner-bar input[type="text"]:focus-visible,
 .rag-list-head input[type="search"]:focus-visible,
 .rag-filter-bar input[type="search"]:focus-visible,
-.rag-inline-search:focus-visible,
 .composer input[type="text"]:focus-visible,
 .composer textarea:focus-visible,
 .link-form input:focus-visible,
@@ -147,8 +143,7 @@ body {
 .obs-filters input[type="search"],
 .obs-filters input[type="text"],
 .rag-list-head input[type="search"],
-.rag-filter-bar input[type="search"],
-.rag-inline-search {
+.rag-filter-bar input[type="search"] {
   padding: 0.42rem 0.5rem;
   font-size: 0.82rem;
 }

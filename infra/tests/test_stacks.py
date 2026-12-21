@@ -244,6 +244,42 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
     edge_tpl.resource_count_is("AWS::Lambda::Url", 1)
     edge_tpl.has_resource_properties(
+        "AWS::CloudFront::ResponseHeadersPolicy",
+        {
+            "ResponseHeadersPolicyConfig": Match.object_like(
+                {
+                    "CustomHeadersConfig": {
+                        "Items": [
+                            Match.object_like(
+                                {"Header": "Content-Security-Policy-Report-Only"}
+                            )
+                        ]
+                    }
+                }
+            )
+        },
+    )
+
+    # Origin-verify secret lives in Secrets Manager; CloudFront gets a dynamic reference and the
+    # Lambda gets only the ARN, never the value. Default rollout mode is "report".
+    edge_tpl.resource_count_is("AWS::SecretsManager::Secret", 1)
+    functions = edge_tpl.find_resources(
+        "AWS::Lambda::Function", {"Properties": {"FunctionName": "paper-qa-prod-bff"}}
+    )
+    bff_env = next(iter(functions.values()))["Properties"]["Environment"]["Variables"]
+    assert "ORIGIN_VERIFY_SECRET" not in bff_env
+    assert "ORIGIN_VERIFY_SECRET_ARN" in bff_env
+    assert bff_env["ORIGIN_VERIFY_MODE"] == "report"
+    dist = next(iter(edge_tpl.find_resources("AWS::CloudFront::Distribution").values()))
+    origin_headers = [
+        h
+        for o in dist["Properties"]["DistributionConfig"]["Origins"]
+        for h in o.get("OriginCustomHeaders", [])
+        if h["HeaderName"] == "X-Origin-Verify"
+    ]
+    assert len(origin_headers) == 1
+    assert "resolve:secretsmanager" in json.dumps(origin_headers[0]["HeaderValue"])
+    edge_tpl.has_resource_properties(
         "AWS::Lambda::Function",
         {
             "FunctionName": "paper-qa-prod-bff",
@@ -495,6 +531,42 @@ def test_agentcore_runtime_env_vars_stay_within_aws_50_limit(
     assert len(runtimes) == 1
     env_vars = next(iter(runtimes.values()))["Properties"]["EnvironmentVariables"]
     assert len(env_vars) <= 50, f"At most 50 EnvironmentVariables allowed, got {len(env_vars)}"
+
+
+@pytest.mark.parametrize(
+    ("frontend", "manual_secret", "managed"),
+    [(True, "", True), (True, "explicit-test-value", False), (False, "", False)],
+)
+def test_lambda_origin_verification_rollout(
+    frontend: bool, manual_secret: str, managed: bool
+) -> None:
+    """Only new CloudFront-backed origins should opt into the managed secret rollout."""
+    app = build_app(
+        context={
+            "environment": "dev",
+            "enable_frontend": frontend,
+            "enable_alb": True,
+            "bff_compute_mode": "lambda",
+            "origin_verify_mode": "enforce" if managed else "report",
+            "origin_verify_secret": manual_secret,
+            "agent_image_uri": TEST_AGENT_IMAGE,
+            "bff_image_uri": TEST_BFF_IMAGE,
+        },
+        env=TEST_ENV,
+    )
+    edge = Template.from_stack(next(s for s in app.node.children if s.stack_name.endswith("-edge")))
+    edge.resource_count_is("AWS::SecretsManager::Secret", int(managed))
+    functions = edge.find_resources(
+        "AWS::Lambda::Function", {"Properties": {"FunctionName": "paper-qa-dev-bff"}}
+    )
+    env = next(iter(functions.values()))["Properties"]["Environment"]["Variables"]
+    assert ("ORIGIN_VERIFY_SECRET_ARN" in env) == managed
+    assert env.get("ORIGIN_VERIFY_SECRET", "") == manual_secret
+    if managed:
+        assert env["ORIGIN_VERIFY_MODE"] == "enforce"
+    else:
+        # A manual secret must keep the BFF's default enforcement, even during rollout.
+        assert "ORIGIN_VERIFY_MODE" not in env
 
 
 def test_edge_hardening_and_headless_mode_toggles() -> None:

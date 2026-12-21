@@ -34,6 +34,7 @@ from paper_core.feed import (
     DynamoDBFactStore,
     DynamoDBInterestStore,
     FactStore,
+    FeedCategory,
     FeedResponse,
     InterestStore,
     LocalFactStore,
@@ -1193,7 +1194,7 @@ def create_app(
         q: str = "",
         scope: Literal["all", "mine"] = "all",
     ) -> list[dict[str, Any]]:
-        """Semantic vector search across papers via DynamoDBMemoryStore."""
+        """Search the paper library using the configured retrieval backend."""
         user_id = "anonymous"
         hits = await store.asearch_papers(q)
         sanitized: list[dict[str, Any]] = []
@@ -1330,6 +1331,7 @@ def create_app(
     async def get_feed(
         topic: str | None = None,
         theme: str | None = None,
+        category: FeedCategory | None = None,
         q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
@@ -1377,6 +1379,7 @@ def create_app(
         ranked = rank_feed_facts(
             candidate_facts,
             profile,
+            category=category,
             topic_filter=topic,
             query=q,
             saved_only=saved_only,
@@ -1520,7 +1523,7 @@ def create_app(
         include_vectors: bool = False,
         compact_searches: bool = False,
     ) -> dict[str, Any]:
-        """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        """Return database structure, documents, chunks, search index statistics, latency and recent searches."""
         capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
         return await store.abuild_rag_evals_overview(
             paper_id=paper_id.strip() if paper_id and paper_id.strip() else None,
@@ -1533,12 +1536,12 @@ def create_app(
 
     @app.get("/rag-evals/searches", response_model=list[RagSearchTrace])
     async def list_rag_eval_searches(limit: int = 50) -> list[RagSearchTrace]:
-        """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
+        """List recent RAG searches with dense, sparse, fused and reranked results."""
         return await store.alist_rag_searches(limit=max(1, min(limit, 100)))
 
     @app.post("/rag-evals/search", response_model=RagSearchTrace)
     async def run_rag_eval_search(payload: RagEvalSearchRequest) -> RagSearchTrace:
-        """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
+        """Run a live RAG search and return ranked results and stage latencies."""
         cleaned = payload.query.strip()
         if not cleaned:
             raise HTTPException(status_code=400, detail="query must not be empty.")
@@ -1566,7 +1569,7 @@ def create_app(
 
     @app.post("/rag-evals/bm25/tokenize")
     async def tokenize_bm25_query(payload: Bm25TokenizeRequest) -> dict[str, Any]:
-        """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
+        """Inspect query tokens, removed stopwords and expanded sub-tokens."""
         return await store.aanalyze_bm25_query(payload.text)
 
     return app

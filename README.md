@@ -87,10 +87,16 @@ flowchart TB
    - **Direct reading, routing & verification**: `gemini-decision-2` routes each query (`metadata_only`, `single_paper_low_thinking`, `deep_multimodal_high_thinking`, or `web_research`). The agent discovers papers via `search_papers`, reads full PDFs/images via `read_paper`, keeps notes (`notebook`), and returns structured plain-English answer cards (`present_answer`) backed by post-answer **`gemini-decision-2` claim verification**.
 
 4. **Frontend Views**:
-   - **Consumer Workspace**: Curated **Feed** with cursor pagination, figure thumbnails, and verbatim-verified findings; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
+   - **Consumer Workspace**: Curated **Feed** with All, Health, AI, Neuroscience, and Others views, newest findings first, cursor pagination, and figure thumbnails; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
    - **Admin Console (Visible Only to Admins)**: Invisible to standard users and guests. Consolidates **Agent Loops** (interactive per-agent Strands loop visualizer with iteration stepper, context size trajectory, `ctx` & memory options, model I/O, and tool execution/storage lineage), **Observability**, **RAG Evals**, **Architecture**, **Message Queues** (live SQS + DLQ metrics, SNS/EventBridge/Streams audit, timeout invariants, and event schemas), and **Users & Access** (promote/demote admins with immediate Role Store + Cognito sync).
 
 ---
+
+## Feed topics and ordering
+
+`GET /api/feed` returns the newest facts first by creation time, with descending fact ID breaking ties. This applies to search, saved items, and every topic. Interest matches still annotate cards. The date shown is when the finding was added, independent of the study's publication year.
+
+Omit `category` for All, or use `health` (medicine, nutrition, psychology), `ai`, `neuroscience`, or `others` (remaining themes). Each card gets one category from its existing visual theme, inferred from topics, title and claim when needed. No backfill is required. Category filtering happens before pagination and combines with the existing `topic`, `theme`, `q` and `saved_only` filters. Start a new cursor when changing filters.
 
 ## Quick Start
 
@@ -100,6 +106,7 @@ make install
 make frontend-install
 make check
 make frontend-build
+npm --prefix frontend test
 
 # Terminal 1: AgentCore + Paper API on http://localhost:8080
 make run-agent
@@ -121,6 +128,26 @@ make eval-agent       # End-to-end Strands Main Agent (paper_agent) golden cases
 
 ## Deploy to AWS
 
+Static deployment settings live in `infra/cdk.json`. The deployment workflow overrides
+`environment`, `bedrock_model_id`, `enable_frontend`, and `enable_alb` for each run.
+
 ```bash
 cd infra && npx aws-cdk bootstrap && npx aws-cdk deploy --all
 ```
+
+### CloudFront rollout
+
+When the frontend uses a Lambda API without an explicit origin secret, CDK creates a
+Secrets Manager secret. CloudFront sends its value in `X-Origin-Verify`. Lambda reads it
+at startup and fails to start if the configured secret is unavailable. Existing explicit
+secrets keep their enforcement behavior.
+
+The generated secret starts in `report` mode. Requests with missing or mismatched
+headers still reach the API. Check the BFF logs for `X-Origin-Verify` warnings while
+testing both `/api/*` and `/facts/*` through CloudFront. Once legitimate requests pass,
+set `origin_verify_mode` to `enforce` in the CDK context and redeploy the edge stack.
+Use `report` to roll back enforcement. Coordinate secret rotation with a CloudFront
+origin update and a Lambda restart because both cache the resolved value.
+
+The SPA and shared fact pages also send a report-only Content Security Policy.
+Check the browser console for violations during sign-in, uploads, chat and sharing.

@@ -29,9 +29,18 @@ pub struct BffConfig {
 
     pub require_auth: bool,
     pub cognito_user_pool_id: String,
+    /// Local/test only: accept unsigned JWTs when no Cognito pool is configured.
+    /// Never set in AWS; without it a missing pool ID rejects every token.
+    pub allow_insecure_dev_auth: bool,
     pub cognito_client_id: String,
     pub cognito_domain: String,
     pub origin_verify_secret: String,
+    /// Secrets Manager ARN holding the CloudFront X-Origin-Verify value (preferred over the
+    /// plaintext ORIGIN_VERIFY_SECRET). Resolved once at startup.
+    pub origin_verify_secret_arn: String,
+    /// `enforce` (default): reject requests without the header. `report`: log and allow
+    /// (used for one deploy while CloudFront starts sending the header).
+    pub origin_verify_report_only: bool,
     pub unauth_rate_limit_per_min: usize,
     pub waf_authenticated_rate_limit: usize,
     pub trusted_proxy_hops: usize,
@@ -179,9 +188,15 @@ impl BffConfig {
 
             require_auth: env_bool("REQUIRE_AUTH_HEADER", true),
             cognito_user_pool_id: env_str("COGNITO_USER_POOL_ID", ""),
+            allow_insecure_dev_auth: env_bool("ALLOW_INSECURE_DEV_AUTH", false)
+                && env::var_os("AWS_LAMBDA_FUNCTION_NAME").is_none(),
             cognito_client_id: env_str("COGNITO_CLIENT_ID", ""),
             cognito_domain: env_str("COGNITO_DOMAIN", ""),
             origin_verify_secret: env_str("ORIGIN_VERIFY_SECRET", ""),
+            origin_verify_secret_arn: env_str("ORIGIN_VERIFY_SECRET_ARN", ""),
+            origin_verify_report_only: env_str("ORIGIN_VERIFY_MODE", "enforce")
+                .trim()
+                .eq_ignore_ascii_case("report"),
             unauth_rate_limit_per_min: env_usize("UNAUTH_RATE_LIMIT_PER_MIN", 100),
             waf_authenticated_rate_limit: env_usize("WAF_AUTHENTICATED_RATE_LIMIT", 2000),
             trusted_proxy_hops: env_usize("TRUSTED_PROXY_HOPS", 1),

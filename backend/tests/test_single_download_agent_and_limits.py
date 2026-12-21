@@ -139,7 +139,7 @@ async def test_enqueue_paper_downloads_sqs_fanout_and_dedup(tmp_path: Path) -> N
     )
     existing_doc.metadata.title = "I-JEPA"
     existing_doc.metadata.doi = "10.48550/arXiv.2301.08243"
-    store.save(existing_doc, raw_bytes=existing_pdf)
+    await store.asave(existing_doc, raw_bytes=existing_pdf)
 
     def responder(messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
         _prompt, results = latest_turn_prompt_and_results(messages)
@@ -257,7 +257,7 @@ async def test_enqueue_paper_downloads_local_background_fallback(tmp_path: Path)
         await system.invoke("Download alpha and beta", user_id="u1", session_id="s-local", http_client=client)
         await system.drain_background_tasks(timeout=15.0)
 
-    assert {p.title for p in store.list_papers()} == {"Local Batch Paper Alpha", "Local Batch Paper Beta"}
+    assert {p.title for p in (await store.alist_papers())} == {"Local Batch Paper Alpha", "Local Batch Paper Beta"}
     all_jobs = jobs.list_jobs(user_id="u1")
     assert len(all_jobs) == 1
     full_job = jobs.get_job(all_jobs[0].job_id, include_items=True)

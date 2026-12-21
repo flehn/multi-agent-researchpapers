@@ -244,23 +244,10 @@ export interface FactChallengeEntry {
   grounding_probability?: number;
 }
 
-export interface ChallengeFactResponse {
-  fact_id?: string;
-  paper_id?: string;
-  facts_checked: number;
-  facts_updated: number;
-  previous_status?: ChallengeStatus;
-  new_status?: ChallengeStatus;
-  candidates_scanned?: number;
-  candidates_shortlisted?: number;
-  new_challenges_added: number;
-  retraction_detected?: boolean;
-  used_external_search?: boolean;
-  latency_ms?: number;
-  fact?: FeedFactCard;
-}
+export type FeedCategory = "health" | "ai" | "neuroscience" | "others";
 
 export interface FeedFactCard {
+  category: FeedCategory;
   fact_id: string;
   paper_id: string;
   paper_title: string;
@@ -1780,23 +1767,6 @@ export async function addPaperLinkStream(params: {
   });
 }
 
-export async function uploadPaper(
-  file: File,
-  token: string | null,
-  title?: string
-): Promise<PaperMetadata> {
-  const result = await uploadPaperStream({
-    file,
-    token,
-    title,
-    onEvent: () => {},
-  });
-  if (result.status !== "ingested" || !result.paper) {
-    throw new Error(result.message || "Upload failed");
-  }
-  return result.paper;
-}
-
 export async function listIngestionJobs(
   token: string | null,
   limit = 10
@@ -1833,23 +1803,6 @@ export async function cancelIngestionJob(
       method: "POST",
       headers: authHeaders(token),
     }
-  );
-}
-
-export async function triggerPaperReferenceCrawl(
-  paperId: string,
-  token: string | null,
-  options?: { max_depth?: number; max_papers?: number; max_refs_per_paper?: number }
-): Promise<BatchIngestionJob> {
-  const body = JSON.stringify(options ?? {});
-  return tracedFetch<BatchIngestionJob>(
-    `/papers/${encodeURIComponent(paperId)}/crawl-references`,
-    {
-      method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
   );
 }
 
@@ -2489,7 +2442,17 @@ export interface Bm25QueryAnalysis {
   unique_tokens?: string[];
   removed_stopwords?: string[];
   expanded_sub_tokens?: string[];
-  matched_terms?: { term: string; df: number; corpus_tf: number; idf: number }[];
+  sparse_bucket_count?: number;
+  sparse_indices?: number[];
+  matched_terms?: {
+    term: string;
+    tf?: number;
+    bucket_id?: number;
+    weight?: number;
+    df?: number;
+    corpus_tf?: number;
+    idf?: number;
+  }[];
   oov_terms?: string[];
   corpus_doc_count?: number;
   load_ms?: number;
@@ -2546,19 +2509,6 @@ export interface RagEvalDocument extends PaperMetadata {
   in_sync: boolean;
 }
 
-export interface RagEvalChunkBm25 {
-  doc_len: number;
-  unique_terms: number;
-  avg_doc_len: number;
-  length_ratio: number;
-  length_norm: number;
-  raw_token_count: number;
-  removed_stopwords_count: number;
-  expanded_sub_tokens_count: number;
-  top_terms: { term: string; tf: number; df: number; idf: number; bm25_weight: number }[];
-  tokens_preview: string[];
-}
-
 export interface RagEvalChunk {
   key: string;
   full_key: string;
@@ -2581,7 +2531,6 @@ export interface RagEvalChunk {
   compressed: boolean;
   s3_offloaded: boolean;
   lexical_indexed: boolean;
-  bm25?: RagEvalChunkBm25 | null;
 }
 
 export interface RagEvalDatabaseStructure {
@@ -2644,17 +2593,12 @@ export interface RagEvalBm25Index {
   load_latency_ms: number;
   search_engine_stats?: Record<string, unknown>;
   parameters: {
-    k1?: number;
-    b?: number;
     idf_formula?: string;
     score_formula?: string;
     analyzer?: string;
     fields?: string;
     hybrid_mode?: string;
-    hybrid_pipeline?: string;
-    hybrid_pipeline_active?: boolean;
     tokenizer_regex?: string;
-    sub_token_splitting?: string;
     stopword_count?: number;
     stopwords_sample?: string[];
   };
@@ -2663,20 +2607,7 @@ export interface RagEvalBm25Index {
     deleted_count?: number;
     store_size_bytes?: number;
     indexed_papers?: number;
-    vocab_size: number;
-    total_tokens: number;
-    avg_doc_len: number;
-    min_doc_len: number;
-    max_doc_len: number;
   };
-  top_terms: {
-    term: string;
-    df: number;
-    doc_pct: number;
-    corpus_tf: number;
-    idf: number;
-    paper_ids: string[];
-  }[];
 }
 
 export interface RagEvalOverview {
@@ -2742,15 +2673,6 @@ export async function getRagEvalsOverview(
   });
 }
 
-export async function listRagEvalSearches(
-  token: string | null,
-  limit = 50
-): Promise<RagSearchTrace[]> {
-  return tracedFetch<RagSearchTrace[]>(`/rag-evals/searches?limit=${limit}`, {
-    headers: authHeaders(token),
-  });
-}
-
 export async function runRagEvalSearch(params: {
   query: string;
   mode?: "hybrid" | "semantic" | "keyword";
@@ -2802,6 +2724,7 @@ export async function getFeed(
   token: string | null,
   opts?: {
     topic?: string | null;
+    category?: FeedCategory | null;
     theme?: string | null;
     query?: string | null;
     savedOnly?: boolean;
@@ -2812,6 +2735,7 @@ export async function getFeed(
 ): Promise<FeedResponse> {
   const params = new URLSearchParams();
   if (opts?.topic) params.set("topic", opts.topic);
+  if (opts?.category) params.set("category", opts.category);
   if (opts?.theme) params.set("theme", opts.theme);
   if (opts?.query && opts.query.trim()) params.set("q", opts.query.trim());
   if (opts?.savedOnly) params.set("saved_only", "true");
@@ -2878,29 +2802,6 @@ export async function getFactDetail(
   });
 }
 
-export async function challengeFeedFact(
-  factId: string,
-  token: string | null,
-  includeExternal = true
-): Promise<ChallengeFactResponse> {
-  const body = JSON.stringify({ include_external: includeExternal });
-  return tracedFetch<ChallengeFactResponse>(
-    `/feed/${encodeURIComponent(factId)}/challenge`,
-    {
-      method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
-  );
-}
-
-export async function getInterests(token: string | null): Promise<UserInterestProfile> {
-  return tracedFetch<UserInterestProfile>("/interests", {
-    headers: authHeaders(token),
-  });
-}
-
 export async function addInterest(
   label: string,
   token: string | null,
@@ -2911,23 +2812,6 @@ export async function addInterest(
     "/interests",
     {
       method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
-  );
-}
-
-export async function updateInterest(
-  slug: string,
-  patch: { pinned?: boolean; muted?: boolean },
-  token: string | null
-): Promise<UserInterestProfile> {
-  const body = JSON.stringify(patch);
-  return tracedFetch<UserInterestProfile>(
-    `/interests/${encodeURIComponent(slug)}`,
-    {
-      method: "PATCH",
       headers: authHeaders(token, { "Content-Type": "application/json" }),
       body,
     },

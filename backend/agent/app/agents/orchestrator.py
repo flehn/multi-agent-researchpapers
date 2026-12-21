@@ -60,7 +60,6 @@ from paper_core.parser import (
     validate_http_url,
 )
 from paper_core.reading_list import is_reading_list_document
-from paper_core.search_engine import RetrievalTelemetry
 from paper_core.traces import ExecutionTraceRecord, TraceStore, trim_trace_for_dynamodb
 from strands import Agent
 from strands.agent.conversation_manager import SummarizingConversationManager
@@ -165,7 +164,6 @@ from app.stash import StashWorkspace, prepare_stash_workspace
 logger = logging.getLogger(__name__)
 
 MAX_VLM_PDF_BYTES = 50 * 1024 * 1024  # Gemini API inline PDF limit (50 MB)
-MAX_RETURNED_VISUALS = 6
 _UNSET: Any = object()
 
 _TRIVIAL_GREETING_RE = re.compile(
@@ -848,7 +846,6 @@ class AgentSystemFactory:
                                 parent_trace_id=trace_id,
                                 include_external=True,
                                 trigger="initial",
-                                sqs_only=True,
                             )
                             if mode == "sqs":
                                 external_queued += 1
@@ -929,7 +926,6 @@ class AgentSystemFactory:
         include_external: bool = True,
         trigger: str = "initial",
         delta_only: bool = False,
-        sqs_only: bool = False,
     ) -> Literal["sqs", "skipped"]:
         """Enqueue a bounded ``challenge_facts`` task onto SQS for isolated worker execution."""
         queue_url = (self.settings.ingestion_queue_url or "").strip()
@@ -5265,62 +5261,6 @@ class AgentSystemFactory:
         )
         return payload
 
-    def _make_memory_sinks(
-        self,
-        wm: SharedWorkingMemory,
-    ) -> tuple[
-        Callable[[RetrievalTelemetry], None],
-        Callable[[dict[str, Any]], None],
-        Callable[[str], None],
-    ]:
-        """Build telemetry, visual-hit, and paper-hit sinks for MemoryManager auto-retrieval."""
-
-        def _on_telemetry(tel: RetrievalTelemetry) -> None:
-            calls = list(wm.get("retrieval_telemetry") or [])
-            calls.append(tel.to_dict())
-            wm.put("retrieval_telemetry", calls[-20:], author="memory_manager")
-
-        def _on_paper_hit(paper_id: str) -> None:
-            pid = str(paper_id or "").strip()
-            if not pid:
-                return
-            seen = list(wm.get("seen_paper_ids") or [])
-            if pid not in seen:
-                seen.append(pid)
-                wm.put("seen_paper_ids", seen, author="memory_manager")
-
-        def _on_visual_hit(meta: dict[str, Any]) -> None:
-            pid = str(meta.get("paper_id") or "").strip()
-            if not pid:
-                return
-            _on_paper_hit(pid)
-            asset_id = str(meta.get("asset_id") or "").strip()
-            if not asset_id:
-                asset_id = "raw"
-                image_url = f"/api/papers/{pid}/file"
-                kind = "uploaded_image"
-            else:
-                image_url = f"/api/papers/{pid}/visuals/{asset_id}"
-                kind = str(meta.get("visual_kind") or meta.get("kind") or "embedded_image")
-
-            matched = list(wm.get("matched_visuals") or [])
-            key = (pid, asset_id)
-            if not any((str(v.get("paper_id") or ""), str(v.get("asset_id") or "")) == key for v in matched):
-                matched.append(
-                    {
-                        "paper_id": pid,
-                        "paper_title": str(meta.get("title") or ""),
-                        "asset_id": asset_id,
-                        "page_number": int(meta.get("page_number") or 1),
-                        "caption": str(meta.get("caption") or meta.get("title") or ""),
-                        "kind": kind,
-                        "image_url": image_url,
-                        "relevance_note": "Retrieved via multimodal semantic search",
-                    }
-                )
-                wm.put("matched_visuals", matched[:12], author="memory_manager")
-
-        return _on_telemetry, _on_visual_hit, _on_paper_hit
 
     @staticmethod
     def _summarize_retrieval_telemetry(wm: SharedWorkingMemory) -> dict[str, Any] | None:
@@ -6046,7 +5986,7 @@ class AgentSystemFactory:
 
     def _friendly_tool_label(self, tool_name: str) -> str:
         labels = {
-            "search_papers": "Searching paper library (hybrid BM25 + multimodal vector)",
+            "search_papers": "Searching the paper library",
             "read_paper": "Reading research paper / figure from DynamoDBStorage",
             "present_answer": "Building plain-English summary, caveats & sources",
             "inspect_webpage": "Inspecting paper webpage",

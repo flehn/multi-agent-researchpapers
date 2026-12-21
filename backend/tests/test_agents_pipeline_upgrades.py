@@ -449,7 +449,7 @@ async def test_async_fact_extraction_sqs_worker_and_title_url_pre_dedup(tmp_path
     fact_store = LocalFactStore(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
     doc = _sample_multipage_doc("paper-async-1")
-    store.save(doc)
+    await store.asave(doc)
 
     system = AgentSystemFactory(
         cfg,
@@ -609,7 +609,7 @@ async def test_orchestrator_claim_verification_and_sources_wiring(tmp_path: Path
     store = create_local_dynamodb_paper_store(tmp_path)
     trace_store = LocalTraceStore(tmp_path)
     doc = _sample_multipage_doc("paper-cv-1")
-    store.save(doc)
+    await store.asave(doc)
 
     class _FakeDecisionService:
         async def route_and_select_papers(self, **_kwargs: Any) -> QueryRoutingDecision:

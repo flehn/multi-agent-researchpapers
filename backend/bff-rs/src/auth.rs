@@ -73,6 +73,7 @@ pub struct CognitoJwtVerifier {
     user_pool_id: String,
     client_id: String,
     enforce_auth: bool,
+    allow_insecure_dev_auth: bool,
     http: reqwest::Client,
     jwks_cache: Arc<RwLock<Option<CachedJwks>>>,
 }
@@ -84,6 +85,8 @@ impl CognitoJwtVerifier {
             user_pool_id: cfg.cognito_user_pool_id.clone(),
             client_id: cfg.cognito_client_id.clone(),
             enforce_auth: cfg.require_auth,
+            allow_insecure_dev_auth: cfg.allow_insecure_dev_auth
+                && matches!(cfg.environment.as_str(), "dev" | "local" | "test"),
             http,
             jwks_cache: Arc::new(RwLock::new(None)),
         }
@@ -152,7 +155,12 @@ impl CognitoJwtVerifier {
         };
 
         if self.user_pool_id.is_empty() {
-            // Local/dev fallback without Cognito User Pool: decode unverified JWT payload
+            // Fail closed: without a Cognito pool there is nothing to verify signatures
+            // against. Unsigned tokens are only accepted when local dev explicitly opts in.
+            if !self.allow_insecure_dev_auth {
+                tracing::error!("COGNITO_USER_POOL_ID is not configured; rejecting Bearer token.");
+                return Err(ApiError::unauthorized("Authentication is not configured."));
+            }
             if let Some(claims) = decode_unverified_jwt_claims(token) {
                 let sub = claims.sub.unwrap_or_else(|| "anonymous".to_string());
                 let email = claims.email.unwrap_or_default().trim().to_lowercase();
@@ -191,7 +199,10 @@ impl CognitoJwtVerifier {
         validation.set_issuer(&[self.issuer()]);
 
         let token_data = decode::<JwtClaims>(token, &decoding_key, &validation)
-            .map_err(|e| ApiError::unauthorized(format!("Invalid or expired JWT: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e, "Cognito JWT verification failed");
+                ApiError::unauthorized("Invalid or expired JWT.")
+            })?;
         let claims = token_data.claims;
 
         if let Some(ref iss) = claims.iss
@@ -260,6 +271,18 @@ pub fn has_bearer_auth(headers: &HeaderMap) -> bool {
     extract_bearer_token(auth).is_some()
 }
 
+/// Origin check driven by config: enforces the shared CloudFront header, or only logs a
+/// mismatch while `ORIGIN_VERIFY_MODE=report` during rollout.
+pub fn check_origin(headers: &HeaderMap, cfg: &BffConfig) -> ApiResult<()> {
+    match verify_origin_secret(headers, &cfg.origin_verify_secret) {
+        Err(_) if cfg.origin_verify_report_only => {
+            tracing::warn!("Request without a valid X-Origin-Verify header (report-only mode).");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 pub fn verify_origin_secret(headers: &HeaderMap, expected: &str) -> ApiResult<()> {
     let expected = expected.trim();
     if expected.is_empty() {
@@ -300,6 +323,8 @@ struct RateLimiterInner {
 }
 
 #[derive(Clone)]
+/// In-memory, per-process limiter. On Lambda every concurrent execution environment has its
+/// own counters (reset on cold start), so this damps abuse but is not a global quota.
 pub struct SlidingWindowRateLimiter {
     limit: usize,
     window: Duration,

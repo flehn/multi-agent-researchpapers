@@ -108,9 +108,8 @@ class HybridSearchEngine(Protocol):
 def text_to_sparse_vector(text: str) -> dict[str, list[Any]]:
     """Convert text into a Qdrant-compatible sparse vector ``{"indices": [...], "values": [...]}``.
 
-    Uses sublinear TF weighting (``1 + log(tf)``) over BM25-tokenized terms hashed into a
-    1M-bucket space. Combined with Qdrant's ``modifier: "idf"`` sparse index, this executes
-    true BM25/TF-IDF lexical scoring server-side in Rust in a few milliseconds.
+    Applies sublinear term frequency weights (``1 + log(tf)``) to hashed tokens.
+    Qdrant applies inverse document frequency through the sparse index's IDF modifier.
     """
     counts = Counter(tokenize(text))
     if not counts:
@@ -133,7 +132,7 @@ def _stable_point_uuid(key: str) -> str:
 
 
 class QdrantHybridSearchEngine:
-    """In-VPC Qdrant hybrid search engine (HNSW INT8 dense + IDF sparse + native pre-filtering).
+    """Qdrant hybrid search engine (HNSW INT8 dense + IDF sparse + native pre-filtering).
 
     Executes dense + sparse prefetch + server-side RRF fusion in a **single** HTTP call to
     ``POST /collections/{collection}/points/query`` (typically 10–30 ms at 100k–500k papers).

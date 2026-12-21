@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DOCKER_CONTEXT = REPO_ROOT / "backend"
 BFF_DOCKER_EXCLUDES = [
     "agent",
+    "bff-rs",  # The ECS Python image never uses the separate Rust context.
     "tests",
     "data",
     "**/__pycache__",
@@ -32,6 +33,26 @@ BFF_DOCKER_EXCLUDES = [
     ".pytest_cache",
     ".venv",
 ]
+
+
+# SPA Content-Security-Policy (sent report-only for now). Scripts only from our origin;
+# inline styles are needed for React style props and KaTeX; Google Fonts serves CSS/fonts;
+# amazonaws.com / amazoncognito.com cover Cognito sign-in and presigned S3 uploads;
+# images may come from paper sites over HTTPS.
+SPA_CONTENT_SECURITY_POLICY = "; ".join(
+    [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "img-src 'self' data: blob: https:",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "connect-src 'self' https://*.amazonaws.com https://*.amazoncognito.com",
+        "form-action 'self' https://*.amazoncognito.com",
+        "frame-ancestors 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+    ]
+)
 
 
 def _parse_ecr_image_uri(image_uri: str) -> tuple[str, str]:
@@ -80,6 +101,19 @@ class EdgeStack(Stack):
         self.distribution: cloudfront.Distribution | None = None
         self.spa_rewrite_function: cloudfront.Function | None = None
         self.preserve_host_function: cloudfront.Function | None = None
+        # Shared CloudFront -> BFF header value. Generated and stored in Secrets Manager so it
+        # never appears in the template, env vars or cdk.json (CloudFront gets a dynamic reference).
+        self.origin_verify_secret: secretsmanager.Secret | None = None
+        if config.enable_frontend and config.use_lambda_bff and not config.origin_verify_secret:
+            self.origin_verify_secret = secretsmanager.Secret(
+                self,
+                "OriginVerifySecret",
+                description=f"X-Origin-Verify header shared by CloudFront and the {config.prefix} BFF",
+                generate_secret_string=secretsmanager.SecretStringGenerator(
+                    exclude_punctuation=True,
+                    password_length=48,
+                ),
+            )
 
         if config.enable_frontend:
             # Keep construct ID "FrontendBucket" unchanged to preserve the stateful S3 bucket.
@@ -316,7 +350,11 @@ class EdgeStack(Stack):
             bff_env["SEARCH_ENGINE_URL"] = config.search_engine_url
         if config.search_engine_secret_name:
             bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] = config.search_engine_secret_name
-        if config.origin_verify_secret:
+        if self.origin_verify_secret is not None:
+            bff_env["ORIGIN_VERIFY_SECRET_ARN"] = self.origin_verify_secret.secret_arn
+            bff_env["ORIGIN_VERIFY_MODE"] = config.origin_verify_mode
+        elif config.origin_verify_secret:
+            # Preserve enforcement for existing manually configured origins, including ECS.
             bff_env["ORIGIN_VERIFY_SECRET"] = config.origin_verify_secret
         if ingestion_queue is not None:
             bff_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
@@ -423,6 +461,9 @@ class EdgeStack(Stack):
             ingestion_dlq=ingestion_dlq,
             bff_log_group_name=bff_log_group_name,
         )
+
+        if self.origin_verify_secret is not None:
+            self.origin_verify_secret.grant_read(self.bff_function)
 
         self.bff_function_url = self.bff_function.add_function_url(
             auth_type=lambda_.FunctionUrlAuthType.NONE,
@@ -819,15 +860,52 @@ class EdgeStack(Stack):
                 ),
             )
 
+        # Same headers as the managed SECURITY_HEADERS policy, plus a report-only CSP: browsers
+        # log violations to the console without blocking anything. Switch it to an enforced
+        # content_security_policy once the console shows no violations in normal use.
+        spa_headers_policy = cloudfront.ResponseHeadersPolicy(
+            self,
+            "SpaSecurityHeadersPolicy",
+            response_headers_policy_name=f"{config.prefix}-spa-security-headers"[:128],
+            security_headers_behavior=cloudfront.ResponseSecurityHeadersBehavior(
+                strict_transport_security=cloudfront.ResponseHeadersStrictTransportSecurity(
+                    access_control_max_age=Duration.days(365), override=False
+                ),
+                content_type_options=cloudfront.ResponseHeadersContentTypeOptions(override=False),
+                frame_options=cloudfront.ResponseHeadersFrameOptions(
+                    frame_option=cloudfront.HeadersFrameOption.SAMEORIGIN, override=False
+                ),
+                referrer_policy=cloudfront.ResponseHeadersReferrerPolicy(
+                    referrer_policy=cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
+                    override=False,
+                ),
+                xss_protection=cloudfront.ResponseHeadersXSSProtection(
+                    protection=True, mode_block=True, override=False
+                ),
+            ),
+            custom_headers_behavior=cloudfront.ResponseCustomHeadersBehavior(
+                custom_headers=[
+                    cloudfront.ResponseCustomHeader(
+                        header="Content-Security-Policy-Report-Only",
+                        value=SPA_CONTENT_SECURITY_POLICY,
+                        override=False,
+                    )
+                ]
+            ),
+        )
+
         additional_behaviors: dict[str, cloudfront.BehaviorOptions] = {}
         if self.bff_function_url is not None:
             fn_origin_kwargs: dict = {
                 "read_timeout": Duration.seconds(60),
             }
-            if config.origin_verify_secret:
+            if self.origin_verify_secret is not None:
                 fn_origin_kwargs["custom_headers"] = {
-                    "X-Origin-Verify": config.origin_verify_secret
+                    # Resolved by CloudFormation at deploy time ({{resolve:secretsmanager:...}}).
+                    "X-Origin-Verify": self.origin_verify_secret.secret_value.unsafe_unwrap()
                 }
+            elif config.origin_verify_secret:
+                fn_origin_kwargs["custom_headers"] = {"X-Origin-Verify": config.origin_verify_secret}
             bff_origin = origins.FunctionUrlOrigin(
                 self.bff_function_url,
                 **fn_origin_kwargs,
@@ -840,6 +918,7 @@ class EdgeStack(Stack):
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
             )
             additional_behaviors["/facts/*"] = cloudfront.BehaviorOptions(
+                response_headers_policy=spa_headers_policy,
                 origin=bff_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
@@ -873,6 +952,7 @@ class EdgeStack(Stack):
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER,
             )
             additional_behaviors["/facts/*"] = cloudfront.BehaviorOptions(
+                response_headers_policy=spa_headers_policy,
                 origin=alb_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
@@ -917,7 +997,7 @@ class EdgeStack(Stack):
             default_behavior=cloudfront.BehaviorOptions(
                 origin=origins.S3BucketOrigin.with_origin_access_control(self.site_bucket),
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                response_headers_policy=cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+                response_headers_policy=spa_headers_policy,
                 cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
                 function_associations=[
                     cloudfront.FunctionAssociation(

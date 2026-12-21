@@ -248,7 +248,7 @@ async def test_reference_crawler_agent_wiring_and_deterministic_fallback(
         full_text=SAMPLE_PAPER_TEXT,
         pages=[PaperPage(page_number=1, text=SAMPLE_PAPER_TEXT)],
     )
-    paper_store.save(doc)
+    await paper_store.asave(doc)
 
     class _FailingAgent:
         async def invoke_async(self, *_args: Any, **_kwargs: Any) -> Any:
@@ -722,8 +722,8 @@ def test_worker_scalable_atomic_dedup_budget_release_and_catalog_precheck() -> N
     sent_bodies = [json.loads(e["MessageBody"]) for e in sqs.sent_entries]
     assert len(sent_bodies) == 6
     assert all(m["arxiv_id"] != "1706.03762" and m["doi"] != existing_doi for m in sent_bodies)
-    # Burst staggering applied (fanout > 5 -> some DelaySeconds > 0)
-    assert any(e.get("DelaySeconds", 0) > 0 for e in sqs.sent_entries)
+    # Burst staggering is asserted deterministically in test_sqs_fanout_staggers_bursts_and_retries:
+    # here the 6 slots can be split across threads, so no single call may exceed the >5 threshold.
 
     # 2. Early budget short-circuit: budget is full (active_count == 6), so crawl_references does NOT call AgentCore!
     prev_calls = len(ac.crawl_calls)
@@ -928,4 +928,27 @@ def test_worker_stops_agentcore_sessions_fail_open() -> None:
     assert len(stopped) == 5
 
 
+def test_sqs_fanout_staggers_bursts_and_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fan-outs above 5 messages get DelaySeconds; partially failed entries are re-sent once."""
+    worker = load_worker_module()
+    monkeypatch.setattr(worker.time, "sleep", lambda _s: None)
 
+    class _Sqs:
+        def __init__(self) -> None:
+            self.calls: list[list[dict[str, Any]]] = []
+
+        def send_message_batch(self, QueueUrl: str, Entries: list[dict[str, Any]]) -> dict[str, Any]:
+            self.calls.append(Entries)
+            if len(self.calls) == 1:
+                return {"Failed": [{"Id": Entries[0]["Id"], "Code": "InternalError"}]}
+            return {"Failed": []}
+
+    sqs = _Sqs()
+    worker._send_sqs_messages(sqs, "https://q", [f"m{i}" for i in range(6)], stagger_seconds=12)
+    first = sqs.calls[0]
+    assert [e.get("DelaySeconds", 0) for e in first] == [0, 2, 4, 7, 9, 12]
+    assert [e["Id"] for e in sqs.calls[1]] == ["msg-0"]
+
+    small = _Sqs()
+    worker._send_sqs_messages(small, "https://q", ["a", "b"], stagger_seconds=12)
+    assert all("DelaySeconds" not in e for e in small.calls[0])

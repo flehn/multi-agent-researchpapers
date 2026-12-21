@@ -18,7 +18,9 @@ use crate::config::{
 };
 use crate::ddb_storage::now_ms;
 use crate::error::{ApiError, ApiResult};
-use crate::qdrant::{blake2b_4byte_bucket, encode_sparse_vector, tokenize_with_breakdown};
+use crate::qdrant::{
+    blake2b_4byte_bucket, encode_sparse_vector, sparse_index_parameters, tokenize_with_breakdown,
+};
 use crate::queues::{MessageQueuesOverviewResponse, build_message_queues_overview};
 use crate::routes::{AgentsCacheEntry, AppState};
 use crate::timeline::{TraceTimelineResponse, build_trace_timeline};
@@ -608,15 +610,15 @@ pub async fn get_rag_evals_overview(
 
     let per_paper_counts = engine_paper_counts.clone().unwrap_or_default();
     let mut per_paper_chunk_chars: HashMap<String, usize> = HashMap::new();
-    let os_doc_count = search_engine_stats
+    let indexed_chunk_count = search_engine_stats
         .as_ref()
         .and_then(|s| s.get("doc_count"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
     let matching_chunk_count = if let Some(pid) = &filter_paper_id {
         per_paper_counts.get(pid).copied().unwrap_or(0) as usize
-    } else if os_doc_count > 0 {
-        os_doc_count
+    } else if indexed_chunk_count > 0 {
+        indexed_chunk_count
     } else {
         per_paper_counts.values().map(|v| *v as usize).sum()
     };
@@ -801,7 +803,7 @@ pub async fn get_rag_evals_overview(
             {"name": "data", "type": "B", "description": "Inline payload bytes (gzip-compressed when smaller)"},
             {"name": "s3", "type": "BOOL", "description": "True when payload > 380 KB and offloaded to S3"},
             {"name": "z", "type": "BOOL", "description": "True when payload is gzip-compressed"},
-            {"name": "vector", "type": "L<N>", "description": "Inline embedding vector indexed by DynamoDB native vector_index"},
+            {"name": "vector", "type": "L<N>", "description": "Inline vector for the DynamoDB search backend only"},
             {"name": "meta", "type": "M", "description": "Flat chunk metadata map (paper_id, title, chunk_type, page_number, ...)"},
             {"name": "expireAt", "type": "N", "description": "Optional epoch-seconds TTL attribute"},
         ],
@@ -843,7 +845,7 @@ pub async fn get_rag_evals_overview(
                 "pk": format!("qdrant:{idx_name}"),
                 "prefix": "INT8 HNSW + IDF Sparse",
                 "purpose": "Active Qdrant Cloud hybrid collection storing INT8 dense vectors and IDF sparse lexical vectors",
-                "item_count": os_doc_count,
+                "item_count": indexed_chunk_count,
                 "sample_keys": chunks.iter().take(5).filter_map(|c| c.get("key").and_then(|v| v.as_str()).map(|s| s.to_string())).collect::<Vec<_>>(),
             },
             {
@@ -866,17 +868,9 @@ pub async fn get_rag_evals_overview(
         "algorithm": "Qdrant Cloud IDF Sparse + INT8 HNSW Dense (RRF)",
         "managed_by": search_engine_stats.as_ref().and_then(|s| s.get("backend")).and_then(|v| v.as_str()).unwrap_or("qdrant"),
         "search_engine_stats": search_engine_stats,
-        "parameters": {
-            "idf_formula": "Qdrant server-side IDF modifier on hashed sparse buckets",
-            "score_formula": "Sparse dot-product (TF * IDF) fused with INT8 cosine via RRF (k=60)",
-            "analyzer": "paper_core.bm25.tokenize_detailed -> blake2b hashed sparse indices",
-            "fields": "title + content",
-            "stopword_count": 69,
-            "stopwords_sample": ["a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been", "between", "both", "but", "by", "can", "could", "did", "do", "does", "during", "each", "for"],
-            "hybrid_mode": "Parallel Qdrant INT8 HNSW Dense + IDF Sparse -> RRF (k=60)",
-        },
+        "parameters": sparse_index_parameters(),
         "corpus_stats": {
-            "doc_count": os_doc_count,
+            "doc_count": indexed_chunk_count,
             "deleted_count": search_engine_stats.as_ref().and_then(|s| s.get("deleted_count")).and_then(|v| v.as_u64()).unwrap_or(0),
             "store_size_bytes": search_engine_stats.as_ref().and_then(|s| s.get("store_size_bytes")).and_then(|v| v.as_u64()).unwrap_or(0),
             "indexed_papers": per_paper_counts.len(),
@@ -906,7 +900,7 @@ pub async fn get_rag_evals_overview(
 
     let total_ms = round2(t_total.elapsed().as_secs_f64() * 1000.0);
     let total_chunks_reported = if filter_paper_id.is_none() && matching_chunk_count == 0 {
-        os_doc_count
+        indexed_chunk_count
     } else {
         matching_chunk_count
     };

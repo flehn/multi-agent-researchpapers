@@ -1294,23 +1294,6 @@ async def _call_llm_for_analysis_and_facts(
     return None, None
 
 
-async def _call_llm_for_fact_candidates(
-    doc: PaperDocument,
-    *,
-    settings: Settings,
-    model_factory: ModelProviderFactory,
-    http_client: httpx.AsyncClient | None = None,
-) -> list[dict[str, Any]] | None:
-    """Invoke OpenRouter (preferred) or Gemini to extract structured JSON PaperFact candidates."""
-    _, facts = await _call_llm_for_analysis_and_facts(
-        doc,
-        settings=settings,
-        model_factory=model_factory,
-        http_client=http_client,
-    )
-    return facts
-
-
 def _parse_glossary_items(raw_glossary: Any) -> list[FactGlossaryTerm]:
     glossary: list[FactGlossaryTerm] = []
     seen_terms: set[str] = set()
@@ -1828,7 +1811,7 @@ async def _retrieve_similar_other_paper_content(
     fact_store: FactStore,
     max_results_per_fact: int = 5,
 ) -> tuple[list[PaperFact], list[dict[str, Any]], set[str]]:
-    """Use hybrid retrieval (vector + BM25) to find similar facts and passages from OTHER papers."""
+    """Use hybrid retrieval (dense and sparse vectors) to find similar facts and passages from OTHER papers."""
     new_pid = new_doc.metadata.paper_id
     search_fn = getattr(paper_store, "asearch_memory", None)
     if not callable(search_fn):

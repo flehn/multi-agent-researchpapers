@@ -4,6 +4,7 @@ import {
   ChallengeType,
   FactChallengeEntry,
   FactGlossaryTerm,
+  FeedCategory,
   FeedFactCard,
   FeedResponse,
   UserInterest,
@@ -27,6 +28,15 @@ interface FeedPageProps {
 }
 
 const FEED_PAGE_SIZE = 16;
+// Keep the topic buttons in the requested display order, using the API category keys.
+const CATEGORY_LABELS: Record<FeedCategory, string> = {
+  health: "Health",
+  ai: "AI",
+  neuroscience: "Neuroscience",
+  others: "Others",
+};
+const CATEGORIES = Object.keys(CATEGORY_LABELS) as FeedCategory[];
+const factDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
 function evidenceBadgeMeta(rating: number): {
   label: string;
@@ -321,6 +331,7 @@ export function FeedPage({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [category, setCategory] = useState<FeedCategory | null>(null);
   const [activeTopic, setActiveTopic] = useState<string | null>(null);
   const [savedOnly, setSavedOnly] = useState(false);
   const [factQuery, setFactQuery] = useState("");
@@ -359,18 +370,25 @@ export function FeedPage({
     return () => window.clearTimeout(timer);
   }, [factQuery]);
 
+  const filters = useMemo(() => ({
+    category,
+    topic: activeTopic,
+    query: debouncedFactQuery || null,
+    savedOnly: !isGuest && savedOnly,
+    limit: FEED_PAGE_SIZE,
+  }), [category, activeTopic, debouncedFactQuery, isGuest, savedOnly]);
+
+  // A backfill can finish after the reader switches categories.
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+
   const loadFeed = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     setLoadingMore(false);
     setError(null);
     try {
-      const data = await getFeed(accessTokenRef.current, {
-        topic: activeTopic,
-        query: debouncedFactQuery || null,
-        savedOnly: isGuest ? false : savedOnly,
-        limit: FEED_PAGE_SIZE,
-      });
+      const data = await getFeed(accessTokenRef.current, filtersRef.current);
       if (seq !== loadSeqRef.current) return;
       setFeed(data);
     } catch (err) {
@@ -379,7 +397,7 @@ export function FeedPage({
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [authStateKey, isGuest, activeTopic, debouncedFactQuery, savedOnly]);
+  }, []);
 
   const loadMoreFacts = useCallback(async () => {
     const cursor = feed?.next_cursor;
@@ -388,19 +406,18 @@ export function FeedPage({
     setLoadingMore(true);
     setError(null);
     try {
-      const page = await getFeed(accessToken, {
-        topic: activeTopic,
-        query: debouncedFactQuery || null,
-        savedOnly: isGuest ? false : savedOnly,
-        limit: FEED_PAGE_SIZE,
-        cursor,
-      });
+      const page = await getFeed(accessToken, { ...filters, cursor });
       if (seq !== loadSeqRef.current) return;
       setFeed((prev) => {
         if (!prev) return page;
         const existingIds = new Set(prev.items.map((item) => item.fact_id));
         const appended = page.items.filter((item) => !existingIds.has(item.fact_id));
-        return { ...page, items: [...prev.items, ...appended] };
+        // An offset can point into newer results after the server refreshes its snapshot.
+        const items = [...prev.items, ...appended].sort((a, b) =>
+          (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0) ||
+          (a.fact_id > b.fact_id ? -1 : a.fact_id < b.fact_id ? 1 : 0)
+        );
+        return { ...page, items };
       });
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
@@ -408,20 +425,11 @@ export function FeedPage({
     } finally {
       if (seq === loadSeqRef.current) setLoadingMore(false);
     }
-  }, [
-    feed?.next_cursor,
-    loadingMore,
-    loading,
-    accessToken,
-    activeTopic,
-    debouncedFactQuery,
-    isGuest,
-    savedOnly,
-  ]);
+  }, [feed?.next_cursor, loadingMore, loading, accessToken, filters]);
 
   useEffect(() => {
     void loadFeed();
-  }, [loadFeed]);
+  }, [loadFeed, authStateKey, filters]);
 
   const handleAddInterest = async (e: FormEvent) => {
     e.preventDefault();
@@ -576,6 +584,12 @@ export function FeedPage({
     [feed]
   );
 
+  const selectCategory = (next: FeedCategory | null) => {
+    if (category === next) return;
+    setCategory(next);
+    setFeed(null);
+  };
+
   const trimmedFactQuery = factQuery.trim();
   const isSearching =
     trimmedFactQuery !== "" && (loading || trimmedFactQuery !== debouncedFactQuery);
@@ -595,7 +609,7 @@ export function FeedPage({
               <h2 className="simple-feed-title">Feed</h2>
               {feed && (
                 <span className="simple-feed-subtitle">
-                  {feed.total_verified_facts} verified findings · {feed.papers_total} papers
+                  {feed.total_verified_facts} verified findings · {feed.papers_total} papers · Newest first
                 </span>
               )}
             </div>
@@ -608,7 +622,7 @@ export function FeedPage({
                     className={!savedOnly ? "seg-btn active" : "seg-btn"}
                     onClick={() => setSavedOnly(false)}
                   >
-                    For You
+                    Latest
                   </button>
                   <button
                     type="button"
@@ -632,7 +646,7 @@ export function FeedPage({
                   aria-expanded={topicsOpen}
                   onClick={() => setTopicsOpen((v) => !v)}
                 >
-                  Topics{activeInterests.length > 0 ? ` (${activeInterests.length})` : ""}
+                  Following{activeInterests.length > 0 ? ` (${activeInterests.length})` : ""}
                 </button>
               )}
 
@@ -654,6 +668,19 @@ export function FeedPage({
                 </button>
               )}
             </div>
+          </div>
+
+          <div className="feed-categories" role="group" aria-label="Filter by topic">
+            {[null, ...CATEGORIES].map((group) => (
+              <button
+                key={group ?? "all"}
+                type="button"
+                aria-pressed={category === group}
+                onClick={() => selectCategory(group)}
+              >
+                {group ? CATEGORY_LABELS[group] : "All"}
+              </button>
+            ))}
           </div>
 
           <div className="simple-feed-search-row">
@@ -791,19 +818,22 @@ export function FeedPage({
                 ? "Searching..."
                 : trimmedFactQuery
                   ? `No findings matching "${trimmedFactQuery}".`
-                  : savedOnly
-                    ? "No saved findings yet."
-                    : activeTopic
-                      ? `No findings for "${activeTopic}".`
-                      : "No verified findings yet."}
+                  : category
+                    ? `No ${savedOnly ? "saved " : ""}findings in ${CATEGORY_LABELS[category]} for these filters.`
+                    : savedOnly
+                      ? "No saved findings yet."
+                      : activeTopic
+                        ? `No findings for "${activeTopic}".`
+                        : "No verified findings yet."}
             </p>
-            {(trimmedFactQuery || activeTopic) && (
+            {(trimmedFactQuery || activeTopic || category) && (
               <button
                 type="button"
                 className="btn secondary"
                 onClick={() => {
                   setFactQuery("");
                   setActiveTopic(null);
+                  selectCategory(null);
                 }}
               >
                 Reset filters
@@ -814,6 +844,7 @@ export function FeedPage({
           <>
             <div className="simple-feed-list" role="feed" aria-label="Verified research findings">
               {items.map((fact) => {
+                const added = new Date(fact.created_at_ms);
                 const badge = evidenceBadgeMeta(fact.evidence_rating);
                 const causation = causationBadgeMeta(fact);
                 const synthesis = synthesisBadgeMeta(fact);
@@ -864,6 +895,14 @@ export function FeedPage({
                 return (
                   <article key={fact.fact_id} className="simple-feed-card">
                     <div className="simple-feed-card-top">
+                      <div className="feed-card-byline">
+                        <span>{CATEGORY_LABELS[fact.category]}</span>
+                        {Number.isFinite(added.getTime()) && fact.created_at_ms > 0 && (
+                          <time dateTime={added.toISOString()}>
+                            Added {factDate.format(added)}
+                          </time>
+                        )}
+                      </div>
                       <div className="simple-feed-card-badges">
                         <span
                           className={`simple-evidence-pill ${badge.tone}`}

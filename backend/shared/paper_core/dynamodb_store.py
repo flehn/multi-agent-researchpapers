@@ -13,7 +13,6 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -122,7 +121,7 @@ async def _gather_bounded[T](
 
 
 def _strip_internal_query_injections(query: str) -> str:
-    """Strip internal orchestrator router/scope markers so they never pollute embeddings or BM25."""
+    """Strip internal orchestrator router/scope markers so they never pollute embeddings or sparse queries."""
     cleaned = query
     for marker in ("[Context from Gemini Decision 1 Router", "[User paper scope filter:"):
         if marker in cleaned:
@@ -173,13 +172,21 @@ def normalize_title(raw: str | None) -> str:
 
 
 def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
-    """Safely execute a coroutine from synchronous code, even if an event loop is already running."""
+    """Run a coroutine from purely synchronous code (scripts, sync tests).
+
+    Calling a sync wrapper from inside a running event loop used to start a thread with a second
+    loop and block the caller until it finished, stalling every other request on the server.
+    That is now an error: async code must call the ``a*`` method directly.
+    """
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    coro.close()
+    raise RuntimeError(
+        "Synchronous DynamoDBPaperStore method called inside a running event loop; "
+        "await the async ('a'-prefixed) variant instead."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +580,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 candidates = [entry for _, entry in scored_entries]
                 return candidates, vector_entries, [], {}, 0.0
 
-            # Hybrid mode: run query embedding + k-NN concurrently with Lucene BM25.
+            # Run dense and sparse retrieval concurrently, then fuse the ranked hits.
             vec_res, bm25_res = await asyncio.gather(
                 _run_vector_branch(),
                 _run_bm25_branch(),
@@ -583,7 +590,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 raise vec_res
             if isinstance(vec_res, BaseException):
                 logger.warning(
-                    "Search engine vector branch failed (%s); degrading gracefully to BM25 hits.",
+                    "Search engine vector branch failed (%s); degrading gracefully to sparse hits.",
                     vec_res,
                 )
                 vector_entries = []
@@ -591,7 +598,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 vector_entries = vec_res
             if isinstance(bm25_res, BaseException):
                 logger.warning(
-                    "Search engine BM25 branch failed (%s); degrading gracefully to vector hits.",
+                    "Search engine sparse branch failed (%s); degrading gracefully to vector hits.",
                     bm25_res,
                 )
                 lexical_hits = []
@@ -609,7 +616,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 round(telemetry.sparse_ms, 2),
             )
 
-        # Fallback for engines implementing only single-RPC ``search()`` (e.g. Qdrant / mocks).
+        # Fallback for engines implementing only single-RPC ``search()`` without separate dense and sparse methods.
         candidates = await self._search_via_engine(query, target, telemetry)
         if self.mode == "keyword":
             lexical_hits = [
@@ -1018,7 +1025,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
 
 
 # ---------------------------------------------------------------------------
-# PaperStore backed by strands-dynamodb-storage + optional in-VPC hybrid search
+# PaperStore backed by strands-dynamodb-storage + optional Qdrant hybrid search
 # ---------------------------------------------------------------------------
 
 
@@ -2625,31 +2632,6 @@ class DynamoDBPaperStore(PaperStore):
     def list_rag_searches(self, *, limit: int = 50) -> list[RagSearchTrace]:
         return _run_sync(self.alist_rag_searches(limit=limit))
 
-    def search_memory_with_trace(
-        self,
-        query: str,
-        *,
-        max_search_results: int | None = None,
-        allowed_paper_ids: list[str] | None = None,
-        mode: str | None = None,
-        excluded_paper_ids: list[str] | None = None,
-        trace_source: str = "rag_eval_playground",
-        record_trace: bool = True,
-    ) -> tuple[list[MemoryEntry], RagSearchTrace]:
-        return _run_sync(
-            self.asearch_memory_with_trace(
-                query,
-                max_search_results=max_search_results,
-                allowed_paper_ids=allowed_paper_ids,
-                mode=mode,
-                excluded_paper_ids=excluded_paper_ids,
-                trace_source=trace_source,
-                record_trace=record_trace,
-            )
-        )
-
-    def analyze_bm25_query(self, text: str) -> dict[str, Any]:
-        return _run_sync(self.aanalyze_bm25_query(text))
 
     def build_rag_evals_overview(
         self,

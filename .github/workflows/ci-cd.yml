@@ -62,7 +62,7 @@ jobs:
       deploy_bff: ${{ steps.changes.outputs.deploy_bff }}
       deploy_frontend: ${{ steps.changes.outputs.deploy_frontend }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -178,7 +178,7 @@ jobs:
 
       - name: Install uv
         if: steps.changes.outputs.run_python == 'true'
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -215,13 +215,14 @@ jobs:
 
       - name: Set up Rust toolchain
         if: steps.changes.outputs.run_rust == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
 
       - name: Cache Rust dependencies
         if: steps.changes.outputs.run_rust == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: backend/bff-rs
 
@@ -233,18 +234,19 @@ jobs:
 
       - name: Set up Node 22
         if: steps.changes.outputs.run_frontend == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Build frontend
+      - name: Build and test frontend
         if: steps.changes.outputs.run_frontend == 'true'
         working-directory: frontend
         run: |
           npm ci
           npm run build
+          npm test
 
   deploy:
     name: Deploy to AWS (${{ inputs.environment || 'prod' }})
@@ -269,10 +271,10 @@ jobs:
       DEPLOY_FRONTEND: ${{ needs.ci.outputs.deploy_frontend }}
       DOCKER_BUILDKIT: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -297,17 +299,17 @@ jobs:
 
       - name: Set up QEMU & Buildx (ARM64 container builds)
         if: steps.plan.outputs.run_cdk == 'true'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
 
       - name: Set up Docker Buildx
         if: steps.plan.outputs.run_cdk == 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Install uv & Python dependencies
         if: steps.plan.outputs.run_cdk == 'true'
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -319,7 +321,7 @@ jobs:
           uv sync --extra infra
 
       - name: Set up Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: "npm"
@@ -364,34 +366,7 @@ jobs:
           echo "Running: aws-cdk deploy ${STACK_ARGS[*]}"
           npx --yes aws-cdk deploy "${STACK_ARGS[@]}" \
             --require-approval never \
-            -c project_name=paper-qa \
             -c environment="${DEPLOY_ENV}" \
-            -c model_provider=openrouter \
-            -c openrouter_model_id=meta/muse-ember-1.1:free \
-            -c gemini_model_id=gemini-4-neon \
-            -c gemini_thinking_level=low \
-            -c gemini_secret_name=prod_gemini_api_key_research_papers \
-            -c nemotron_embed_url=https://openrouter.ai/api/v1/embeddings \
-            -c nemotron_embed_model=nvidia/nemotron-3.5-embed-1b \
-            -c nemotron_secret_name=prod_openrouter_api_key_research_papers \
-            -c search_engine_backend=qdrant \
-            -c search_engine_url=https://da60186f-7275-4617-bc4f-5831499ad162.eu-central-1-0.aws.cloud.qdrant.io \
-            -c search_engine_secret_name=prod_qdrant_api_key_research_papers \
-            -c retrieval_mode=hybrid \
-            -c bff_compute_mode=lambda \
-            -c bff_lambda_memory_mib=512 \
-            -c nat_gateways=0 \
-            -c agentcore_network_mode=PUBLIC \
-            -c agentcore_idle_session_timeout_sec=180 \
-            -c agentcore_max_lifetime_sec=3600 \
-            -c enable_waf=false \
-            -c bff_cpu=512 \
-            -c bff_memory_mib=2048 \
-            -c bff_min_capacity=2 \
-            -c crawl_max_depth=1 \
-            -c crawl_max_papers=200 \
-            -c crawl_max_refs_per_paper=200 \
-            -c crawl_max_active_jobs=2 \
             -c bedrock_model_id="${MODEL_ID}" \
             -c enable_frontend="${ENABLE_FRONTEND}" \
             -c enable_alb="${ENABLE_ALB}" \

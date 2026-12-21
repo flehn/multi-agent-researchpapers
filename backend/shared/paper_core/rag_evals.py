@@ -69,7 +69,7 @@ class RagSearchHit(BaseModel):
 
 
 class RagSearchTrace(BaseModel):
-    """Complete trace of a single RAG search showing vector, BM25, RRF, and reranked lists."""
+    """Complete trace of a single RAG search showing dense, sparse, fused and reranked results."""
 
     search_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12])
     timestamp_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
@@ -151,10 +151,6 @@ class RagEvalSearchStore:
                 items.append(RagSearchTrace.model_validate_json(raw.decode("utf-8")))
         items.sort(key=lambda r: r.timestamp_ms, reverse=True)
         return items
-
-    async def list_search_traces(self, *, limit: int = 50) -> list[RagSearchTrace]:
-        """Alias for ``alist`` for callers expecting ``list_search_traces``."""
-        return await self.alist(limit=limit)
 
 
 def _unmarshal_ddb_meta(attr: dict[str, Any] | None) -> dict[str, Any]:
@@ -517,10 +513,10 @@ async def build_rag_evals_overview(
     """Collect live database structure, documents, bounded chunks, index stats, latency, and searches.
 
     Never scans all 25k+ vector items: uses O(papers) manifests for corpus counts, bounds raw
-    chunk hydration to ``chunk_limit`` (default 200), and reports Qdrant Cloud stats directly
-    without loading an in-memory BM25Index when ``store.search_engine`` is active.
+    chunk hydration to ``chunk_limit`` (default 200), and reports collection statistics directly
+    from Qdrant Cloud when ``store.search_engine`` is active.
     """
-    from paper_core.bm25 import STOPWORDS
+    from paper_core.bm25 import STOPWORDS, TOKEN_RE
     from paper_core.dynamodb_store import (
         MAX_TEXT_CHUNKS_PER_PAPER,
         PAPERS_CATALOG_NAMESPACE,
@@ -616,30 +612,30 @@ async def build_rag_evals_overview(
         if engine_paper_counts is not None:
             per_paper_vector_counts = dict(engine_paper_counts)
             per_paper_lexical_counts = dict(engine_paper_counts)
-        os_doc_count = int((search_engine_stats or {}).get("doc_count") or 0)
+        indexed_chunk_count = int((search_engine_stats or {}).get("doc_count") or 0)
         if paper_id:
             matching_chunk_count = per_paper_vector_counts.get(paper_id, 0)
         else:
-            matching_chunk_count = os_doc_count or sum(per_paper_vector_counts.values())
+            matching_chunk_count = indexed_chunk_count or sum(per_paper_vector_counts.values())
         total_vector_chunks = matching_chunk_count
         total_lexical_chunks = matching_chunk_count
 
         if include_chunks and has_engine_chunks:
             t_chunks = time.perf_counter()
-            raw_os_chunks, os_total_hits = await engine.list_chunks(  # type: ignore[attr-defined]
+            raw_chunks, total_hits = await engine.list_chunks(  # type: ignore[attr-defined]
                 paper_id=paper_id,
                 limit=effective_chunk_limit,
             )
             memory_inspect_ms = round(memory_inspect_ms + (time.perf_counter() - t_chunks) * 1000, 2)
-            if os_total_hits > 0:
+            if total_hits > 0:
                 if paper_id or matching_chunk_count == 0:
-                    matching_chunk_count = os_total_hits
+                    matching_chunk_count = total_hits
                 if not paper_id:
-                    total_vector_chunks = max(total_vector_chunks, os_total_hits)
-                    total_lexical_chunks = max(total_lexical_chunks, os_total_hits)
-            chunks_truncated = os_total_hits > len(raw_os_chunks)
+                    total_vector_chunks = max(total_vector_chunks, total_hits)
+                    total_lexical_chunks = max(total_lexical_chunks, total_hits)
+            chunks_truncated = total_hits > len(raw_chunks)
 
-            def _os_sort_key(row: dict[str, Any]) -> tuple[str, int, int, str]:
+            def _chunk_sort_key(row: dict[str, Any]) -> tuple[str, int, int, str]:
                 meta = row.get("metadata") or {}
                 ctype = str(meta.get("chunk_type") or "unknown")
                 cidx = meta.get("chunk_index")
@@ -654,7 +650,7 @@ async def build_rag_evals_overview(
                 (search_engine_stats or {}).get("index_name")
                 or getattr(engine, "index_name", "paper_chunks")
             )
-            for row in sorted(raw_os_chunks, key=_os_sort_key):
+            for row in sorted(raw_chunks, key=_chunk_sort_key):
                 meta = dict(row.get("metadata") or {})
                 pid = str(row.get("paper_id") or meta.get("paper_id") or "")
                 content = str(row.get("content") or "")
@@ -867,7 +863,7 @@ async def build_rag_evals_overview(
             {"name": "data", "type": "B", "description": "Inline payload bytes (gzip-compressed when smaller)"},
             {"name": "s3", "type": "BOOL", "description": "True when payload > 380 KB and offloaded to S3"},
             {"name": "z", "type": "BOOL", "description": "True when payload is gzip-compressed"},
-            {"name": "vector", "type": "L<N>", "description": "Inline embedding vector indexed by DynamoDB native vector_index"},
+            {"name": "vector", "type": "L<N>", "description": "Inline vector for the DynamoDB search backend only"},
             {"name": "meta", "type": "M", "description": "Flat chunk metadata map (paper_id, title, chunk_type, page_number, ...)"},
             {"name": ttl_attr, "type": "N", "description": "Optional epoch-seconds TTL attribute"},
         ],
@@ -952,12 +948,13 @@ async def build_rag_evals_overview(
             "search_engine_stats": search_engine_stats,
             "parameters": {
                 "idf_formula": "Qdrant server-side IDF modifier on hashed sparse buckets",
-                "score_formula": "Sparse dot-product (TF * IDF) fused with INT8 cosine via RRF (k=60)",
-                "analyzer": "paper_core.bm25.tokenize_detailed -> blake2b hashed sparse indices",
-                "fields": "title + content",
+                "score_formula": "Sparse dot product with IDF weighting",
+                "analyzer": "BLAKE2b hashed sparse indices",
+                "fields": "chunk content",
+                "tokenizer_regex": TOKEN_RE.pattern,
                 "stopword_count": len(STOPWORDS),
                 "stopwords_sample": sorted(STOPWORDS)[:25],
-                "hybrid_mode": "Parallel Qdrant INT8 HNSW Dense + IDF Sparse -> RRF (k=60)",
+                "hybrid_mode": "Dense and sparse Qdrant results combined by RRF (k=60)",
             },
             "corpus_stats": {
                 "doc_count": int(search_engine_stats.get("doc_count", 0)),
@@ -980,6 +977,7 @@ async def build_rag_evals_overview(
             "managed_by": "none",
             "parameters": {
                 "analyzer": "paper_core.bm25.tokenize_detailed",
+                "tokenizer_regex": TOKEN_RE.pattern,
                 "stopword_count": len(STOPWORDS),
                 "stopwords_sample": sorted(STOPWORDS)[:25],
             },

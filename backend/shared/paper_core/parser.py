@@ -236,7 +236,7 @@ def extract_pdf_visual_assets_and_blocks(
 
     Returns ``(visual_assets_with_bytes, blocks_by_page_number)`` so Text Reader can render
     clean prose paragraphs interleaved with cropped figure/table PNGs in original reading order,
-    while ``PaperPage.text`` stays complete for BM25/vector search and citation matching.
+    while ``PaperPage.text`` stays complete for sparse and dense search and citation matching.
     """
     if not raw_bytes or not raw_bytes[:1024].lstrip().startswith(b"%PDF"):
         return [], {}
@@ -586,27 +586,6 @@ def extract_pdf_visual_assets_and_blocks(
         return extracted, blocks_by_page
 
     return extracted, blocks_by_page
-
-
-def extract_pdf_visual_assets(
-    raw_bytes: bytes,
-    *,
-    paper_id: str = "",
-    pages: list[PaperPage] | None = None,
-    max_assets: int = MAX_VISUAL_ASSETS_PER_PAPER,
-    min_width: int = MIN_EXTRACTED_IMAGE_WIDTH,
-    min_height: int = MIN_EXTRACTED_IMAGE_HEIGHT,
-) -> list[tuple[PaperVisualAsset, bytes]]:
-    """Extract embedded raster figures, cropped tables, and vector-drawn charts from a PDF."""
-    extracted, _ = extract_pdf_visual_assets_and_blocks(
-        raw_bytes,
-        paper_id=paper_id,
-        pages=pages,
-        max_assets=max_assets,
-        min_width=min_width,
-        min_height=min_height,
-    )
-    return extracted
 
 
 def _extract_pdf_pages(raw_bytes: bytes) -> tuple[str | None, int, list[PaperPage]]:

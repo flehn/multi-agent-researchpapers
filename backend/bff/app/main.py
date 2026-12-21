@@ -75,6 +75,7 @@ from paper_core.feed import (
     DynamoDBFactStore,
     DynamoDBInterestStore,
     FactStore,
+    FeedCategory,
     FeedResponse,
     InterestStore,
     LocalFactStore,
@@ -1124,7 +1125,7 @@ def create_app(
         sqs.send_message(QueueUrl=ingestion_queue_url, MessageBody=message_body)
         return {"status": "queued", "job_id": job_id}
 
-    def _find_existing_match_map() -> tuple[
+    async def _find_existing_match_map() -> tuple[
         dict[str, PaperMetadata],
         dict[str, PaperMetadata],
         dict[str, PaperMetadata],
@@ -1135,7 +1136,11 @@ def create_app(
         by_url: dict[str, PaperMetadata] = {}
         by_title: dict[str, PaperMetadata] = {}
         try:
-            existing = store.list_papers()
+            existing = (
+                await store.alist_papers()
+                if isinstance(store, DynamoDBPaperStore)
+                else await asyncio.to_thread(store.list_papers)
+            )
         except Exception:
             existing = []
         for meta in existing:
@@ -1238,7 +1243,7 @@ def create_app(
         background_tasks_registry.add(task)
         task.add_done_callback(background_tasks_registry.discard)
 
-    def _create_and_enqueue_batch_job(
+    async def _create_and_enqueue_batch_job(
         *,
         text: str,
         filename: str,
@@ -1252,7 +1257,7 @@ def create_app(
                 detail="No research paper links, DOIs, or arXiv IDs were found in this document.",
             )
 
-        by_doi, by_arxiv, by_url, by_title = _find_existing_match_map()
+        by_doi, by_arxiv, by_url, by_title = await _find_existing_match_map()
         now_ms = int(time.time() * 1000)
         items: list[BatchPaperItem] = []
         queued_items: list[BatchPaperItem] = []
@@ -1427,7 +1432,7 @@ def create_app(
                     await asyncio.to_thread(store.delete_staged_object, payload.s3_key)
         if not text.strip():
             raise HTTPException(status_code=400, detail="Either text or a valid staged s3_key is required.")
-        return _create_and_enqueue_batch_job(
+        return await _create_and_enqueue_batch_job(
             text=text,
             filename=payload.filename,
             user_id=user.user_id,
@@ -1448,7 +1453,7 @@ def create_app(
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
         text = raw_bytes.decode("utf-8", errors="replace")
-        return _create_and_enqueue_batch_job(
+        return await _create_and_enqueue_batch_job(
             text=text,
             filename=file.filename or "reading-list.md",
             user_id=user.user_id,
@@ -1512,7 +1517,7 @@ def create_app(
                 discovered = list(crawl_res.get("discovered_references") or [])
                 resolved_title = str(crawl_res.get("paper_title") or cur_title or "")
 
-                by_doi, by_arxiv, by_url, by_title = _find_existing_match_map()
+                by_doi, by_arxiv, by_url, by_title = await _find_existing_match_map()
                 candidates: list[BatchPaperItem] = []
                 now_ms = int(time.time() * 1000)
                 for raw in discovered:
@@ -2053,7 +2058,11 @@ def create_app(
     ) -> BatchIngestionJob:
         """Start a recursive background reference crawl from an existing library paper."""
         user = _authenticate(authorization, x_origin_verify)
-        doc = store.get(paper_id)
+        doc = (
+            await store.aget(paper_id)
+            if isinstance(store, DynamoDBPaperStore)
+            else await asyncio.to_thread(store.get, paper_id)
+        )
         if doc is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         req = payload or ReferenceCrawlRequest()
@@ -2139,7 +2148,7 @@ def create_app(
                 if is_list:
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(store.delete_staged_object, payload.s3_key)
-                    job = _create_and_enqueue_batch_job(
+                    job = await _create_and_enqueue_batch_job(
                         text=decoded,
                         filename=payload.filename,
                         user_id=user.user_id,
@@ -2183,7 +2192,8 @@ def create_app(
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Uploaded paper content is empty.")
-        resp = _invoke_runtime(
+        resp = await asyncio.to_thread(
+            _invoke_runtime,
             {
                 "action": "ingest_upload",
                 "user_id": user.user_id,
@@ -2240,7 +2250,7 @@ def create_app(
                 decoded, filename=filename, content_type=file.content_type
             )
             if is_list:
-                job = _create_and_enqueue_batch_job(
+                job = await _create_and_enqueue_batch_job(
                     text=decoded,
                     filename=filename,
                     user_id=user.user_id,
@@ -2269,7 +2279,8 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> PaperMetadata:
         user = _authenticate(authorization, x_origin_verify)
-        resp = _invoke_runtime(
+        resp = await asyncio.to_thread(
+            _invoke_runtime,
             {
                 "action": "ingest_link",
                 "user_id": user.user_id,
@@ -2416,7 +2427,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[dict[str, Any]]:
-        """Hybrid vector + BM25 search hydrating only matched paper metadata (zero N+1 scans)."""
+        """Search the paper library and hydrate metadata only for matched papers."""
         user = _authenticate(authorization, x_origin_verify)
         if isinstance(store, DynamoDBPaperStore):
             hits = await store.asearch_papers(q, max_results=max(1, min(limit, 50)))
@@ -2662,6 +2673,7 @@ def create_app(
         response: Response,
         topic: str | None = None,
         theme: str | None = None,
+        category: FeedCategory | None = None,
         q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
@@ -2718,41 +2730,20 @@ def create_app(
                 f for f in all_facts if f.ensure_defaults().visual_theme.lower() == cleaned_theme
             ]
 
-        rank_params = inspect.signature(rank_feed_facts).parameters
-        superseded_ids: set[str] = set()
-        facts_for_ranking = candidate_facts
-        if include_superseded and "include_superseded" not in rank_params:
-            remapped = []
-            for f in candidate_facts:
-                if getattr(f, "fact_status", "active") == "superseded":
-                    superseded_ids.add(f.fact_id)
-                    remapped.append(f.model_copy(update={"fact_status": "active"}))
-                else:
-                    remapped.append(f)
-            facts_for_ranking = remapped
-
         page_size = max(1, min(limit, 100))
         offset = _decode_feed_cursor(cursor)
-        rank_kwargs: dict[str, Any] = {
-            "topic_filter": topic,
-            "query": q,
-            "saved_only": saved_only if user is not None else False,
-            "include_unverified": effective_include_unverified,
-            "limit": offset + page_size + 1,
-            "now_ms": fetched_at_ms,
-        }
-        if "include_superseded" in rank_params:
-            rank_kwargs["include_superseded"] = include_superseded
-
-        ranked_all = rank_feed_facts(facts_for_ranking, profile, **rank_kwargs)
-        if superseded_ids:
-            ranked_all = [
-                card.model_copy(update={"fact_status": "superseded"})
-                if card.fact_id in superseded_ids
-                else card
-                for card in ranked_all
-            ]
-
+        ranked_all = rank_feed_facts(
+            candidate_facts,
+            profile,
+            category=category,
+            topic_filter=topic,
+            query=q,
+            saved_only=saved_only if user is not None else False,
+            include_unverified=effective_include_unverified,
+            include_superseded=include_superseded,
+            limit=offset + page_size + 1,
+            now_ms=fetched_at_ms,
+        )
         has_more = len(ranked_all) > offset + page_size
         page_items = ranked_all[offset : offset + page_size]
         next_cursor = _encode_feed_cursor(offset + page_size) if has_more else None
@@ -3171,7 +3162,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        """Return database structure, documents, chunks, search index statistics, latency and recent searches."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
@@ -3191,7 +3182,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[RagSearchTrace]:
-        """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
+        """List recent RAG searches with dense, sparse, fused and reranked results."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         return await ddb_store.alist_rag_searches(limit=max(1, min(limit, 100)))
@@ -3203,7 +3194,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> RagSearchTrace:
-        """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
+        """Run a live RAG search and return ranked results and stage latencies."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         cleaned = payload.query.strip()
@@ -3238,7 +3229,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
+        """Inspect query tokens, removed stopwords and expanded sub-tokens."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         return await ddb_store.aanalyze_bm25_query(payload.text)

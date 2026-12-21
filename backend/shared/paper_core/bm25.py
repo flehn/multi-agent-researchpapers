@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.\-][a-z0-9]+)*")
+TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.\-][a-z0-9]+)*")
 
 # Compact English stopword list; numbers, acronyms, gene names, and statistical terms are kept.
 STOPWORDS = frozenset(
@@ -88,7 +88,7 @@ _STOPWORDS = STOPWORDS
 def tokenize(text: str) -> list[str]:
     """Lowercase word tokenizer that keeps tokens like ``p<0.05`` parts, ``covid-19``, ``1.5``."""
     tokens: list[str] = []
-    for raw in _TOKEN_RE.findall(text.lower()):
+    for raw in TOKEN_RE.findall(text.lower()):
         if raw in _STOPWORDS:
             continue
         tokens.append(raw)
@@ -102,7 +102,7 @@ def tokenize(text: str) -> list[str]:
 
 def tokenize_detailed(text: str) -> dict[str, Any]:
     """Return full tokenization breakdown (raw matches, removed stopwords, sub-tokens, final tokens)."""
-    raw_matches = _TOKEN_RE.findall(text.lower())
+    raw_matches = TOKEN_RE.findall(text.lower())
     removed_stopwords: list[str] = []
     sub_tokens: list[str] = []
     tokens: list[str] = []

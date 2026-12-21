@@ -80,6 +80,16 @@ class FakeAgentCoreClient:
         }
 
 
+@pytest.mark.parametrize("required", [True, False])
+def test_bearer_auth_requires_a_configured_pool(required: bool) -> None:
+    verifier = CognitoJwtVerifier(region="eu-north-1", enforce_auth=required)
+    with pytest.raises(HTTPException) as exc:
+        verifier.authenticate("Bearer token")
+    assert exc.value.status_code == 401
+    if not required:
+        assert verifier.authenticate(None).user_id == "anonymous"
+
+
 def test_cognito_rs256_jwt_verifier_and_origin_secret() -> None:
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     public_key = private_key.public_key()
@@ -137,11 +147,18 @@ def test_bff_auth_endpoints_and_session_id_padding(tmp_path: Path) -> None:
     trace_store.save(
         ExecutionTraceRecord(trace_id="t-1", action="ask", status="ok", input_summary="q", output_summary="a")
     )
+    class TestVerifier(CognitoJwtVerifier):
+        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
+            if authorization == "Bearer valid-jwt":
+                return AuthenticatedUser(user_id="test-reader")
+            return super().authenticate(authorization)
+
     fake_runtime = FakeAgentCoreClient(store)
     app = create_bff_app(
         aws_region="eu-north-1",
         agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
         require_auth=True,
+        jwt_verifier=TestVerifier(region="eu-north-1"),
         agentcore_client=fake_runtime,
         paper_store=store,
         trace_store=trace_store,
@@ -748,6 +765,18 @@ def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_p
     assert pages_fetched == 5
     assert len(seen_ids) == 450
     assert len(set(seen_ids)) == 450
+    assert seen_ids == sorted(seen_ids)  # Fixture timestamps descend across paper boundaries.
+
+    # Filter the complete snapshot before pagination. Newest five belong to Health.
+    first = client.get("/api/feed?category=ai&limit=2").json()
+    assert [card["fact_id"] for card in first["items"]] == seen_ids[5:7]
+    assert all(card["category"] == "ai" for card in first["items"])
+    second = client.get(
+        "/api/feed", params={"category": "ai", "limit": 2, "cursor": first["next_cursor"]}
+    ).json()
+    assert [card["fact_id"] for card in second["items"]] == seen_ids[7:9]
+    assert client.get("/api/feed?category=health&topic=AI").json()["items"] == []
+    assert client.get("/api/feed?category=unknown").status_code == 422
     assert "fact-superseded-1" not in seen_ids
     # All 5 page requests hit the single cached snapshot!
     assert fetch_calls == 1

@@ -12,7 +12,7 @@ use crate::agentcore::normalize_runtime_session_id;
 use crate::ddb_storage::default_interest_profile;
 use crate::error::{ApiError, ApiResult};
 use crate::feed::{
-    RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
+    FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
     encode_feed_cursor, extract_topics_from_paper, rank_feed_facts, remove_interest_from_profile,
     update_interest_in_profile,
 };
@@ -22,6 +22,7 @@ use crate::routes::AppState;
 pub struct FeedQuery {
     pub topic: Option<String>,
     pub theme: Option<String>,
+    pub category: Option<FeedCategory>,
     pub q: Option<String>,
     #[serde(default)]
     pub saved_only: bool,
@@ -174,6 +175,7 @@ pub async fn get_feed(
         candidates,
         &profile,
         &RankFeedOptions {
+            category: query.category,
             topic_filter: query.topic.as_deref(),
             query: query.q.as_deref(),
             saved_only: if user.is_some() { query.saved_only } else { false },

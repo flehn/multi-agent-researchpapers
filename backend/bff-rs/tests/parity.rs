@@ -25,7 +25,7 @@ use paper_qa_bff::ddb_storage::{
     recompute_batch_job_summary, sanitize_paper_for_user, split_agent_storage_key,
 };
 use paper_qa_bff::feed::{
-    RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
+    FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
     encode_feed_cursor, infer_visual_theme, normalize_topic_slug, prettify_topic_label,
     rank_feed_facts,
 };
@@ -173,7 +173,7 @@ fn reading_list_extraction_and_normalization() {
 }
 
 #[test]
-fn feed_cursor_ranking_diversity_and_feedback() {
+fn feed_cursor_chronology_categories_and_feedback() {
     let cur = encode_feed_cursor(40);
     assert_eq!(decode_feed_cursor(Some(&cur)).unwrap(), 40);
     assert_eq!(decode_feed_cursor(Some("15")).unwrap(), 15);
@@ -225,24 +225,45 @@ fn feed_cursor_ranking_diversity_and_feedback() {
 
     let mut prof = default_interest_profile();
     prof = apply_topic_signals(&prof, &["Nutrition".into()], "explicit", 2.0, Some(true), Some(false));
-    let ranked = rank_feed_facts(
-        &facts,
-        &prof,
-        &RankFeedOptions {
-            topic_filter: None,
-            query: None,
-            saved_only: false,
-            include_unverified: false,
-            include_superseded: false,
-            limit: 10,
-            now_ms: now,
-        },
-    );
+    let mut opts = RankFeedOptions {
+        category: None,
+        topic_filter: None,
+        query: None,
+        saved_only: false,
+        include_unverified: false,
+        include_superseded: false,
+        limit: 10,
+        now_ms: now,
+    };
+    let ranked = rank_feed_facts(&facts, &prof, &opts);
+    // Two newer findings from the same paper must stay together.
     assert_eq!(ranked.len(), 3);
-    // Diversity interleaving must not place p1 back-to-back (f1, f3, f2)
     assert_eq!(ranked[0]["fact_id"], "f1");
-    assert_eq!(ranked[1]["paper_id"], "p2");
-    assert_eq!(ranked[2]["fact_id"], "f2");
+    assert_eq!(ranked[1]["fact_id"], "f2");
+    assert_eq!(ranked[2]["fact_id"], "f3");
+    assert_eq!(ranked[0]["category"], "health");
+    assert_eq!(ranked[2]["category"], "ai");
+
+    opts.limit = 1;
+    opts.category = Some(FeedCategory::Ai);
+    assert_eq!(rank_feed_facts(&facts, &prof, &opts)[0]["fact_id"], "f3");
+
+    let mut mixed = facts.clone();
+    mixed[0]["visual_theme"] = json!("medicine");
+    mixed[1]["visual_theme"] = json!("psychology");
+    mixed[2]["created_at_ms"] = json!(now);
+    mixed[2]["visual_theme"] = json!("neuroscience");
+    opts.category = None;
+    // The pinned health interest cannot override the ID tie-breaker.
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts)[0]["fact_id"], "f3");
+    opts.category = Some(FeedCategory::Neuroscience);
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts)[0]["category"], "neuroscience");
+    opts.category = Some(FeedCategory::Health);
+    opts.limit = 10;
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts).len(), 2);
+    mixed[2]["visual_theme"] = json!("physics");
+    opts.category = Some(FeedCategory::Others);
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts)[0]["category"], "others");
 
     let prof_after = apply_fact_feedback(&prof, &facts[0], "save");
     assert_eq!(prof_after["saved_fact_ids"], json!(["f1"]));
@@ -311,6 +332,8 @@ async fn make_test_state(
     let mut cfg = BffConfig::from_env();
     cfg.require_auth = require_auth;
     cfg.cognito_user_pool_id = String::new();
+    cfg.environment = "test".into();
+    cfg.allow_insecure_dev_auth = true;
     cfg.cognito_client_id = String::new();
     cfg.origin_verify_secret = origin_secret.to_string();
     cfg.admin_user_ids = admin_user_ids;
@@ -660,3 +683,59 @@ async fn fact_share_sanitizes_studies_injects_og_html_and_renders_png() {
     assert!(ct.contains("text/html"));
 }
 
+
+#[tokio::test]
+async fn unsigned_jwt_rejected_without_cognito_pool_unless_dev_opt_in() {
+    // Regression: an empty COGNITO_USER_POOL_ID must not turn into "accept any unsigned token".
+    let hdr = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        r#"{"alg":"none"}"#,
+    );
+    let pay = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        r#"{"sub":"forged-user"}"#,
+    );
+    let tok = format!("Bearer {hdr}.{pay}.sig");
+
+    let mut state = make_test_state(true, "", Vec::new(), 100).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.environment = "prod".into();
+    let prod = CognitoJwtVerifier::new(&cfg, reqwest::Client::new());
+    let err = prod.authenticate(Some(&tok)).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+    cfg.environment = "dev".into();
+    cfg.allow_insecure_dev_auth = false;
+    let cfg = Arc::new(cfg);
+    state.verifier = Arc::new(CognitoJwtVerifier::new(&cfg, reqwest::Client::new()));
+    state.cfg = cfg;
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/account/me")
+                .header("authorization", &tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn origin_check_enforces_by_default_and_allows_in_report_mode() {
+    let mut cfg = BffConfig::from_env();
+    cfg.origin_verify_secret = "edge-secret".into();
+    cfg.origin_verify_report_only = false;
+    let missing = axum::http::HeaderMap::new();
+    assert!(paper_qa_bff::auth::check_origin(&missing, &cfg).is_err());
+
+    let mut ok = axum::http::HeaderMap::new();
+    ok.insert("x-origin-verify", "edge-secret".parse().unwrap());
+    assert!(paper_qa_bff::auth::check_origin(&ok, &cfg).is_ok());
+
+    cfg.origin_verify_report_only = true;
+    assert!(paper_qa_bff::auth::check_origin(&missing, &cfg).is_ok());
+}
