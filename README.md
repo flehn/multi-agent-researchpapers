@@ -27,6 +27,7 @@ flowchart TB
         AgentDDB["AgentStorageTable (strands-dynamodb-storage)\nDynamoDBStorage (pk/sk: papers, facts, figures, sessions)"]
         S3["Amazon S3 (PapersBucket)\nDirect Presigned Uploads (staging/)\n+ Auto Offload (>380 KB)"]
         TracesDDB["SessionsTable (Amazon DynamoDB)\nExecution Traces (GSI1 + TTL), Crawl Jobs & Admin Roles"]
+        ChangelogDDB["AgentChangelogTable (Amazon DynamoDB)\nPermanent Coding-Agent Changelog & Resolved-Issue History (GSI1/GSI2)"]
     end
 
     subgraph Models["Model & Embedding APIs"]

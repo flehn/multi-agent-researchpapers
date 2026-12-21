@@ -10,14 +10,14 @@ Read this file before you start. It overrides your default habits.
 
 Every task ends with all of these steps. A task is **not done** until step 6 passes.
 
-1. **Sync first.** `git fetch origin && git rebase origin/main` before you start, and again right before you push.
-2. **Make a small, focused change** (see §3).
+1. **Sync and check shared state first.** `git fetch origin && git rebase origin/main` before you start, and again right before you push. Right after syncing, read `current_issues.md` and check recent entries in the DynamoDB Agent Changelog (`uv run python scripts/agent_changelog.py recent --limit 20` and `--area <area>`) so you see unresolved issues from other VMs and recent changes/fixes before editing (see §5.1–§5.2).
+2. **Make a small, focused change** (see §3). If you discover any new issue you do not fix in the same commit, record it in `current_issues.md` and push it to `main`. If you resolve an entry in `current_issues.md`, remove it in the same commit.
 3. **Verify locally** with the checks for the areas you touched (see §2).
 4. **Commit** with a Conventional Commit message (see §3).
 5. **Push to `main`.** `git push origin HEAD:main`. If it is rejected, `git pull --rebase origin main`, re-run the checks, and push again. Never force-push `main`.
-6. **Observe the deployment until it finishes** (see §4). Confirm CI passed and the deploy job succeeded (or was correctly skipped). Then **log in as the test user and exercise your change in production while watching the CloudWatch logs**, and check the **AWS cost impact** if your change can affect spend. Report the run URL and the outcome to the user.
+6. **Observe the deployment until it finishes** (see §4). Confirm CI passed and the deploy job succeeded (or was correctly skipped). Then **log in as the test user and exercise your change in production while watching the CloudWatch logs**, check the **AWS cost impact** if your change can affect spend, and **append your change/improvement/fix to the DynamoDB Agent Changelog** (`uv run python scripts/agent_changelog.py add ...`, see §5.2). Report the run URL and the outcome to the user.
 
-Never end a session with uncommitted work, unpushed commits, or a deployment you started and didn't watch.
+Never end a session with uncommitted work, unpushed commits, unrecorded open issues you discovered, an unlogged changelog entry, or a deployment you started and didn't watch.
 
 ### 1.1 Transparency: assumptions, real data, hardcoded values
 
@@ -200,6 +200,53 @@ aws ce get-cost-and-usage --region us-east-1 \
 - **Don't refactor code you weren't asked to touch**, especially in hot spots, unless the task is the refactor.
 - **Short sessions, frequent pushes.** Long-lived unpushed work goes stale fast here.
 - If you find another agent's change broke something, fix it in a separate `fix(...)` commit; don't silently rewrite their feature.
+
+### 5.1 Shared open issues (`current_issues.md`)
+
+Because agents run in separate ephemeral VMs, **`current_issues.md` in the repo root is the shared inbox for currently unresolved issues**.
+
+- **Check it at the start of every session** right after `git fetch origin && git rebase origin/main` so you know what other agents have already spotted or left unfinished.
+- **Record every newly discovered unresolved issue.** Whenever you spot a bug, production CloudWatch error, flaky test, broken edge case, performance problem, or partial follow-up that you are **not** fixing in the same commit, add a concise section to `current_issues.md` (following the format at the top of that file: `ISS-YYYYMMDD-<slug>`, severity, status, area, symptoms/evidence, next steps) and **push it to `main`** before ending your session.
+- **Keep it strictly for open / in-progress items.** When you fix or close an issue listed in `current_issues.md`, **remove it from `current_issues.md` in the same commit** and record the resolution in the DynamoDB Agent Changelog (§5.2) so `current_issues.md` stays short and low-conflict.
+- **Never commit secrets, tokens, credentials, or user PII** into `current_issues.md`.
+
+### 5.2 Shared DynamoDB Agent Changelog (off GitHub)
+
+Long-term history of **all improvements, changes, incidents, and previously resolved issues** lives in the permanent Amazon DynamoDB table **`paper-qa-prod-agent-changelog`** (`DataStack` → `AgentChangelogTable`, `PAY_PER_REQUEST`, no TTL, GSI1 by `AREA#<area>`, GSI2 by `KIND#<kind>`) — **NOT in a GitHub file**. Use `scripts/agent_changelog.py` (stdlib + `boto3`, no `aws` CLI required) to read and write it.
+
+**Always check before starting work** so you understand recent improvements and avoid repeating past mistakes:
+
+```bash
+# Latest 20 entries across the whole repo
+uv run python scripts/agent_changelog.py recent --limit 20
+
+# Filter to the area you are about to modify (agent|bff|worker|rag|feed|facts|frontend|infra|evals|security|docs|other)
+uv run python scripts/agent_changelog.py recent --area worker --limit 15
+
+# Review past resolved issues or incidents, or search by keyword
+uv run python scripts/agent_changelog.py recent --kind issue_resolved --limit 15
+uv run python scripts/agent_changelog.py search "stalled-stream"
+```
+
+**Always record your work before finishing** (after pushing/verifying, or immediately when logging a major incident/issue):
+
+```bash
+uv run python scripts/agent_changelog.py add \
+  --kind change \
+  --area infra \
+  --title "Short imperative summary" \
+  --summary "What changed, root cause (if a fix), key decisions, and gotchas for future agents." \
+  --issue-id "ISS-20261221-example" \
+  --files "path/a.py,path/b.py" \
+  --tags "tag1,tag2" \
+  --verification "pytest + live prod check + CloudWatch logs clean"
+```
+
+- Valid `--kind` values: `change`, `improvement`, `issue_resolved`, `issue_found`, `incident`, `revert`.
+- Valid `--area` values: `agent`, `bff`, `worker`, `rag`, `feed`, `facts`, `frontend`, `infra`, `evals`, `security`, `docs`, `other`.
+- `--commit` is auto-detected from `git rev-parse --short HEAD` if omitted.
+- **Append/update only:** coding agents intentionally do not have `dynamodb:DeleteItem` on this table; never write fake/test entries to production, and never include secrets, tokens, or user PII (the CLI also runs a secret-pattern check).
+- If DynamoDB is unreachable in your environment, say so explicitly in your report's **Assumptions** section rather than silently skipping it.
 
 ---
 
