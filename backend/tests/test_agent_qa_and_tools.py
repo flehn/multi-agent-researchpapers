@@ -770,8 +770,14 @@ def test_fact_challenge_chat_mode_attaches_external_search_and_prompt_guidance(
             yield {"data": "Counter-evidence found."}
             yield {"result": SimpleNamespace(stop_reason="end_turn", metrics=None, __str__=lambda self: "Counter-evidence found.")}
 
+    captured_build_kwargs: list[dict[str, Any]] = []
     monkeypatch.setattr(factory, "_build_qa_tools", spy_build_tools)
-    monkeypatch.setattr(factory, "_build_paper_agent", lambda **_kw: FakeAgent())
+
+    def fake_build_agent(**kw: Any) -> Any:
+        captured_build_kwargs.append(dict(kw))
+        return FakeAgent()
+
+    monkeypatch.setattr(factory, "_build_paper_agent", fake_build_agent)
 
     client = TestClient(create_app(settings=cfg, paper_store=store, agent_system=factory))
     payload = {
@@ -785,6 +791,7 @@ def test_fact_challenge_chat_mode_attaches_external_search_and_prompt_guidance(
     assert "fact_id=fact-xyz" in captured_prompts[-1]
     assert captured_tool_kwargs[-1]["include_paper_search_mcp"] is True
     assert captured_tool_kwargs[-1]["include_web_search_tool"] is True
+    assert captured_build_kwargs[-1]["enable_todos"] is False
     assert any(
         ev.get("event_name") == "FactChallengeChatTriggered"
         for ev in sync_res.json().get("loop_trace", [])
@@ -797,5 +804,6 @@ def test_fact_challenge_chat_mode_attaches_external_search_and_prompt_guidance(
     assert "Fact Challenge Mode" in captured_prompts[-1]
     assert captured_tool_kwargs[-1]["include_paper_search_mcp"] is True
     assert captured_tool_kwargs[-1]["include_web_search_tool"] is True
+    assert captured_build_kwargs[-1]["enable_todos"] is False
 
 

@@ -5476,13 +5476,15 @@ class AgentSystemFactory:
             effective = (
                 f"{effective}\n\n"
                 f"[Fact Challenge Mode (challenge_mode=true{fid_suffix}): The user clicked 'Challenge Fact' "
-                "to stress-test this claim against counter-evidence. Actively search BOTH the paper "
-                "library (`search_papers`) AND external scholarly databases (`paper_search_*` MCP tools "
-                "and web search) for contradicting studies, failed replications, meta-analyses with null or "
-                "opposite effects, methodological critiques, confounders, or scope limitations. Compare "
-                "study designs and sample sizes objectively, clearly distinguish library papers from "
-                "external studies with titles/years/DOIs or URLs, and deliver a balanced verdict on "
-                "whether the claim holds, is nuanced, or is contested.]"
+                "to stress-test this claim against counter-evidence. Run at most 1 library search "
+                "(`search_papers`) and 2 targeted external searches (`paper_search_*` MCP tools or "
+                "`search_web`) in parallel to find contradicting studies, failed replications, "
+                "meta-analyses with null or opposite effects, methodological critiques, confounders, "
+                "or scope limitations. Stay tightly budgeted (finish searching within 2-3 turns and "
+                "immediately call `present_answer` well before the turn limit). Compare study designs "
+                "and sample sizes objectively, clearly distinguish library papers from external studies "
+                "with titles/years/DOIs or URLs, and deliver a balanced verdict on whether the claim "
+                "holds, is nuanced, or is contested.]"
             )
         elif search_mode == "web":
             effective = (
@@ -5689,7 +5691,7 @@ class AgentSystemFactory:
                     preactivated_skills=preactivated,
                     max_tool_calls=effective_max_tool_calls,
                     max_turns=effective_max_turns,
-                    enable_todos=True,
+                    enable_todos=not challenge_mode,
                     deep_mode=deep_mode,
                     goal_user_prompt=prompt,
                     goal_timeout_seconds=effective_timeout_s,
@@ -6357,7 +6359,7 @@ class AgentSystemFactory:
                     preactivated_skills=preactivated,
                     max_tool_calls=effective_max_tool_calls,
                     max_turns=effective_max_turns,
-                    enable_todos=True,
+                    enable_todos=not challenge_mode,
                     deep_mode=deep_mode,
                     goal_user_prompt=prompt,
                     goal_timeout_seconds=effective_timeout_s,
