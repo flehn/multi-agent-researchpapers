@@ -34,6 +34,7 @@ from paper_core.feed import (
     DynamoDBFactStore,
     DynamoDBInterestStore,
     FactStore,
+    FeedCategory,
     FeedResponse,
     InterestStore,
     LocalFactStore,
@@ -1321,6 +1322,7 @@ def create_app(
     async def get_feed(
         topic: str | None = None,
         theme: str | None = None,
+        category: FeedCategory | None = None,
         q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
@@ -1368,6 +1370,7 @@ def create_app(
         ranked = rank_feed_facts(
             candidate_facts,
             profile,
+            category=category,
             topic_filter=topic,
             query=q,
             saved_only=saved_only,

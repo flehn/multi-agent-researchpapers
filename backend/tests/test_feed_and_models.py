@@ -305,6 +305,7 @@ def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
 
     nutr = PaperFact(
         fact_id="f-nutr",
+        created_at_ms=1000,
         paper_id="p-nutr",
         paper_title="Protein Preload",
         claim_text="Whey protein reduced blood sugar peak by 25 mg/dL.",
@@ -317,6 +318,7 @@ def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
     )
     ai = PaperFact(
         fact_id="f-ai",
+        created_at_ms=2000,
         paper_id="p-ai",
         paper_title="Sparse Attention",
         claim_text="Sparse attention reduced inference latency by 42%.",
@@ -345,12 +347,44 @@ def test_user_interest_isolation_and_feed_ranking(tmp_path: Path) -> None:
     ranked_a = rank_feed_facts(all_facts, prof_a)
     ranked_b = rank_feed_facts(all_facts, prof_b)
     assert all(c.fact_id != "f-bad" for c in ranked_a)
-    assert ranked_a[0].fact_id == "f-nutr" and ranked_b[0].fact_id == "f-ai"
+    for timeline in (ranked_a, ranked_b):
+        assert [c.fact_id for c in timeline] == ["f-ai", "f-nutr"]
+        assert [c.category for c in timeline] == ["ai", "health"]
+    assert ranked_a[1].relevance_score > ranked_b[1].relevance_score
+    assert ranked_b[0].relevance_score > ranked_a[0].relevance_score
 
     prof_a = interest_store.record_fact_feedback("user-a", ai, "dismiss")
     prof_a = interest_store.record_fact_feedback("user-a", nutr, "save")
     after = rank_feed_facts(all_facts, prof_a)
     assert [c.fact_id for c in after] == ["f-nutr"] and after[0].saved is True
+
+
+def test_feed_groups_saved_search_and_stable_timestamp_ties(tmp_path: Path) -> None:
+    facts = [
+        PaperFact(
+            fact_id=f"f-{idx}",
+            paper_id="paper",
+            paper_title="Study",
+            topics=[topic],
+            claim_text="Shared finding",
+            verification_status="verified",
+            created_at_ms=1000,
+        )
+        for idx, topic in enumerate(["Medicine", "Psychology", "Brain", "Physics", "AI", "Nutrition"])
+    ]
+    profile = LocalInterestStore(tmp_path).get_profile("reader")
+    profile.saved_fact_ids = ["f-0", "f-1", "f-2"]
+    for group, expected in {
+        "health": ["f-5", "f-1", "f-0"],
+        "ai": ["f-4"],
+        "neuroscience": ["f-2"],
+        "others": ["f-3"],
+    }.items():
+        cards = rank_feed_facts(facts, profile, category=group)
+        assert [card.fact_id for card in cards] == expected
+        assert all(card.category == group for card in cards)
+    cards = rank_feed_facts(facts, profile, category="health", saved_only=True, query="shared")
+    assert [card.fact_id for card in cards] == ["f-1", "f-0"]
 
 
 def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> None:
@@ -394,6 +428,8 @@ def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> No
 
     feed_data = agent_client.get("/feed").json()
     assert feed_data["total_verified_facts"] >= 2 and feed_data["papers_needing_backfill"] == 0
+    assert agent_client.get("/feed?category=health").json()["items"][0]["category"] == "health"
+    assert agent_client.get("/feed?category=ai").json()["items"] == []
     first_id = feed_data["items"][0]["fact_id"]
     assert first_id in agent_client.post(f"/feed/{first_id}/feedback", json={"action": "save"}).json()["saved_fact_ids"]
 

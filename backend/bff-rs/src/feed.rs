@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock};
 
@@ -221,6 +222,7 @@ fn compiled_theme_patterns() -> &'static Vec<(&'static str, Vec<Regex>)> {
             (
                 "medicine",
                 &[
+                    r"\b(?:medicine|medical|fitness)\b",
                     r"\bclinical\b",
                     r"\bpatient(?:s)?\b",
                     r"\bcardiovascular\b",
@@ -756,7 +758,29 @@ fn score_fact_search_match(fact: &Value, query: &str) -> f64 {
     (score * 10_000.0).round() / 10_000.0
 }
 
+/// Derived from the existing visual theme, matching paper_core.feed.feed_category.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FeedCategory {
+    Health,
+    Ai,
+    Neuroscience,
+    Others,
+}
+
+impl FeedCategory {
+    pub(crate) fn from_fact(fact: &Value) -> Self {
+        match fact.get("visual_theme").and_then(Value::as_str) {
+            Some("nutrition" | "medicine" | "psychology") => Self::Health,
+            Some("ai") => Self::Ai,
+            Some("neuroscience") => Self::Neuroscience,
+            _ => Self::Others,
+        }
+    }
+}
+
 pub struct RankFeedOptions<'a> {
+    pub category: Option<FeedCategory>,
     pub topic_filter: Option<&'a str>,
     pub query: Option<&'a str>,
     pub saved_only: bool,
@@ -847,6 +871,9 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
 
     for raw_fact in facts {
         let fact = ensure_fact_defaults(raw_fact.clone());
+        if opts.category.is_some_and(|group| FeedCategory::from_fact(&fact) != group) {
+            continue;
+        }
         let fid = fact
             .get("fact_id")
             .and_then(|v| v.as_str())
@@ -1003,10 +1030,10 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         scored.push((total_score, created_at_ms, fact, matched_labels));
     }
 
+    // Match the descending DynamoDB sort key even when a batch shares one timestamp.
     scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.1.cmp(&a.1))
+        b.1.cmp(&a.1)
+            .then_with(|| b.2["fact_id"].as_str().cmp(&a.2["fact_id"].as_str()))
     });
 
     let to_card = |total_score: f64, mut fact: Value, matched_labels: Vec<String>| -> Value {
@@ -1044,7 +1071,9 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
                 .get(&fid)
                 .map(|&seen_ver| current_ch_ver > seen_ver)
                 .unwrap_or(false);
+        let category = FeedCategory::from_fact(&fact);
         if let Some(obj) = fact.as_object_mut() {
+            obj.insert("category".into(), json!(category));
             obj.insert("relevance_score".into(), json!(total_score));
             obj.insert("matched_interests".into(), json!(dedup_matched));
             obj.insert("saved".into(), json!(is_saved));
@@ -1055,39 +1084,11 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         fact
     };
 
-    if !cleaned_query.is_empty() {
-        return scored
-            .into_iter()
-            .take(opts.limit)
-            .map(|(score, _, fact, labels)| to_card(score, fact, labels))
-            .collect();
-    }
-
-    // Diversity interleaving: avoid placing multiple facts from the same paper back-to-back
-    let mut selected = Vec::with_capacity(opts.limit.min(scored.len()));
-    let mut remaining = scored;
-    let mut last_paper_id = String::new();
-    while !remaining.is_empty() && selected.len() < opts.limit {
-        let mut picked_idx = 0usize;
-        if !last_paper_id.is_empty() && remaining.len() > 1 {
-            for (idx, cand) in remaining.iter().take(8).enumerate() {
-                let cpid = cand.2.get("paper_id").and_then(|v| v.as_str()).unwrap_or("");
-                if cpid != last_paper_id {
-                    picked_idx = idx;
-                    break;
-                }
-            }
-        }
-        let (score, _, chosen_fact, labels) = remaining.remove(picked_idx);
-        last_paper_id = chosen_fact
-            .get("paper_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        selected.push(to_card(score, chosen_fact, labels));
-    }
-
-    selected
+    scored
+        .into_iter()
+        .take(opts.limit)
+        .map(|(score, _, fact, labels)| to_card(score, fact, labels))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

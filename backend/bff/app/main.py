@@ -75,6 +75,7 @@ from paper_core.feed import (
     DynamoDBFactStore,
     DynamoDBInterestStore,
     FactStore,
+    FeedCategory,
     FeedResponse,
     InterestStore,
     LocalFactStore,
@@ -2662,6 +2663,7 @@ def create_app(
         response: Response,
         topic: str | None = None,
         theme: str | None = None,
+        category: FeedCategory | None = None,
         q: str | None = None,
         saved_only: bool = False,
         include_unverified: bool | None = None,
@@ -2718,41 +2720,20 @@ def create_app(
                 f for f in all_facts if f.ensure_defaults().visual_theme.lower() == cleaned_theme
             ]
 
-        rank_params = inspect.signature(rank_feed_facts).parameters
-        superseded_ids: set[str] = set()
-        facts_for_ranking = candidate_facts
-        if include_superseded and "include_superseded" not in rank_params:
-            remapped = []
-            for f in candidate_facts:
-                if getattr(f, "fact_status", "active") == "superseded":
-                    superseded_ids.add(f.fact_id)
-                    remapped.append(f.model_copy(update={"fact_status": "active"}))
-                else:
-                    remapped.append(f)
-            facts_for_ranking = remapped
-
         page_size = max(1, min(limit, 100))
         offset = _decode_feed_cursor(cursor)
-        rank_kwargs: dict[str, Any] = {
-            "topic_filter": topic,
-            "query": q,
-            "saved_only": saved_only if user is not None else False,
-            "include_unverified": effective_include_unverified,
-            "limit": offset + page_size + 1,
-            "now_ms": fetched_at_ms,
-        }
-        if "include_superseded" in rank_params:
-            rank_kwargs["include_superseded"] = include_superseded
-
-        ranked_all = rank_feed_facts(facts_for_ranking, profile, **rank_kwargs)
-        if superseded_ids:
-            ranked_all = [
-                card.model_copy(update={"fact_status": "superseded"})
-                if card.fact_id in superseded_ids
-                else card
-                for card in ranked_all
-            ]
-
+        ranked_all = rank_feed_facts(
+            candidate_facts,
+            profile,
+            category=category,
+            topic_filter=topic,
+            query=q,
+            saved_only=saved_only if user is not None else False,
+            include_unverified=effective_include_unverified,
+            include_superseded=include_superseded,
+            limit=offset + page_size + 1,
+            now_ms=fetched_at_ms,
+        )
         has_more = len(ranked_all) > offset + page_size
         page_items = ranked_all[offset : offset + page_size]
         next_cursor = _encode_feed_cursor(offset + page_size) if has_more else None
