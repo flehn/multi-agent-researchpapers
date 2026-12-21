@@ -6046,7 +6046,7 @@ class AgentSystemFactory:
 
     def _friendly_tool_label(self, tool_name: str) -> str:
         labels = {
-            "search_papers": "Searching paper library (hybrid BM25 + multimodal vector)",
+            "search_papers": "Searching the paper library",
             "read_paper": "Reading research paper / figure from DynamoDBStorage",
             "present_answer": "Building plain-English summary, caveats & sources",
             "inspect_webpage": "Inspecting paper webpage",

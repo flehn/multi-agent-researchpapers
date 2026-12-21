@@ -236,7 +236,7 @@ def extract_pdf_visual_assets_and_blocks(
 
     Returns ``(visual_assets_with_bytes, blocks_by_page_number)`` so Text Reader can render
     clean prose paragraphs interleaved with cropped figure/table PNGs in original reading order,
-    while ``PaperPage.text`` stays complete for BM25/vector search and citation matching.
+    while ``PaperPage.text`` stays complete for sparse and dense search and citation matching.
     """
     if not raw_bytes or not raw_bytes[:1024].lstrip().startswith(b"%PDF"):
         return [], {}

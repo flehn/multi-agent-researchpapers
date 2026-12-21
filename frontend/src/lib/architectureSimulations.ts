@@ -941,9 +941,9 @@ ETag: "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d"`,
       {
         id: "img-7",
         title: "Persist via DynamoDBStorage + Auto S3 Offload",
-        summary: "save_paper writes metadata & BM25 tokens to DynamoDB and auto-offloads >380 KB PNG to S3.",
+        summary: "save_paper stores the paper in DynamoDB and offloads the large PNG to S3.",
         detail:
-          "strands-dynamodb-storage persists paper metadata, extracted text chunks, and updates the BM25 lexical index (papers/catalog/lexical/). Because the 2.4 MB PNG exceeds DynamoDB's 380 KB threshold, it is transparently offloaded to S3 with a pointer.",
+          "DynamoDBStorage stores the paper metadata and parsed document. It offloads the raw PNG to S3 and keeps a pointer in DynamoDB.",
         protocol: "DynamoDB + S3 Offload",
         latencyMs: 165,
         activeNodes: ["runtime", "agent_ddb", "s3"],
@@ -953,7 +953,7 @@ ETag: "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d"`,
             from: "runtime",
             to: "agent_ddb",
             protocol: "PutItem",
-            label: "Metadata + Chunks + BM25",
+            label: "Metadata + Document",
             tone: "green",
           },
           {
@@ -965,21 +965,21 @@ ETag: "8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d"`,
             delay: 0.35,
           },
         ],
-        payloadTitle: "AgentStorageTable Keys Written",
-        payload: `pk="paper#p_8f21a" sk="meta"      -> 3.2 KB (inline DynamoDB)
-pk="paper#p_8f21a" sk="raw_file"  -> S3 pointer (2.4 MB offloaded)
-pk="papers/catalog/lexical/"      -> BM25 terms + version bump`,
+        payloadTitle: "Paper catalog keys",
+        payload: `papers/catalog/meta/p_8f21a.json  -> metadata
+papers/catalog/doc/p_8f21a.json   -> parsed document
+papers/catalog/raw/p_8f21a        -> S3 pointer`,
         uiStateLabel: "Saving to library...",
-        uiStateDetail: "Metadata & BM25 indexed · 2.4 MB raw image offloaded to S3",
+        uiStateDetail: "Metadata saved · 2.4 MB raw image offloaded to S3",
         tone: "green",
       },
       {
         id: "img-8",
-        title: "2048-d Multimodal Vector Indexing",
-        summary: "DynamoDBMemoryStore embeds both text summary and visual figure via google/gemini-embedding-2.",
+        title: "Index dense and sparse vectors in Qdrant Cloud",
+        summary: "The agent embeds the paper and builds sparse vectors from the text.",
         detail:
-          "Paper profile, text chunks, and the visual image are embedded into 2048-dimensional COSINE vectors via OpenRouter google/gemini-embedding-2 (with automatic text-only fallback on transient 503s) and indexed in AgentStorageTable.",
-        protocol: "2048-d COSINE",
+          "The embedder generates dense vectors for the paper profile, text and figures. The agent hashes text tokens into sparse vectors and writes both representations to Qdrant Cloud.",
+        protocol: "Qdrant HTTPS",
         latencyMs: 310,
         activeNodes: ["agent_ddb", "embed_model"],
         processingNodes: ["embed_model"],
@@ -995,20 +995,17 @@ pk="papers/catalog/lexical/"      -> BM25 terms + version bump`,
             from: "embed_model",
             to: "agent_ddb",
             protocol: "Vector Upsert",
-            label: "COSINE Vector Index",
+            label: "Qdrant dense + sparse",
             tone: "green",
             delay: 0.45,
           },
         ],
-        payloadTitle: "DynamoDBMemoryStore Vector Upsert",
-        payload: `{
-  "model": "google/gemini-embedding-2",
-  "dimensions": 2048,
-  "metric": "COSINE",
-  "vectors_indexed": ["profile", "chunk_0", "visual_fig_1"]
-}`,
-        uiStateLabel: "Indexing 2048-d vectors...",
-        uiStateDetail: "Multimodal embeddings stored in DynamoDBMemoryStore",
+        payloadTitle: "Qdrant point contents",
+        payload: `dense    -> 2048-dimensional embedding
+lexical  -> sparse token indices and weights
+payload  -> chunk content, paper ID and metadata`,
+        uiStateLabel: "Indexing paper...",
+        uiStateDetail: "Search vectors stored in Qdrant Cloud",
         tone: "green",
       },
       {
@@ -1604,10 +1601,10 @@ data: {
       {
         id: "dl-7",
         title: "Persist PDF, Chunks, Figures & 2048-d Vectors",
-        summary: "save_paper writes to AgentStorageTable, offloads >380 KB PDF to S3, and indexes 2048-d vectors.",
+        summary: "The agent saves the paper and indexes it in Qdrant Cloud.",
         detail:
-          "DynamoDBStorage stores metadata, overlapping text chunks, and updates the BM25 lexical index, offloading the 1.9 MB PDF and 4 figure PNGs to S3. Simultaneously, google/gemini-embedding-2 indexes 2048-d multimodal vectors in DynamoDBMemoryStore.",
-        protocol: "DDB + S3 + Embeddings",
+          "DynamoDBStorage stores metadata and the parsed paper, offloading large files to S3. Qdrant Cloud indexes dense embeddings and sparse text vectors for retrieval.",
+        protocol: "DynamoDB + S3 + Qdrant",
         latencyMs: 390,
         activeNodes: ["runtime", "agent_ddb", "s3", "embed_model"],
         processingNodes: ["agent_ddb", "embed_model"],
@@ -1616,7 +1613,7 @@ data: {
             from: "runtime",
             to: "agent_ddb",
             protocol: "save_paper",
-            label: "Chunks + BM25 Index",
+            label: "Catalog + Qdrant index",
             tone: "green",
           },
           {
@@ -1640,11 +1637,10 @@ data: {
         payload: `{
   "paper_id": "p_2603_11402",
   "s3_offloaded_objects": 5,
-  "bm25_tokens_indexed": 6420,
   "vectors_indexed_2048d": 33
 }`,
         uiStateLabel: "Saved to Paper Library",
-        uiStateDetail: "PDF, 4 figures, BM25 & 33 multimodal vectors indexed",
+        uiStateDetail: "PDF and 4 figures saved · Qdrant index updated",
         tone: "green",
       },
       {

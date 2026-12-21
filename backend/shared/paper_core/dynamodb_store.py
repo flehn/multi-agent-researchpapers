@@ -122,7 +122,7 @@ async def _gather_bounded[T](
 
 
 def _strip_internal_query_injections(query: str) -> str:
-    """Strip internal orchestrator router/scope markers so they never pollute embeddings or BM25."""
+    """Strip internal orchestrator router/scope markers so they never pollute embeddings or sparse queries."""
     cleaned = query
     for marker in ("[Context from Gemini Decision 1 Router", "[User paper scope filter:"):
         if marker in cleaned:
@@ -573,7 +573,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 candidates = [entry for _, entry in scored_entries]
                 return candidates, vector_entries, [], {}, 0.0
 
-            # Hybrid mode: run query embedding + k-NN concurrently with Lucene BM25.
+            # Run dense and sparse retrieval concurrently, then fuse the ranked hits.
             vec_res, bm25_res = await asyncio.gather(
                 _run_vector_branch(),
                 _run_bm25_branch(),
@@ -583,7 +583,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 raise vec_res
             if isinstance(vec_res, BaseException):
                 logger.warning(
-                    "Search engine vector branch failed (%s); degrading gracefully to BM25 hits.",
+                    "Search engine vector branch failed (%s); degrading gracefully to sparse hits.",
                     vec_res,
                 )
                 vector_entries = []
@@ -591,7 +591,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 vector_entries = vec_res
             if isinstance(bm25_res, BaseException):
                 logger.warning(
-                    "Search engine BM25 branch failed (%s); degrading gracefully to vector hits.",
+                    "Search engine sparse branch failed (%s); degrading gracefully to vector hits.",
                     bm25_res,
                 )
                 lexical_hits = []
@@ -609,7 +609,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                 round(telemetry.sparse_ms, 2),
             )
 
-        # Fallback for engines implementing only single-RPC ``search()`` (e.g. Qdrant / mocks).
+        # Fallback for engines implementing only single-RPC ``search()`` without separate dense and sparse methods.
         candidates = await self._search_via_engine(query, target, telemetry)
         if self.mode == "keyword":
             lexical_hits = [
@@ -1018,7 +1018,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
 
 
 # ---------------------------------------------------------------------------
-# PaperStore backed by strands-dynamodb-storage + optional in-VPC hybrid search
+# PaperStore backed by strands-dynamodb-storage + optional Qdrant hybrid search
 # ---------------------------------------------------------------------------
 
 

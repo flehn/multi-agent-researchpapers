@@ -2416,7 +2416,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[dict[str, Any]]:
-        """Hybrid vector + BM25 search hydrating only matched paper metadata (zero N+1 scans)."""
+        """Search the paper library and hydrate metadata only for matched papers."""
         user = _authenticate(authorization, x_origin_verify)
         if isinstance(store, DynamoDBPaperStore):
             hits = await store.asearch_papers(q, max_results=max(1, min(limit, 50)))
@@ -3171,7 +3171,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Return database structure, documents, embedding chunks with metadata, BM25 index, latency, and recent searches."""
+        """Return database structure, documents, chunks, search index statistics, latency and recent searches."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         capped_chunk_limit = max(1, min(chunk_limit, 2000)) if chunk_limit is not None else None
@@ -3191,7 +3191,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[RagSearchTrace]:
-        """List recent persisted RAG searches with embedding, BM25, RRF, and reranked results."""
+        """List recent RAG searches with dense, sparse, fused and reranked results."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         return await ddb_store.alist_rag_searches(limit=max(1, min(limit, 100)))
@@ -3203,7 +3203,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> RagSearchTrace:
-        """Execute a live RAG search and return vector, BM25, RRF, reranked results, and stage latencies."""
+        """Run a live RAG search and return ranked results and stage latencies."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         cleaned = payload.query.strip()
@@ -3238,7 +3238,7 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Show live BM25 tokenization, stopword removal, sub-tokens, and corpus DF/IDF weights."""
+        """Inspect query tokens, removed stopwords and expanded sub-tokens."""
         _require_admin(authorization, x_origin_verify)
         ddb_store = _require_dynamodb_store()
         return await ddb_store.aanalyze_bm25_query(payload.text)
