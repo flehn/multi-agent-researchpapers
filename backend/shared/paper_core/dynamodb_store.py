@@ -2625,31 +2625,6 @@ class DynamoDBPaperStore(PaperStore):
     def list_rag_searches(self, *, limit: int = 50) -> list[RagSearchTrace]:
         return _run_sync(self.alist_rag_searches(limit=limit))
 
-    def search_memory_with_trace(
-        self,
-        query: str,
-        *,
-        max_search_results: int | None = None,
-        allowed_paper_ids: list[str] | None = None,
-        mode: str | None = None,
-        excluded_paper_ids: list[str] | None = None,
-        trace_source: str = "rag_eval_playground",
-        record_trace: bool = True,
-    ) -> tuple[list[MemoryEntry], RagSearchTrace]:
-        return _run_sync(
-            self.asearch_memory_with_trace(
-                query,
-                max_search_results=max_search_results,
-                allowed_paper_ids=allowed_paper_ids,
-                mode=mode,
-                excluded_paper_ids=excluded_paper_ids,
-                trace_source=trace_source,
-                record_trace=record_trace,
-            )
-        )
-
-    def analyze_bm25_query(self, text: str) -> dict[str, Any]:
-        return _run_sync(self.aanalyze_bm25_query(text))
 
     def build_rag_evals_overview(
         self,

@@ -152,10 +152,6 @@ class RagEvalSearchStore:
         items.sort(key=lambda r: r.timestamp_ms, reverse=True)
         return items
 
-    async def list_search_traces(self, *, limit: int = 50) -> list[RagSearchTrace]:
-        """Alias for ``alist`` for callers expecting ``list_search_traces``."""
-        return await self.alist(limit=limit)
-
 
 def _unmarshal_ddb_meta(attr: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(attr, dict) or "M" not in attr:
