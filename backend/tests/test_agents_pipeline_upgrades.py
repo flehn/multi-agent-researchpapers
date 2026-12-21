@@ -716,11 +716,14 @@ def test_dynamodb_trace_paginated_filters_size_cap_and_timeline_formatters() -> 
             self.saved_items.append(Item)
 
         def query(self, **kwargs: Any) -> dict[str, Any]:
+            # These rows model pre-sharding items, which live under the legacy "TRACES" key.
+            gsi_pk = kwargs["KeyConditionExpression"].get_expression()["values"][1]
+            rows = stored_items if gsi_pk == "TRACES" else []
             start = int(kwargs.get("ExclusiveStartKey", {}).get("offset", 0))
             lim = int(kwargs.get("Limit", 100))
-            chunk = stored_items[start : start + lim]
+            chunk = rows[start : start + lim]
             out: dict[str, Any] = {"Items": chunk}
-            if start + lim < len(stored_items):
+            if start + lim < len(rows):
                 out["LastEvaluatedKey"] = {"offset": start + lim}
             return out
 
@@ -1076,3 +1079,52 @@ async def test_lookup_open_access_pdf_reminds_agent_when_pdf_already_staged(
     assert "staged123456" in parsed["reminder"]
     assert "save_paper" in parsed["reminder"]
 
+
+def test_dynamodb_trace_store_shards_gsi_writes_and_merges_reads_newest_first() -> None:
+    """Writes spread across TRACES#<n> keys; list_traces merges shards and legacy rows by time."""
+    from paper_core.traces import LEGACY_TRACE_GSI_PK, TRACE_GSI_SHARDS, trace_gsi_shard_pk
+
+    class _GsiTable:
+        def __init__(self) -> None:
+            self.items: list[dict[str, Any]] = []
+
+        def put_item(self, Item: dict[str, Any]) -> None:  # noqa: N803
+            self.items.append(Item)
+
+        def query(self, **kwargs: Any) -> dict[str, Any]:
+            gsi_pk = kwargs["KeyConditionExpression"].get_expression()["values"][1]
+            rows = sorted(
+                (i for i in self.items if i["GSI1PK"] == gsi_pk),
+                key=lambda i: i["GSI1SK"],
+                reverse=not kwargs.get("ScanIndexForward", True),
+            )
+            return {"Items": rows[: int(kwargs.get("Limit", 100))]}
+
+    table = _GsiTable()
+
+    class _FakeDdb:
+        def Table(self, _name: str) -> _GsiTable:
+            return table
+
+    store = DynamoDBTraceStore(table_name="traces", dynamodb_resource=_FakeDdb())
+    for i in range(40):
+        store.save(
+            ExecutionTraceRecord(trace_id=f"t-{i}", action="ask", status="ok", started_at_ms=10_000 + i)
+        )
+    # One row written before sharding existed, newer than every sharded row.
+    legacy = ExecutionTraceRecord(trace_id="legacy", action="ask", status="ok", started_at_ms=99_999)
+    table.items.append(
+        {
+            "GSI1PK": LEGACY_TRACE_GSI_PK,
+            "GSI1SK": f"TS#{legacy.started_at_ms:013d}#legacy",
+            "trace_json": legacy.model_dump_json(),
+        }
+    )
+
+    used = {i["GSI1PK"] for i in table.items}
+    assert used - {LEGACY_TRACE_GSI_PK} <= {f"TRACES#{n}" for n in range(TRACE_GSI_SHARDS)}
+    assert len(used - {LEGACY_TRACE_GSI_PK}) > 1
+    assert trace_gsi_shard_pk("t-1") == trace_gsi_shard_pk("t-1")
+
+    newest = store.list_traces(limit=5)
+    assert [t.trace_id for t in newest] == ["legacy", "t-39", "t-38", "t-37", "t-36"]

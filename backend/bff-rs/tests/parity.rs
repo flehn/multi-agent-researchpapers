@@ -711,3 +711,26 @@ fn origin_check_enforces_by_default_and_allows_in_report_mode() {
     cfg.origin_verify_report_only = true;
     assert!(paper_qa_bff::auth::check_origin(&missing, &cfg).is_ok());
 }
+
+#[test]
+fn trace_shard_merge_is_newest_first_and_matches_python_shard_count() {
+    use paper_qa_bff::ddb_storage::{merge_newest_first, TRACE_GSI_SHARDS};
+    let rows = vec![
+        ("TS#0000000000002#b".to_string(), json!({"trace_id": "b"})),
+        ("TS#0000000000009#legacy".to_string(), json!({"trace_id": "legacy"})),
+        ("TS#0000000000005#c".to_string(), json!({"trace_id": "c"})),
+    ];
+    let merged = merge_newest_first(rows, 2);
+    let ids: Vec<&str> = merged.iter().map(|v| v["trace_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec!["legacy", "c"]);
+
+    let py = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../shared/paper_core/traces.py"
+    ))
+    .unwrap();
+    assert!(
+        py.contains(&format!("TRACE_GSI_SHARDS = {TRACE_GSI_SHARDS}")),
+        "Rust and Python trace shard counts must match"
+    );
+}

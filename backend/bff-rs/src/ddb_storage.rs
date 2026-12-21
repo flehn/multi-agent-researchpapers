@@ -688,42 +688,60 @@ impl SessionsClient {
         if self.table_name.is_empty() {
             return Ok(Vec::new());
         }
-        let mut results = Vec::new();
-        let mut eks = None;
-        let mut pages = 0usize;
-        let mut scanned = 0usize;
-        while results.len() < max_scan && pages < 15 && scanned < 1200 {
-            let page_limit = (max_scan - results.len()).clamp(1, 100) as i32;
-            let mut q = self
-                .ddb
-                .query()
-                .table_name(&self.table_name)
-                .index_name("GSI1")
-                .key_condition_expression("GSI1PK = :pk")
-                .expression_attribute_values(":pk", AttributeValue::S("TRACES".to_string()))
-                .scan_index_forward(false)
-                .limit(page_limit);
-            if let Some(start) = eks {
-                q = q.set_exclusive_start_key(Some(start));
-            }
-            let out = q
-                .send()
-                .await
-                .map_err(|e| ApiError::internal(format!("DynamoDB list_traces failed: {e}")))?;
-            pages += 1;
-            for item in out.items.unwrap_or_default() {
-                scanned += 1;
-                if let Some(raw) = item.get("trace_json").and_then(|v| v.as_s().ok())
-                    && let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                        results.push(parsed);
-                    }
-            }
-            eks = out.last_evaluated_key;
-            if eks.is_none() || (limit == max_scan && results.len() >= limit) {
-                break;
+        // Same sharding scheme as paper_core/traces.py: writes go to TRACES#0..N-1, and rows
+        // written before sharding (14-day TTL) are still under the bare "TRACES" key.
+        let mut partitions: Vec<String> =
+            (0..TRACE_GSI_SHARDS).map(|i| format!("TRACES#{i}")).collect();
+        partitions.push(LEGACY_TRACE_GSI_PK.to_string());
+        // Keep the total read budget the same as before sharding.
+        let max_pages = (15 / partitions.len()).max(2);
+        let max_scanned = (1200 / partitions.len()).max(100);
+
+        let mut merged: Vec<(String, Value)> = Vec::new();
+        for gsi_pk in &partitions {
+            let mut taken = 0usize;
+            let mut eks = None;
+            let mut pages = 0usize;
+            let mut scanned = 0usize;
+            while taken < max_scan && pages < max_pages && scanned < max_scanned {
+                let page_limit = (max_scan - taken).clamp(1, 100) as i32;
+                let mut q = self
+                    .ddb
+                    .query()
+                    .table_name(&self.table_name)
+                    .index_name("GSI1")
+                    .key_condition_expression("GSI1PK = :pk")
+                    .expression_attribute_values(":pk", AttributeValue::S(gsi_pk.clone()))
+                    .scan_index_forward(false)
+                    .limit(page_limit);
+                if let Some(start) = eks {
+                    q = q.set_exclusive_start_key(Some(start));
+                }
+                let out = q
+                    .send()
+                    .await
+                    .map_err(|e| ApiError::internal(format!("DynamoDB list_traces failed: {e}")))?;
+                pages += 1;
+                for item in out.items.unwrap_or_default() {
+                    scanned += 1;
+                    let sort_key = item
+                        .get("GSI1SK")
+                        .and_then(|v| v.as_s().ok())
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(raw) = item.get("trace_json").and_then(|v| v.as_s().ok())
+                        && let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                            merged.push((sort_key, parsed));
+                            taken += 1;
+                        }
+                }
+                eks = out.last_evaluated_key;
+                if eks.is_none() || (limit == max_scan && taken >= limit) {
+                    break;
+                }
             }
         }
-        Ok(results)
+        Ok(merge_newest_first(merged, max_scan))
     }
 
     // ---------- Chats ----------
@@ -2130,4 +2148,16 @@ impl AdminService {
             "can_demote": true,
         }))
     }
+}
+
+/// Number of GSI1 partitions trace writes are spread over. Must match
+/// `TRACE_GSI_SHARDS` in backend/shared/paper_core/traces.py.
+pub const TRACE_GSI_SHARDS: usize = 4;
+/// GSI1 key used for traces written before sharding.
+pub const LEGACY_TRACE_GSI_PK: &str = "TRACES";
+
+/// Merge per-partition results (GSI1SK, value) newest first and keep `max` items.
+pub fn merge_newest_first(mut rows: Vec<(String, Value)>, max: usize) -> Vec<Value> {
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.into_iter().take(max).map(|(_, v)| v).collect()
 }

@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import time
+import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +23,24 @@ logger = logging.getLogger(__name__)
 MAX_TRACE_JSON_BYTES = 340_000
 MAX_LIST_TRACES_SCAN_ITEMS = 1_200
 MAX_LIST_TRACES_PAGES = 15
+
+# Traces are written on every request. A single constant GSI1 partition key caps write
+# throughput at one DynamoDB partition, so writes are spread over TRACE_GSI_SHARDS keys
+# (TRACES#0..N-1) and readers merge the shards. The Rust BFF must use the same scheme
+# (backend/bff-rs/src/ddb_storage.rs::list_traces).
+TRACE_GSI_SHARDS = 4
+# Items written before sharding (TTL 14 days) still live under the bare key.
+LEGACY_TRACE_GSI_PK = "TRACES"
+
+
+def trace_gsi_shard_pk(trace_id: str) -> str:
+    """Deterministic shard key for a trace (stable across processes, unlike hash())."""
+    shard = zlib.crc32(trace_id.encode("utf-8")) % TRACE_GSI_SHARDS
+    return f"TRACES#{shard}"
+
+
+def trace_gsi_read_pks() -> list[str]:
+    return [f"TRACES#{i}" for i in range(TRACE_GSI_SHARDS)] + [LEGACY_TRACE_GSI_PK]
 
 
 def _cap_json_structure(value: Any, *, max_bytes: int) -> Any:
@@ -351,7 +370,7 @@ class DynamoDBTraceStore(TraceStore):
             Item={
                 "PK": f"TRACE#{trimmed.trace_id}",
                 "SK": "META",
-                "GSI1PK": "TRACES",
+                "GSI1PK": trace_gsi_shard_pk(trimmed.trace_id),
                 "GSI1SK": f"TS#{trimmed.started_at_ms:013d}#{trimmed.trace_id}",
                 "trace_id": trimmed.trace_id,
                 "action": trimmed.action,
@@ -380,16 +399,53 @@ class DynamoDBTraceStore(TraceStore):
             for v in (action, agent, status, job_id, user_id)
         )
         page_limit = 100 if has_filters else target_limit
+        partitions = trace_gsi_read_pks()
+        # Keep the total read budget the same as before sharding.
+        max_scan = max(page_limit, MAX_LIST_TRACES_SCAN_ITEMS // len(partitions))
+        max_pages = max(2, MAX_LIST_TRACES_PAGES // len(partitions))
 
-        results: list[ExecutionTraceRecord] = []
+        merged: list[tuple[str, ExecutionTraceRecord]] = []
+        for gsi_pk in partitions:
+            merged.extend(
+                self._query_partition(
+                    gsi_pk,
+                    target_limit=target_limit,
+                    page_limit=page_limit,
+                    max_scan=max_scan,
+                    max_pages=max_pages,
+                    action=action,
+                    agent=agent,
+                    status=status,
+                    job_id=job_id,
+                    user_id=user_id,
+                )
+            )
+        merged.sort(key=lambda pair: pair[0], reverse=True)
+        return [rec for _, rec in merged[:target_limit]]
+
+    def _query_partition(
+        self,
+        gsi_pk: str,
+        *,
+        target_limit: int,
+        page_limit: int,
+        max_scan: int,
+        max_pages: int,
+        action: str | None,
+        agent: str | None,
+        status: str | None,
+        job_id: str | None,
+        user_id: str | None,
+    ) -> list[tuple[str, ExecutionTraceRecord]]:
+        """Newest-first matches from one GSI1 partition, as (GSI1SK, record) pairs."""
+        results: list[tuple[str, ExecutionTraceRecord]] = []
         last_key = None
         scanned = 0
         pages = 0
-
-        while len(results) < target_limit and scanned < MAX_LIST_TRACES_SCAN_ITEMS and pages < MAX_LIST_TRACES_PAGES:
+        while len(results) < target_limit and scanned < max_scan and pages < max_pages:
             query_kwargs: dict[str, Any] = {
                 "IndexName": "GSI1",
-                "KeyConditionExpression": Key("GSI1PK").eq("TRACES"),
+                "KeyConditionExpression": Key("GSI1PK").eq(gsi_pk),
                 "ScanIndexForward": False,
                 "Limit": page_limit,
             }
@@ -416,7 +472,7 @@ class DynamoDBTraceStore(TraceStore):
                     job_id=job_id,
                     user_id=user_id,
                 ):
-                    results.append(rec)
+                    results.append((str(item.get("GSI1SK") or ""), rec))
                     if len(results) >= target_limit:
                         break
 
