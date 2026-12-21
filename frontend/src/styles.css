@@ -7609,14 +7609,21 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 }
 
 .feed-categories button:hover {
-  border-color: var(--accent);
+  border-color: var(--border-strong);
   color: var(--text);
+  background: var(--surface-soft);
 }
 
 .feed-categories button[aria-pressed="true"] {
-  color: var(--accent);
+  color: #faf9f7;
   border-color: var(--accent);
-  background: var(--accent-soft);
+  background: var(--accent);
+}
+
+.feed-categories button[aria-pressed="true"]:hover {
+  color: #faf9f7;
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
 }
 
 .feed-card-byline {
