@@ -57,6 +57,7 @@ class AgentCoreStack(Stack):
                 platform=ecr_assets.Platform.LINUX_ARM64,
                 exclude=[
                     "bff",
+                    "bff-rs",  # Includes multi-GB local Cargo outputs after testing.
                     "tests",
                     "data",
                     "**/__pycache__",

@@ -1,5 +1,6 @@
 # Exclude tests, caches, and local data from Docker build context so
 # unrelated changes never invalidate CDK container asset hashes.
+bff-rs/
 tests/
 data/
 **/__pycache__/

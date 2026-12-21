@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DOCKER_CONTEXT = REPO_ROOT / "backend"
 BFF_DOCKER_EXCLUDES = [
     "agent",
+    "bff-rs",  # The ECS Python image never uses the separate Rust context.
     "tests",
     "data",
     "**/__pycache__",
