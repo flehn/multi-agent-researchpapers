@@ -660,7 +660,10 @@ def _xml_clean_text(elem: ET.Element | None) -> str:
 
 def _is_jats_xml(raw_bytes: bytes, content_type: str | None = None) -> bool:
     """Return True when raw_bytes looks like a PMC/JATS XML or NCBI XML error document."""
+    ct = (content_type or "").split(";")[0].strip().lower()
     head = raw_bytes[:2048].lstrip().lower()
+    if ct == "text/html" or head.startswith((b"<!doctype html", b"<html")):
+        return False
     if any(
         marker in head
         for marker in (
@@ -673,7 +676,6 @@ def _is_jats_xml(raw_bytes: bytes, content_type: str | None = None) -> bool:
         )
     ):
         return True
-    ct = (content_type or "").split(";")[0].strip().lower()
     return ct in {"application/xml", "text/xml"} and any(
         marker in head for marker in (b"<article", b"<pmc-articleset", b"<error>", b"<eerrorresult")
     )

@@ -48,6 +48,7 @@ from paper_core.chunker import (
     chunk_paper_document,
 )
 from paper_core.embedder import DEFAULT_NEMOTRON_DIMENSIONS, LocalHashEmbedder
+from paper_core.html_visuals import extract_html_visual_assets_and_blocks
 from paper_core.local_adapters import (
     LocalDynamoDBClient,
     LocalS3Client,
@@ -1688,6 +1689,31 @@ class DynamoDBPaperStore(PaperStore):
                 caption=caption,
             )
             extracted = [(asset, raw_bytes)]
+        elif meta.content_type == "text/html" and raw_bytes:
+            base_url = (
+                meta.source_ref.strip()
+                if (meta.source_ref or "").strip().startswith(("http://", "https://"))
+                else ""
+            )
+            try:
+                extracted, blocks_by_page = await extract_html_visual_assets_and_blocks(
+                    raw_bytes,
+                    base_url=base_url,
+                    paper_id=meta.paper_id,
+                    pages=document.pages,
+                )
+            except Exception:
+                logger.warning(
+                    "HTML visual extraction failed for paper '%s'; continuing without HTML visuals.",
+                    meta.paper_id,
+                    exc_info=True,
+                )
+                extracted, blocks_by_page = [], {}
+            if blocks_by_page:
+                for page in document.pages:
+                    page_blocks = blocks_by_page.get(page.page_number)
+                    if page_blocks:
+                        page.blocks = page_blocks
 
         stored_assets: list[PaperVisualAsset] = []
         by_id: dict[str, tuple[PaperVisualAsset, bytes]] = {}
