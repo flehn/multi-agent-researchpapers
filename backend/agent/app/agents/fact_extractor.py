@@ -1828,7 +1828,7 @@ async def _retrieve_similar_other_paper_content(
     fact_store: FactStore,
     max_results_per_fact: int = 5,
 ) -> tuple[list[PaperFact], list[dict[str, Any]], set[str]]:
-    """Use hybrid retrieval (vector + BM25) to find similar facts and passages from OTHER papers."""
+    """Use hybrid retrieval (dense and sparse vectors) to find similar facts and passages from OTHER papers."""
     new_pid = new_doc.metadata.paper_id
     search_fn = getattr(paper_store, "asearch_memory", None)
     if not callable(search_fn):

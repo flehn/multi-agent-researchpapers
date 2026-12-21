@@ -791,7 +791,7 @@ def build_agents_overview(
             AgentToolSpec(
                 name="hybrid_cross_paper_retrieval",
                 category="pipeline",
-                description="Hybrid vector + BM25 search across other library papers to surface related facts and passages.",
+                description="Hybrid dense and sparse search across other library papers to surface related facts and passages.",
                 source="app.agents.fact_extractor.synthesize_cross_paper_facts",
             ),
             AgentToolSpec(
@@ -847,7 +847,7 @@ def build_agents_overview(
             AgentToolSpec(
                 name="internal_adversarial_retrieval",
                 category="pipeline",
-                description="Hybrid dense + BM25 search across other library papers using falsifiability adversarial queries.",
+                description="Hybrid dense and sparse search across other library papers using falsifiability adversarial queries.",
                 source="app.agents.fact_challenger._retrieve_internal_challenge_candidates",
             ),
             AgentToolSpec(
