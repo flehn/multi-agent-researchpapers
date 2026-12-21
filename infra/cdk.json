@@ -25,7 +25,7 @@
     "agentcore_idle_session_timeout_sec": 180,
     "agentcore_max_lifetime_sec": 3600,
     "model_provider": "openrouter",
-    "openrouter_model_id": "meta/muse-ember-1.1:free",
+    "openrouter_model_id": "meta/muse-ember-1.1",
     "gemini_model_id": "gemini-4-neon",
     "gemini_thinking_level": "low",
     "gemini_secret_name": "prod_gemini_api_key_research_papers",
