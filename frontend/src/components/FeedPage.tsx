@@ -10,7 +10,7 @@ import {
   addInterest,
   addPaperLink,
   backfillFeedFacts,
-  challengeFeedFact,
+  buildFactShareUrl,
   deleteInterest,
   getFeed,
   sendFactFeedback,
@@ -20,7 +20,9 @@ interface FeedPageProps {
   accessToken: string | null;
   cognitoReady: boolean;
   onOpenPaper: (paperId: string, initialPage?: number, initialQuote?: string) => void;
+  onOpenFact: (factId: string) => void;
   onAskAgentAboutFact: (fact: FeedFactCard) => void;
+  onChallengeFactInChat: (fact: FeedFactCard) => void;
   onRequireAuth?: () => void;
 }
 
@@ -307,7 +309,9 @@ export function FeedPage({
   accessToken,
   cognitoReady,
   onOpenPaper,
+  onOpenFact,
   onAskAgentAboutFact,
+  onChallengeFactInChat,
   onRequireAuth,
 }: FeedPageProps) {
   const isGuest = cognitoReady && !accessToken;
@@ -331,7 +335,7 @@ export function FeedPage({
   const [expandedMethods, setExpandedMethods] = useState<Record<string, boolean>>({});
   const [expandedChallenges, setExpandedChallenges] = useState<Record<string, boolean>>({});
   const [busyFactIds, setBusyFactIds] = useState<Record<string, boolean>>({});
-  const [challengingFactIds, setChallengingFactIds] = useState<Record<string, boolean>>({});
+  const [copiedFactIds, setCopiedFactIds] = useState<Record<string, boolean>>({});
   const [addingChallengerUrls, setAddingChallengerUrls] = useState<Record<string, boolean>>({});
   const [addedChallengerUrls, setAddedChallengerUrls] = useState<Record<string, string>>({});
 
@@ -512,42 +516,39 @@ export function FeedPage({
     }
   };
 
-  const handleChallengeFact = async (fact: FeedFactCard) => {
-    if (isGuest) {
-      onRequireAuth?.();
-      return;
-    }
-    setChallengingFactIds((prev) => ({ ...prev, [fact.fact_id]: true }));
-    setError(null);
+  const handleShareFact = async (fact: FeedFactCard) => {
+    const url = buildFactShareUrl(fact.fact_id);
+    let copied = false;
     try {
-      const res = await challengeFeedFact(fact.fact_id, accessToken, true);
-      if (res.fact) {
-        const updatedFact = res.fact;
-        setFeed((prev) => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            items: prev.items.map((item) =>
-              item.fact_id === fact.fact_id
-                ? {
-                    ...item,
-                    ...updatedFact,
-                    saved: item.saved,
-                    liked: item.liked,
-                    relevance_score: item.relevance_score,
-                    matched_interests: item.matched_interests,
-                    visual_image_url: item.visual_image_url,
-                  }
-                : item
-            ),
-          };
-        });
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(url);
+        copied = true;
       }
-      setExpandedChallenges((prev) => ({ ...prev, [fact.fact_id]: true }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not challenge this finding.");
-    } finally {
-      setChallengingFactIds((prev) => ({ ...prev, [fact.fact_id]: false }));
+    } catch {
+      // fall through to textarea copy fallback
+    }
+    if (!copied) {
+      try {
+        const el = document.createElement("textarea");
+        el.value = url;
+        el.setAttribute("readonly", "");
+        el.style.position = "fixed";
+        el.style.opacity = "0";
+        document.body.appendChild(el);
+        el.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(el);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedFactIds((prev) => ({ ...prev, [fact.fact_id]: true }));
+      window.setTimeout(() => {
+        setCopiedFactIds((prev) => ({ ...prev, [fact.fact_id]: false }));
+      }, 2200);
+    } else {
+      onOpenFact(fact.fact_id);
     }
   };
 
@@ -821,7 +822,7 @@ export function FeedPage({
                 const reconciledTakeaway = (fact.reconciled_takeaway ?? "").trim();
                 const framingKicker = formatFramingKicker(fact, Boolean(synthesis));
                 const isBusy = Boolean(busyFactIds[fact.fact_id]);
-                const isChallenging = Boolean(challengingFactIds[fact.fact_id]);
+                const isCopied = Boolean(copiedFactIds[fact.fact_id]);
                 const methodOpen = Boolean(expandedMethods[fact.fact_id]);
                 const quoteOpen = Boolean(expandedQuotes[fact.fact_id]);
                 const challengesOpen = Boolean(expandedChallenges[fact.fact_id]);
@@ -916,7 +917,19 @@ export function FeedPage({
                     <div className="simple-feed-headline-block">
                       {framingKicker && <p className="simple-feed-framing">{framingKicker}</p>}
                       <h3 className="simple-feed-claim">
-                        {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+                        <a
+                          href={`/facts/${encodeURIComponent(fact.fact_id)}`}
+                          className="simple-feed-claim-link"
+                          onClick={(e) => {
+                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                              return;
+                            }
+                            e.preventDefault();
+                            onOpenFact(fact.fact_id);
+                          }}
+                        >
+                          {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+                        </a>
                       </h3>
                     </div>
 
@@ -1191,17 +1204,20 @@ export function FeedPage({
                           <button
                             type="button"
                             className="simple-feed-action-btn"
-                            disabled={isChallenging}
-                            title="Stress-test this claim against library papers and external scholarly literature"
-                            onClick={() => void handleChallengeFact(fact)}
+                            title="Load this finding in Chat and search for counter-evidence"
+                            onClick={() => onChallengeFactInChat(fact)}
                           >
-                            {isChallenging
-                              ? "Challenging..."
-                              : challengeBadge
-                                ? "Re-check"
-                                : "Challenge"}
+                            Challenge
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className={`simple-feed-action-btn${isCopied ? " active" : ""}`}
+                          title="Copy shareable link to this finding and its studies"
+                          onClick={() => void handleShareFact(fact)}
+                        >
+                          {isCopied ? "Link copied" : "Share"}
+                        </button>
                         <button
                           type="button"
                           className={`simple-feed-action-btn${fact.saved ? " active" : ""}`}

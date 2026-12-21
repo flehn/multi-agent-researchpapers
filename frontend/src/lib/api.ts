@@ -321,6 +321,34 @@ export interface FeedResponse {
   has_more?: boolean;
 }
 
+export interface PublicStudySummary {
+  paper_id: string;
+  role: "primary" | "supporting" | "contradicting" | string;
+  title: string;
+  authors: string[];
+  journal: string;
+  publication_year?: number | null;
+  doi: string;
+  arxiv_id: string;
+  source_url: string;
+  page_count: number;
+  summary: string;
+  study_type: string;
+  sample_size: string;
+  main_approach: string;
+  key_findings: string[];
+  limitations: string[];
+  topics: string[];
+  citation_pages: number[];
+}
+
+export interface FactDetailResponse {
+  fact: FeedFactCard;
+  studies: PublicStudySummary[];
+  share_path: string;
+  og_image_path: string;
+}
+
 export interface BackfillFactsResult {
   papers_scanned: number;
   papers_processed: number;
@@ -2833,6 +2861,21 @@ export async function sendFactFeedback(
     },
     body
   );
+}
+
+export function buildFactShareUrl(factId: string): string {
+  const path = `/facts/${encodeURIComponent(factId)}`;
+  if (typeof window === "undefined") return path;
+  return `${window.location.origin}${path}`;
+}
+
+export async function getFactDetail(
+  factId: string,
+  token: string | null
+): Promise<FactDetailResponse> {
+  return tracedFetch<FactDetailResponse>(`/feed/${encodeURIComponent(factId)}`, {
+    headers: authHeaders(token),
+  });
 }
 
 export async function challengeFeedFact(

@@ -12,6 +12,7 @@ import { AdminPanel, AdminSection } from "./components/AdminPanel";
 import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
 import { AnswerView } from "./components/AnswerView";
 import { AuthMode, AuthView } from "./components/AuthView";
+import { FactDetailPage } from "./components/FactDetailPage";
 import { FeedPage } from "./components/FeedPage";
 import {
   IngestionJobState,
@@ -282,6 +283,7 @@ function applyStreamEventToMessage(msg: ChatMessage, ev: AgentStreamEvent): Chat
 type AppView =
   | "workspace"
   | "feed"
+  | "fact"
   | "papers"
   | "admin"
   | "profile"
@@ -307,6 +309,29 @@ function readInitialModelId(): string {
   return DEFAULT_MAIN_MODEL_ID;
 }
 
+function resolveFactIdFromLocation(): string | null {
+  const rawPath = window.location.pathname.replace(/\/+$/, "");
+  const pathMatch = /^\/facts\/([^/]+)$/i.exec(rawPath);
+  if (pathMatch && pathMatch[1]) {
+    try {
+      return decodeURIComponent(pathMatch[1]).trim() || null;
+    } catch {
+      return pathMatch[1].trim() || null;
+    }
+  }
+  const rawHash = window.location.hash.replace(/^#\/?/, "").replace(/\/+$/, "");
+  const hashMatch = /^facts\/([^/]+)$/i.exec(rawHash);
+  if (hashMatch && hashMatch[1]) {
+    try {
+      return decodeURIComponent(hashMatch[1]).trim() || null;
+    } catch {
+      return hashMatch[1].trim() || null;
+    }
+  }
+  const queryFact = new URLSearchParams(window.location.search).get("fact")?.trim();
+  return queryFact || null;
+}
+
 function resolveAdminSectionFromLocation(): AdminSection {
   const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
   const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
@@ -321,6 +346,9 @@ function resolveAdminSectionFromLocation(): AdminSection {
 }
 
 function resolveViewFromLocation(): AppView {
+  if (resolveFactIdFromLocation()) {
+    return "fact";
+  }
   const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
   const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
   const queryPage = new URLSearchParams(window.location.search).get("page")?.toLowerCase() ?? "";
@@ -507,6 +535,11 @@ function AuthGateCard({
 
 export function App() {
   const [view, setViewState] = useState<AppView>(() => resolveViewFromLocation());
+  const [activeFactId, setActiveFactId] = useState<string | null>(() =>
+    resolveFactIdFromLocation()
+  );
+  const [challengedFact, setChallengedFact] = useState<FeedFactCard | null>(null);
+  const returnFactIdRef = useRef<string | null>(null);
   const [selectedModelId, setSelectedModelIdState] = useState<string>(() => readInitialModelId());
   const setSelectedModelId = useCallback((nextModelId: string) => {
     setSelectedModelIdState(nextModelId);
@@ -536,20 +569,38 @@ export function App() {
   }, []);
   const setView = useCallback((next: AppView) => {
     setViewState(next);
-    const hashSegment =
-      next === "forgot_password" ? "forgot-password" : next === "workspace" ? "chat" : next;
-    const targetHash = next === "feed" ? "" : `#/${hashSegment}`;
-    if (window.location.hash !== targetHash) {
-      window.history.replaceState(
-        null,
-        "",
-        `${window.location.pathname}${window.location.search}${targetHash}`
-      );
+    if (next !== "fact") {
+      setActiveFactId(null);
+      const hashSegment =
+        next === "forgot_password" ? "forgot-password" : next === "workspace" ? "chat" : next;
+      const targetHash = next === "feed" ? "" : `#/${hashSegment}`;
+      const basePath = window.location.pathname.startsWith("/facts/")
+        ? "/"
+        : window.location.pathname;
+      const targetUrl = `${basePath}${window.location.search}${targetHash}`;
+      if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== targetUrl) {
+        window.history.replaceState(null, "", targetUrl);
+      }
     }
   }, []);
 
+  const openFactDetail = useCallback((factId: string) => {
+    const cleaned = factId.trim();
+    if (!cleaned) return;
+    setActiveFactId(cleaned);
+    setViewState("fact");
+    const targetPath = `/facts/${encodeURIComponent(cleaned)}`;
+    if (window.location.pathname !== targetPath || window.location.hash) {
+      window.history.pushState(null, "", targetPath);
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+
   useEffect(() => {
-    const onRouteChange = () => setViewState(resolveViewFromLocation());
+    const onRouteChange = () => {
+      setActiveFactId(resolveFactIdFromLocation());
+      setViewState(resolveViewFromLocation());
+    };
     window.addEventListener("hashchange", onRouteChange);
     window.addEventListener("popstate", onRouteChange);
     return () => {
@@ -728,6 +779,7 @@ export function App() {
     streamAbortRef.current?.abort();
     setMessages([]);
     setPendingImages([]);
+    setChallengedFact(null);
     setSessionNotebooks({});
     setSessionState({});
     setSessionStash({});
@@ -745,6 +797,7 @@ export function App() {
       streamAbortRef.current?.abort();
       setLoading(false);
       setError(null);
+      setChallengedFact(null);
       setLoadingChatId(targetSessionId);
       try {
         const detail = await getChat(targetSessionId, accessToken);
@@ -1242,12 +1295,14 @@ export function App() {
     questionText: string,
     attachedImages: PendingChatImage[] = [],
     paperIdsOverride?: string[],
-    metadata?: Record<string, unknown>
+    metadata?: Record<string, unknown>,
+    options?: { sessionIdOverride?: string; resetMessages?: boolean }
   ) {
     const trimmed = questionText.trim();
-    if ((!trimmed && attachedImages.length === 0) || loading) return;
+    if ((!trimmed && attachedImages.length === 0) || (loading && !options?.resetMessages)) return;
 
     const effectivePaperIds = paperIdsOverride ?? selectedPaperIds;
+    const effectiveSessionId = options?.sessionIdOverride ?? sessionId;
     const displayText =
       trimmed ||
       `Analyze ${attachedImages.length} attached image${attachedImages.length > 1 ? "s" : ""}`;
@@ -1256,12 +1311,13 @@ export function App() {
     setError(null);
     setPrompt("");
     setPendingImages([]);
+    if (options?.sessionIdOverride) {
+      setSessionId(options.sessionIdOverride);
+    }
 
     const userMsgId = crypto.randomUUID();
     const assistantMsgId = crypto.randomUUID();
-
-    setMessages((prev) => [
-      ...prev,
+    const nextPair: ChatMessage[] = [
       {
         id: userMsgId,
         role: "user",
@@ -1277,13 +1333,17 @@ export function App() {
         content: "",
         structuredAnswer: null,
         activity: {
-          statusMessage: "Connecting to research agent...",
+          statusMessage: metadata?.challenge_mode
+            ? "Searching library and external literature for counter-evidence..."
+            : "Connecting to research agent...",
           thinkingText: "",
           tools: [],
           streaming: true,
         },
       },
-    ]);
+    ];
+
+    setMessages((prev) => (options?.resetMessages ? nextPair : [...prev, ...nextPair]));
     setLoading(true);
 
     const controller = new AbortController();
@@ -1292,7 +1352,7 @@ export function App() {
     try {
       const data = await askPapersStream({
         prompt: trimmed,
-        sessionId,
+        sessionId: effectiveSessionId,
         paperIds: effectivePaperIds,
         modelId: selectedModelId,
         deepMode,
@@ -1385,10 +1445,59 @@ export function App() {
     await submitQuestion(prompt, pendingImages);
   }
 
+  function handleChallengeFactInChat(fact: FeedFactCard) {
+    const authConfigured = cognitoReady || isDirectCognitoConfigured();
+    if (authConfigured && !accessToken) {
+      returnFactIdRef.current = fact.fact_id;
+      setView("login");
+      return;
+    }
+    streamAbortRef.current?.abort();
+    const freshSessionId = crypto.randomUUID();
+    setSessionNotebooks({});
+    setSessionState({});
+    setSessionStash({});
+    setLiveContextBudget(null);
+    setLiveGoalCompletion(null);
+    setSelectedPaperIds([]);
+    setChallengedFact(fact);
+    setView("workspace");
+
+    const contextParts = [
+      fact.paper_title ? `Source study: "${fact.paper_title}"` : "",
+      fact.study_design_label ? `Study design: ${fact.study_design_label}` : "",
+      fact.sample_size ? `Sample size: ${fact.sample_size}` : "",
+      fact.key_caveat ? `Noted caveat: ${fact.key_caveat}` : "",
+    ].filter(Boolean);
+
+    const challengePrompt =
+      `Challenge this research finding and actively search for counter-evidence, contradicting studies, failed replications, methodological critiques, and boundary conditions across both our paper library and external scholarly literature:\n\n` +
+      `"${fact.claim_text}"` +
+      (contextParts.length > 0 ? `\n\n(${contextParts.join(" · ")})` : "");
+
+    void submitQuestion(
+      challengePrompt,
+      [],
+      [],
+      {
+        challenge_mode: true,
+        challenge_fact_id: fact.fact_id,
+        search_mode: "academic",
+      },
+      { sessionIdOverride: freshSessionId, resetMessages: true }
+    );
+  }
+
   function handleAuthenticated(token: string) {
     setAccessToken(token);
     setError(null);
-    setView("feed");
+    const returnFactId = returnFactIdRef.current;
+    returnFactIdRef.current = null;
+    if (returnFactId) {
+      openFactDetail(returnFactId);
+    } else {
+      setView("feed");
+    }
     void refreshPapers(token);
     void refreshChats(token);
   }
@@ -1639,11 +1748,44 @@ export function App() {
           onSectionChange={(sec) => setAdminSection(sec)}
           onOpenPaper={(pid) => openPaperAtPage(pid)}
         />
+      ) : view === "fact" && activeFactId ? (
+        <FactDetailPage
+          factId={activeFactId}
+          accessToken={accessToken}
+          cognitoReady={cognitoReady}
+          onBackToFeed={() => setView("feed")}
+          onRequireAuth={() => {
+            returnFactIdRef.current = activeFactId;
+            setView("login");
+          }}
+          onOpenPaper={(pid, page, quote) => {
+            if (isGuest) {
+              returnFactIdRef.current = activeFactId;
+              setView("login");
+              return;
+            }
+            openPaperAtPage(pid, page, quote);
+          }}
+          onAskAgentAboutFact={(fact: FeedFactCard) => {
+            if (isGuest) {
+              returnFactIdRef.current = fact.fact_id;
+              setView("login");
+              return;
+            }
+            setChallengedFact(null);
+            setSelectedPaperIds([fact.paper_id]);
+            setView("workspace");
+            const deepDivePrompt = `Explain this finding from "${fact.paper_title}" in plain English, including the methodology, strength of evidence, and practical limitations: "${fact.claim_text}"`;
+            void submitQuestion(deepDivePrompt, [], [fact.paper_id]);
+          }}
+          onChallengeFactInChat={handleChallengeFactInChat}
+        />
       ) : view === "feed" || view === "admin" ? (
         <FeedPage
           accessToken={accessToken}
           cognitoReady={cognitoReady}
           onRequireAuth={() => setView("login")}
+          onOpenFact={openFactDetail}
           onOpenPaper={(pid, page, quote) => {
             if (isGuest) {
               setView("login");
@@ -1656,11 +1798,13 @@ export function App() {
               setView("login");
               return;
             }
+            setChallengedFact(null);
             setSelectedPaperIds([fact.paper_id]);
             setView("workspace");
             const deepDivePrompt = `Explain this finding from "${fact.paper_title}" in plain English, including the methodology, strength of evidence, and practical limitations: "${fact.claim_text}"`;
             void submitQuestion(deepDivePrompt, [], [fact.paper_id]);
           }}
+          onChallengeFactInChat={handleChallengeFactInChat}
         />
       ) : view === "papers" ? (
         isGuest ? (
@@ -1926,6 +2070,43 @@ export function App() {
                 </button>
               </div>
             </div>
+
+            {challengedFact && (
+              <div
+                className="chat-challenged-fact-banner"
+                role="region"
+                aria-label="Challenged finding"
+              >
+                <div className="chat-challenged-fact-body">
+                  <span className="chat-challenged-fact-kicker">
+                    Challenging finding · Searching for counter-evidence
+                  </span>
+                  <p className="chat-challenged-fact-claim">“{challengedFact.claim_text}”</p>
+                  {challengedFact.paper_title && (
+                    <span className="chat-challenged-fact-source">
+                      Source: {challengedFact.paper_title}
+                    </span>
+                  )}
+                </div>
+                <div className="chat-challenged-fact-actions">
+                  <button
+                    type="button"
+                    className="btn secondary btn-sm"
+                    onClick={() => openFactDetail(challengedFact.fact_id)}
+                  >
+                    View finding
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Dismiss challenged finding banner"
+                    onClick={() => setChallengedFact(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div
               ref={messagesContainerRef}
