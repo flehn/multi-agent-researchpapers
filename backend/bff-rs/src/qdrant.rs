@@ -16,7 +16,7 @@ use crate::error::{ApiError, ApiResult};
 pub const SPARSE_HASH_SPACE: u32 = 1 << 20; // 1_048_576
 const RRF_K: f64 = 60.0;
 
-/// Exact 69 stopwords matching paper_core/bm25.py:12-84.
+/// Keep the tokenizer and the admin overview aligned with paper_core.bm25.
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "can", "could", "did", "do",
     "does", "for", "from", "had", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its",
@@ -36,7 +36,22 @@ fn token_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[a-z0-9]+(?:[.\-][a-z0-9]+)*").unwrap())
 }
 
-/// Exact tokenization matching `paper_core.bm25.tokenize` (bm25.py:90-100).
+/// Report the tokenizer used by this server so the UI needs no analyzer defaults.
+pub(crate) fn sparse_index_parameters() -> Value {
+    json!({
+        "idf_formula": "Qdrant server-side IDF modifier on hashed sparse buckets",
+        "score_formula": "Sparse dot product with IDF weighting",
+        "analyzer": "BLAKE2b hashed sparse indices",
+        "tokenizer_regex": token_re().as_str(),
+        "fields": "chunk content",
+        "stopword_count": STOPWORDS.len(),
+        // Mirror the sample size in paper_core.rag_evals.
+        "stopwords_sample": &STOPWORDS[..STOPWORDS.len().min(25)],
+        "hybrid_mode": format!("Dense and sparse Qdrant results combined by RRF (k={RRF_K})"),
+    })
+}
+
+/// Tokenization matching `paper_core.bm25.tokenize`.
 pub fn tokenize_with_breakdown(text: &str) -> (Vec<String>, usize, Vec<String>, Vec<String>) {
     let lower = text.to_lowercase();
     let sw = stopword_set();
@@ -805,5 +820,23 @@ impl QdrantHybridClient {
             "rrf_results": rrf_json,
             "reranked_results": final_results,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reported_stopwords_match_the_live_tokenizer() {
+        let params = sparse_index_parameters();
+        let sample = params["stopwords_sample"].as_array().unwrap();
+        assert!(!sample.is_empty());
+        assert_eq!(params["stopword_count"], stopword_set().len());
+        for word in sample {
+            let (tokens, _, removed, _) = tokenize_with_breakdown(word.as_str().unwrap());
+            assert!(tokens.is_empty());
+            assert_eq!(removed, [word.as_str().unwrap()]);
+        }
     }
 }
