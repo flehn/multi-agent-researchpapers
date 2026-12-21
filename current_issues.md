@@ -26,11 +26,10 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 
 ## Open Issues
 
-### ISS-20261221-agentcore-runtime-init-timeout — Batch worker `cross_paper_synthesis` fails with AgentCore 120s runtime initialization timeout
-- **Severity:** P1
+### ISS-20261221-gemini-decision-timeouts — `gemini-decision-2` calls routinely time out and slow background jobs
+- **Severity:** P2
 - **Status:** open
 - **Area:** agent
-- **Found:** 2026-12-21 (observed in prod CloudWatch logs at `10:34:44Z`, `10:45:02Z`, `10:45:31Z`, `10:45:36Z`, `10:49:20Z`; commit `977dde0`, antigravity)
-- **Symptoms & evidence:** `/aws/lambda/paper-qa-prod-batch-ingestion-worker` logs repeated errors in `backend/worker/ingestion_worker.py` (`_process_cross_paper_synthesis_record`, line 943): `botocore.errorfactory.RuntimeClientError: An error occurred (RuntimeClientError) when calling the InvokeAgentRuntime operation: Runtime initialization time exceeded. Please make sure that initialization completes in 120s.` (seen on `paper_id=97c2af611dd1`, `b8b146e4449e`, `b9003523cf92`, `cbebc34a3c6e`, `2c80b2976cbc`). Pre-existing before `b7fb3db`/`977dde0`.
-- **Next steps / hypotheses:** Inspect `/aws/bedrock-agentcore/runtimes/paper_qa_prod_runtime-B4s3gS6aak-DEFAULT` startup logs around `10:32Z–10:50Z` and check `backend/agent/app/main.py` startup / lifespan work (unverified hypothesis: cold-start container boot, model/MCP initialization, or `/ping` readiness is exceeding AgentCore's 120s init limit under concurrent worker sessions). Check SQS DLQ depth for retried `cross_paper_synthesis` messages.
-
+- **Found:** 2026-12-21 (prod CloudWatch, 18:19Z–21:49Z)
+- **Symptoms & evidence:** AgentCore runtime logs show 739 `Gemini decision model 'gemini-decision-2' failed (TimeoutError: ); falling back to 'typesafe/jev-1.16'` warnings in 3.5 h, about 10 per `cross_paper_synthesis` run. `_create_decision_with_model` waits up to 10 s for Gemini before each fallback; those runs average 142 s.
+- **Next steps / hypotheses:** Check whether any Gemini decision calls succeed in prod, then fix the cause (unverified: quota, latency or payload size) or skip Gemini for a cooldown after consecutive timeouts.
