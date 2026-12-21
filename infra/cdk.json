@@ -38,6 +38,11 @@
     "crawl_max_active_jobs": 2,
     "auth_callback_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"],
     "auth_logout_urls": ["https://d2ul6zs0y8ad0a.cloudfront.net", "https://localhost:5173"],
-    "agent_changelog_writer_principals": ["user/antigravity-agent-access"]
+    "agent_changelog_writer_principals": ["user/antigravity-agent-access"],
+    "gemini_secret_name": "prod_gemini_api_key_research_papers",
+    "nemotron_embed_url": "https://openrouter.ai/api/v1/embeddings",
+    "nemotron_embed_model": "nvidia/nemotron-3.5-embed-1b",
+    "nemotron_secret_name": "prod_openrouter_api_key_research_papers",
+    "retrieval_mode": "hybrid"
   }
 }
