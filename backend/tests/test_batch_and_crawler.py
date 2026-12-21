@@ -887,6 +887,37 @@ def test_worker_retries_synthesis_when_agentcore_session_is_lost(
     assert result == {"batchItemFailures": expected}
 
 
+def test_worker_never_reinvokes_agentcore_after_a_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client-side retry would start the same long job twice."""
+    from botocore.exceptions import ReadTimeoutError
+    from botocore.httpsession import URLLib3Session
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    worker = load_worker_module()
+    monkeypatch.setattr(worker, "_AGENTCORE_CLIENT", None)
+    client = worker._get_agentcore_client("eu-north-1")
+    sends = 0
+
+    def time_out(_self: Any, request: Any) -> Any:
+        nonlocal sends
+        sends += 1
+        raise ReadTimeoutError(endpoint_url=request.url)
+
+    monkeypatch.setattr(URLLib3Session, "send", time_out)
+    with pytest.raises(ReadTimeoutError) as excinfo:
+        client.invoke_agent_runtime(
+            agentRuntimeArn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/x-abcdefghij",
+            runtimeSessionId="s" * 40,
+            payload=b"{}",
+        )
+    assert sends == 1
+    assert worker._is_transient_exception(excinfo.value)
+    assert client.meta.config.read_timeout < 300  # Lambda timeout
+
+
 def test_reference_extraction_and_crawl_caps_support_200_refs() -> None:
     from app.agents.reference_crawler_agent import _merge_and_dedup_candidates
     from app.main import InvocationRequest

@@ -96,7 +96,11 @@ def _get_agentcore_client(region: str) -> Any:
         _AGENTCORE_CLIENT = boto3.client(
             "bedrock-agentcore",
             region_name=region,
-            config=BotoConfig(read_timeout=240, connect_timeout=10, retries={"max_attempts": 1}),
+            # No client retries: after a read timeout the job is still running, so a retry starts it
+            # twice and overruns the 300 s Lambda timeout. SQS redelivers failed jobs instead.
+            config=BotoConfig(
+                read_timeout=280, connect_timeout=10, retries={"total_max_attempts": 1}
+            ),
         )
     return _AGENTCORE_CLIENT
 
