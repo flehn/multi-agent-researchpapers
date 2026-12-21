@@ -20,6 +20,25 @@ from constructs import Construct
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DOCKER_CONTEXT = REPO_ROOT / "backend"
 
+# SPA Content-Security-Policy (sent report-only for now). Scripts only from our origin;
+# inline styles are needed for React style props and KaTeX; Google Fonts serves CSS/fonts;
+# amazonaws.com / amazoncognito.com cover Cognito sign-in and presigned S3 uploads;
+# images may come from paper sites over HTTPS.
+SPA_CONTENT_SECURITY_POLICY = "; ".join(
+    [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "img-src 'self' data: blob: https:",
+        "font-src 'self' data: https://fonts.gstatic.com",
+        "connect-src 'self' https://*.amazonaws.com https://*.amazoncognito.com",
+        "form-action 'self' https://*.amazoncognito.com",
+        "frame-ancestors 'self'",
+        "base-uri 'self'",
+        "object-src 'none'",
+    ]
+)
+
 
 def _parse_ecr_image_uri(image_uri: str) -> tuple[str, str]:
     """Extract (repository_name, tag_or_digest) from an ECR URI."""
@@ -489,6 +508,40 @@ class EdgeStack(Stack):
             ),
         )
 
+        # Same headers as the managed SECURITY_HEADERS policy, plus a report-only CSP: browsers
+        # log violations to the console without blocking anything. Switch it to an enforced
+        # content_security_policy once the console shows no violations in normal use.
+        spa_headers_policy = cloudfront.ResponseHeadersPolicy(
+            self,
+            "SpaSecurityHeadersPolicy",
+            response_headers_policy_name=f"{config.prefix}-spa-security-headers"[:128],
+            security_headers_behavior=cloudfront.ResponseSecurityHeadersBehavior(
+                strict_transport_security=cloudfront.ResponseHeadersStrictTransportSecurity(
+                    access_control_max_age=Duration.days(365), override=False
+                ),
+                content_type_options=cloudfront.ResponseHeadersContentTypeOptions(override=False),
+                frame_options=cloudfront.ResponseHeadersFrameOptions(
+                    frame_option=cloudfront.HeadersFrameOption.SAMEORIGIN, override=False
+                ),
+                referrer_policy=cloudfront.ResponseHeadersReferrerPolicy(
+                    referrer_policy=cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
+                    override=False,
+                ),
+                xss_protection=cloudfront.ResponseHeadersXSSProtection(
+                    protection=True, mode_block=True, override=False
+                ),
+            ),
+            custom_headers_behavior=cloudfront.ResponseCustomHeadersBehavior(
+                custom_headers=[
+                    cloudfront.ResponseCustomHeader(
+                        header="Content-Security-Policy-Report-Only",
+                        value=SPA_CONTENT_SECURITY_POLICY,
+                        override=False,
+                    )
+                ]
+            ),
+        )
+
         self.distribution = cloudfront.Distribution(
             self,
             "FrontendDistribution",
@@ -497,7 +550,7 @@ class EdgeStack(Stack):
             default_behavior=cloudfront.BehaviorOptions(
                 origin=origins.S3BucketOrigin.with_origin_access_control(self.site_bucket),
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                response_headers_policy=cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+                response_headers_policy=spa_headers_policy,
                 cache_policy=cloudfront.CachePolicy.CACHING_OPTIMIZED,
                 function_associations=[
                     cloudfront.FunctionAssociation(

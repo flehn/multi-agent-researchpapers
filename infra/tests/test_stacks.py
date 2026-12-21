@@ -243,6 +243,22 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 0)
     edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
     edge_tpl.resource_count_is("AWS::Lambda::Url", 1)
+    edge_tpl.has_resource_properties(
+        "AWS::CloudFront::ResponseHeadersPolicy",
+        {
+            "ResponseHeadersPolicyConfig": Match.object_like(
+                {
+                    "CustomHeadersConfig": {
+                        "Items": [
+                            Match.object_like(
+                                {"Header": "Content-Security-Policy-Report-Only"}
+                            )
+                        ]
+                    }
+                }
+            )
+        },
+    )
 
     # Origin-verify secret lives in Secrets Manager; CloudFront gets a dynamic reference and the
     # Lambda gets only the ARN, never the value. Default rollout mode is "report".
