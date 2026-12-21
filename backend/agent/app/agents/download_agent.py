@@ -344,6 +344,21 @@ async def run_paper_download_agent(
     )
     if existing is not None:
         updated_meta = await paper_store.aadd_owner_if_missing(existing.paper_id, user_id) or existing
+        backfilled_visuals = 0
+        backfill_fn = getattr(paper_store, "abackfill_html_visuals", None)
+        if (
+            callable(backfill_fn)
+            and updated_meta.content_type == "text/html"
+            and updated_meta.visual_asset_count == 0
+        ):
+            try:
+                backfilled_visuals = int(
+                    await backfill_fn(updated_meta.paper_id, on_progress=on_progress)
+                )
+                if backfilled_visuals > 0:
+                    updated_meta = await paper_store.aget_meta(updated_meta.paper_id) or updated_meta
+            except Exception:
+                backfilled_visuals = 0
         if parent_wm is not None:
             parent_saved = list(parent_wm.get("saved_paper_ids") or [])
             if updated_meta.paper_id not in parent_saved:
@@ -358,13 +373,16 @@ async def run_paper_download_agent(
                 doi=updated_meta.doi,
                 status="already_exists",
                 paper_id=updated_meta.paper_id,
+                backfilled_visuals=backfilled_visuals,
             )
+        suffix = (
+            f" — extracted & indexed {backfilled_visuals} embedded figures."
+            if backfilled_visuals > 0
+            else " — skipped re-downloading."
+        )
         return DownloadAgentResult(
             status="saved",
-            message=(
-                f"Already in library: '{updated_meta.title}' ({updated_meta.paper_id}) "
-                "— skipped re-downloading."
-            ),
+            message=f"Already in library: '{updated_meta.title}' ({updated_meta.paper_id}){suffix}",
             saved_paper_ids=[updated_meta.paper_id],
             resolved_url=updated_meta.source_ref or url or None,
             method="existing",

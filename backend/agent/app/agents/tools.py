@@ -782,6 +782,21 @@ def build_ingestion_tools(
             existing = await store.afind_existing_paper(doi=doi, url=cleaned_url, title=title)
             if existing is not None:
                 updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
+                backfilled_visuals = 0
+                backfill_fn = getattr(store, "abackfill_html_visuals", None)
+                if (
+                    callable(backfill_fn)
+                    and updated_meta.content_type == "text/html"
+                    and updated_meta.visual_asset_count == 0
+                ):
+                    try:
+                        backfilled_visuals = int(
+                            await backfill_fn(updated_meta.paper_id, on_progress=on_progress)
+                        )
+                        if backfilled_visuals > 0:
+                            updated_meta = await store.aget_meta(updated_meta.paper_id) or updated_meta
+                    except Exception:
+                        backfilled_visuals = 0
                 saved_ids = list(wm.get("saved_paper_ids") or [])
                 if updated_meta.paper_id not in saved_ids:
                     saved_ids.append(updated_meta.paper_id)
@@ -795,6 +810,7 @@ def build_ingestion_tools(
                     doi=doi or updated_meta.doi,
                     already_exists=True,
                     paper_id=updated_meta.paper_id,
+                    backfilled_visuals=backfilled_visuals,
                 )
                 return {
                     "status": "success",
@@ -808,9 +824,15 @@ def build_ingestion_tools(
                                     "title": updated_meta.title,
                                     "doi": updated_meta.doi,
                                     "arxiv_id": updated_meta.arxiv_id,
+                                    "visual_asset_count": updated_meta.visual_asset_count,
+                                    "backfilled_visuals": backfilled_visuals,
                                     "message": (
                                         f"Paper '{updated_meta.title}' ({updated_meta.paper_id}) is already in the "
-                                        "Knowledge Base; skipped re-downloading and re-indexing."
+                                        + (
+                                            f"Knowledge Base; extracted & indexed {backfilled_visuals} embedded figures."
+                                            if backfilled_visuals > 0
+                                            else "Knowledge Base; skipped re-downloading and re-indexing."
+                                        )
                                     ),
                                 }
                             )
@@ -1035,6 +1057,26 @@ def build_ingestion_tools(
         )
         if existing is not None:
             updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
+            backfilled_visuals = 0
+            backfill_fn = getattr(store, "abackfill_html_visuals", None)
+            if (
+                callable(backfill_fn)
+                and updated_meta.content_type == "text/html"
+                and updated_meta.visual_asset_count == 0
+                and entry.get("raw_bytes")
+            ):
+                try:
+                    backfilled_visuals = int(
+                        await backfill_fn(
+                            updated_meta.paper_id,
+                            raw_bytes=entry.get("raw_bytes"),
+                            on_progress=on_progress,
+                        )
+                    )
+                    if backfilled_visuals > 0:
+                        updated_meta = await store.aget_meta(updated_meta.paper_id) or updated_meta
+                except Exception:
+                    backfilled_visuals = 0
             saved_ids = list(wm.get("saved_paper_ids") or [])
             if updated_meta.paper_id not in saved_ids:
                 saved_ids.append(updated_meta.paper_id)
@@ -1050,19 +1092,23 @@ def build_ingestion_tools(
                 paper_key=resolved_key,
                 title=updated_meta.title,
                 already_exists=True,
-                skipped_reindex=True,
+                skipped_reindex=backfilled_visuals == 0,
+                visual_assets=updated_meta.visual_asset_count,
+                backfilled_visuals=backfilled_visuals,
                 storage="strands-dynamodb-storage",
             )
             return json.dumps(
                 {
                     "saved": True,
                     "already_exists": True,
-                    "skipped_reindex": True,
+                    "skipped_reindex": backfilled_visuals == 0,
+                    "backfilled_visuals": backfilled_visuals,
                     "paper_key": resolved_key,
                     "paper_id": updated_meta.paper_id,
                     "title": updated_meta.title,
                     "doi": updated_meta.doi,
                     "page_count": updated_meta.page_count,
+                    "visual_asset_count": updated_meta.visual_asset_count,
                 }
             )
 

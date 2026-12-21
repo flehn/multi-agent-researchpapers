@@ -336,3 +336,76 @@ async def test_html_visual_extraction_failure_fails_open(
     assert saved.metadata.paper_id == doc.metadata.paper_id
     assert saved.visual_assets == []
     assert saved.metadata.visual_asset_count == 0
+
+
+@pytest.mark.asyncio
+async def test_backfill_html_visuals_upgrades_legacy_zero_visual_html_paper_in_place(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy zero-visual HTML papers upgrade in place (same paper_id & owners) and remain idempotent."""
+    import paper_core.dynamodb_store as ddb_store_mod
+
+    diagram = _make_image_bytes(500, 320, fmt="WEBP", color=(60, 140, 210))
+    html_bytes = b"""
+    <html><body><article>
+      <h1>Legacy HTML Article</h1>
+      <p>Stored before HTML visual extraction existed.</p>
+      <figure>
+        <img src="https://assets.example.org/legacy-fig.webp" />
+        <figcaption>Figure 1: Backfilled diagram from stored raw HTML.</figcaption>
+      </figure>
+    </article></body></html>
+    """
+
+    # Simulate legacy ingestion where no visuals were extracted on initial save.
+    async def _empty_extract(*_args: Any, **_kwargs: Any) -> tuple[list[Any], dict[int, Any]]:
+        return [], {}
+
+    monkeypatch.setattr(ddb_store_mod, "extract_html_visual_assets_and_blocks", _empty_extract)
+
+    embedder = _SpyMultimodalEmbedder(dimensions=128)
+    store = create_local_dynamodb_paper_store(tmp_path, embedder=embedder, dimensions=128)
+    doc = parse_paper_bytes(
+        html_bytes,
+        filename="legacy.html",
+        source_type="link",
+        source_ref="https://research.example.org/legacy-article",
+        content_type="text/html",
+    )
+    doc.metadata.added_by_user_ids = ["original-owner-123"]
+    saved = await store.asave(doc, raw_bytes=html_bytes, raw_filename="legacy.html")
+    assert saved.metadata.visual_asset_count == 0
+    assert saved.visual_assets == []
+
+    # Now enable the offline HTML extractor and backfill using the already-stored raw HTML bytes.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("legacy-fig.webp"):
+            return httpx.Response(200, content=diagram, headers={"content-type": "image/webp"})
+        return httpx.Response(404)
+
+    async def _offline_extract(*args: Any, **kwargs: Any) -> Any:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await extract_html_visual_assets_and_blocks(
+                *args,
+                http_client=client,
+                dns_resolver=lambda _host: ["93.184.216.34"],
+                **kwargs,
+            )
+
+    monkeypatch.setattr(ddb_store_mod, "extract_html_visual_assets_and_blocks", _offline_extract)
+
+    added = await store.abackfill_html_visuals(saved.metadata.paper_id)
+    assert added == 1
+
+    upgraded = await store.aget(saved.metadata.paper_id)
+    assert upgraded is not None
+    assert upgraded.metadata.paper_id == saved.metadata.paper_id
+    assert upgraded.metadata.added_by_user_ids == ["original-owner-123"]
+    assert upgraded.metadata.visual_asset_count == 1
+    assert len(upgraded.visual_assets) == 1
+    assert len(embedder.multimodal_calls) == 1
+
+    # Second call is a no-op (idempotent once visuals exist).
+    assert await store.abackfill_html_visuals(saved.metadata.paper_id) == 0
+

@@ -1730,6 +1730,45 @@ class DynamoDBPaperStore(PaperStore):
             meta.visual_asset_count = len(stored_assets)
         return by_id
 
+    async def abackfill_html_visuals(
+        self,
+        paper_id: str,
+        *,
+        raw_bytes: bytes | None = None,
+        on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None = None,
+    ) -> int:
+        """Upgrade a legacy zero-visual HTML paper in place while preserving paper_id and owners."""
+        doc = await self.aget(paper_id)
+        if doc is None:
+            return 0
+        meta = doc.metadata
+        if meta.content_type != "text/html" or meta.visual_asset_count > 0:
+            return 0
+
+        html_bytes = raw_bytes if raw_bytes else await self.aget_raw_bytes(paper_id)
+        if not html_bytes:
+            return 0
+
+        visual_bytes_by_id = await self._persist_visual_assets(doc, raw_bytes=html_bytes)
+        if not visual_bytes_by_id:
+            return 0
+
+        await self._index_paper_vectors(
+            doc,
+            raw_bytes=html_bytes,
+            visual_bytes_by_id=visual_bytes_by_id,
+            on_progress=on_progress,
+        )
+        await self.catalog_storage.write(
+            self._doc_key(meta.paper_id),
+            doc.model_dump_json().encode("utf-8"),
+        )
+        await self.catalog_storage.write(
+            self._meta_key(meta.paper_id),
+            meta.model_dump_json().encode("utf-8"),
+        )
+        return len(visual_bytes_by_id)
+
     async def aget_visual_bytes(self, paper_id: str, asset_id: str) -> tuple[bytes, str] | None:
         """Retrieve raw PNG/JPEG bytes and MIME type for an extracted paper figure/graph."""
         data = await self.catalog_storage.read(self._visual_key(paper_id, asset_id))
