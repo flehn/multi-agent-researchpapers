@@ -52,7 +52,8 @@ Run the checks for every area you touched. CI runs the same gates and will block
 | Retrieval, chunking, embedder, reranker, search engine, `dynamodb_store.py` | `make eval-retrieval` and `make bench-latency` (p95 < 100 ms) |
 | `decisions.py`, routing, gatekeeper, claim verification | `make eval-decisions` |
 | Agent prompts, tools, skills, `orchestrator.py` | `make eval-agent` |
-| `frontend/` | `cd frontend && npm run build` (runs `tsc`, so type errors fail) |
+| `frontend/` | `cd frontend && npm run build && npm test` (`build` runs `tsc`, so type errors fail; tests live in `src/**/__tests__/`) |
+| `backend/bff-rs/` | `cargo clippy --manifest-path backend/bff-rs/Cargo.toml --all-targets -- -D warnings` and `cargo test --manifest-path backend/bff-rs/Cargo.toml` |
 | `infra/` | `make test` (includes `infra/tests/test_stacks.py`) and `make synth` |
 
 Ruff config: `py312`, line length 100, rules `E,F,I,UP,B,SIM`. Fix lint; don't add `noqa` to silence real issues.
