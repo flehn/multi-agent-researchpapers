@@ -1770,6 +1770,57 @@ class DynamoDBPaperStore(PaperStore):
         )
         return len(visual_bytes_by_id)
 
+    async def abackfill_pdf_visuals(
+        self,
+        paper_id: str,
+        *,
+        raw_bytes: bytes | None = None,
+        on_progress: Callable[[str, str, int | None], Awaitable[None] | None] | None = None,
+    ) -> int:
+        """Re-extract PDF visual assets in place when a legacy paper holds uncropped ``pN_fig_*`` assets.
+
+        Legacy Pass 3 generated unindexed ``p{page}_fig_{8hex}`` asset IDs using a global drawing
+        union that often captured whole pages. Clustered extraction emits indexed
+        ``p{page}_fig{idx}_{8hex}`` IDs, so this method upgrades legacy PDFs once and becomes a
+        no-op on subsequent deduplication hits.
+        """
+        doc = await self.aget(paper_id)
+        if doc is None:
+            return 0
+        meta = doc.metadata
+        if not meta.has_raw_pdf:
+            return 0
+        has_legacy_figure_page = any(
+            a.kind == "figure_page" and bool(re.match(r"^p\d+_fig_[0-9a-f]{8}$", a.asset_id))
+            for a in (doc.visual_assets or [])
+        )
+        if not has_legacy_figure_page:
+            return 0
+
+        pdf_bytes = raw_bytes if raw_bytes else await self.aget_raw_bytes(paper_id)
+        if not pdf_bytes:
+            return 0
+
+        visual_bytes_by_id = await self._persist_visual_assets(doc, raw_bytes=pdf_bytes)
+        if not visual_bytes_by_id:
+            return 0
+
+        await self._index_paper_vectors(
+            doc,
+            raw_bytes=pdf_bytes,
+            visual_bytes_by_id=visual_bytes_by_id,
+            on_progress=on_progress,
+        )
+        await self.catalog_storage.write(
+            self._doc_key(meta.paper_id),
+            doc.model_dump_json().encode("utf-8"),
+        )
+        await self.catalog_storage.write(
+            self._meta_key(meta.paper_id),
+            meta.model_dump_json().encode("utf-8"),
+        )
+        return len(visual_bytes_by_id)
+
     async def aget_visual_bytes(self, paper_id: str, asset_id: str) -> tuple[bytes, str] | None:
         """Retrieve raw PNG/JPEG bytes and MIME type for an extracted paper figure/graph."""
         data = await self.catalog_storage.read(self._visual_key(paper_id, asset_id))

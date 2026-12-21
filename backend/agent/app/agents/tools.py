@@ -783,12 +783,13 @@ def build_ingestion_tools(
             if existing is not None:
                 updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
                 backfilled_visuals = 0
-                backfill_fn = getattr(store, "abackfill_html_visuals", None)
-                if (
-                    callable(backfill_fn)
-                    and updated_meta.content_type == "text/html"
-                    and updated_meta.visual_asset_count == 0
-                ):
+                if updated_meta.content_type == "text/html" and updated_meta.visual_asset_count == 0:
+                    backfill_fn = getattr(store, "abackfill_html_visuals", None)
+                elif updated_meta.has_raw_pdf:
+                    backfill_fn = getattr(store, "abackfill_pdf_visuals", None)
+                else:
+                    backfill_fn = None
+                if callable(backfill_fn):
                     try:
                         backfilled_visuals = int(
                             await backfill_fn(updated_meta.paper_id, on_progress=on_progress)
@@ -1058,13 +1059,17 @@ def build_ingestion_tools(
         if existing is not None:
             updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
             backfilled_visuals = 0
-            backfill_fn = getattr(store, "abackfill_html_visuals", None)
             if (
-                callable(backfill_fn)
-                and updated_meta.content_type == "text/html"
+                updated_meta.content_type == "text/html"
                 and updated_meta.visual_asset_count == 0
                 and entry.get("raw_bytes")
             ):
+                backfill_fn = getattr(store, "abackfill_html_visuals", None)
+            elif updated_meta.has_raw_pdf:
+                backfill_fn = getattr(store, "abackfill_pdf_visuals", None)
+            else:
+                backfill_fn = None
+            if callable(backfill_fn):
                 try:
                     backfilled_visuals = int(
                         await backfill_fn(

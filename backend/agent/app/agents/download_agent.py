@@ -361,12 +361,13 @@ async def run_paper_download_agent(
     if existing is not None:
         updated_meta = await paper_store.aadd_owner_if_missing(existing.paper_id, user_id) or existing
         backfilled_visuals = 0
-        backfill_fn = getattr(paper_store, "abackfill_html_visuals", None)
-        if (
-            callable(backfill_fn)
-            and updated_meta.content_type == "text/html"
-            and updated_meta.visual_asset_count == 0
-        ):
+        if updated_meta.content_type == "text/html" and updated_meta.visual_asset_count == 0:
+            backfill_fn = getattr(paper_store, "abackfill_html_visuals", None)
+        elif updated_meta.has_raw_pdf:
+            backfill_fn = getattr(paper_store, "abackfill_pdf_visuals", None)
+        else:
+            backfill_fn = None
+        if callable(backfill_fn):
             try:
                 backfilled_visuals = int(
                     await backfill_fn(updated_meta.paper_id, on_progress=on_progress)
