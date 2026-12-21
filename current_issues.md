@@ -33,3 +33,35 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-21 (3,546 failures in prod CloudWatch, 07:00Z–22:00Z)
 - **Symptoms & evidence:** `POST /v1beta/decisions` returns 429 "Your project has exceeded its monthly spending cap" (seen with a development key; prod shows the same symptom). The latest 120 prod traces hold 210 `typesafe/jev-1.16` fallback decisions and no `gemini-decision-2` ones. SDK retries used to hide the 429 behind a 10 s `TimeoutError`; they are now disabled.
 - **Next steps / hypotheses:** Owner raises the cap at https://aistudio.google.com/spend or makes `typesafe/jev-1.16` the primary model. Confirm the prod key hits the same cap from the `Gemini decision model ... failed` warnings, which now include the real error.
+
+### ISS-20261221-fact-omits-condition — "Verified" facts can drop a condition that changes the meaning
+- **Severity:** P2
+- **Status:** open
+- **Area:** facts
+- **Found:** 2026-12-21 (commit `7db1a9d`)
+- **Symptoms & evidence:** Prod facts `5daaaafe3e5645` (verified, p=0.96) and `82409c90c7234e` (verified, p=0.77) for paper `25b152b22bf9` say 82% chose "a sure 2,400 over a 33% chance of 2,500". In the paper (Problem 1) that gamble also has a 66% chance of 2,400 and a 1% chance of 0. A fresh local ingest of the same PDF produced the same error (verified, p=0.98), and the Challenge flow repeated it. Related: `evidence_quote` can be verbatim but not support the claim (`a4519a62239349`, `ab435a701b8747`), and all 8 facts of this survey-based paper are labelled `theoretical_review`.
+- **Next steps / hypotheses:** In `fact_extractor.py`, require every branch/condition of a compared option in the claim, and ask the verifier whether the claim omits a material condition and whether the quote itself supports it. Hypothesis: the verifier scores only what is stated, so omissions pass.
+
+### ISS-20261221-claim-check-truncated — Chat claim verification silently stops after 12 claims
+- **Severity:** P2
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-21 (commit `7db1a9d`, local run with real models)
+- **Symptoms & evidence:** `MAX_CLAIMS_TO_VERIFY = 12` (`decisions.py:30`) takes the first 12 segments in order. An answer that reversed the certainty effect ("people overweight outcomes that are merely probable") had that sentence after the cutoff, so it was never scored, while the UI showed "10/12 supported". Lead-ins such as "Preferring B over A in Problem 1 means:" used up slots.
+- **Next steps / hypotheses:** Skip segments ending in ":", verify in batches or prioritise conclusions, and expose the number of unchecked claims in the trace and UI.
+
+### ISS-20261221-request-log-gap — User actions cannot be identified in CloudWatch
+- **Severity:** P3
+- **Status:** open
+- **Area:** bff
+- **Found:** 2026-12-21 (commit `7db1a9d`)
+- **Symptoms & evidence:** The Rust BFF logs no method, route, status or request id per request, only Lambda START/END/REPORT. The agent logs `invocation_start action=ask` but no `invocation_done` for `ask`, so chat duration and outcome are not in the logs.
+- **Next steps / hypotheses:** Add one INFO line per request (method, route template, status, ms, trace id; no bodies or tokens) and an `invocation_done` for `ask`. Estimate the CloudWatch ingestion cost first.
+
+### ISS-20261221-security-gate-label — Blocked runs show the wrong model and description
+- **Severity:** P3
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-21 (commit `7db1a9d`)
+- **Symptoms & evidence:** `_routing_block_reason` (`orchestrator.py`) says "Gemini Decision 2 security gate", but the security gate model is `perplexity/guardian-1-decider`. Observability also describes a blocked question as "searched your library, read relevant papers, and wrote a grounded answer".
+- **Next steps / hypotheses:** Use the configured security model id in the message and an outcome-aware description in the trace view.
