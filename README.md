@@ -106,6 +106,7 @@ make install
 make frontend-install
 make check
 make frontend-build
+npm --prefix frontend test
 
 # Terminal 1: AgentCore + Paper API on http://localhost:8080
 make run-agent
@@ -127,6 +128,26 @@ make eval-agent       # End-to-end Strands Main Agent (paper_agent) golden cases
 
 ## Deploy to AWS
 
+Static deployment settings live in `infra/cdk.json`. The deployment workflow overrides
+`environment`, `bedrock_model_id`, `enable_frontend`, and `enable_alb` for each run.
+
 ```bash
 cd infra && npx aws-cdk bootstrap && npx aws-cdk deploy --all
 ```
+
+### CloudFront rollout
+
+When the frontend uses a Lambda API without an explicit origin secret, CDK creates a
+Secrets Manager secret. CloudFront sends its value in `X-Origin-Verify`. Lambda reads it
+at startup and fails to start if the configured secret is unavailable. Existing explicit
+secrets keep their enforcement behavior.
+
+The generated secret starts in `report` mode. Requests with missing or mismatched
+headers still reach the API. Check the BFF logs for `X-Origin-Verify` warnings while
+testing both `/api/*` and `/facts/*` through CloudFront. Once legitimate requests pass,
+set `origin_verify_mode` to `enforce` in the CDK context and redeploy the edge stack.
+Use `report` to roll back enforcement. Coordinate secret rotation with a CloudFront
+origin update and a Lambda restart because both cache the resolved value.
+
+The SPA and shared fact pages also send a report-only Content Security Policy.
+Check the browser console for violations during sign-in, uploads, chat and sharing.
