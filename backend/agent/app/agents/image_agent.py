@@ -44,6 +44,7 @@ from paper_core.models import (
 from strands import Agent, ToolContext, tool
 from strands.types.agent import Limits
 
+from app.agents.context_management import build_current_time_injector
 from app.agents.decisions import DecisionService
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names
@@ -769,7 +770,8 @@ def build_image_generation_agent(
             AgentLoopTracerPlugin(
                 agent_name=IMAGE_GENERATION_AGENT_NAME,
                 default_working_memory=working_memory,
-            )
+            ),
+            build_current_time_injector(),
         ],
         hooks=hooks,
         callback_handler=None,

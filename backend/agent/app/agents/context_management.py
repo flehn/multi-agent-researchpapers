@@ -16,6 +16,8 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from strands import ToolContext, tool
@@ -33,6 +35,7 @@ logger = logging.getLogger("app.context_management")
 CTX_ARCHIVE_STATE_KEY = "ctx_archive"
 CTX_BUDGET_STATE_KEY = "context_budget"
 CONTEXT_BUDGET_INJECTOR_NAME = "paper-qa:context-budget"
+CURRENT_TIME_INJECTOR_NAME = "paper-qa:current-time"
 
 MAX_ARCHIVE_ENTRIES = 50
 MAX_ARCHIVE_VALUE_CHARS = 24_000
@@ -363,6 +366,31 @@ def build_context_budget_injector(
     return ContextInjector(
         _render_context_budget,
         name=CONTEXT_BUDGET_INJECTOR_NAME,
+        trigger="everyTurn",
+    )
+
+
+def format_current_time_block(now: datetime | None = None) -> str:
+    """Render an unambiguous UTC date/time XML block for per-turn ContextInjector delivery."""
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    iso_utc = current.strftime("%Y-%m-%dT%H:%M:%SZ")
+    human = current.strftime("%A, %B %d, %Y %H:%M:%S UTC")
+    return f"<current_time>\n{iso_utc} ({human})\n</current_time>"
+
+
+def build_current_time_injector(
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> ContextInjector:
+    """Create a Strands ``ContextInjector`` that injects current UTC date and time every turn."""
+
+    def _render_current_time(_context: InjectionContext) -> str:
+        now = clock() if callable(clock) else datetime.now(UTC)
+        return format_current_time_block(now)
+
+    return ContextInjector(
+        _render_current_time,
+        name=CURRENT_TIME_INJECTOR_NAME,
         trigger="everyTurn",
     )
 

@@ -364,6 +364,7 @@ def build_agents_overview(
             )
         )
     paper_agent_plugins = [
+        "ContextInjector (CurrentTime)",
         "ContextInjector (ContextBudget)",
         "AgentLoopTracerPlugin",
         "ToolQuotaHook",
@@ -502,6 +503,7 @@ def build_agents_overview(
         skill_names=[],
         skill_notes="Purpose-built specialist prompt; delegated to by Main Agent (`paper_agent`) during the `paper-ingestion` skill.",
         plugins=[
+            "ContextInjector (CurrentTime)",
             "LocalStagingWorkspace (ephemeral temp dir)",
             "AgentLoopTracerPlugin",
             "ToolQuotaHook",
@@ -587,7 +589,12 @@ def build_agents_overview(
             source="app.agents.download_agent.build_acquire_paper_tool",
         ),
     ]
-    crawler_plugins = ["LocalStagingWorkspace (ephemeral temp dir)", "AgentLoopTracerPlugin", "ToolQuotaHook"]
+    crawler_plugins = [
+        "ContextInjector (CurrentTime)",
+        "LocalStagingWorkspace (ephemeral temp dir)",
+        "AgentLoopTracerPlugin",
+        "ToolQuotaHook",
+    ]
     if settings.enable_decision_model and settings.enable_model_input_safety_guard:
         crawler_plugins.append("ModelInputSafetyGuardHook")
     if settings.enable_todos:
@@ -680,6 +687,7 @@ def build_agents_overview(
         skill_names=[],
         skill_notes="Invoked by Main Agent (`paper_agent`) when the `image-generation` skill guides visual creation.",
         plugins=[
+            "ContextInjector (CurrentTime)",
             "AgentLoopTracerPlugin",
             "ToolQuotaHook",
             *(

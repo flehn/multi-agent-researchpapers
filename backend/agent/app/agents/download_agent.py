@@ -30,6 +30,7 @@ from strands.types.agent import Limits
 from strands.vended_tools import read as stash_read_tool
 from strands.vended_tools.web_fetch import make_web_fetch
 
+from app.agents.context_management import build_current_time_injector
 from app.agents.decisions import DecisionService
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names, tool_name_of
@@ -271,7 +272,8 @@ def build_paper_download_agent(
             AgentLoopTracerPlugin(
                 agent_name=PAPER_DOWNLOAD_AGENT_NAME,
                 default_working_memory=working_memory,
-            )
+            ),
+            build_current_time_injector(),
         ],
         hooks=hooks,
         callback_handler=None,

@@ -83,6 +83,7 @@ from app.agents.context_management import (
     auto_compact_agent_context,
     build_context_budget_injector,
     build_context_management_tools,
+    build_current_time_injector,
     build_token_budget_continuation_prompt,
 )
 from app.agents.decisions import (
@@ -2203,6 +2204,7 @@ class AgentSystemFactory:
             if callable(resolved_ctx_limit_fn)
             else int(self.settings.model_context_window_limit)
         )
+        plugins.append(build_current_time_injector())
         plugins.append(
             build_context_budget_injector(
                 working_memory=working_memory,

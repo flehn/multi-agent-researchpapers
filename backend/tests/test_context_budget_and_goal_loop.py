@@ -967,4 +967,92 @@ async def test_token_budget_auto_compact_and_continue_sync_and_stream_parity(tmp
     )
 
 
+@pytest.mark.asyncio
+async def test_current_time_context_injector_runs_every_turn_and_is_registered(
+    tmp_path: Path,
+) -> None:
+    """Strands ContextInjector injects fresh UTC date/time on user and tool turns and is listed in registry."""
+    from datetime import UTC, datetime
+
+    from app.agents.context_management import (
+        CURRENT_TIME_INJECTOR_NAME,
+        build_current_time_injector,
+    )
+    from app.agents.registry import build_agents_overview
+    from strands import Agent, tool
+
+    ticks = iter(
+        [
+            datetime(2026, 12, 21, 7, 30, 0, tzinfo=UTC),
+            datetime(2026, 12, 21, 7, 30, 42, tzinfo=UTC),
+        ]
+    )
+    observed_texts: list[list[str]] = []
+
+    @tool
+    def ping_clock_tool() -> str:
+        """Simple tool to trigger a second model turn."""
+        return "pong"
+
+    def responder(messages: Any, _tool_specs: list[Any], _sys_prompt: str) -> dict[str, Any]:
+        last_user = next(m for m in reversed(messages) if m.get("role") == "user")
+        texts = [
+            b["injected"]["text"] if "injected" in b else str(b.get("text", ""))
+            for b in last_user.get("content", [])
+            if isinstance(b, dict) and ("injected" in b or "text" in b)
+        ]
+        observed_texts.append(texts)
+        if len(observed_texts) == 1:
+            return {"tool_calls": [{"name": "ping_clock_tool", "input": {}}]}
+        return {"text": "Done."}
+
+    cfg = Settings(data_dir=str(tmp_path), enable_decision_model=False)
+    model = StubModelFactory(cfg, orchestrator_responder=responder).build(role="orchestrator")
+    agent = Agent(
+        name="paper_agent",
+        model=model,
+        system_prompt="You are helpful.",
+        tools=[ping_clock_tool],
+        plugins=[build_current_time_injector(clock=lambda: next(ticks))],
+        callback_handler=None,
+    )
+    await agent.invoke_async("What time is it?")
+
+    assert len(observed_texts) == 2
+    assert any(
+        "<current_time>" in t
+        and "2026-12-21T07:30:00Z" in t
+        and "Monday, December 21, 2026" in t
+        for t in observed_texts[0]
+    )
+    assert any(
+        "<current_time>" in t and "2026-12-21T07:30:42Z" in t for t in observed_texts[1]
+    )
+
+    stored_injected = [
+        b["injected"]
+        for m in agent.messages
+        if m.get("role") == "user"
+        for b in m.get("content", [])
+        if isinstance(b, dict)
+        and "injected" in b
+        and b["injected"].get("source") == CURRENT_TIME_INJECTOR_NAME
+    ]
+    assert len(stored_injected) == 2
+    assert "2026-12-21T07:30:00Z" in stored_injected[0]["text"]
+    assert "2026-12-21T07:30:42Z" in stored_injected[1]["text"]
+
+    # Verify AgentsOverview advertises ContextInjector (CurrentTime) on all 4 Strands agents.
+    overview = build_agents_overview(cfg, paper_agent_system_prompt="System prompt.")
+    by_id = {a.agent_id: a for a in overview.agents}
+    for aid in (
+        "paper_agent",
+        "paper_download_agent",
+        "reference_crawler_agent",
+        "image_generation_agent",
+    ):
+        assert "ContextInjector (CurrentTime)" in by_id[aid].plugins
+
+
+
 

@@ -49,6 +49,7 @@ from strands.vended_plugins.todos import Todos
 from strands.vended_tools import read as stash_read_tool
 from strands.vended_tools.web_fetch import make_web_fetch
 
+from app.agents.context_management import build_current_time_injector
 from app.agents.decisions import DecisionService
 from app.agents.download_agent import build_acquire_paper_tool
 from app.agents.models import ModelProviderFactory
@@ -418,7 +419,8 @@ def build_reference_crawler_agent(
         AgentLoopTracerPlugin(
             agent_name=REFERENCE_CRAWLER_AGENT_NAME,
             default_working_memory=working_memory,
-        )
+        ),
+        build_current_time_injector(),
     ]
     if settings.enable_todos:
         plugins.append(Todos())
