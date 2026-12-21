@@ -88,6 +88,8 @@ class PlatformConfig:
     auth_logout_urls: tuple[str, ...] = ("https://localhost:5173",)
     cors_allowed_origins: tuple[str, ...] = ()
     origin_verify_secret: str = ""
+    # Observe the new CloudFront header before requiring it on the public Lambda URL.
+    origin_verify_mode: str = "report"
     cloudfront_prefix_list_id: str = ""
 
     agent_image_uri: str = ""
@@ -128,6 +130,10 @@ class PlatformConfig:
         ).lower()
         raw_bff_mode = str(scope.node.try_get_context("bff_compute_mode") or "lambda").strip().lower()
         bff_compute_mode = raw_bff_mode if raw_bff_mode in {"lambda", "ecs"} else "lambda"
+
+        origin_mode = str(scope.node.try_get_context("origin_verify_mode") or "report").strip().lower()
+        if origin_mode not in {"report", "enforce"}:
+            raise ValueError("origin_verify_mode must be report or enforce")
 
         valid_waf_windows = {60, 120, 300, 600}
         raw_unauth_window = int(
@@ -303,6 +309,7 @@ class PlatformConfig:
                 scope.node.try_get_context("cors_allowed_origins"),
                 (),
             ),
+            origin_verify_mode=origin_mode,
             origin_verify_secret=str(scope.node.try_get_context("origin_verify_secret") or ""),
             cloudfront_prefix_list_id=str(
                 scope.node.try_get_context("cloudfront_prefix_list_id") or ""

@@ -80,6 +80,19 @@ class EdgeStack(Stack):
         self.distribution: cloudfront.Distribution | None = None
         self.spa_rewrite_function: cloudfront.Function | None = None
         self.preserve_host_function: cloudfront.Function | None = None
+        # Shared CloudFront -> BFF header value. Generated and stored in Secrets Manager so it
+        # never appears in the template, env vars or cdk.json (CloudFront gets a dynamic reference).
+        self.origin_verify_secret: secretsmanager.Secret | None = None
+        if config.enable_frontend and config.use_lambda_bff and not config.origin_verify_secret:
+            self.origin_verify_secret = secretsmanager.Secret(
+                self,
+                "OriginVerifySecret",
+                description=f"X-Origin-Verify header shared by CloudFront and the {config.prefix} BFF",
+                generate_secret_string=secretsmanager.SecretStringGenerator(
+                    exclude_punctuation=True,
+                    password_length=48,
+                ),
+            )
 
         if config.enable_frontend:
             # Keep construct ID "FrontendBucket" unchanged to preserve the stateful S3 bucket.
@@ -316,7 +329,11 @@ class EdgeStack(Stack):
             bff_env["SEARCH_ENGINE_URL"] = config.search_engine_url
         if config.search_engine_secret_name:
             bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] = config.search_engine_secret_name
-        if config.origin_verify_secret:
+        if self.origin_verify_secret is not None:
+            bff_env["ORIGIN_VERIFY_SECRET_ARN"] = self.origin_verify_secret.secret_arn
+            bff_env["ORIGIN_VERIFY_MODE"] = config.origin_verify_mode
+        elif config.origin_verify_secret:
+            # Preserve enforcement for existing manually configured origins, including ECS.
             bff_env["ORIGIN_VERIFY_SECRET"] = config.origin_verify_secret
         if ingestion_queue is not None:
             bff_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
@@ -423,6 +440,9 @@ class EdgeStack(Stack):
             ingestion_dlq=ingestion_dlq,
             bff_log_group_name=bff_log_group_name,
         )
+
+        if self.origin_verify_secret is not None:
+            self.origin_verify_secret.grant_read(self.bff_function)
 
         self.bff_function_url = self.bff_function.add_function_url(
             auth_type=lambda_.FunctionUrlAuthType.NONE,
@@ -824,10 +844,13 @@ class EdgeStack(Stack):
             fn_origin_kwargs: dict = {
                 "read_timeout": Duration.seconds(60),
             }
-            if config.origin_verify_secret:
+            if self.origin_verify_secret is not None:
                 fn_origin_kwargs["custom_headers"] = {
-                    "X-Origin-Verify": config.origin_verify_secret
+                    # Resolved by CloudFormation at deploy time ({{resolve:secretsmanager:...}}).
+                    "X-Origin-Verify": self.origin_verify_secret.secret_value.unsafe_unwrap()
                 }
+            elif config.origin_verify_secret:
+                fn_origin_kwargs["custom_headers"] = {"X-Origin-Verify": config.origin_verify_secret}
             bff_origin = origins.FunctionUrlOrigin(
                 self.bff_function_url,
                 **fn_origin_kwargs,

@@ -243,6 +243,26 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     edge_tpl.resource_count_is("AWS::WAFv2::WebACL", 0)
     edge_tpl.resource_count_is("AWS::CloudFront::Distribution", 1)
     edge_tpl.resource_count_is("AWS::Lambda::Url", 1)
+
+    # Origin-verify secret lives in Secrets Manager; CloudFront gets a dynamic reference and the
+    # Lambda gets only the ARN, never the value. Default rollout mode is "report".
+    edge_tpl.resource_count_is("AWS::SecretsManager::Secret", 1)
+    functions = edge_tpl.find_resources(
+        "AWS::Lambda::Function", {"Properties": {"FunctionName": "paper-qa-prod-bff"}}
+    )
+    bff_env = next(iter(functions.values()))["Properties"]["Environment"]["Variables"]
+    assert "ORIGIN_VERIFY_SECRET" not in bff_env
+    assert "ORIGIN_VERIFY_SECRET_ARN" in bff_env
+    assert bff_env["ORIGIN_VERIFY_MODE"] == "report"
+    dist = next(iter(edge_tpl.find_resources("AWS::CloudFront::Distribution").values()))
+    origin_headers = [
+        h
+        for o in dist["Properties"]["DistributionConfig"]["Origins"]
+        for h in o.get("OriginCustomHeaders", [])
+        if h["HeaderName"] == "X-Origin-Verify"
+    ]
+    assert len(origin_headers) == 1
+    assert "resolve:secretsmanager" in json.dumps(origin_headers[0]["HeaderValue"])
     edge_tpl.has_resource_properties(
         "AWS::Lambda::Function",
         {
