@@ -72,6 +72,7 @@ from paper_core.traces import (
 from pydantic import BaseModel, Field
 
 from app.agents.orchestrator import AgentSystemFactory
+from app.busy_tracker import BusyTracker, BusyTrackingMiddleware
 from app.config import Settings
 
 MAX_CHAT_IMAGES = 4
@@ -361,10 +362,15 @@ def create_app(
             expose_headers=["X-Next-Cursor", "X-Total-Count"],
         )
 
+    busy_tracker = BusyTracker()
+    app.add_middleware(BusyTrackingMiddleware, tracker=busy_tracker)
+
     @app.get("/ping", response_model=PingResponse)
     async def ping() -> PingResponse:
         """Required Bedrock AgentCore Runtime health check endpoint."""
-        return PingResponse(status="Healthy", time_of_last_update=int(time.time()))
+        return PingResponse(
+            status=busy_tracker.status, time_of_last_update=busy_tracker.changed_at
+        )
 
     def _decode_chat_images(items: list[ChatImageAttachment]) -> list[dict[str, Any]]:
         decoded: list[dict[str, Any]] = []
