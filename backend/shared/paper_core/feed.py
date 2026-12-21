@@ -1701,6 +1701,10 @@ class FactStore(ABC):
         """Return all persisted facts via paginated retrieval (bounded by ``max_items``)."""
         return self.list_facts(limit=max_items)
 
+    def count_facts(self) -> int:
+        """Return the total number of stored fact records."""
+        return len(self.list_all_facts())
+
     @abstractmethod
     def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
         raise NotImplementedError
@@ -1738,6 +1742,12 @@ class LocalFactStore(FactStore):
         self._root = Path(data_dir) / "facts"
         self._root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._mutation_version: int = 0
+
+    @property
+    def mutation_version(self) -> int:
+        """Monotonic counter bumped on local fact mutations for cache invalidation."""
+        return self._mutation_version
 
     def _paper_path(self, paper_id: str) -> Path:
         safe = "".join(ch for ch in paper_id if ch.isalnum() or ch in ("-", "_"))
@@ -1753,6 +1763,7 @@ class LocalFactStore(FactStore):
             import json
 
             path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self._mutation_version += 1
         return normalized
 
     def upsert_fact(self, fact: PaperFact) -> PaperFact:
@@ -1777,6 +1788,7 @@ class LocalFactStore(FactStore):
                 "facts": [f.model_dump() for f in updated_list],
             }
             path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            self._mutation_version += 1
         return normalized
 
     def list_facts(self, limit: int | None = 200) -> list[PaperFact]:
@@ -1829,6 +1841,8 @@ class LocalFactStore(FactStore):
                 path.unlink()
             for fact in existing:
                 self.remove_fact_watch(fact.fact_id)
+            if existing:
+                self._mutation_version += 1
             return len(existing)
 
     def _watch_path(self) -> Path:
@@ -1900,6 +1914,12 @@ class DynamoDBFactStore(FactStore):
     ) -> None:
         ddb = dynamodb_resource or boto3.resource("dynamodb", region_name=region_name)
         self._table = ddb.Table(table_name)  # type: ignore[attr-defined]
+        self._mutation_version: int = 0
+
+    @property
+    def mutation_version(self) -> int:
+        """Monotonic counter bumped on local fact mutations for cache invalidation."""
+        return self._mutation_version
 
     def save_facts_for_paper(self, paper_id: str, facts: list[PaperFact]) -> list[PaperFact]:
         self.delete_facts_for_paper(paper_id)
@@ -1917,6 +1937,7 @@ class DynamoDBFactStore(FactStore):
                         "payload": fact.model_dump_json(),
                     }
                 )
+        self._mutation_version += 1
         return normalized
 
     def upsert_fact(self, fact: PaperFact) -> PaperFact:
@@ -1941,6 +1962,7 @@ class DynamoDBFactStore(FactStore):
                 "payload": normalized.model_dump_json(),
             }
         )
+        self._mutation_version += 1
         return normalized
 
     def list_facts(self, limit: int | None = 200) -> list[PaperFact]:
@@ -1975,6 +1997,24 @@ class DynamoDBFactStore(FactStore):
     def list_all_facts(self, *, max_items: int = 10_000) -> list[PaperFact]:
         """Paginate across the full FACT#GLOBAL partition (never stopping at 400/500)."""
         return self.list_facts(limit=max_items)
+
+    def count_facts(self) -> int:
+        """Return exact total fact count via DynamoDB Select='COUNT' without reading payloads."""
+        total = 0
+        last_key = None
+        while True:
+            query_kwargs: dict[str, object] = {
+                "KeyConditionExpression": Key("PK").eq("FACT#GLOBAL"),
+                "Select": "COUNT",
+            }
+            if last_key is not None:
+                query_kwargs["ExclusiveStartKey"] = last_key
+            resp = self._table.query(**query_kwargs)
+            total += int(resp.get("Count") or 0)
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+        return total
 
     def list_facts_for_paper(self, paper_id: str) -> list[PaperFact]:
         facts: list[PaperFact] = []
@@ -2062,6 +2102,7 @@ class DynamoDBFactStore(FactStore):
             fid = str(item.get("fact_id") or "")
             if fid:
                 self.remove_fact_watch(fid)
+        self._mutation_version += 1
         return len(items)
 
     def schedule_fact_watch(self, entry: FactWatchEntry) -> FactWatchEntry:

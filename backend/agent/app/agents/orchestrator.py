@@ -43,6 +43,7 @@ from paper_core.feed import (
     normalize_topic_slug,
 )
 from paper_core.image_store import GeneratedImageStore, build_generated_image_store
+from paper_core.library_overview import LibraryOverviewCache
 from paper_core.models import (
     ImageGenerationResponse,
     ImageStyle,
@@ -119,6 +120,7 @@ from app.agents.image_agent import (
     run_image_generation_agent,
     run_with_resettable_deadline,
 )
+from app.agents.library_overview_tool import build_library_overview_tool
 from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.mcp_compact import McpToolResultCompactorHook
 from app.agents.models import ModelProviderFactory
@@ -288,9 +290,10 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "`todo_write` (never store goals, plans, or todo checklists in `notebook`; reserve `notebook` "
     "strictly for study notes, tables, or derivations). Use `skills` to activate workflows, and "
     "`compact_context`/`read_context_state` when `<context_budget>` is high.\n"
-    "- Library RAG is tool-driven: call `search_papers` then `read_paper`, `paper_search_*` MCP "
-    "for online discovery, `acquire_paper`/`enqueue_paper_downloads` for downloads, and "
-    "`present_answer` for UI cards.\n"
+    "- Library RAG is tool-driven: call `get_library_overview` for library totals, recent "
+    "additions, fact counts, or themes; call `search_papers` then `read_paper` for paper "
+    "evidence, `paper_search_*` MCP for online discovery, `acquire_paper`/"
+    "`enqueue_paper_downloads` for downloads, and `present_answer` for UI cards.\n"
     "- Use `generate_image` for artwork; restrict `python_repl` to research math/plots (<= 50 MB) "
     "and refuse shell (`!`), OS/env probing, or dummy files."
 )
@@ -622,6 +625,9 @@ class AgentSystemFactory:
         self._skills: list[Any] = self._preload_skill_sources(raw_skills)
         self._sandbox_factory = sandbox_factory
         self._corpus_topics_cache: tuple[float, list[str]] | None = None
+        self._library_overview_cache = LibraryOverviewCache(
+            ttl_seconds=settings.library_overview_cache_ttl_seconds,
+        )
         self._sqs_client: Any | None = sqs_client
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._in_flight_cross_paper_ids: set[str] = set()
@@ -1797,6 +1803,13 @@ class AgentSystemFactory:
                 allowed_paper_ids=paper_ids,
                 inline_pdf_bytes=inline_pdf_bytes,
             ),
+            build_library_overview_tool(
+                paper_store=self.paper_store,
+                fact_store=self.fact_store,
+                cache=self._library_overview_cache,
+                agent_name="paper_agent",
+                allowed_paper_ids=paper_ids,
+            ),
             *build_answer_tools(),
         ]
         if self.settings.enable_download_agent:
@@ -1808,6 +1821,8 @@ class AgentSystemFactory:
                     stash_workspace=None,
                     http_client=http_client,
                     decision_service=self.decision_service,
+                    fact_store=self.fact_store,
+                    library_overview_cache=self._library_overview_cache,
                 )
             )
             tools.append(
@@ -2393,6 +2408,8 @@ class AgentSystemFactory:
             http_client=http_client,
             parent_wm=wm,
             decision_service=self.decision_service,
+            fact_store=self.fact_store,
+            library_overview_cache=self._library_overview_cache,
         )
         saved_papers: list[PaperMetadata] = []
         for sid in dl_result.saved_paper_ids:
@@ -2508,6 +2525,8 @@ class AgentSystemFactory:
             http_client=http_client,
             parent_wm=wm,
             decision_service=self.decision_service,
+            fact_store=self.fact_store,
+            library_overview_cache=self._library_overview_cache,
         )
         discovered_preview = [
             {
@@ -2749,6 +2768,8 @@ class AgentSystemFactory:
                         stash_workspace=stash_workspace,
                         parent_wm=wm,
                         decision_service=self.decision_service,
+                        fact_store=self.fact_store,
+                        library_overview_cache=self._library_overview_cache,
                     )
                 finally:
                     await stash_workspace.flush_and_cleanup()
@@ -4343,6 +4364,8 @@ class AgentSystemFactory:
                             added_by_user_id=user_id,
                             model_id_override=model_override,
                             decision_service=self.decision_service,
+                            fact_store=self.fact_store,
+                            library_overview_cache=self._library_overview_cache,
                         )
                         try:
                             async for ev in self._stream_ingestion_agent(
@@ -5988,6 +6011,7 @@ class AgentSystemFactory:
         labels = {
             "search_papers": "Searching the paper library",
             "read_paper": "Reading research paper / figure from DynamoDBStorage",
+            "get_library_overview": "Checking paper library overview",
             "present_answer": "Building plain-English summary, caveats & sources",
             "inspect_webpage": "Inspecting paper webpage",
             "lookup_open_access_pdf": "Searching open-access PDFs",
@@ -6029,6 +6053,16 @@ class AgentSystemFactory:
             if req:
                 return f"[{style}] {req[:90]}"
             return f"Generating {style} image"
+        if tool_name == "get_library_overview":
+            parts: list[str] = []
+            if tool_input.get("mine_only"):
+                parts.append("my papers")
+            limit = tool_input.get("recent_papers_limit")
+            if isinstance(limit, int) and limit > 0:
+                parts.append(f"last {limit} papers")
+            if tool_input.get("force_refresh"):
+                parts.append("fresh")
+            return ", ".join(parts) if parts else "Totals, recent papers & facts"
         if tool_name == "search_papers":
             query = str(tool_input.get("query") or "").strip()
             mode = str(tool_input.get("mode") or "hybrid").strip()

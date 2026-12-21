@@ -1113,6 +1113,7 @@ class DynamoDBPaperStore(PaperStore):
         self.rag_search_store: RagEvalSearchStore = RagEvalSearchStore(storage)
         self.embedder = embedder
         self.last_telemetry: RetrievalTelemetry | None = None
+        self._library_mutation_version: int = 0
         self.memory_store: DynamoDBMemoryStore = DynamoDBMemoryStore(
             self.memory_storage,
             embedder=embedder,
@@ -2219,7 +2220,13 @@ class DynamoDBPaperStore(PaperStore):
             f"Saved & indexed '{meta.title}'",
             96,
         )
+        self._library_mutation_version += 1
         return document
+
+    @property
+    def library_mutation_version(self) -> int:
+        """Monotonic counter bumped on local paper save/update/delete for cache invalidation."""
+        return self._library_mutation_version
 
     async def aget(self, paper_id: str) -> PaperDocument | None:
         raw = await self.catalog_storage.read(self._doc_key(paper_id))
@@ -2438,6 +2445,7 @@ class DynamoDBPaperStore(PaperStore):
                 old_profile_key=old_profile_key,
                 raw_bytes=raw_bytes,
             )
+        self._library_mutation_version += 1
         return doc
 
     async def adelete(self, paper_id: str) -> bool:
@@ -2481,6 +2489,7 @@ class DynamoDBPaperStore(PaperStore):
                         Bucket=self._s3_bucket,
                         Key=existing_meta.raw_storage_key,
                     )
+        self._library_mutation_version += 1
         return True
 
     async def asearch_memory(

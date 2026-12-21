@@ -25,6 +25,8 @@ from typing import Any
 
 import httpx
 from paper_core.dynamodb_store import DynamoDBPaperStore
+from paper_core.feed import FactStore
+from paper_core.library_overview import LibraryOverviewCache
 from strands import Agent, ToolContext, tool
 from strands.types.agent import Limits
 from strands.vended_tools import read as stash_read_tool
@@ -32,6 +34,7 @@ from strands.vended_tools.web_fetch import make_web_fetch
 
 from app.agents.context_management import build_current_time_injector
 from app.agents.decisions import DecisionService
+from app.agents.library_overview_tool import build_library_overview_tool
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names, tool_name_of
 from app.agents.tools import build_ingestion_tools
@@ -195,6 +198,8 @@ def build_paper_download_agent(
     added_by_user_id: str | None = None,
     model_id_override: str | None = None,
     decision_service: DecisionService | None = None,
+    fact_store: FactStore | None = None,
+    library_overview_cache: LibraryOverviewCache | None = None,
 ) -> tuple[Agent, str]:
     """Build a lightweight, isolated ``paper_download_agent`` backed by OpenRouter + Stash."""
     # OpenRouter chat-completions models (meta/muse-ember-1.1, thinkingmachines/inkling-2-mini)
@@ -209,6 +214,15 @@ def build_paper_download_agent(
         added_by_user_id=added_by_user_id,
         stash_workspace=stash_workspace,
         inline_pdf_preview=inline_pdf,
+    )
+    tools.append(
+        build_library_overview_tool(
+            paper_store=paper_store,
+            fact_store=fact_store,
+            cache=library_overview_cache,
+            agent_name=PAPER_DOWNLOAD_AGENT_NAME,
+            default_user_id=added_by_user_id,
+        )
     )
     if settings.enable_web_fetch:
         tools.append(make_web_fetch())
@@ -335,6 +349,8 @@ async def run_paper_download_agent(
     stash_workspace: StashWorkspace | None = None,
     parent_wm: SharedWorkingMemory | None = None,
     decision_service: DecisionService | None = None,
+    fact_store: FactStore | None = None,
+    library_overview_cache: LibraryOverviewCache | None = None,
 ) -> DownloadAgentResult:
     """Run ``paper_download_agent`` with automatic fallback from primary to secondary OpenRouter model."""
     existing = await paper_store.afind_existing_paper(
@@ -437,6 +453,8 @@ async def run_paper_download_agent(
                 "added_by_user_id": user_id,
                 "model_id_override": model_override,
                 "decision_service": decision_service,
+                "fact_store": fact_store,
+                "library_overview_cache": library_overview_cache,
             }
             agent, model_used = build_paper_download_agent(**build_call_kwargs)
             result = await asyncio.wait_for(
@@ -604,6 +622,8 @@ def build_acquire_paper_tool(
     on_progress: Callable[[str, str, int | None], Any] | None = None,
     added_by_user_id: str | None = None,
     decision_service: DecisionService | None = None,
+    fact_store: FactStore | None = None,
+    library_overview_cache: LibraryOverviewCache | None = None,
 ) -> Any:
     """Build the ``acquire_paper`` Agents-as-Tools wrapper around ``paper_download_agent``."""
 
@@ -644,6 +664,8 @@ def build_acquire_paper_tool(
             stash_workspace=stash_workspace,
             parent_wm=parent_wm,
             decision_service=decision_service,
+            fact_store=fact_store,
+            library_overview_cache=library_overview_cache,
         )
         return json.dumps(
             {

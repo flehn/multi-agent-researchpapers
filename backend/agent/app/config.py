@@ -125,6 +125,7 @@ class Settings(BaseSettings):
     retrieval_mode: Literal["hybrid", "vector"] = "hybrid"
     bm25_candidates: int = Field(default=20, ge=1, le=100)
     max_paper_searches_per_turn: int = Field(default=6, ge=1, le=20)
+    library_overview_cache_ttl_seconds: float = Field(default=45.0, ge=0.0, le=600.0)
 
     # Post-answer claim verification via Gemini Decision 1 (fail-open, bounded timeout)
     enable_claim_verification: bool = True

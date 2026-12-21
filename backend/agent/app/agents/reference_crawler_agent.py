@@ -36,6 +36,8 @@ from paper_core.dynamodb_store import (
     normalize_arxiv_id,
     normalize_doi,
 )
+from paper_core.feed import FactStore
+from paper_core.library_overview import LibraryOverviewCache
 from paper_core.parser import inspect_url_metadata, search_open_access_pdf
 from paper_core.reading_list import _is_non_paper_url
 from paper_core.references import (
@@ -52,6 +54,7 @@ from strands.vended_tools.web_fetch import make_web_fetch
 from app.agents.context_management import build_current_time_injector
 from app.agents.decisions import DecisionService
 from app.agents.download_agent import build_acquire_paper_tool
+from app.agents.library_overview_tool import build_library_overview_tool
 from app.agents.models import ModelProviderFactory
 from app.agents.tool_names import assert_unique_tool_names, tool_name_of
 from app.config import Settings
@@ -360,6 +363,8 @@ def build_reference_crawler_agent(
     allow_acquire: bool = False,
     model_id_override: str | None = None,
     decision_service: DecisionService | None = None,
+    fact_store: FactStore | None = None,
+    library_overview_cache: LibraryOverviewCache | None = None,
 ) -> tuple[Agent, str]:
     """Build the ``reference_crawler_agent`` backed by OpenRouter + Strands Stash + Todos."""
     ref_cap = max_refs_per_paper or settings.reference_crawler_max_refs_per_paper
@@ -368,6 +373,15 @@ def build_reference_crawler_agent(
         stash_workspace=stash_workspace,
         max_refs_per_paper=ref_cap,
         http_client=http_client,
+    )
+    tools.append(
+        build_library_overview_tool(
+            paper_store=paper_store,
+            fact_store=fact_store,
+            cache=library_overview_cache,
+            agent_name=REFERENCE_CRAWLER_AGENT_NAME,
+            default_user_id=added_by_user_id,
+        )
     )
     if allow_acquire and settings.enable_download_agent:
         acquire_kwargs: dict[str, Any] = {
@@ -379,6 +393,8 @@ def build_reference_crawler_agent(
             "on_progress": on_progress,
             "added_by_user_id": added_by_user_id,
             "decision_service": decision_service,
+            "fact_store": fact_store,
+            "library_overview_cache": library_overview_cache,
         }
         tools.append(build_acquire_paper_tool(**acquire_kwargs))
     if settings.enable_web_fetch:
@@ -475,6 +491,8 @@ async def run_reference_crawler_agent(
     allow_acquire: bool = False,
     parent_wm: SharedWorkingMemory | None = None,
     decision_service: DecisionService | None = None,
+    fact_store: FactStore | None = None,
+    library_overview_cache: LibraryOverviewCache | None = None,
 ) -> ReferenceCrawlerResult:
     """Run ``reference_crawler_agent`` for one paper with Stash memory, Todos, and fallback."""
     doc = await paper_store.aget(paper_id)
@@ -559,6 +577,8 @@ async def run_reference_crawler_agent(
                 allow_acquire=allow_acquire,
                 model_id_override=model_override,
                 decision_service=decision_service,
+                fact_store=fact_store,
+                library_overview_cache=library_overview_cache,
             )
             result = await asyncio.wait_for(
                 agent.invoke_async(

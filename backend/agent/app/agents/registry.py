@@ -173,6 +173,16 @@ def build_agents_overview(
             source="app.agents.tools.build_paper_reader_tools",
         ),
         AgentToolSpec(
+            name="get_library_overview",
+            category="library",
+            description=(
+                "On-demand, TTL-cached summary of the shared paper library: total paper/status "
+                "counts, most recently added papers, fact counts/breakdown/recent facts, and top "
+                "themes/topics (never pre-injected into context)."
+            ),
+            source="app.agents.library_overview_tool.build_library_overview_tool",
+        ),
+        AgentToolSpec(
             name="present_answer",
             category="library",
             description=(
@@ -459,6 +469,15 @@ def build_agents_overview(
             source="app.agents.tools.build_ingestion_tools",
         ),
         AgentToolSpec(
+            name="get_library_overview",
+            category="library",
+            description=(
+                "On-demand, TTL-cached summary of the shared paper library (paper totals, recent "
+                "additions, fact counts, and top themes/topics)."
+            ),
+            source="app.agents.library_overview_tool.build_library_overview_tool",
+        ),
+        AgentToolSpec(
             name="web_fetch",
             category="vended",
             enabled=settings.enable_web_fetch,
@@ -554,6 +573,15 @@ def build_agents_overview(
             category="ingestion",
             description="Commit curated, deduplicated reference candidates to local staging and the crawl frontier.",
             source="app.agents.reference_crawler_agent.build_reference_crawler_tools",
+        ),
+        AgentToolSpec(
+            name="get_library_overview",
+            category="library",
+            description=(
+                "On-demand, TTL-cached summary of the shared paper library (paper totals, recent "
+                "additions, fact counts, and top themes/topics)."
+            ),
+            source="app.agents.library_overview_tool.build_library_overview_tool",
         ),
         AgentToolSpec(
             name="web_fetch",
