@@ -65,6 +65,7 @@ from paper_core.fact_share import (
     SpaHtmlCache,
     build_fact_card,
     collect_study_refs,
+    list_related_facts_for_paper,
     render_fact_og_png,
     render_fact_share_html,
     resolve_public_origin,
@@ -2833,6 +2834,35 @@ def create_app(
             "studies": studies,
             "share_path": f"/facts/{fact.fact_id}",
             "og_image_path": f"/api/feed/{fact.fact_id}/og-image.png",
+        }
+
+    @app.get("/api/papers/{paper_id}/facts")
+    @app.get("/papers/{paper_id}/facts")
+    async def get_paper_facts(
+        paper_id: str,
+        response: Response,
+        limit: int = 50,
+        refresh: bool = False,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Return verified facts associated with a paper (primary, supporting, or contradicting)."""
+        cleaned = (paper_id or "").strip()
+        if not cleaned or len(cleaned) > 128:
+            raise HTTPException(status_code=400, detail="Invalid paper_id.")
+        user = _authenticate_optional(authorization, x_origin_verify)
+        _, all_facts, _ = await _aget_feed_snapshot(force_refresh=refresh)
+        profile = interests.get_profile(user.user_id) if user is not None else None
+        response.headers["Cache-Control"] = (
+            "private, no-store"
+            if user is not None
+            else "public, max-age=15, stale-while-revalidate=60"
+        )
+        items = list_related_facts_for_paper(cleaned, all_facts, profile, limit=limit)
+        return {
+            "paper_id": cleaned,
+            "total": len(items),
+            "items": items,
         }
 
     @app.get("/api/feed/{fact_id}/og-image.png")

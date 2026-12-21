@@ -1451,6 +1451,27 @@ def test_bff_shareable_fact_detail_og_html_and_png(tmp_path: Path) -> None:
     height = int.from_bytes(png_res.content[20:24], "big")
     assert (width, height) == (1200, 630)
 
+    # GET /api/papers/{paper_id}/facts returns verified primary & supporting facts with roles
+    primary_facts_res = client.get("/api/papers/paper-primary/facts", headers=edge_headers)
+    assert primary_facts_res.status_code == 200
+    primary_payload = primary_facts_res.json()
+    assert primary_payload["paper_id"] == "paper-primary"
+    assert primary_payload["total"] == 1
+    assert primary_payload["items"][0]["fact_id"] == "fact-share-1"
+    assert primary_payload["items"][0]["paper_role"] == "primary"
+
+    support_facts_res = client.get("/api/papers/paper-support/facts", headers=edge_headers)
+    assert support_facts_res.status_code == 200
+    support_payload = support_facts_res.json()
+    assert support_payload["total"] == 1
+    assert support_payload["items"][0]["fact_id"] == "fact-share-1"
+    assert support_payload["items"][0]["paper_role"] == "supporting"
+
+    empty_facts_res = client.get("/api/papers/paper-without-facts/facts", headers=edge_headers)
+    assert empty_facts_res.status_code == 200
+    assert empty_facts_res.json() == {"paper_id": "paper-without-facts", "total": 0, "items": []}
+
+
 
 
 

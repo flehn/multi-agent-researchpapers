@@ -145,6 +145,7 @@ fn api_routes() -> Router<AppState> {
         .route("/papers/upload-batch", post(jobs::upload_batch_reading_list))
         .route("/papers/{paper_id}", delete(papers::delete_paper))
         .route("/papers/{paper_id}/document", get(papers::get_paper_document))
+        .route("/papers/{paper_id}/facts", get(feed::get_paper_facts))
         .route("/papers/{paper_id}/file", get(papers::get_paper_file))
         .route(
             "/papers/{paper_id}/visuals/{asset_id}",

@@ -784,3 +784,76 @@ fn origin_check_enforces_by_default_and_allows_in_report_mode() {
     cfg.origin_verify_report_only = true;
     assert!(paper_qa_bff::auth::check_origin(&missing, &cfg).is_ok());
 }
+
+#[test]
+fn list_related_facts_for_paper_orders_roles_and_excludes_inactive() {
+    let all_facts = vec![
+        json!({
+            "fact_id": "f-contra",
+            "paper_id": "p-other-2",
+            "paper_title": "Other Study 2",
+            "claim_text": "Conflicting finding about protein timing.",
+            "contradicting_paper_ids": ["p-target"],
+            "topics": ["Nutrition"],
+            "verification_status": "verified",
+            "created_at_ms": 5000,
+        }),
+        json!({
+            "fact_id": "f-support",
+            "paper_id": "p-other-1",
+            "paper_title": "Other Study 1",
+            "claim_text": "Supporting finding confirmed by target paper.",
+            "supporting_paper_ids": ["p-target"],
+            "topics": ["Nutrition"],
+            "verification_status": "verified",
+            "created_at_ms": 4000,
+        }),
+        json!({
+            "fact_id": "f-primary",
+            "paper_id": "p-target",
+            "paper_title": "Target Protein Trial",
+            "claim_text": "Protein before carbs lowered glucose spikes.",
+            "topics": ["Nutrition", "Glucose"],
+            "verification_status": "verified",
+            "created_at_ms": 3000,
+        }),
+        json!({
+            "fact_id": "f-superseded",
+            "paper_id": "p-target",
+            "paper_title": "Target Protein Trial",
+            "claim_text": "Old superseded estimate.",
+            "topics": ["Nutrition"],
+            "verification_status": "verified",
+            "fact_status": "superseded",
+            "created_at_ms": 6000,
+        }),
+        json!({
+            "fact_id": "f-rejected",
+            "paper_id": "p-target",
+            "paper_title": "Target Protein Trial",
+            "claim_text": "Rejected finding.",
+            "topics": ["Nutrition"],
+            "verification_status": "rejected",
+            "created_at_ms": 7000,
+        }),
+    ];
+
+    let items = paper_qa_bff::fact_share::list_related_facts_for_paper(
+        "p-target",
+        &all_facts,
+        None,
+        50,
+    );
+    let ids: Vec<&str> = items
+        .iter()
+        .filter_map(|v| v.get("fact_id").and_then(|x| x.as_str()))
+        .collect();
+    let roles: Vec<&str> = items
+        .iter()
+        .filter_map(|v| v.get("paper_role").and_then(|x| x.as_str()))
+        .collect();
+    assert_eq!(ids, vec!["f-primary", "f-support", "f-contra"]);
+    assert_eq!(roles, vec!["primary", "supporting", "contradicting"]);
+    assert_eq!(items[0]["category"], "health");
+}
+

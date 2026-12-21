@@ -213,6 +213,58 @@ pub async fn get_feed(
         .into_response())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PaperFactsQuery {
+    #[serde(default = "default_paper_facts_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+fn default_paper_facts_limit() -> usize {
+    50
+}
+
+pub async fn get_paper_facts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(paper_id): Path<String>,
+    Query(query): Query<PaperFactsQuery>,
+) -> ApiResult<Response> {
+    let cleaned = paper_id.trim();
+    if cleaned.is_empty() || cleaned.len() > 128 {
+        return Err(ApiError::bad_request("Invalid paper_id."));
+    }
+    let user = state.authenticate_optional(&headers).await?;
+    let snap = state
+        .feed_cache
+        .get_or_refresh(&state.agent_storage, &state.sessions, query.refresh)
+        .await?;
+    let (cache_control, profile) = if let Some(u) = &user {
+        let prof = state.sessions.get_interest_profile(&u.user_id).await?;
+        ("private, no-store", Some(prof))
+    } else {
+        ("public, max-age=15, stale-while-revalidate=60", None)
+    };
+    let items = crate::fact_share::list_related_facts_for_paper(
+        cleaned,
+        &snap.facts,
+        profile.as_ref(),
+        query.limit,
+    );
+    let body = json!({
+        "paper_id": cleaned,
+        "total": items.len(),
+        "items": items,
+    });
+    Ok((
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, cache_control)],
+        Json(body),
+    )
+        .into_response())
+}
+
 pub async fn backfill_feed_facts(
     State(state): State<AppState>,
     headers: HeaderMap,

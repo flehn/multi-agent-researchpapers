@@ -139,6 +139,51 @@ def build_fact_card(
     )
 
 
+_PAPER_ROLE_ORDER: dict[str, int] = {
+    "primary": 0,
+    "supporting": 1,
+    "contradicting": 2,
+}
+
+
+def list_related_facts_for_paper(
+    paper_id: str,
+    all_facts: list[PaperFact],
+    profile: UserInterestProfile | None = None,
+    *,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return verified, non-superseded facts linked to paper_id as primary/supporting/contradicting."""
+    target = (paper_id or "").strip()
+    if not target:
+        return []
+    capped = max(1, min(int(limit or 50), 100))
+    matched: list[tuple[int, int, str, PaperFact, str]] = []
+    for raw in all_facts:
+        fact = raw.ensure_defaults()
+        if fact.verification_status != "verified":
+            continue
+        if fact.fact_status == "superseded":
+            continue
+        role: str | None = None
+        for ref_pid, ref_role, _ in collect_study_refs(fact):
+            if ref_pid == target:
+                role = ref_role
+                break
+        if role is None:
+            continue
+        matched.append((_PAPER_ROLE_ORDER.get(role, 9), fact.created_at_ms, fact.fact_id, fact, role))
+
+    # Primary facts first, then supporting, then contradicting; newest first within each role.
+    matched.sort(key=lambda item: (-item[0], item[1], item[2]), reverse=True)
+    items: list[dict[str, Any]] = []
+    for _, _, _, fact, role in matched[:capped]:
+        card_dict = build_fact_card(fact, profile).model_dump()
+        card_dict["paper_role"] = role
+        items.append(card_dict)
+    return items
+
+
 def resolve_public_origin(headers: dict[str, str], configured_base_url: str = "") -> str:
     configured = (configured_base_url or os.getenv("PUBLIC_BASE_URL") or "").strip().rstrip("/")
     if configured.startswith(("https://", "http://")):

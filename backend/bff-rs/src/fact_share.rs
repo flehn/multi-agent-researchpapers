@@ -221,6 +221,82 @@ pub fn build_fact_card(raw_fact: Value, profile: Option<&Value>) -> Value {
     fact
 }
 
+fn paper_role_rank(role: &str) -> u8 {
+    match role {
+        "primary" => 0,
+        "supporting" => 1,
+        "contradicting" => 2,
+        _ => 9,
+    }
+}
+
+pub fn list_related_facts_for_paper(
+    paper_id: &str,
+    all_facts: &[Value],
+    profile: Option<&Value>,
+    limit: usize,
+) -> Vec<Value> {
+    let target = paper_id.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let capped = limit.clamp(1, 100);
+    let mut matched: Vec<(u8, i64, String, Value, &'static str)> = Vec::new();
+
+    for raw in all_facts {
+        let fact = ensure_fact_defaults(raw.clone());
+        let vstatus = fact
+            .get("verification_status")
+            .and_then(Value::as_str)
+            .unwrap_or("unverified");
+        if vstatus != "verified" {
+            continue;
+        }
+        let fstatus = fact
+            .get("fact_status")
+            .and_then(Value::as_str)
+            .unwrap_or("active");
+        if fstatus == "superseded" {
+            continue;
+        }
+        let role = collect_study_refs(&fact)
+            .into_iter()
+            .find(|(pid, _, _)| pid == target)
+            .map(|(_, r, _)| r);
+        let Some(role) = role else {
+            continue;
+        };
+        let created_at_ms = fact
+            .get("created_at_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let fid = fact
+            .get("fact_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        matched.push((paper_role_rank(role), created_at_ms, fid, fact, role));
+    }
+
+    matched.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    matched
+        .into_iter()
+        .take(capped)
+        .map(|(_, _, _, fact, role)| {
+            let mut card = build_fact_card(fact, profile);
+            if let Some(obj) = card.as_object_mut() {
+                obj.insert("paper_role".into(), json!(role));
+            }
+            card
+        })
+        .collect()
+}
+
 pub fn collect_study_refs(fact: &Value) -> Vec<(String, &'static str, Vec<i64>)> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut refs: Vec<(String, &'static str, Vec<i64>)> = Vec::new();
