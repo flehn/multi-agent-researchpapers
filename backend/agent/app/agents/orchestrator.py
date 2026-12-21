@@ -846,7 +846,6 @@ class AgentSystemFactory:
                                 parent_trace_id=trace_id,
                                 include_external=True,
                                 trigger="initial",
-                                sqs_only=True,
                             )
                             if mode == "sqs":
                                 external_queued += 1
@@ -927,7 +926,6 @@ class AgentSystemFactory:
         include_external: bool = True,
         trigger: str = "initial",
         delta_only: bool = False,
-        sqs_only: bool = False,
     ) -> Literal["sqs", "skipped"]:
         """Enqueue a bounded ``challenge_facts`` task onto SQS for isolated worker execution."""
         queue_url = (self.settings.ingestion_queue_url or "").strip()
