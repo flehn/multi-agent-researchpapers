@@ -5469,8 +5469,36 @@ class AgentSystemFactory:
         search_mode: SearchFollowUpMode | None = None,
         challenge_mode: bool = False,
         challenge_fact_id: str | None = None,
+        loaded_fact: dict[str, Any] | None = None,
     ) -> str:
         effective = prompt
+        if isinstance(loaded_fact, dict) and str(loaded_fact.get("claim_text") or "").strip():
+            lf_id = str(loaded_fact.get("fact_id") or "").strip()
+            lf_claim = str(loaded_fact.get("claim_text") or "").strip()
+            lf_paper = str(loaded_fact.get("paper_title") or "").strip()
+            lf_pid = str(loaded_fact.get("paper_id") or "").strip()
+            lf_design = str(loaded_fact.get("study_design_label") or "").strip()
+            lf_sample = str(loaded_fact.get("sample_size") or "").strip()
+            lf_caveat = str(loaded_fact.get("key_caveat") or "").strip()
+            lf_quote = str(loaded_fact.get("evidence_quote") or "").strip()
+            ctx_lines = [
+                f"[Loaded Finding Context{f' (fact_id={lf_id})' if lf_id else ''}: "
+                "The user loaded this research finding into chat context before asking their question.",
+                f'Claim: "{lf_claim}"',
+            ]
+            if lf_paper:
+                ctx_lines.append(
+                    f'Source paper: "{lf_paper}"{f" (paper_id={lf_pid})" if lf_pid else ""}'
+                )
+            meta_bits = [b for b in (lf_design, lf_sample) if b]
+            if meta_bits:
+                ctx_lines.append(f"Study details: {' | '.join(meta_bits)}")
+            if lf_caveat:
+                ctx_lines.append(f"Noted caveat: {lf_caveat}")
+            if lf_quote:
+                ctx_lines.append(f'Source quote: "{lf_quote[:500]}"')
+            ctx_lines[-1] = f"{ctx_lines[-1]}]"
+            effective = f"{effective}\n\n" + "\n".join(ctx_lines)
         if challenge_mode:
             fid_suffix = f", fact_id={challenge_fact_id}" if challenge_fact_id else ""
             effective = (
@@ -5561,6 +5589,7 @@ class AgentSystemFactory:
         search_mode: SearchFollowUpMode | None = None,
         challenge_mode: bool = False,
         challenge_fact_id: str | None = None,
+        loaded_fact: dict[str, Any] | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -5647,6 +5676,7 @@ class AgentSystemFactory:
                 search_mode=search_mode,
                 challenge_mode=challenge_mode,
                 challenge_fact_id=challenge_fact_id,
+                loaded_fact=loaded_fact,
             )
             if routing is not None:
                 record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
@@ -6135,6 +6165,7 @@ class AgentSystemFactory:
         search_mode: SearchFollowUpMode | None = None,
         challenge_mode: bool = False,
         challenge_fact_id: str | None = None,
+        loaded_fact: dict[str, Any] | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -6302,6 +6333,7 @@ class AgentSystemFactory:
                 search_mode=search_mode,
                 challenge_mode=challenge_mode,
                 challenge_fact_id=challenge_fact_id,
+                loaded_fact=loaded_fact,
             )
             if routing is not None:
                 record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)

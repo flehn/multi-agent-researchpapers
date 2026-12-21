@@ -445,6 +445,7 @@ def create_app(
         search_mode: Literal["web", "academic"] | None = None,
         challenge_mode: bool = False,
         challenge_fact_id: str | None = None,
+        loaded_fact: dict[str, Any] | None = None,
     ) -> StreamingResponse:
         return _sse_from_event_stream(
             system.invoke_stream(
@@ -458,6 +459,7 @@ def create_app(
                 search_mode=search_mode,
                 challenge_mode=challenge_mode,
                 challenge_fact_id=challenge_fact_id,
+                loaded_fact=loaded_fact,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -919,6 +921,8 @@ def create_app(
         challenge_fact_id = (
             str(payload.metadata.get("challenge_fact_id") or payload.fact_id or "").strip() or None
         )
+        raw_loaded_fact = payload.metadata.get("loaded_fact")
+        loaded_fact = raw_loaded_fact if isinstance(raw_loaded_fact, dict) else None
         if wants_stream:
             return _sse_stream_response(
                 prompt=prompt,
@@ -931,6 +935,7 @@ def create_app(
                 search_mode=search_mode,
                 challenge_mode=challenge_mode,
                 challenge_fact_id=challenge_fact_id,
+                loaded_fact=loaded_fact,
             )
 
         try:
@@ -945,6 +950,7 @@ def create_app(
                 search_mode=search_mode,
                 challenge_mode=challenge_mode,
                 challenge_fact_id=challenge_fact_id,
+                loaded_fact=loaded_fact,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -1019,6 +1025,8 @@ def create_app(
         challenge_fact_id = (
             str(payload.metadata.get("challenge_fact_id") or payload.fact_id or "").strip() or None
         )
+        raw_loaded_fact = payload.metadata.get("loaded_fact")
+        loaded_fact = raw_loaded_fact if isinstance(raw_loaded_fact, dict) else None
         return _sse_stream_response(
             prompt=prompt,
             user_id=user_id,
@@ -1030,6 +1038,7 @@ def create_app(
             search_mode=search_mode,
             challenge_mode=challenge_mode,
             challenge_fact_id=challenge_fact_id,
+            loaded_fact=loaded_fact,
         )
 
     @app.get("/config")

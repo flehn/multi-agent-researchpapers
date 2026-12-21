@@ -806,4 +806,30 @@ def test_fact_challenge_chat_mode_attaches_external_search_and_prompt_guidance(
     assert captured_tool_kwargs[-1]["include_web_search_tool"] is True
     assert captured_build_kwargs[-1]["enable_todos"] is False
 
+    # Loaded fact context (user clicked Ask on a fact and typed their own custom question)
+    loaded_payload = {
+        "prompt": "Does this hold in older adults?",
+        "paper_ids": ["paper-123"],
+        "metadata": {
+            "loaded_fact": {
+                "fact_id": "fact-load-1",
+                "claim_text": "Breathwork lowers self-reported stress.",
+                "paper_id": "paper-123",
+                "paper_title": "Effect of breathwork on stress",
+                "study_design_label": "Meta-Analysis",
+                "sample_size": "k=12, n=785",
+            }
+        },
+    }
+    loaded_res = client.post("/invocations", json=loaded_payload)
+    assert loaded_res.status_code == 200
+    assert "Loaded Finding Context (fact_id=fact-load-1)" in captured_prompts[-1]
+    assert "Breathwork lowers self-reported stress." in captured_prompts[-1]
+    assert "Fact Challenge Mode" not in captured_prompts[-1]
+
+    with client.stream("POST", "/invocations/stream", json=loaded_payload) as sse_loaded:
+        assert sse_loaded.status_code == 200
+        _ = "".join(sse_loaded.iter_text())
+    assert "Loaded Finding Context (fact_id=fact-load-1)" in captured_prompts[-1]
+
 
