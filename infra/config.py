@@ -32,6 +32,8 @@ class PlatformConfig:
     environment: str = "dev"
 
     enable_frontend: bool = True
+    # Legacy name kept for cdk.json / workflow compatibility: enables the edge BFF
+    # (Rust Lambda + Function URL). No ALB is created any more.
     enable_alb: bool = True
     waf_unauthenticated_rate_limit: int = 100
     waf_authenticated_rate_limit: int = 2000
