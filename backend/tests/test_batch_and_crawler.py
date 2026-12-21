@@ -847,6 +847,46 @@ def test_worker_handles_background_cross_paper_synthesis_in_isolated_session() -
     )
 
 
+@pytest.mark.parametrize(
+    ("message", "retried"),
+    [
+        (
+            "Runtime initialization time exceeded. Please make sure that initialization "
+            "completes in 120s.",
+            True,
+        ),
+        ("Received error (422) from runtime.", False),
+    ],
+)
+def test_worker_retries_synthesis_when_agentcore_session_is_lost(
+    monkeypatch: pytest.MonkeyPatch, message: str, retried: bool
+) -> None:
+    """A lost session goes back to SQS; other runtime errors are not retried."""
+    worker = load_worker_module()
+
+    class _FakeAgentCore:
+        def invoke_agent_runtime(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ClientError(
+                {
+                    "Error": {"Code": "RuntimeClientError", "Message": message},
+                    "ResponseMetadata": {"HTTPStatusCode": 424},
+                },
+                "InvokeAgentRuntime",
+            )
+
+    monkeypatch.setenv("DYNAMODB_TABLE_NAME", "t")
+    monkeypatch.setenv("AGENT_RUNTIME_ARN", "arn:aws:bedrock-agentcore:eu-north-1:1:runtime/x")
+    monkeypatch.setattr(worker, "_get_ddb_table", lambda *_a: None)
+    monkeypatch.setattr(worker, "_get_catalog_table", lambda *_a: None)
+    monkeypatch.setattr(worker, "_get_sqs_client", lambda *_a: None)
+    monkeypatch.setattr(worker, "_get_agentcore_client", lambda *_a: _FakeAgentCore())
+
+    body = json.dumps({"task_type": "cross_paper_synthesis", "paper_id": "paper-lost"})
+    result = worker.handler({"Records": [{"messageId": "m-1", "body": body}]})
+    expected = [{"itemIdentifier": "m-1"}] if retried else []
+    assert result == {"batchItemFailures": expected}
+
+
 def test_reference_extraction_and_crawl_caps_support_200_refs() -> None:
     from app.agents.reference_crawler_agent import _merge_and_dedup_candidates
     from app.main import InvocationRequest

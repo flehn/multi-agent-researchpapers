@@ -63,6 +63,8 @@ _TRANSIENT_ERROR_CODES = frozenset(
         "ProvisionedThroughputExceededException",
     }
 )
+# AgentCore reports a session lost mid-invocation as a generic RuntimeClientError, so match its text.
+_SESSION_LOST_MESSAGE = "runtime initialization time exceeded"
 
 _DDB_TABLE: Any | None = None
 _CATALOG_TABLE: Any | None = None
@@ -518,6 +520,10 @@ def _is_transient_exception(exc: Exception) -> bool:
     if isinstance(exc, ClientError):
         code = str(exc.response.get("Error", {}).get("Code", ""))
         status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
+        if code == "RuntimeClientError":
+            message = str(exc.response.get("Error", {}).get("Message", ""))
+            if _SESSION_LOST_MESSAGE in message.lower():
+                return True
         return code in _TRANSIENT_ERROR_CODES or status >= 500 or status == 429
     name = type(exc).__name__
     return name in {"ReadTimeoutError", "ConnectTimeoutError", "EndpointConnectionError", "TimeoutError"}
