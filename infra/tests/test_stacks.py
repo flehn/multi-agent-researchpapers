@@ -226,7 +226,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
         {
             "BatchSize": 1,
             "FunctionResponseTypes": ["ReportBatchItemFailures"],
-            "ScalingConfig": {"MaximumConcurrency": 10},
+            "ScalingConfig": {"MaximumConcurrency": 3},
         },
     )
     data_tpl.has_resource_properties(
@@ -294,6 +294,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert bff_env["CRAWL_MAX_REFS_PER_PAPER"] == "200"
     assert bff_env["CRAWL_MAX_ACTIVE_JOBS"] == "2"
     assert bff_env["ASYNC_FACT_EXTRACTION"] == "true"
+    assert bff_env["ASYNC_INGESTION_MAX_CONCURRENCY"] == "3"
     assert "INGESTION_QUEUE_URL" in bff_env
     edge_tpl.has_resource_properties(
         "AWS::IAM::Policy",

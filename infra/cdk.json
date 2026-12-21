@@ -13,7 +13,7 @@
     "enable_agentcore_memory": false,
     "enable_agentcore_gateway": false,
     "enable_async_ingestion": true,
-    "async_ingestion_max_concurrency": 10,
+    "async_ingestion_max_concurrency": 3,
     "enable_vpc_endpoints": false,
     "enable_container_insights": false,
     "nat_gateways": 0,
