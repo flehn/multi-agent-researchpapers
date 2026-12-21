@@ -260,7 +260,10 @@ export interface ChallengeFactResponse {
   fact?: FeedFactCard;
 }
 
+export type FeedCategory = "health" | "ai" | "neuroscience" | "others";
+
 export interface FeedFactCard {
+  category: FeedCategory;
   fact_id: string;
   paper_id: string;
   paper_title: string;
@@ -2780,6 +2783,7 @@ export async function getFeed(
   token: string | null,
   opts?: {
     topic?: string | null;
+    category?: FeedCategory | null;
     theme?: string | null;
     query?: string | null;
     savedOnly?: boolean;
@@ -2790,6 +2794,7 @@ export async function getFeed(
 ): Promise<FeedResponse> {
   const params = new URLSearchParams();
   if (opts?.topic) params.set("topic", opts.topic);
+  if (opts?.category) params.set("category", opts.category);
   if (opts?.theme) params.set("theme", opts.theme);
   if (opts?.query && opts.query.trim()) params.set("q", opts.query.trim());
   if (opts?.savedOnly) params.set("saved_only", "true");

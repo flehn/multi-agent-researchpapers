@@ -25,7 +25,7 @@ use paper_qa_bff::ddb_storage::{
     recompute_batch_job_summary, sanitize_paper_for_user, split_agent_storage_key,
 };
 use paper_qa_bff::feed::{
-    RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
+    FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals, decode_feed_cursor,
     encode_feed_cursor, infer_visual_theme, normalize_topic_slug, prettify_topic_label,
     rank_feed_facts,
 };
@@ -173,7 +173,7 @@ fn reading_list_extraction_and_normalization() {
 }
 
 #[test]
-fn feed_cursor_ranking_diversity_and_feedback() {
+fn feed_cursor_chronology_categories_and_feedback() {
     let cur = encode_feed_cursor(40);
     assert_eq!(decode_feed_cursor(Some(&cur)).unwrap(), 40);
     assert_eq!(decode_feed_cursor(Some("15")).unwrap(), 15);
@@ -225,24 +225,45 @@ fn feed_cursor_ranking_diversity_and_feedback() {
 
     let mut prof = default_interest_profile();
     prof = apply_topic_signals(&prof, &["Nutrition".into()], "explicit", 2.0, Some(true), Some(false));
-    let ranked = rank_feed_facts(
-        &facts,
-        &prof,
-        &RankFeedOptions {
-            topic_filter: None,
-            query: None,
-            saved_only: false,
-            include_unverified: false,
-            include_superseded: false,
-            limit: 10,
-            now_ms: now,
-        },
-    );
+    let mut opts = RankFeedOptions {
+        category: None,
+        topic_filter: None,
+        query: None,
+        saved_only: false,
+        include_unverified: false,
+        include_superseded: false,
+        limit: 10,
+        now_ms: now,
+    };
+    let ranked = rank_feed_facts(&facts, &prof, &opts);
+    // Two newer findings from the same paper must stay together.
     assert_eq!(ranked.len(), 3);
-    // Diversity interleaving must not place p1 back-to-back (f1, f3, f2)
     assert_eq!(ranked[0]["fact_id"], "f1");
-    assert_eq!(ranked[1]["paper_id"], "p2");
-    assert_eq!(ranked[2]["fact_id"], "f2");
+    assert_eq!(ranked[1]["fact_id"], "f2");
+    assert_eq!(ranked[2]["fact_id"], "f3");
+    assert_eq!(ranked[0]["category"], "health");
+    assert_eq!(ranked[2]["category"], "ai");
+
+    opts.limit = 1;
+    opts.category = Some(FeedCategory::Ai);
+    assert_eq!(rank_feed_facts(&facts, &prof, &opts)[0]["fact_id"], "f3");
+
+    let mut mixed = facts.clone();
+    mixed[0]["visual_theme"] = json!("medicine");
+    mixed[1]["visual_theme"] = json!("psychology");
+    mixed[2]["created_at_ms"] = json!(now);
+    mixed[2]["visual_theme"] = json!("neuroscience");
+    opts.category = None;
+    // The pinned health interest cannot override the ID tie-breaker.
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts)[0]["fact_id"], "f3");
+    opts.category = Some(FeedCategory::Neuroscience);
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts)[0]["category"], "neuroscience");
+    opts.category = Some(FeedCategory::Health);
+    opts.limit = 10;
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts).len(), 2);
+    mixed[2]["visual_theme"] = json!("physics");
+    opts.category = Some(FeedCategory::Others);
+    assert_eq!(rank_feed_facts(&mixed, &prof, &opts)[0]["category"], "others");
 
     let prof_after = apply_fact_feedback(&prof, &facts[0], "save");
     assert_eq!(prof_after["saved_fact_ids"], json!(["f1"]));

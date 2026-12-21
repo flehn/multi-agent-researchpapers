@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 
 use crate::auth::verify_origin_secret;
 use crate::error::{ApiError, ApiResult};
-use crate::feed::ensure_fact_defaults;
+use crate::feed::{FeedCategory, ensure_fact_defaults};
 use crate::routes::AppState;
 
 const OG_WIDTH: u32 = 1200;
@@ -170,6 +170,7 @@ pub fn sanitize_public_study(meta: &Value, role: &str, citation_pages: &[i64]) -
 
 pub fn build_fact_card(raw_fact: Value, profile: Option<&Value>) -> Value {
     let mut fact = ensure_fact_defaults(raw_fact);
+    let category = FeedCategory::from_fact(&fact);
     let fid = fact
         .get("fact_id")
         .and_then(|v| v.as_str())
@@ -209,6 +210,7 @@ pub fn build_fact_card(raw_fact: Value, profile: Option<&Value>) -> Value {
     };
 
     if let Some(obj) = fact.as_object_mut() {
+        obj.insert("category".into(), json!(category));
         obj.insert("relevance_score".into(), json!(0.0));
         obj.insert("matched_interests".into(), json!([]));
         obj.insert("saved".into(), json!(is_saved));

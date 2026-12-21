@@ -7589,6 +7589,60 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   flex-wrap: wrap;
 }
 
+.feed-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.feed-categories button {
+  min-height: 38px;
+  padding: 0.45rem 0.9rem;
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.feed-categories button:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.feed-categories button[aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.feed-card-byline {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+  margin-bottom: 0.28rem;
+}
+
+.feed-card-byline span {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+@media (max-width: 520px) {
+  .feed-categories button {
+    flex-grow: 1;
+    padding-inline: 0.45rem;
+    font-size: 0.76rem;
+  }
+}
+
 .simple-feed-search-row {
   display: flex;
   align-items: center;

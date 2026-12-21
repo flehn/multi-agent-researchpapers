@@ -25,7 +25,7 @@ from typing import Literal
 
 import boto3
 from boto3.dynamodb.conditions import Key
-from pydantic import BaseModel, Field, PrivateAttr, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, computed_field, field_validator
 
 from paper_core.models import (
     CausalStrength,
@@ -54,6 +54,7 @@ ChallengeTrigger = Literal[
 RelativeStrength = Literal["stronger", "comparable", "weaker", "different_scope"]
 ChallengeScope = Literal["none", "library_only", "library_and_external"]
 ChallengeTier = Literal["high", "standard", "low"]
+FeedCategory = Literal["health", "ai", "neuroscience", "others"]
 VisualTheme = Literal[
     "nutrition",
     "medicine",
@@ -136,6 +137,7 @@ _THEME_KEYWORDS: tuple[tuple[VisualTheme, tuple[str, ...]], ...] = (
     (
         "medicine",
         (
+            r"\b(?:medicine|medical|fitness)\b",
             r"\bclinical\b",
             r"\bpatient(?:s)?\b",
             r"\bcardiovascular\b",
@@ -1267,6 +1269,17 @@ class UserInterestProfile(BaseModel):
     updated_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
 
 
+def feed_category(theme: VisualTheme) -> FeedCategory:
+    """Group existing themes without rewriting stored facts."""
+    if theme in {"nutrition", "medicine", "psychology"}:
+        return "health"
+    if theme == "ai":
+        return "ai"
+    if theme == "neuroscience":
+        return "neuroscience"
+    return "others"
+
+
 class FeedFactCard(PaperFact):
     """Personalized view of a PaperFact served to a user's timeline."""
 
@@ -1276,6 +1289,11 @@ class FeedFactCard(PaperFact):
     liked: bool = False
     evidence_updated: bool = False
     visual_image_url: str = ""
+
+    @computed_field
+    @property
+    def category(self) -> FeedCategory:
+        return feed_category(self.visual_theme)
 
 
 class FeedResponse(BaseModel):
@@ -1403,6 +1421,7 @@ def rank_feed_facts(
     facts: list[PaperFact],
     profile: UserInterestProfile,
     *,
+    category: FeedCategory | None = None,
     topic_filter: str | None = None,
     query: str | None = None,
     saved_only: bool = False,
@@ -1411,7 +1430,7 @@ def rank_feed_facts(
     limit: int = 40,
     now_ms: int | None = None,
 ) -> list[FeedFactCard]:
-    """Rank global PaperFacts for a user's evolving interest profile with diversity interleaving."""
+    """Filter the timeline and annotate relevance without changing newest-first order."""
     now = now_ms or int(time.time() * 1000)
     saved_set = set(profile.saved_fact_ids)
     liked_set = set(profile.liked_fact_ids)
@@ -1444,6 +1463,8 @@ def rank_feed_facts(
     scored: list[tuple[float, int, PaperFact, list[str]]] = []
     for raw_fact in facts:
         fact = raw_fact.ensure_defaults()
+        if category and feed_category(fact.visual_theme) != category:
+            continue
         fid = fact.fact_id
         if fid in dismissed_set and not saved_only:
             continue
@@ -1513,7 +1534,8 @@ def rank_feed_facts(
 
         scored.append((total_score, fact.created_at_ms, fact, matched_labels))
 
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    # Match the descending DynamoDB sort key, including facts created in the same millisecond.
+    scored.sort(key=lambda item: (item[1], item[2].fact_id), reverse=True)
 
     saved_versions = profile.saved_fact_versions or {}
 
@@ -1541,25 +1563,7 @@ def rank_feed_facts(
             visual_image_url=visual_url,
         )
 
-    if cleaned_query:
-        return [_to_card(score, fact, labels) for score, _, fact, labels in scored[:limit]]
-
-    # Diversity pass over lightweight tuples: avoid placing multiple facts from the same paper back-to-back
-    selected: list[tuple[float, PaperFact, list[str]]] = []
-    remaining = scored
-    last_paper_id = ""
-    while remaining and len(selected) < limit:
-        picked_idx = 0
-        if last_paper_id and len(remaining) > 1:
-            for idx, cand in enumerate(remaining[:8]):
-                if cand[2].paper_id != last_paper_id:
-                    picked_idx = idx
-                    break
-        score, _, chosen_fact, labels = remaining.pop(picked_idx)
-        selected.append((score, chosen_fact, labels))
-        last_paper_id = chosen_fact.paper_id
-
-    return [_to_card(score, fact, labels) for score, fact, labels in selected]
+    return [_to_card(score, fact, labels) for score, _, fact, labels in scored[:limit]]
 
 
 # ---------------------------------------------------------------------------
