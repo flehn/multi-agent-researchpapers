@@ -29,6 +29,9 @@ pub struct BffConfig {
 
     pub require_auth: bool,
     pub cognito_user_pool_id: String,
+    /// Local/test only: accept unsigned JWTs when no Cognito pool is configured.
+    /// Never set in AWS; without it a missing pool ID rejects every token.
+    pub allow_insecure_dev_auth: bool,
     pub cognito_client_id: String,
     pub cognito_domain: String,
     pub origin_verify_secret: String,
@@ -179,6 +182,7 @@ impl BffConfig {
 
             require_auth: env_bool("REQUIRE_AUTH_HEADER", true),
             cognito_user_pool_id: env_str("COGNITO_USER_POOL_ID", ""),
+            allow_insecure_dev_auth: env_bool("ALLOW_INSECURE_DEV_AUTH", false),
             cognito_client_id: env_str("COGNITO_CLIENT_ID", ""),
             cognito_domain: env_str("COGNITO_DOMAIN", ""),
             origin_verify_secret: env_str("ORIGIN_VERIFY_SECRET", ""),

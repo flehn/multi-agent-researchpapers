@@ -311,6 +311,7 @@ async fn make_test_state(
     let mut cfg = BffConfig::from_env();
     cfg.require_auth = require_auth;
     cfg.cognito_user_pool_id = String::new();
+    cfg.allow_insecure_dev_auth = true;
     cfg.cognito_client_id = String::new();
     cfg.origin_verify_secret = origin_secret.to_string();
     cfg.admin_user_ids = admin_user_ids;
@@ -660,3 +661,37 @@ async fn fact_share_sanitizes_studies_injects_og_html_and_renders_png() {
     assert!(ct.contains("text/html"));
 }
 
+
+#[tokio::test]
+async fn unsigned_jwt_rejected_without_cognito_pool_unless_dev_opt_in() {
+    // Regression: an empty COGNITO_USER_POOL_ID must not turn into "accept any unsigned token".
+    let hdr = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        r#"{"alg":"none"}"#,
+    );
+    let pay = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        r#"{"sub":"forged-user"}"#,
+    );
+    let tok = format!("Bearer {hdr}.{pay}.sig");
+
+    let mut state = make_test_state(true, "", Vec::new(), 100).await;
+    let mut cfg = (*state.cfg).clone();
+    cfg.allow_insecure_dev_auth = false;
+    let cfg = Arc::new(cfg);
+    state.verifier = Arc::new(CognitoJwtVerifier::new(&cfg, reqwest::Client::new()));
+    state.cfg = cfg;
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/account/me")
+                .header("authorization", &tok)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
