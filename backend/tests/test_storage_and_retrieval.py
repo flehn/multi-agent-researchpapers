@@ -524,3 +524,13 @@ async def test_pdf_table_cropping_and_ordered_page_blocks_in_document_view(tmp_p
     assert "Notes: Both groups improved" in prose_joined
     assert "12.8 +- 5.3" in payload["pages"][0]["text"]
 
+
+
+async def test_sync_store_wrapper_refuses_to_block_running_event_loop(tmp_path: Path) -> None:
+    """Sync DynamoDBPaperStore methods must not run inside an event loop (they would block it)."""
+    from paper_core.dynamodb_store import create_local_dynamodb_paper_store
+
+    store = create_local_dynamodb_paper_store(tmp_path)
+    with pytest.raises(RuntimeError, match="running event loop"):
+        store.list_papers()
+    assert await store.alist_papers() == []

@@ -13,7 +13,6 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -173,13 +172,21 @@ def normalize_title(raw: str | None) -> str:
 
 
 def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
-    """Safely execute a coroutine from synchronous code, even if an event loop is already running."""
+    """Run a coroutine from purely synchronous code (scripts, sync tests).
+
+    Calling a sync wrapper from inside a running event loop used to start a thread with a second
+    loop and block the caller until it finished, stalling every other request on the server.
+    That is now an error: async code must call the ``a*`` method directly.
+    """
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    coro.close()
+    raise RuntimeError(
+        "Synchronous DynamoDBPaperStore method called inside a running event loop; "
+        "await the async ('a'-prefixed) variant instead."
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -373,7 +373,7 @@ async def test_before_model_call_screens_injected_rag_and_cancels_when_unsafe(tm
         summary="Benchmark paper.",
         topics=["security"],
     )
-    store.save(doc)
+    await store.asave(doc)
 
     # 1. Router returns None (simulating bypass / fallback) so BeforeModelCallEvent MUST screen Cycle 1 input
     decision_stub = StubSafetyDecisionService(route_returns_none=True)

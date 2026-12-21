@@ -164,7 +164,7 @@ async def test_reference_crawler_agent_wiring_and_deterministic_fallback(
         full_text=SAMPLE_PAPER_TEXT,
         pages=[PaperPage(page_number=1, text=SAMPLE_PAPER_TEXT)],
     )
-    paper_store.save(doc)
+    await paper_store.asave(doc)
 
     class _FailingAgent:
         async def invoke_async(self, *_args: Any, **_kwargs: Any) -> Any:
