@@ -28,8 +28,8 @@ class CognitoJwtVerifier:
 
     - When ``user_pool_id`` is configured (production/staging AWS), cryptographically verifies
       signature, expiration (``exp``), issuer (``iss``), and optional ``client_id`` / ``aud``.
-    - When ``user_pool_id`` is empty (local dev / unit tests), enforces presence of a non-empty
-      Bearer token when ``enforce_auth=True`` and safely extracts ``sub`` if the token is a JWT.
+    - Without a user pool, reject tokens. Local guest requests may omit the header
+      when ``enforce_auth`` is disabled.
     """
 
     def __init__(
@@ -74,60 +74,49 @@ class CognitoJwtVerifier:
                 raise HTTPException(status_code=401, detail="Empty Bearer access token.")
             return AuthenticatedUser(user_id="anonymous")
 
-        if self.user_pool_id:
-            try:
-                signing_key = self._get_jwk_client().get_signing_key_from_jwt(token)
-                claims = jwt.decode(
-                    token,
-                    signing_key.key,
-                    algorithms=["RS256"],
-                    issuer=self._issuer,
-                    options={"verify_aud": False},
-                )
-            except HTTPException:
-                raise
-            except Exception as exc:
-                logger.warning("Cognito JWT verification failed: %s", exc)
-                raise HTTPException(
-                    status_code=401, detail="Invalid or expired Cognito access token."
-                ) from exc
+        if not self.user_pool_id:
+            raise HTTPException(status_code=401, detail="Authentication is not configured.")
 
-            token_use = str(claims.get("token_use") or "")
-            if token_use and token_use not in {"access", "id"}:
-                raise HTTPException(status_code=401, detail="Unsupported Cognito token_use.")
-
-            if self.client_id:
-                token_client = str(claims.get("client_id") or claims.get("aud") or "")
-                if token_client != self.client_id:
-                    raise HTTPException(
-                        status_code=401, detail="Token client_id does not match this application."
-                    )
-
-            sub = str(claims.get("sub") or "").strip()
-            if not sub:
-                raise HTTPException(status_code=401, detail="Token missing 'sub' claim.")
-            return AuthenticatedUser(
-                user_id=sub,
-                email=str(claims.get("email") or ""),
-                claims=dict(claims),
-            )
-
-        # Local dev / test fallback (no Cognito User Pool configured): try unverified sub extraction.
         try:
-            unverified = jwt.decode(token, options={"verify_signature": False})
-            if isinstance(unverified, dict) and unverified.get("sub"):
-                return AuthenticatedUser(
-                    user_id=str(unverified["sub"]),
-                    email=str(unverified.get("email") or ""),
-                    claims=unverified,
+            signing_key = self._get_jwk_client().get_signing_key_from_jwt(token)
+            claims = jwt.decode(
+                token,
+                signing_key.key,
+                algorithms=["RS256"],
+                issuer=self._issuer,
+                options={"verify_aud": False},
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Cognito JWT verification failed: %s", exc)
+            raise HTTPException(
+                status_code=401, detail="Invalid or expired Cognito access token."
+            ) from exc
+
+        token_use = str(claims.get("token_use") or "")
+        if token_use and token_use not in {"access", "id"}:
+            raise HTTPException(status_code=401, detail="Unsupported Cognito token_use.")
+
+        if self.client_id:
+            token_client = str(claims.get("client_id") or claims.get("aud") or "")
+            if token_client != self.client_id:
+                raise HTTPException(
+                    status_code=401, detail="Token client_id does not match this application."
                 )
-        except Exception:
-            pass
-        return AuthenticatedUser(user_id="anonymous")
+
+        sub = str(claims.get("sub") or "").strip()
+        if not sub:
+            raise HTTPException(status_code=401, detail="Token missing 'sub' claim.")
+        return AuthenticatedUser(
+            user_id=sub,
+            email=str(claims.get("email") or ""),
+            claims=dict(claims),
+        )
 
 
 def verify_origin_secret(header_value: str | None, expected_secret: str) -> None:
-    """Enforce CloudFront-to-ALB shared secret header when configured."""
+    """Enforce CloudFront-to-origin shared secret header when configured."""
     expected = expected_secret.strip()
     if not expected:
         return

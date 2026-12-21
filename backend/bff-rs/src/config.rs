@@ -182,7 +182,8 @@ impl BffConfig {
 
             require_auth: env_bool("REQUIRE_AUTH_HEADER", true),
             cognito_user_pool_id: env_str("COGNITO_USER_POOL_ID", ""),
-            allow_insecure_dev_auth: env_bool("ALLOW_INSECURE_DEV_AUTH", false),
+            allow_insecure_dev_auth: env_bool("ALLOW_INSECURE_DEV_AUTH", false)
+                && env::var_os("AWS_LAMBDA_FUNCTION_NAME").is_none(),
             cognito_client_id: env_str("COGNITO_CLIENT_ID", ""),
             cognito_domain: env_str("COGNITO_DOMAIN", ""),
             origin_verify_secret: env_str("ORIGIN_VERIFY_SECRET", ""),

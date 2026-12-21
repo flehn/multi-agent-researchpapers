@@ -332,6 +332,7 @@ async fn make_test_state(
     let mut cfg = BffConfig::from_env();
     cfg.require_auth = require_auth;
     cfg.cognito_user_pool_id = String::new();
+    cfg.environment = "test".into();
     cfg.allow_insecure_dev_auth = true;
     cfg.cognito_client_id = String::new();
     cfg.origin_verify_secret = origin_secret.to_string();
@@ -698,6 +699,12 @@ async fn unsigned_jwt_rejected_without_cognito_pool_unless_dev_opt_in() {
 
     let mut state = make_test_state(true, "", Vec::new(), 100).await;
     let mut cfg = (*state.cfg).clone();
+    cfg.environment = "prod".into();
+    let prod = CognitoJwtVerifier::new(&cfg, reqwest::Client::new());
+    let err = prod.authenticate(Some(&tok)).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+    cfg.environment = "dev".into();
     cfg.allow_insecure_dev_auth = false;
     let cfg = Arc::new(cfg);
     state.verifier = Arc::new(CognitoJwtVerifier::new(&cfg, reqwest::Client::new()));

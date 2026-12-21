@@ -85,7 +85,8 @@ impl CognitoJwtVerifier {
             user_pool_id: cfg.cognito_user_pool_id.clone(),
             client_id: cfg.cognito_client_id.clone(),
             enforce_auth: cfg.require_auth,
-            allow_insecure_dev_auth: cfg.allow_insecure_dev_auth,
+            allow_insecure_dev_auth: cfg.allow_insecure_dev_auth
+                && matches!(cfg.environment.as_str(), "dev" | "local" | "test"),
             http,
             jwks_cache: Arc::new(RwLock::new(None)),
         }
