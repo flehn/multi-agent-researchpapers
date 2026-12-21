@@ -1476,6 +1476,24 @@ impl FeedSnapshotCache {
         g.snapshot = None;
     }
 
+    pub async fn find_in_snapshot(&self, fact_id: &str) -> Option<Value> {
+        let target = fact_id.trim();
+        if target.is_empty() || self.ttl.is_zero() {
+            return None;
+        }
+        let g = self.inner.read().await;
+        if let Some(snap) = &g.snapshot
+            && g.expires_at.map(|e| Instant::now() < e).unwrap_or(false)
+        {
+            return snap
+                .facts
+                .iter()
+                .find(|f| f.get("fact_id").and_then(|v| v.as_str()) == Some(target))
+                .cloned();
+        }
+        None
+    }
+
     pub async fn get_or_refresh(
         &self,
         agent_storage: &Arc<AgentStorageClient>,

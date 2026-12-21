@@ -18,6 +18,7 @@ use paper_qa_bff::agentcore::{AgentCoreProxy, build_agentcore_client_config};
 use paper_qa_bff::auth::{CognitoJwtVerifier, SlidingWindowRateLimiter};
 use paper_qa_bff::config::{BffConfig, SecretResolver};
 use paper_qa_bff::ddb_storage::{AdminService, AgentStorageClient, SessionsClient};
+use paper_qa_bff::fact_share::SpaHtmlCache;
 use paper_qa_bff::feed::FeedSnapshotCache;
 use paper_qa_bff::qdrant::QdrantHybridClient;
 use paper_qa_bff::routes::{AppState, build_router};
@@ -83,6 +84,7 @@ async fn main() {
     let admins = Arc::new(AdminService::new((*sessions).clone(), cognito, &cfg));
     let qdrant = Arc::new(QdrantHybridClient::new(&cfg, http, secrets));
     let feed_cache = Arc::new(FeedSnapshotCache::new(cfg.feed_cache_ttl_s));
+    let spa_html_cache = Arc::new(SpaHtmlCache::new());
 
     let state = AppState {
         cfg: Arc::clone(&cfg),
@@ -96,6 +98,7 @@ async fn main() {
         sqs,
         logs,
         feed_cache,
+        spa_html_cache,
         agents_cache: Arc::new(RwLock::new(None)),
     };
 

@@ -358,6 +358,7 @@ async fn make_test_state(
         sqs: None,
         logs: None,
         feed_cache: Arc::new(paper_qa_bff::feed::FeedSnapshotCache::new(0.0)),
+        spa_html_cache: Arc::new(paper_qa_bff::fact_share::SpaHtmlCache::new()),
         agents_cache: Arc::new(RwLock::new(None)),
     }
 }
@@ -524,3 +525,138 @@ async fn router_ping_auth_stealth_admin_and_rate_limit_401_feedback() {
         assert_eq!(resp.status(), expected);
     }
 }
+
+#[tokio::test]
+async fn fact_share_sanitizes_studies_injects_og_html_and_renders_png() {
+    use paper_qa_bff::fact_share::{
+        collect_study_refs, render_fact_og_png, render_fact_share_html, resolve_public_origin,
+        sanitize_public_study,
+    };
+
+    // 1. Public study sanitization strips internal/uploader fields
+    let meta = json!({
+        "paper_id": "p-1",
+        "title": "High-Protein Breakfast Trial",
+        "doi": "10.1000/test.1",
+        "source_url": "https://example.org/paper.pdf",
+        "page_count": 12,
+        "added_by_user_ids": ["secret-user-123"],
+        "raw_storage_key": "s3://private/raw/p-1.pdf",
+        "analysis": {
+            "authors": ["A. Smith", "B. Doe"],
+            "journal": "Journal of Nutrition",
+            "publication_year": 2025,
+            "summary": "Randomized crossover trial of 40g vs 15g protein.",
+            "study_type": "Randomized Controlled Trial",
+            "sample_size": "n=120 adults",
+            "key_findings": ["Reduced post-meal glucose AUC by 22%"],
+            "limitations": ["8-week duration"],
+            "topics": ["Nutrition", "Glucose"]
+        }
+    });
+    let pub_study = sanitize_public_study(&meta, "primary", &[3, 4]);
+    assert_eq!(pub_study["paper_id"], "p-1");
+    assert_eq!(pub_study["role"], "primary");
+    assert_eq!(pub_study["citation_pages"], json!([3, 4]));
+    assert!(pub_study.get("added_by_user_ids").is_none());
+    assert!(pub_study.get("raw_storage_key").is_none());
+
+    // 2. Study reference deduplication preserves primary -> supporting -> contradicting order
+    let fact = json!({
+        "fact_id": "fact-abc",
+        "paper_id": "p-1",
+        "paper_title": "High-Protein Breakfast Trial",
+        "claim_text": "Eating 35g of protein at breakfast lowers midday glucose spikes by 22% <script>alert(1)</script>",
+        "plain_description": "Adults eating a higher-protein breakfast had steadier afternoon blood sugar.",
+        "study_design": "causal_experiment",
+        "study_design_label": "Randomized Trial",
+        "evidence_rating": 5,
+        "sample_size": "n=120 adults",
+        "citation_pages": [3],
+        "supporting_paper_ids": ["p-1", "p-2"],
+        "contradicting_paper_ids": ["p-3"],
+        "challenge_status": "nuanced",
+        "challenges": [
+            {"challenge_id": "c-1", "paper_id": "p-4", "title": "Counter study"}
+        ]
+    });
+    let refs = collect_study_refs(&fact);
+    let ids: Vec<(&str, &str)> = refs.iter().map(|(id, role, _)| (id.as_str(), *role)).collect();
+    assert_eq!(
+        ids,
+        vec![
+            ("p-1", "primary"),
+            ("p-2", "supporting"),
+            ("p-3", "contradicting"),
+            ("p-4", "contradicting"),
+        ]
+    );
+
+    // 3. Public origin resolution prefers X-Forwarded-Host (CloudFront) over Host
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("host", HeaderValue::from_static("internal.lambda-url.eu-north-1.on.aws"));
+    hdrs.insert("x-forwarded-host", HeaderValue::from_static("d2ul6zs0y8ad0a.cloudfront.net"));
+    assert_eq!(
+        resolve_public_origin(&hdrs, ""),
+        "https://d2ul6zs0y8ad0a.cloudfront.net"
+    );
+
+    // 4. SSR HTML injection replaces <title>, injects OG/Twitter tags, and escapes XSS
+    let spa_tpl = "<!doctype html><html><head><title>Paper Q&amp;A</title><meta name=\"description\" content=\"old\" /></head><body><div id=\"root\"></div></body></html>";
+    let html = render_fact_share_html(
+        Some(spa_tpl),
+        Some(&fact),
+        &[pub_study],
+        "fact-abc",
+        "https://d2ul6zs0y8ad0a.cloudfront.net",
+    );
+    assert!(html.contains("property=\"og:image\" content=\"https://d2ul6zs0y8ad0a.cloudfront.net/api/feed/fact-abc/og-image.png\""));
+    assert!(html.contains("property=\"og:url\" content=\"https://d2ul6zs0y8ad0a.cloudfront.net/facts/fact-abc\""));
+    assert!(html.contains("name=\"twitter:card\" content=\"summary_large_image\""));
+    assert!(html.contains("Strong Evidence"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+    // 5. Dynamic OG PNG card renders a valid 1200x630 PNG
+    let png_bytes = render_fact_og_png(&fact, 4);
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+    let reader = decoder.read_info().expect("valid PNG header");
+    assert_eq!(reader.info().width, 1200);
+    assert_eq!(reader.info().height, 630);
+
+    // 6. Router serves /facts/{fact_id} and enforces x-origin-verify without requiring Bearer auth
+    let state = make_test_state(true, "edge-secret", vec![], 100).await;
+    let app = build_router(state);
+    let resp_forbidden = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/facts/nonexistent-id")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_forbidden.status(), StatusCode::FORBIDDEN);
+
+    let resp_not_found = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/facts/nonexistent-id")
+                .header("x-origin-verify", "edge-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_not_found.status(), StatusCode::NOT_FOUND);
+    let ct = resp_not_found
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/html"));
+}
+

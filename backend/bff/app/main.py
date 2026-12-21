@@ -21,7 +21,7 @@ import boto3
 import httpx
 from botocore.config import Config as BotoConfig
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from paper_core.admins import (
     DEFAULT_ADMIN_GROUP_NAME,
     AdminService,
@@ -61,6 +61,15 @@ from paper_core.embedder import (
     DEFAULT_NEMOTRON_URL,
     build_embedder,
 )
+from paper_core.fact_share import (
+    SpaHtmlCache,
+    build_fact_card,
+    collect_study_refs,
+    render_fact_og_png,
+    render_fact_share_html,
+    resolve_public_origin,
+    sanitize_public_study,
+)
 from paper_core.feed import (
     BackfillFactsResult,
     DynamoDBFactStore,
@@ -70,6 +79,7 @@ from paper_core.feed import (
     InterestStore,
     LocalFactStore,
     LocalInterestStore,
+    PaperFact,
     UserInterestProfile,
     extract_topics_from_paper,
     rank_feed_facts,
@@ -2786,6 +2796,103 @@ def create_app(
         if isinstance(raw_backfill, dict):
             return BackfillFactsResult.model_validate(raw_backfill)
         return BackfillFactsResult()
+
+    spa_html_cache = SpaHtmlCache()
+
+    def _find_public_fact(fact_id: str) -> PaperFact | None:
+        cleaned = (fact_id or "").strip()
+        if not cleaned or len(cleaned) > 128:
+            return None
+        fact = facts.get_fact(cleaned)
+        if fact is None or fact.verification_status == "rejected":
+            return None
+        return fact.ensure_defaults()
+
+    def _load_public_studies(fact: PaperFact) -> list[dict[str, Any]]:
+        studies: list[dict[str, Any]] = []
+        for pid, role, pages in collect_study_refs(fact):
+            doc = store.get(pid)
+            if doc is not None:
+                studies.append(sanitize_public_study(doc.metadata, role=role, citation_pages=pages))
+        return studies
+
+    @app.get("/api/feed/{fact_id}")
+    @app.get("/feed/{fact_id}")
+    def get_feed_fact(
+        fact_id: str,
+        response: Response,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Return one public shareable fact card with sanitized corresponding studies."""
+        user = _authenticate_optional(authorization, x_origin_verify)
+        fact = _find_public_fact(fact_id)
+        if fact is None:
+            raise HTTPException(status_code=404, detail=f"Fact '{fact_id}' not found.")
+        profile = interests.get_profile(user.user_id) if user is not None else None
+        response.headers["Cache-Control"] = (
+            "private, no-store"
+            if user is not None
+            else "public, max-age=30, stale-while-revalidate=120"
+        )
+        card = build_fact_card(fact, profile)
+        studies = _load_public_studies(fact)
+        return {
+            "fact": card.model_dump(),
+            "studies": studies,
+            "share_path": f"/facts/{fact.fact_id}",
+            "og_image_path": f"/api/feed/{fact.fact_id}/og-image.png",
+        }
+
+    @app.get("/api/feed/{fact_id}/og-image.png")
+    @app.get("/feed/{fact_id}/og-image.png")
+    def get_fact_og_image(
+        fact_id: str,
+        x_origin_verify: str | None = Header(default=None),
+    ) -> Response:
+        """Render a 1200x630 Open Graph PNG preview card for a shareable fact."""
+        verify_origin_secret(x_origin_verify, expected_origin_secret)
+        fact = _find_public_fact(fact_id)
+        if fact is None:
+            raise HTTPException(status_code=404, detail=f"Fact '{fact_id}' not found.")
+        study_count = max(1, len(collect_study_refs(fact)))
+        png_bytes = render_fact_og_png(fact, study_count)
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=300, stale-while-revalidate=3600"},
+        )
+
+    @app.get("/facts/{fact_id}", response_class=HTMLResponse)
+    def get_fact_share_page(
+        fact_id: str,
+        request: Request,
+        x_origin_verify: str | None = Header(default=None),
+    ) -> HTMLResponse:
+        """Serve SPA HTML with injected Open Graph / Twitter Card metadata for shared facts."""
+        verify_origin_secret(x_origin_verify, expected_origin_secret)
+        origin = resolve_public_origin(dict(request.headers))
+        spa_template = spa_html_cache.get(os.getenv("FRONTEND_S3_BUCKET", ""))
+        fact = _find_public_fact(fact_id)
+        studies = _load_public_studies(fact) if fact is not None else []
+        html = render_fact_share_html(
+            spa_template=spa_template,
+            fact=fact,
+            studies=studies,
+            fact_id=fact_id,
+            public_origin=origin,
+        )
+        return HTMLResponse(
+            content=html,
+            status_code=200 if fact is not None else 404,
+            headers={
+                "Cache-Control": (
+                    "public, max-age=60, stale-while-revalidate=300"
+                    if fact is not None
+                    else "no-store"
+                )
+            },
+        )
 
     @app.post("/api/feed/{fact_id}/feedback", response_model=UserInterestProfile)
     @app.post("/feed/{fact_id}/feedback", response_model=UserInterestProfile)

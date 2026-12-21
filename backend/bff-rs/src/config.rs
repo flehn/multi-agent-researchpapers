@@ -13,6 +13,8 @@ pub struct BffConfig {
     pub agent_storage_table_name: String,
     pub sessions_table_name: String,
     pub papers_s3_bucket: String,
+    pub frontend_s3_bucket: String,
+    pub public_base_url: String,
     pub s3_offload_prefix: String,
 
     pub ingestion_queue_url: String,
@@ -161,6 +163,8 @@ impl BffConfig {
             agent_storage_table_name: env_str("AGENT_STORAGE_TABLE_NAME", ""),
             sessions_table_name: env_str("DYNAMODB_TABLE_NAME", ""),
             papers_s3_bucket: env_str("PAPERS_S3_BUCKET", ""),
+            frontend_s3_bucket: env_str("FRONTEND_S3_BUCKET", ""),
+            public_base_url: env_str("PUBLIC_BASE_URL", ""),
             s3_offload_prefix: "agent-storage/".to_string(),
 
             ingestion_queue_url: env_str("INGESTION_QUEUE_URL", ""),

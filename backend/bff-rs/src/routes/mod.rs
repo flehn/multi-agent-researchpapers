@@ -27,6 +27,7 @@ use crate::auth::{
 use crate::config::BffConfig;
 use crate::ddb_storage::{AdminService, AgentStorageClient, SessionsClient};
 use crate::error::{ApiError, ApiResult};
+use crate::fact_share::{self, SpaHtmlCache};
 use crate::feed::FeedSnapshotCache;
 use crate::qdrant::QdrantHybridClient;
 
@@ -48,6 +49,7 @@ pub struct AppState {
     pub sqs: Option<SqsClient>,
     pub logs: Option<LogsClient>,
     pub feed_cache: Arc<FeedSnapshotCache>,
+    pub spa_html_cache: Arc<SpaHtmlCache>,
     pub agents_cache: Arc<RwLock<Option<AgentsCacheEntry>>>,
 }
 
@@ -162,6 +164,11 @@ fn api_routes() -> Router<AppState> {
         // Feed & user interests
         .route("/feed", get(feed::get_feed))
         .route("/feed/backfill", post(feed::backfill_feed_facts))
+        .route("/feed/{fact_id}", get(fact_share::get_feed_fact))
+        .route(
+            "/feed/{fact_id}/og-image.png",
+            get(fact_share::get_fact_og_image),
+        )
         .route("/feed/{fact_id}/feedback", post(feed::feed_fact_feedback))
         .route("/feed/{fact_id}/challenge", post(feed::challenge_feed_fact))
         .route("/interests", get(feed::get_interests).post(feed::add_interest))
@@ -214,6 +221,7 @@ fn api_routes() -> Router<AppState> {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/ping", get(invocations::ping))
+        .route("/facts/{fact_id}", get(fact_share::get_fact_share_page))
         .nest("/api", api_routes())
         .merge(api_routes())
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))

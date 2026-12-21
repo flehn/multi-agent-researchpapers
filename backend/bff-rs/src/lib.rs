@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod ddb_storage;
 pub mod error;
+pub mod fact_share;
 pub mod feed;
 pub mod qdrant;
 pub mod queues;

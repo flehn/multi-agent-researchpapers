@@ -1291,4 +1291,137 @@ def test_bff_forwards_deep_mode_on_invoke_and_stream(tmp_path: Path) -> None:
     assert json.loads(fake_runtime.calls[-1]["payload"])["deep_mode"] is True
 
 
+def test_bff_shareable_fact_detail_og_html_and_png(tmp_path: Path) -> None:
+    """Verify public shareable fact JSON, sanitized studies, OG HTML preview, and 1200x630 PNG."""
+    from paper_core.feed import LocalFactStore, LocalInterestStore, PaperFact
+    from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata, PaperPage
+
+    store = create_local_dynamodb_paper_store(tmp_path / "papers")
+    fact_store = LocalFactStore(tmp_path / "facts")
+    interest_store = LocalInterestStore(tmp_path / "interests")
+
+    primary_doc = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="paper-primary",
+            title="High-Protein Breakfast Randomized Trial",
+            source_type="link",
+            source_ref="https://example.org/protein-trial",
+            content_type="application/pdf",
+            doi="10.1000/protein.2025",
+            page_count=10,
+            char_count=200,
+            added_by_user_ids=["private-uploader-99"],
+            analysis=PaperAnalysis(
+                title="High-Protein Breakfast Randomized Trial",
+                authors=["Jane Doe", "John Smith"],
+                journal="Clinical Nutrition",
+                publication_year=2025,
+                summary="Randomized trial testing 35g vs 15g breakfast protein.",
+                study_type="Randomized Controlled Trial",
+                sample_size="n=120 adults",
+                key_findings=["Reduced afternoon glucose area under the curve by 22%"],
+                limitations=["8-week follow-up"],
+                topics=["Nutrition", "Glucose"],
+            ),
+        ),
+        pages=[PaperPage(page_number=1, text="Body text")],
+    )
+    supporting_doc = PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="paper-support",
+            title="Metabolic Replication Study",
+            source_type="link",
+            source_ref="https://example.org/replication",
+            content_type="application/pdf",
+            page_count=8,
+            char_count=150,
+            added_by_user_ids=["other-user-42"],
+        ),
+        pages=[PaperPage(page_number=1, text="Replication text")],
+    )
+    store.save(primary_doc)
+    store.save(supporting_doc)
+
+    verified_fact = PaperFact(
+        fact_id="fact-share-1",
+        paper_id="paper-primary",
+        paper_title="High-Protein Breakfast Randomized Trial",
+        claim_text="Eating 35g of protein at breakfast lowers midday glucose spikes by 22%.",
+        plain_description="Higher breakfast protein blunts afternoon blood sugar swings.",
+        study_design="causal_experiment",
+        study_design_label="Randomized Trial",
+        evidence_rating=5,
+        proves_causation=True,
+        sample_size="n=120 adults",
+        key_caveat="Tested in healthy adults over 8 weeks.",
+        citation_pages=[3],
+        supporting_paper_ids=["paper-support"],
+        verification_status="verified",
+    )
+    rejected_fact = PaperFact(
+        fact_id="fact-rejected-1",
+        paper_id="paper-primary",
+        paper_title="High-Protein Breakfast Randomized Trial",
+        claim_text="Unverified claim",
+        verification_status="rejected",
+    )
+    fact_store.upsert_fact(verified_fact)
+    fact_store.upsert_fact(rejected_fact)
+
+    app = create_bff_app(
+        agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+        require_auth=True,
+        origin_verify_secret="edge-secret",
+        agentcore_client=FakeAgentCoreClient(store),
+        paper_store=store,
+        fact_store=fact_store,
+        interest_store=interest_store,
+    )
+    client = TestClient(app)
+    edge_headers = {"X-Origin-Verify": "edge-secret", "X-Forwarded-Host": "papers.example.com"}
+
+    # Missing origin secret is rejected (fail closed)
+    assert client.get("/api/feed/fact-share-1").status_code == 403
+    assert client.get("/facts/fact-share-1").status_code == 403
+
+    # Guest access succeeds for verified fact and strips private uploader fields
+    detail_res = client.get("/api/feed/fact-share-1", headers=edge_headers)
+    assert detail_res.status_code == 200
+    detail = detail_res.json()
+    assert detail["fact"]["fact_id"] == "fact-share-1"
+    assert detail["share_path"] == "/facts/fact-share-1"
+    assert detail["og_image_path"] == "/api/feed/fact-share-1/og-image.png"
+    assert [s["paper_id"] for s in detail["studies"]] == ["paper-primary", "paper-support"]
+    assert [s["role"] for s in detail["studies"]] == ["primary", "supporting"]
+    assert detail["studies"][0]["citation_pages"] == [3]
+    assert "added_by_user_ids" not in detail["studies"][0]
+    assert detail["studies"][0]["doi"] == "10.1000/protein.2025"
+
+    # Rejected or missing facts return 404
+    assert client.get("/api/feed/fact-rejected-1", headers=edge_headers).status_code == 404
+    assert client.get("/api/feed/does-not-exist", headers=edge_headers).status_code == 404
+
+    # SSR HTML page includes full Open Graph + Twitter Card metadata using X-Forwarded-Host
+    html_res = client.get("/facts/fact-share-1", headers=edge_headers)
+    assert html_res.status_code == 200
+    assert "text/html" in html_res.headers.get("content-type", "")
+    assert 'property="og:url" content="https://papers.example.com/facts/fact-share-1"' in html_res.text
+    assert (
+        'property="og:image" content="https://papers.example.com/api/feed/fact-share-1/og-image.png"'
+        in html_res.text
+    )
+    assert 'name="twitter:card" content="summary_large_image"' in html_res.text
+    assert "Strong Evidence" in html_res.text
+
+    # OG image returns a valid 1200x630 PNG
+    png_res = client.get("/api/feed/fact-share-1/og-image.png", headers=edge_headers)
+    assert png_res.status_code == 200
+    assert png_res.headers.get("content-type") == "image/png"
+    assert png_res.content[:8] == b"\x89PNG\r\n\x1a\n"
+    width = int.from_bytes(png_res.content[16:20], "big")
+    height = int.from_bytes(png_res.content[20:24], "big")
+    assert (width, height) == (1200, 630)
+
+
+
 
