@@ -26,4 +26,11 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 
 ## Open Issues
 
-_No open issues recorded yet._
+### ISS-20261221-agentcore-runtime-init-timeout — Batch worker `cross_paper_synthesis` fails with AgentCore 120s runtime initialization timeout
+- **Severity:** P1
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-21 (observed in prod CloudWatch logs at `10:34:44Z`, `10:45:02Z`, `10:45:31Z`, `10:45:36Z`, `10:49:20Z`; commit `977dde0`, antigravity)
+- **Symptoms & evidence:** `/aws/lambda/paper-qa-prod-batch-ingestion-worker` logs repeated errors in `backend/worker/ingestion_worker.py` (`_process_cross_paper_synthesis_record`, line 943): `botocore.errorfactory.RuntimeClientError: An error occurred (RuntimeClientError) when calling the InvokeAgentRuntime operation: Runtime initialization time exceeded. Please make sure that initialization completes in 120s.` (seen on `paper_id=97c2af611dd1`, `b8b146e4449e`, `b9003523cf92`, `cbebc34a3c6e`, `2c80b2976cbc`). Pre-existing before `b7fb3db`/`977dde0`.
+- **Next steps / hypotheses:** Inspect `/aws/bedrock-agentcore/runtimes/paper_qa_prod_runtime-B4s3gS6aak-DEFAULT` startup logs around `10:32Z–10:50Z` and check `backend/agent/app/main.py` startup / lifespan work (unverified hypothesis: cold-start container boot, model/MCP initialization, or `/ping` readiness is exceeding AgentCore's 120s init limit under concurrent worker sessions). Check SQS DLQ depth for retried `cross_paper_synthesis` messages.
+
