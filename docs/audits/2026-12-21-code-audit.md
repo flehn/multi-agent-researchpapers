@@ -9,7 +9,49 @@ How the audit was done: read the architecture, infra wiring and hot paths; ran `
 (TypeScript dead exports). Every finding below cites the file it comes from. Nothing was checked
 against the live AWS account (no AWS credentials in the audit environment).
 
-## Baseline health
+## Fix status (branch `audit/code-audit-2026-12-21`)
+
+All fixes are commits on the audit branch, on top of `784088e`. Nothing has been merged to `main`
+or deployed yet. Each was checked with ruff, pytest, the infra stack tests, all four eval gates,
+`cargo clippy -D warnings` + `cargo test`, and `npm run build` + `npm test`.
+
+| Finding | Status | Commit(s) |
+|---|---|---|
+| H1 three APIs | **Fixed.** Python BFF, its ECS/ALB/WAF path and the paper_core modules only it used were deleted. Rust ownership tests were added for jobs. | `1df2ac5` |
+| H2 public Function URL | **Fixed, rolls out in report mode.** CDK generates the origin secret in Secrets Manager and CloudFront sends it as `X-Origin-Verify`. The BFF logs mismatches while `origin_verify_mode=report` (the default). Switch to `-c origin_verify_mode=enforce` after one deploy shows no mismatches. Cost is about $0.40/month. | `bf41c74` |
+| H3 fail-open auth | **Fixed.** The BFF returns 401 when no Cognito pool is configured, unless `ALLOW_INSECURE_DEV_AUTH=true`. | `5f01db3` |
+| H4 god modules / duplicated paths | **Not done, deferred.** See the H4 note below. | — |
+| M1 single-partition GSIs | **Fixed for traces.** Writes spread over 4 GSI shards and reads merge newest-first, in both Python and Rust. Older items under the legacy `TRACES` key are still read. The other GSIs are not sharded yet. | `6611409` |
+| M2 per-instance rate limits | **Documented only**, as the owner decided (no WAF, for cost). Notes are in AGENTS.md and on `SlidingWindowRateLimiter`. | `6cf7198` |
+| M3 `_run_sync` | **Fixed.** It now raises instead of blocking a running loop. Six tests that called the sync wrappers from async code now use the async API. | `8388af7` |
+| M4 config drift | **Fixed.** Deploy context moved into `cdk.json`, and the OpenRouter model ID was restored to its canonical form. | `7a49781`, `96f4321` |
+| M5 docs drift | **Fixed** in AGENTS.md and the README. | `6cf7198`, `1df2ac5` |
+| M6 frontend | **Partly fixed.** AdminPanel is lazy-loaded (main chunk 1,041 kB → 743 kB). A CSP ships as *Report-Only* through a custom CloudFront headers policy. Vitest runs in CI. **Not done:** ESLint, a router, and moving the refresh token out of `localStorage` (that needs a BFF cookie design). Make the CSP enforcing once production shows no reports. | `6f14a35`, `ec0c884`, `2110ab1` |
+| M7 test gaps | **Fixed.** The flaky worker assertion was replaced with a deterministic test, and the `paper_core/auth.py` case went away with H1. | `08809f9` |
+| L1 action pinning | **Fixed.** All actions are pinned to commit SHAs. | `9dc3209` |
+| L2 `UV_NATIVE_TLS` | **No change needed.** The variable is set only in the audit container, not in the repo or CI. | — |
+| L3 formatting | **Deliberately not done.** A mass reformat would conflict with every parallel agent. | — |
+| L4 JWT error echo | **Fixed.** Clients get a generic message and the detail is logged. | `5f01db3` |
+| L5 `sqs_only` | **Fixed.** The unused parameter was removed. | `f770a1b` |
+| Dead code | **Mostly removed** (see below). | `c3d079e`, `1df2ac5`, `9099ffd` |
+
+### H4 note: why the stream/non-stream merge was not done here
+`invoke` cannot simply drain `invoke_stream` without behaviour changes:
+- `invoke` **re-raises** on failure. `invoke_stream` yields an `error` event, and the `/invocations`
+  handler maps the two to different HTTP results.
+- `invoke` returns typed objects (`TraceEntry`, `PaperMetadata`). The `done` event carries
+  serialized dicts.
+- The router-rejection early return and the `stop_reason` mapping differ.
+
+This is a roughly 1,250-line rewrite of the hottest file in the repo, and the part that matters
+most is how it behaves against live AgentCore, which the eval gates don't fully cover. It should
+be its own focused change, verified in production as AGENTS.md §4.1 requires. The steps:
+1. Extract the shared preparation code (routing, prompt build, sandbox/MCP selection) into one
+   helper that both methods call.
+2. Then make `invoke` drain the stream, converting `error` events back into exceptions.
+3. Only after that, split `orchestrator.py`.
+
+## Baseline health (before the fixes)
 
 | Check | Result |
 |---|---|
@@ -178,7 +220,7 @@ group that gets no traffic. Update the log-group table and the cost table.
 
 ## Dead code
 
-### Removed in this audit (commit `c3d079e`, branch `claude/eager-clarke-h8qayt`)
+### Removed in this audit (commit `c3d079e`, branch `audit/code-audit-2026-12-21`)
 These had no references anywhere in backend, tests, evals or frontend (checked with vulture plus a
 repo-wide grep). ruff, pytest and all eval gates pass after removal.
 
@@ -189,21 +231,27 @@ repo-wide grep). ruff, pytest and all eval gates pass after removal.
 `DynamoDBPaperStore.search_memory_with_trace`, `DynamoDBPaperStore.analyze_bm25_query`,
 `RagEvalSearchStore.list_search_traces`, `AwsPaperStore.get_object_bytes`.
 
-### Still to remove (needs a decision or touches more code)
-- The whole Python BFF or the Rust BFF, and the agent REST routes (H1). This is most of the
-  legacy code in the repo.
-- ECS/ALB code path in `edge_stack.py` (`_build_alb_layer`) if the Python BFF goes.
-- `PaperStore.update_analysis` (abstract + 3 implementations) — only the async `aupdate_analysis`
-  is called.
-- Only referenced by tests: `drain_background_tasks`, `start_prefetch_search`,
-  `build_memory_manager`, `list_rag_searches`, `list_due_fact_watches` (sync variants). Check
-  whether the tests are the only reason they exist.
-- `paper_core/rate_limit.py:161 _unauthenticated_rate_limit_middleware` (Python BFF only).
-- Frontend exports with no importer (knip): `uploadPaper`, `triggerPaperReferenceCrawl`,
-  `listRagEvalSearches`, `challengeFeedFact`, `getInterests`, `updateInterest`,
-  `startCognitoLogout`, `formatCognitoTimestamp`, `NEMOTRON_SUPER_VL_MODEL_ID`, plus ~45 unused
-  exported types. Check each against the feature roadmap before deleting: some (e.g.
-  `challengeFeedFact`) look like UI that was never wired up rather than dead code.
+Also removed later on this branch:
+- The Python BFF, `_build_alb_layer` and the BFF-only `paper_core` modules (`1df2ac5`).
+- The frontend helpers `uploadPaper`, `triggerPaperReferenceCrawl`, `listRagEvalSearches`,
+  `challengeFeedFact`, `getInterests` and `updateInterest`, plus the `ChallengeFactResponse`
+  type (`9099ffd`).
+
+### Still open
+- `PaperStore.update_analysis` (abstract + implementations): only the async `aupdate_analysis`
+  is called in runtime code. Removing it touches every store backend, so it should be a separate
+  change.
+- Sync variants that only tests call (`drain_background_tasks`, `start_prefetch_search`,
+  `build_memory_manager`, `list_rag_searches`, `list_due_fact_watches`). Moving those tests to
+  the async API first would let these go.
+- `startCognitoLogout` (`frontend/src/lib/auth.ts`) is unused. The app logs out by clearing the
+  local session only, so the Cognito session is never ended. Before deleting the helper, the owner
+  should decide whether logout should end the Cognito session; if so, wire the helper up instead.
+- `formatCognitoTimestamp` and `NEMOTRON_SUPER_VL_MODEL_ID` are used inside their own modules.
+  Only their `export` is unused, so they stay.
+- The "BFF ECS" timeline label still appears in Rust, Python and the frontend. It is a display
+  string inside trace data, and renaming it would split old traces from new ones, so it was left
+  as is.
 
 ---
 
