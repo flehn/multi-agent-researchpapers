@@ -93,6 +93,7 @@ class PlatformConfig:
     agent_image_uri: str = ""
     bff_image_uri: str = ""
     admin_emails: str = ""
+    agent_changelog_writer_principals: tuple[str, ...] = ()
 
     @property
     def is_prod(self) -> bool:
@@ -309,4 +310,8 @@ class PlatformConfig:
             agent_image_uri=str(scope.node.try_get_context("agent_image_uri") or ""),
             bff_image_uri=str(scope.node.try_get_context("bff_image_uri") or ""),
             admin_emails=str(scope.node.try_get_context("admin_emails") or "").strip(),
+            agent_changelog_writer_principals=_as_str_tuple(
+                scope.node.try_get_context("agent_changelog_writer_principals"),
+                (),
+            ),
         )

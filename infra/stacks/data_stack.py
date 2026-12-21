@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_iam as iam
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_sqs as sqs
 from config import PlatformConfig
@@ -163,8 +164,81 @@ class DataStack(Stack):
             CfnOutput(self, "IngestionQueueUrl", value=self.ingestion_queue.queue_url)
             CfnOutput(self, "IngestionQueueArn", value=self.ingestion_queue.queue_arn)
 
+        # Permanent coding-agent changelog & resolved-issue history table (off GitHub).
+        # PK="ENTRY", SK="<iso-ts>#<entry_id>" for chronological timeline;
+        # GSI1 (AREA#<area>) and GSI2 (KIND#<kind>) for fast component/type lookups.
+        self.agent_changelog_table_name = f"{config.prefix}-agent-changelog"
+        changelog_resource_policy: iam.PolicyDocument | None = None
+        if config.agent_changelog_writer_principals:
+            writer_principals = [
+                iam.ArnPrincipal(
+                    p if p.startswith("arn:") else f"arn:{self.partition}:iam::{self.account}:{p.lstrip('/')}"
+                )
+                for p in config.agent_changelog_writer_principals
+            ]
+            changelog_table_arn = self.format_arn(
+                service="dynamodb",
+                resource="table",
+                resource_name=self.agent_changelog_table_name,
+            )
+            changelog_index_arn = self.format_arn(
+                service="dynamodb",
+                resource="table",
+                resource_name=f"{self.agent_changelog_table_name}/index/*",
+            )
+            changelog_resource_policy = iam.PolicyDocument(
+                statements=[
+                    iam.PolicyStatement(
+                        sid="AllowCodingAgentChangelogReadWrite",
+                        effect=iam.Effect.ALLOW,
+                        principals=writer_principals,
+                        actions=[
+                            "dynamodb:PutItem",
+                            "dynamodb:UpdateItem",
+                            "dynamodb:GetItem",
+                            "dynamodb:BatchGetItem",
+                            "dynamodb:BatchWriteItem",
+                            "dynamodb:Query",
+                            "dynamodb:Scan",
+                            "dynamodb:DescribeTable",
+                        ],
+                        resources=[changelog_table_arn, changelog_index_arn],
+                    )
+                ]
+            )
+
+        self.agent_changelog_table = dynamodb.Table(
+            self,
+            "AgentChangelogTable",
+            table_name=self.agent_changelog_table_name,
+            partition_key=dynamodb.Attribute(name="PK", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="SK", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            encryption=dynamodb.TableEncryption.AWS_MANAGED,
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+                point_in_time_recovery_enabled=config.is_prod,
+            ),
+            deletion_protection=config.is_prod,
+            removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+            resource_policy=changelog_resource_policy,
+        )
+        self.agent_changelog_table.add_global_secondary_index(
+            index_name="GSI1",
+            partition_key=dynamodb.Attribute(name="GSI1PK", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="GSI1SK", type=dynamodb.AttributeType.STRING),
+            projection_type=dynamodb.ProjectionType.ALL,
+        )
+        self.agent_changelog_table.add_global_secondary_index(
+            index_name="GSI2",
+            partition_key=dynamodb.Attribute(name="GSI2PK", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="GSI2SK", type=dynamodb.AttributeType.STRING),
+            projection_type=dynamodb.ProjectionType.ALL,
+        )
+
         CfnOutput(self, "SessionsTableName", value=self.table.table_name)
         CfnOutput(self, "SessionsTableArn", value=self.table.table_arn)
         CfnOutput(self, "AgentStorageTableName", value=self.agent_storage_table_name)
         CfnOutput(self, "AgentStorageTableArn", value=self.agent_storage_table_arn)
+        CfnOutput(self, "AgentChangelogTableName", value=self.agent_changelog_table.table_name)
+        CfnOutput(self, "AgentChangelogTableArn", value=self.agent_changelog_table.table_arn)
         CfnOutput(self, "PapersBucketName", value=self.papers_bucket.bucket_name)

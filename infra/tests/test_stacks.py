@@ -51,7 +51,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     }
 
     data_tpl = prod_templates["paper-qa-prod-data"]
-    data_tpl.resource_count_is("AWS::DynamoDB::Table", 2)
+    data_tpl.resource_count_is("AWS::DynamoDB::Table", 3)
     data_tpl.resource_count_is("AWS::SQS::Queue", 2)
     data_tpl.has_resource_properties(
         "AWS::DynamoDB::Table",
@@ -741,4 +741,77 @@ def test_qdrant_backend_and_secret_wiring() -> None:
     assert api_behavior["OriginRequestPolicyId"] == "b689b0a8-53d0-40ab-baf2-68738e2966ac"
 
 
-
+def test_prod_agent_changelog_table_and_resource_policy(
+    prod_templates: dict[str, Template],
+) -> None:
+    """DataStack provisions permanent AgentChangelogTable with area/kind GSIs and append/update resource policy."""
+    data_tpl = prod_templates["paper-qa-prod-data"]
+    data_tpl.has_resource_properties(
+        "AWS::DynamoDB::Table",
+        {
+            "TableName": "paper-qa-prod-agent-changelog",
+            "BillingMode": "PAY_PER_REQUEST",
+            "DeletionProtectionEnabled": True,
+            "PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True},
+            "TimeToLiveSpecification": Match.absent(),
+            "KeySchema": [
+                {"AttributeName": "PK", "KeyType": "HASH"},
+                {"AttributeName": "SK", "KeyType": "RANGE"},
+            ],
+            "GlobalSecondaryIndexes": Match.array_with(
+                [
+                    Match.object_like(
+                        {
+                            "IndexName": "GSI1",
+                            "KeySchema": [
+                                {"AttributeName": "GSI1PK", "KeyType": "HASH"},
+                                {"AttributeName": "GSI1SK", "KeyType": "RANGE"},
+                            ],
+                        }
+                    ),
+                    Match.object_like(
+                        {
+                            "IndexName": "GSI2",
+                            "KeySchema": [
+                                {"AttributeName": "GSI2PK", "KeyType": "HASH"},
+                                {"AttributeName": "GSI2SK", "KeyType": "RANGE"},
+                            ],
+                        }
+                    ),
+                ]
+            ),
+            "ResourcePolicy": {
+                "PolicyDocument": {
+                    "Statement": Match.array_with(
+                        [
+                            Match.object_like(
+                                {
+                                    "Sid": "AllowCodingAgentChangelogReadWrite",
+                                    "Effect": "Allow",
+                                    "Action": Match.array_with(
+                                        [
+                                            "dynamodb:PutItem",
+                                            "dynamodb:UpdateItem",
+                                            "dynamodb:GetItem",
+                                            "dynamodb:Query",
+                                        ]
+                                    ),
+                                }
+                            )
+                        ]
+                    )
+                }
+            },
+        },
+    )
+    tables = data_tpl.find_resources("AWS::DynamoDB::Table")
+    changelog_tbl = next(
+        t
+        for t in tables.values()
+        if t["Properties"].get("TableName") == "paper-qa-prod-agent-changelog"
+    )
+    stmt = changelog_tbl["Properties"]["ResourcePolicy"]["PolicyDocument"]["Statement"][0]
+    assert "dynamodb:DeleteItem" not in stmt["Action"]
+    assert "dynamodb:DeleteTable" not in stmt["Action"]
+    assert data_tpl.find_outputs("AgentChangelogTableName")
+    assert data_tpl.find_outputs("AgentChangelogTableArn")
