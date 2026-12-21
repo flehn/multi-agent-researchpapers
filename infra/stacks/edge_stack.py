@@ -89,6 +89,7 @@ class EdgeStack(Stack):
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
         ingestion_dlq: sqs.IQueue | None = None,
+        reference_crawl_queue: sqs.IQueue | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -141,6 +142,7 @@ class EdgeStack(Stack):
                 cognito_client_id=cognito_client_id,
                 ingestion_queue=ingestion_queue,
                 ingestion_dlq=ingestion_dlq,
+                reference_crawl_queue=reference_crawl_queue,
             )
         elif config.use_ecs_bff:
             self._build_alb_layer(
@@ -158,6 +160,7 @@ class EdgeStack(Stack):
                 cognito_client_id=cognito_client_id,
                 ingestion_queue=ingestion_queue,
                 ingestion_dlq=ingestion_dlq,
+                reference_crawl_queue=reference_crawl_queue,
             )
 
         if config.enable_frontend:
@@ -175,6 +178,7 @@ class EdgeStack(Stack):
         cognito_user_pool_arn: str,
         ingestion_queue: sqs.IQueue | None,
         ingestion_dlq: sqs.IQueue | None,
+        reference_crawl_queue: sqs.IQueue | None,
         bff_log_group_name: str,
     ) -> None:
         sessions_table.grant_read_write_data(grantee)
@@ -185,6 +189,9 @@ class EdgeStack(Stack):
         if ingestion_queue is not None:
             ingestion_queue.grant_send_messages(grantee)
             sqs_attr_resources.append(ingestion_queue.queue_arn)
+        if reference_crawl_queue is not None:
+            reference_crawl_queue.grant_send_messages(grantee)
+            sqs_attr_resources.append(reference_crawl_queue.queue_arn)
         if ingestion_dlq is not None:
             sqs_attr_resources.append(ingestion_dlq.queue_arn)
         if sqs_attr_resources:
@@ -293,6 +300,7 @@ class EdgeStack(Stack):
         cognito_client_id: str,
         ingestion_queue: sqs.IQueue | None,
         ingestion_dlq: sqs.IQueue | None,
+        reference_crawl_queue: sqs.IQueue | None = None,
         bff_log_group_name: str,
         include_aws_region: bool,
     ) -> dict[str, str]:
@@ -343,6 +351,7 @@ class EdgeStack(Stack):
             "CRAWL_MAX_PAPERS": str(config.crawl_max_papers),
             "CRAWL_MAX_REFS_PER_PAPER": str(config.crawl_max_refs_per_paper),
             "CRAWL_MAX_ACTIVE_JOBS": str(config.crawl_max_active_jobs),
+            "CRAWL_WORKER_MAX_CONCURRENCY": str(config.crawl_worker_max_concurrency),
         }
         if include_aws_region:
             bff_env["AWS_REGION"] = self.region
@@ -362,6 +371,8 @@ class EdgeStack(Stack):
             bff_env["ASYNC_FACT_EXTRACTION"] = "true"
         if ingestion_dlq is not None:
             bff_env["INGESTION_DLQ_URL"] = ingestion_dlq.queue_url
+        if reference_crawl_queue is not None:
+            bff_env["REFERENCE_CRAWL_QUEUE_URL"] = reference_crawl_queue.queue_url
         bff_env["ADMIN_GROUP_NAME"] = "admin"
         if config.admin_emails:
             bff_env["ADMIN_EMAILS"] = config.admin_emails
@@ -387,6 +398,7 @@ class EdgeStack(Stack):
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
         ingestion_dlq: sqs.IQueue | None = None,
+        reference_crawl_queue: sqs.IQueue | None = None,
     ) -> None:
         bff_log_group_name = f"/aws/lambda/{config.prefix}-bff"
         log_group = logs.LogGroup(
@@ -422,6 +434,7 @@ class EdgeStack(Stack):
             cognito_client_id=cognito_client_id,
             ingestion_queue=ingestion_queue,
             ingestion_dlq=ingestion_dlq,
+            reference_crawl_queue=reference_crawl_queue,
             bff_log_group_name=bff_log_group_name,
             include_aws_region=False,  # AWS_REGION is reserved and injected automatically by Lambda
         )
@@ -459,6 +472,7 @@ class EdgeStack(Stack):
             cognito_user_pool_arn=cognito_user_pool_arn,
             ingestion_queue=ingestion_queue,
             ingestion_dlq=ingestion_dlq,
+            reference_crawl_queue=reference_crawl_queue,
             bff_log_group_name=bff_log_group_name,
         )
 
@@ -489,6 +503,7 @@ class EdgeStack(Stack):
         cognito_client_id: str = "",
         ingestion_queue: sqs.IQueue | None = None,
         ingestion_dlq: sqs.IQueue | None = None,
+        reference_crawl_queue: sqs.IQueue | None = None,
     ) -> None:
         self.alb = elbv2.ApplicationLoadBalancer(
             self,
@@ -547,6 +562,7 @@ class EdgeStack(Stack):
             cognito_user_pool_arn=cognito_user_pool_arn,
             ingestion_queue=ingestion_queue,
             ingestion_dlq=ingestion_dlq,
+            reference_crawl_queue=reference_crawl_queue,
             bff_log_group_name=ecs_log_group_name,
         )
 
@@ -570,6 +586,7 @@ class EdgeStack(Stack):
             cognito_client_id=cognito_client_id,
             ingestion_queue=ingestion_queue,
             ingestion_dlq=ingestion_dlq,
+            reference_crawl_queue=reference_crawl_queue,
             bff_log_group_name=ecs_log_group_name,
             include_aws_region=True,
         )

@@ -46,7 +46,8 @@ class PlatformConfig:
     crawl_max_depth: int = 1
     crawl_max_papers: int = 200
     crawl_max_refs_per_paper: int = 200
-    crawl_max_active_jobs: int = 2
+    crawl_max_active_jobs: int = 0
+    crawl_worker_max_concurrency: int = 2
     enable_code_interpreter: bool = True
     code_interpreter_id: str = "aws.codeinterpreter.v1"
     enable_vpc_endpoints: bool = False
@@ -186,7 +187,22 @@ class PlatformConfig:
                 1, min(500, int(scope.node.try_get_context("crawl_max_refs_per_paper") or 200))
             ),
             crawl_max_active_jobs=max(
-                1, min(20, int(scope.node.try_get_context("crawl_max_active_jobs") or 2))
+                0,
+                min(
+                    1000,
+                    int(
+                        scope.node.try_get_context("crawl_max_active_jobs")
+                        if scope.node.try_get_context("crawl_max_active_jobs") is not None
+                        else 0
+                    ),
+                ),
+            ),
+            crawl_worker_max_concurrency=max(
+                2,
+                min(
+                    50,
+                    int(scope.node.try_get_context("crawl_worker_max_concurrency") or 2),
+                ),
             ),
             enable_code_interpreter=_as_bool(
                 scope.node.try_get_context("enable_code_interpreter"), True

@@ -54,6 +54,7 @@ def build_app(
         oidc_discovery_url=auth.oidc_discovery_url,
         allowed_client_ids=[auth.web_client.user_pool_client_id],
         ingestion_queue=data.ingestion_queue,
+        reference_crawl_queue=data.reference_crawl_queue,
         env=resolved_env,
     )
 
@@ -75,6 +76,7 @@ def build_app(
             cognito_client_id=auth.web_client.user_pool_client_id,
             ingestion_queue=data.ingestion_queue,
             ingestion_dlq=data.ingestion_dlq,
+            reference_crawl_queue=data.reference_crawl_queue,
             env=resolved_env,
         )
 

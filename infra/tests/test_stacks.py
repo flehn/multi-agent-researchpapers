@@ -52,7 +52,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
 
     data_tpl = prod_templates["paper-qa-prod-data"]
     data_tpl.resource_count_is("AWS::DynamoDB::Table", 3)
-    data_tpl.resource_count_is("AWS::SQS::Queue", 2)
+    data_tpl.resource_count_is("AWS::SQS::Queue", 3)
     data_tpl.has_resource_properties(
         "AWS::DynamoDB::Table",
         {
@@ -190,6 +190,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     {
                         "DYNAMODB_TABLE_NAME": Match.any_value(),
                         "AGENT_STORAGE_TABLE_NAME": "paper-qa-prod-agent-storage",
+                        "REFERENCE_CRAWL_QUEUE_URL": Match.any_value(),
                     }
                 )
             },
@@ -221,6 +222,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
             }
         },
     )
+    ac_tpl.resource_count_is("AWS::Lambda::EventSourceMapping", 2)
     ac_tpl.has_resource_properties(
         "AWS::Lambda::EventSourceMapping",
         {
@@ -229,10 +231,26 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
             "ScalingConfig": {"MaximumConcurrency": 3},
         },
     )
+    ac_tpl.has_resource_properties(
+        "AWS::Lambda::EventSourceMapping",
+        {
+            "BatchSize": 1,
+            "FunctionResponseTypes": ["ReportBatchItemFailures"],
+            "ScalingConfig": {"MaximumConcurrency": 2},
+        },
+    )
     data_tpl.has_resource_properties(
         "AWS::SQS::Queue",
         {
             "QueueName": "paper-qa-prod-ingestion-queue",
+            "RedrivePolicy": Match.object_like({"maxReceiveCount": 3}),
+        },
+    )
+    data_tpl.has_resource_properties(
+        "AWS::SQS::Queue",
+        {
+            "QueueName": "paper-qa-prod-reference-crawl-queue",
+            "MessageRetentionPeriod": 1209600,
             "RedrivePolicy": Match.object_like({"maxReceiveCount": 3}),
         },
     )
@@ -328,10 +346,12 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert bff_env["CRAWL_MAX_DEPTH"] == "1"
     assert bff_env["CRAWL_MAX_PAPERS"] == "200"
     assert bff_env["CRAWL_MAX_REFS_PER_PAPER"] == "200"
-    assert bff_env["CRAWL_MAX_ACTIVE_JOBS"] == "2"
+    assert bff_env["CRAWL_MAX_ACTIVE_JOBS"] == "0"
+    assert bff_env["CRAWL_WORKER_MAX_CONCURRENCY"] == "2"
     assert bff_env["ASYNC_FACT_EXTRACTION"] == "true"
     assert bff_env["ASYNC_INGESTION_MAX_CONCURRENCY"] == "3"
     assert "INGESTION_QUEUE_URL" in bff_env
+    assert "REFERENCE_CRAWL_QUEUE_URL" in bff_env
     edge_tpl.has_resource_properties(
         "AWS::IAM::Policy",
         {

@@ -42,6 +42,7 @@ class AgentCoreStack(Stack):
         oidc_discovery_url: str,
         allowed_client_ids: list[str],
         ingestion_queue: sqs.IQueue | None = None,
+        reference_crawl_queue: sqs.IQueue | None = None,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -355,29 +356,36 @@ class AgentCoreStack(Stack):
 
         self.batch_ingestion_worker: lambda_.Function | None = None
         if ingestion_queue is not None:
+            worker_env: dict[str, str] = {
+                "DYNAMODB_TABLE_NAME": sessions_table.table_name,
+                "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
+                "AGENT_RUNTIME_ARN": self.runtime.attr_agent_runtime_arn,
+                "INGESTION_QUEUE_URL": ingestion_queue.queue_url,
+            }
+            if reference_crawl_queue is not None:
+                worker_env["REFERENCE_CRAWL_QUEUE_URL"] = reference_crawl_queue.queue_url
+
             self.batch_ingestion_worker = lambda_.Function(
                 self,
                 "BatchIngestionWorker",
                 function_name=f"{config.prefix}-batch-ingestion-worker",
                 description=(
                     f"SQS-triggered batch paper ingestion dispatcher for {config.prefix} "
-                    f"(max concurrency {config.async_ingestion_max_concurrency})"
+                    f"(ingestion concurrency {config.async_ingestion_max_concurrency}, "
+                    f"crawl concurrency {config.crawl_worker_max_concurrency})"
                 ),
                 runtime=lambda_.Runtime.PYTHON_3_12,
                 handler="ingestion_worker.handler",
                 code=lambda_.Code.from_asset(str(WORKER_CODE_DIR)),
                 memory_size=256,
                 timeout=Duration.minutes(5),
-                environment={
-                    "DYNAMODB_TABLE_NAME": sessions_table.table_name,
-                    "AGENT_STORAGE_TABLE_NAME": agent_storage_table_name,
-                    "AGENT_RUNTIME_ARN": self.runtime.attr_agent_runtime_arn,
-                    "INGESTION_QUEUE_URL": ingestion_queue.queue_url,
-                },
+                environment=worker_env,
                 log_retention=logs.RetentionDays.ONE_MONTH,
             )
             sessions_table.grant_read_write_data(self.batch_ingestion_worker)
             ingestion_queue.grant_send_messages(self.batch_ingestion_worker)
+            if reference_crawl_queue is not None:
+                reference_crawl_queue.grant_send_messages(self.batch_ingestion_worker)
             self.batch_ingestion_worker.add_to_role_policy(
                 iam.PolicyStatement(
                     sid="WorkerCatalogDedupRead",
@@ -406,6 +414,15 @@ class AgentCoreStack(Stack):
                     report_batch_item_failures=True,
                 )
             )
+            if reference_crawl_queue is not None:
+                self.batch_ingestion_worker.add_event_source(
+                    lambda_event_sources.SqsEventSource(
+                        reference_crawl_queue,
+                        batch_size=1,
+                        max_concurrency=config.crawl_worker_max_concurrency,
+                        report_batch_item_failures=True,
+                    )
+                )
             CfnOutput(
                 self,
                 "BatchIngestionWorkerArn",

@@ -137,6 +137,7 @@ class DataStack(Stack):
 
         self.ingestion_dlq: sqs.Queue | None = None
         self.ingestion_queue: sqs.Queue | None = None
+        self.reference_crawl_queue: sqs.Queue | None = None
         if config.enable_async_ingestion:
             self.ingestion_dlq = sqs.Queue(
                 self,
@@ -161,8 +162,32 @@ class DataStack(Stack):
                 ),
                 removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
             )
+            self.reference_crawl_queue = sqs.Queue(
+                self,
+                "ReferenceCrawlQueue",
+                queue_name=f"{config.prefix}-reference-crawl-queue",
+                encryption=sqs.QueueEncryption.SQS_MANAGED,
+                enforce_ssl=True,
+                visibility_timeout=Duration.minutes(6),
+                retention_period=Duration.days(14),
+                dead_letter_queue=sqs.DeadLetterQueue(
+                    max_receive_count=3,
+                    queue=self.ingestion_dlq,
+                ),
+                removal_policy=RemovalPolicy.RETAIN if config.is_prod else RemovalPolicy.DESTROY,
+            )
             CfnOutput(self, "IngestionQueueUrl", value=self.ingestion_queue.queue_url)
             CfnOutput(self, "IngestionQueueArn", value=self.ingestion_queue.queue_arn)
+            CfnOutput(
+                self,
+                "ReferenceCrawlQueueUrl",
+                value=self.reference_crawl_queue.queue_url,
+            )
+            CfnOutput(
+                self,
+                "ReferenceCrawlQueueArn",
+                value=self.reference_crawl_queue.queue_arn,
+            )
 
         # Permanent coding-agent changelog & resolved-issue history table (off GitHub).
         # PK="ENTRY", SK="<iso-ts>#<entry_id>" for chronological timeline;
