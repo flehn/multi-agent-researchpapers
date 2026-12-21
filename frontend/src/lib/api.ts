@@ -336,6 +336,16 @@ export interface FactDetailResponse {
   og_image_path: string;
 }
 
+export interface PaperRelatedFactCard extends FeedFactCard {
+  paper_role?: "primary" | "supporting" | "contradicting";
+}
+
+export interface PaperFactsResponse {
+  paper_id: string;
+  total: number;
+  items: PaperRelatedFactCard[];
+}
+
 export interface BackfillFactsResult {
   papers_scanned: number;
   papers_processed: number;
@@ -1985,6 +1995,15 @@ export async function getPaperDocument(
   token: string | null
 ): Promise<PaperDocumentView> {
   return tracedFetch<PaperDocumentView>(`/papers/${encodeURIComponent(paperId)}/document`, {
+    headers: authHeaders(token),
+  });
+}
+
+export async function getPaperFacts(
+  paperId: string,
+  token: string | null
+): Promise<PaperFactsResponse> {
+  return tracedFetch<PaperFactsResponse>(`/papers/${encodeURIComponent(paperId)}/facts`, {
     headers: authHeaders(token),
   });
 }

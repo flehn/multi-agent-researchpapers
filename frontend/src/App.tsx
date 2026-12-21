@@ -3001,6 +3001,24 @@ export function App() {
             setViewingPaperQuote("");
             handleLoadPapersIntoChat([pid]);
           }}
+          onOpenFact={(factId) => {
+            setViewingPaperId(null);
+            setViewingPaperPage(undefined);
+            setViewingPaperQuote("");
+            openFactDetail(factId);
+          }}
+          onAskFact={(fact) => {
+            setViewingPaperId(null);
+            setViewingPaperPage(undefined);
+            setViewingPaperQuote("");
+            handleLoadFactIntoChat(fact);
+          }}
+          onChallengeFact={(fact) => {
+            setViewingPaperId(null);
+            setViewingPaperPage(undefined);
+            setViewingPaperQuote("");
+            handleChallengeFactInChat(fact);
+          }}
         />
       )}
     </div>

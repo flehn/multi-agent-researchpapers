@@ -1,12 +1,16 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
+  FeedCategory,
+  FeedFactCard,
   PaperDocumentPage,
   PaperDocumentView,
   PaperDocumentVisualAsset,
   PaperMetadata,
+  PaperRelatedFactCard,
   fetchPaperFileBlob,
   fetchVisualAssetBlobUrl,
   getPaperDocument,
+  getPaperFacts,
 } from "../lib/api";
 
 interface PaperViewerProps {
@@ -18,6 +22,40 @@ interface PaperViewerProps {
   initialQuote?: string;
   onClose: () => void;
   onAskAboutPaper?: (paperId: string) => void;
+  onOpenFact?: (factId: string) => void;
+  onAskFact?: (fact: FeedFactCard) => void;
+  onChallengeFact?: (fact: FeedFactCard) => void;
+}
+
+const VIEWER_CATEGORY_LABELS: Record<FeedCategory, string> = {
+  health: "Health",
+  ai: "AI",
+  neuroscience: "Neuroscience",
+  others: "Others",
+};
+
+function viewerEvidenceBadge(rating: number): { label: string; tone: "strong" | "moderate" | "low" } {
+  if (rating >= 4) return { label: "Strong Evidence", tone: "strong" };
+  if (rating === 3) return { label: "Moderate Evidence", tone: "moderate" };
+  return { label: "Low Evidence", tone: "low" };
+}
+
+function viewerPaperRoleBadge(
+  fact: PaperRelatedFactCard
+): { label: string; tone: "primary" | "supporting" | "contradicting" } | null {
+  if (fact.paper_role === "supporting") {
+    return { label: "Supporting study", tone: "supporting" };
+  }
+  if (fact.paper_role === "contradicting") {
+    return { label: "Contradicting study", tone: "contradicting" };
+  }
+  const extraCount =
+    (fact.supporting_paper_ids?.filter((id) => id && id !== fact.paper_id).length ?? 0) +
+    (fact.contradicting_paper_ids?.filter((id) => id && id !== fact.paper_id).length ?? 0);
+  if (extraCount > 0) {
+    return { label: `Primary · ${extraCount + 1} papers`, tone: "primary" };
+  }
+  return null;
 }
 
 function escapeRegExp(str: string): string {
@@ -296,13 +334,22 @@ export function PaperViewer({
   initialQuote = "",
   onClose,
   onAskAboutPaper,
+  onOpenFact,
+  onAskFact,
+  onChallengeFact,
 }: PaperViewerProps) {
   const [doc, setDoc] = useState<PaperDocumentView | null>(null);
   const [fileUrl, setFileUrl] = useState<string | null>(null);
   const [rawTextFallback, setRawTextFallback] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [showInfo, setShowInfo] = useState(false);
+  const [showInfo, setShowInfo] = useState<boolean>(
+    () => typeof window !== "undefined" && window.innerWidth > 900
+  );
+  const [sidePanelTab, setSidePanelTab] = useState<"facts" | "info">("facts");
+  const [relatedFacts, setRelatedFacts] = useState<PaperRelatedFactCard[]>([]);
+  const [factsLoading, setFactsLoading] = useState(true);
+  const [factsError, setFactsError] = useState<string | null>(null);
   const [findQuery, setFindQuery] = useState(initialSearchQuery);
   const [activeQuote, setActiveQuote] = useState(initialQuote);
   const [activeTargetPage, setActiveTargetPage] = useState<number | undefined>(
@@ -324,6 +371,28 @@ export function PaperViewer({
     setActiveTargetPage(initialPage && initialPage > 0 ? Math.floor(initialPage) : undefined);
     setActiveQuote(initialQuote || "");
   }, [initialPage, initialQuote, paperId]);
+
+  useEffect(() => {
+    let active = true;
+    setFactsLoading(true);
+    setFactsError(null);
+    setRelatedFacts([]);
+    getPaperFacts(paperId, accessToken)
+      .then((res) => {
+        if (!active) return;
+        setRelatedFacts(res.items ?? []);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setFactsError(err instanceof Error ? err.message : "Failed to load related facts.");
+      })
+      .finally(() => {
+        if (active) setFactsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [paperId, accessToken]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -563,10 +632,31 @@ export function PaperViewer({
             )}
             <button
               type="button"
-              className={showInfo ? "btn primary" : "btn secondary"}
-              onClick={() => setShowInfo((v) => !v)}
+              className={showInfo && sidePanelTab === "facts" ? "btn primary" : "btn secondary"}
+              onClick={() => {
+                if (showInfo && sidePanelTab === "facts") {
+                  setShowInfo(false);
+                } else {
+                  setSidePanelTab("facts");
+                  setShowInfo(true);
+                }
+              }}
             >
-              {showInfo ? "Hide Info" : "Study Info"}
+              Facts{!factsLoading ? ` (${relatedFacts.length})` : ""}
+            </button>
+            <button
+              type="button"
+              className={showInfo && sidePanelTab === "info" ? "btn primary" : "btn secondary"}
+              onClick={() => {
+                if (showInfo && sidePanelTab === "info") {
+                  setShowInfo(false);
+                } else {
+                  setSidePanelTab("info");
+                  setShowInfo(true);
+                }
+              }}
+            >
+              Study Info
             </button>
             {pdfFrameSrc && (
               <a
@@ -592,6 +682,25 @@ export function PaperViewer({
             </button>
           </div>
         </header>
+
+        {!showInfo && !factsLoading && relatedFacts.length > 0 && (
+          <div className="viewer-mobile-facts-bar" role="region" aria-label="Related findings summary">
+            <span>
+              <strong>{relatedFacts.length}</strong>{" "}
+              {relatedFacts.length === 1 ? "related finding" : "related findings"} for this paper
+            </span>
+            <button
+              type="button"
+              className="btn secondary btn-sm"
+              onClick={() => {
+                setSidePanelTab("facts");
+                setShowInfo(true);
+              }}
+            >
+              Show Facts
+            </button>
+          </div>
+        )}
 
         {activeQuote.trim() && !loading && !error && (
           <div className="viewer-citation-banner" role="region" aria-label="Cited evidence sentence">
@@ -808,82 +917,232 @@ export function PaperViewer({
             )}
           </div>
 
-          {showInfo && meta && (
-            <aside className="viewer-info-panel" aria-label="Paper Study Profile">
-              <h3>Study Profile</h3>
-              {meta.analysis?.summary && (
-                <div className="viewer-info-section">
-                  <div className="viewer-info-label">Plain-English Summary</div>
-                  <p>{meta.analysis.summary}</p>
-                </div>
-              )}
-              {meta.analysis?.sample_size && (
-                <div className="viewer-info-section">
-                  <div className="viewer-info-label">Participants / Sample</div>
-                  <p>{meta.analysis.sample_size}</p>
-                </div>
-              )}
-              {meta.analysis?.main_approach && (
-                <div className="viewer-info-section">
-                  <div className="viewer-info-label">Main Approach</div>
-                  <p>{meta.analysis.main_approach}</p>
-                </div>
-              )}
-              {meta.analysis?.key_findings && meta.analysis.key_findings.length > 0 && (
-                <div className="viewer-info-section">
-                  <div className="viewer-info-label">Key Findings</div>
-                  <ul>
-                    {meta.analysis.key_findings.map((f, idx) => (
-                      <li key={idx}>{f}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {meta.analysis?.limitations && meta.analysis.limitations.length > 0 && (
-                <div className="viewer-info-section">
-                  <div className="viewer-info-label warn">Limitations</div>
-                  <ul>
-                    {meta.analysis.limitations.map((l, idx) => (
-                      <li key={idx}>{l}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {visualAssets.length > 0 && (
-                <div className="viewer-info-section">
-                  <div className="viewer-info-label">
-                    Figures &amp; Tables ({visualAssets.length})
-                  </div>
-                  <div className="doc-info-visuals">
-                    {visualAssets.slice(0, 8).map((asset) => (
-                      <InlinePaperVisual
-                        key={`info-${asset.asset_id}`}
-                        imageUrl={asset.image_url}
-                        caption={asset.caption}
-                        kind={asset.kind}
-                        pageNumber={asset.page_number}
-                        accessToken={accessToken}
-                        compact
-                        onZoom={(src, caption, kind, pNum) =>
-                          setZoomedFigure({ src, caption, kind, pageNumber: pNum })
-                        }
-                      />
-                    ))}
-                  </div>
-                </div>
-              )}
-              <div className="viewer-info-section">
-                <div className="viewer-info-label">Source</div>
-                <p className="viewer-source-ref">
-                  {meta.source_ref.startsWith("http") ? (
-                    <a href={meta.source_ref} target="_blank" rel="noopener noreferrer">
-                      {meta.source_ref}
-                    </a>
-                  ) : (
-                    meta.source_ref
+          {showInfo && (
+            <aside
+              className="viewer-info-panel"
+              aria-label={sidePanelTab === "facts" ? "Related Facts" : "Paper Study Profile"}
+            >
+              <div className="viewer-panel-tabs" role="tablist" aria-label="Paper details">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sidePanelTab === "facts"}
+                  className={sidePanelTab === "facts" ? "viewer-panel-tab active" : "viewer-panel-tab"}
+                  onClick={() => setSidePanelTab("facts")}
+                >
+                  <span>Related Facts</span>
+                  {!factsLoading && (
+                    <span className="viewer-panel-count">{relatedFacts.length}</span>
                   )}
-                </p>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sidePanelTab === "info"}
+                  className={sidePanelTab === "info" ? "viewer-panel-tab active" : "viewer-panel-tab"}
+                  onClick={() => setSidePanelTab("info")}
+                >
+                  <span>Study Info</span>
+                </button>
               </div>
+
+              {sidePanelTab === "facts" ? (
+                <div className="viewer-facts-stack">
+                  {factsLoading ? (
+                    <div className="viewer-facts-empty">Loading related findings…</div>
+                  ) : factsError ? (
+                    <div className="viewer-facts-empty error">{factsError}</div>
+                  ) : relatedFacts.length === 0 ? (
+                    <div className="viewer-facts-empty">
+                      No verified findings have been extracted for this paper yet.
+                    </div>
+                  ) : (
+                    relatedFacts.map((fact) => {
+                      const ev = viewerEvidenceBadge(fact.evidence_rating);
+                      const roleBadge = viewerPaperRoleBadge(fact);
+                      const firstPage =
+                        fact.paper_id === paperId &&
+                        Array.isArray(fact.citation_pages) &&
+                        fact.citation_pages.length > 0
+                          ? fact.citation_pages[0]
+                          : undefined;
+                      const canJumpInPaper =
+                        fact.paper_id === paperId &&
+                        Boolean(firstPage || (fact.evidence_quote && fact.evidence_quote.trim()));
+
+                      return (
+                        <article key={fact.fact_id} className="viewer-fact-card">
+                          <div className="viewer-fact-badges">
+                            {fact.category && (
+                              <span className="viewer-fact-category">
+                                {VIEWER_CATEGORY_LABELS[fact.category] ?? fact.category}
+                              </span>
+                            )}
+                            <span className={`viewer-fact-pill ${ev.tone}`}>{ev.label}</span>
+                            {roleBadge && (
+                              <span className={`viewer-fact-pill ${roleBadge.tone}`}>
+                                {roleBadge.label}
+                              </span>
+                            )}
+                            {fact.challenge_status &&
+                              fact.challenge_status !== "unchallenged" && (
+                                <span
+                                  className={`viewer-fact-pill ${
+                                    fact.challenge_status === "robust"
+                                      ? "strong"
+                                      : fact.challenge_status
+                                  }`}
+                                >
+                                  {fact.challenge_status === "robust"
+                                    ? "Stress-tested"
+                                    : fact.challenge_status.charAt(0).toUpperCase() +
+                                      fact.challenge_status.slice(1)}
+                                </span>
+                              )}
+                          </div>
+
+                          <p className="viewer-fact-claim">{fact.claim_text}</p>
+
+                          {fact.plain_description && (
+                            <p className="viewer-fact-desc">{fact.plain_description}</p>
+                          )}
+
+                          {fact.key_caveat && (
+                            <p className="viewer-fact-caveat">
+                              <strong>Keep in mind</strong>
+                              {fact.key_caveat}
+                            </p>
+                          )}
+
+                          <div className="viewer-fact-actions">
+                            {canJumpInPaper && (
+                              <button
+                                type="button"
+                                className="viewer-fact-action-btn primary"
+                                onClick={() => {
+                                  if (firstPage) setActiveTargetPage(firstPage);
+                                  if (fact.evidence_quote?.trim()) {
+                                    setActiveQuote(fact.evidence_quote.trim());
+                                    if (canToggleTextPdf) setPreferTextMode(true);
+                                  }
+                                }}
+                              >
+                                {firstPage ? `Jump to p. ${firstPage}` : "Highlight Quote"}
+                              </button>
+                            )}
+                            {onOpenFact && (
+                              <button
+                                type="button"
+                                className="viewer-fact-action-btn"
+                                onClick={() => onOpenFact(fact.fact_id)}
+                              >
+                                Open Fact
+                              </button>
+                            )}
+                            {onAskFact && (
+                              <button
+                                type="button"
+                                className="viewer-fact-action-btn"
+                                onClick={() => onAskFact(fact)}
+                              >
+                                Ask
+                              </button>
+                            )}
+                            {onChallengeFact && (
+                              <button
+                                type="button"
+                                className="viewer-fact-action-btn challenge"
+                                onClick={() => onChallengeFact(fact)}
+                              >
+                                Challenge
+                              </button>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+                </div>
+              ) : meta ? (
+                <>
+                  <h3>Study Profile</h3>
+                  {meta.analysis?.summary && (
+                    <div className="viewer-info-section">
+                      <div className="viewer-info-label">Plain-English Summary</div>
+                      <p>{meta.analysis.summary}</p>
+                    </div>
+                  )}
+                  {meta.analysis?.sample_size && (
+                    <div className="viewer-info-section">
+                      <div className="viewer-info-label">Participants / Sample</div>
+                      <p>{meta.analysis.sample_size}</p>
+                    </div>
+                  )}
+                  {meta.analysis?.main_approach && (
+                    <div className="viewer-info-section">
+                      <div className="viewer-info-label">Main Approach</div>
+                      <p>{meta.analysis.main_approach}</p>
+                    </div>
+                  )}
+                  {meta.analysis?.key_findings && meta.analysis.key_findings.length > 0 && (
+                    <div className="viewer-info-section">
+                      <div className="viewer-info-label">Key Findings</div>
+                      <ul>
+                        {meta.analysis.key_findings.map((f, idx) => (
+                          <li key={idx}>{f}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {meta.analysis?.limitations && meta.analysis.limitations.length > 0 && (
+                    <div className="viewer-info-section">
+                      <div className="viewer-info-label warn">Limitations</div>
+                      <ul>
+                        {meta.analysis.limitations.map((l, idx) => (
+                          <li key={idx}>{l}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {visualAssets.length > 0 && (
+                    <div className="viewer-info-section">
+                      <div className="viewer-info-label">
+                        Figures &amp; Tables ({visualAssets.length})
+                      </div>
+                      <div className="doc-info-visuals">
+                        {visualAssets.slice(0, 8).map((asset) => (
+                          <InlinePaperVisual
+                            key={`info-${asset.asset_id}`}
+                            imageUrl={asset.image_url}
+                            caption={asset.caption}
+                            kind={asset.kind}
+                            pageNumber={asset.page_number}
+                            accessToken={accessToken}
+                            compact
+                            onZoom={(src, caption, kind, pNum) =>
+                              setZoomedFigure({ src, caption, kind, pageNumber: pNum })
+                            }
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="viewer-info-section">
+                    <div className="viewer-info-label">Source</div>
+                    <p className="viewer-source-ref">
+                      {meta.source_ref.startsWith("http") ? (
+                        <a href={meta.source_ref} target="_blank" rel="noopener noreferrer">
+                          {meta.source_ref}
+                        </a>
+                      ) : (
+                        meta.source_ref
+                      )}
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <div className="viewer-facts-empty">Loading study profile…</div>
+              )}
             </aside>
           )}
         </div>
