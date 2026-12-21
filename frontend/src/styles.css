@@ -5249,7 +5249,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   margin-top: 0.4rem;
 }
 
-/* Scrollable Panels for Chunks, DB Structure, BM25 */
+/* Scrollable Panels for Chunks, DB Structure, Sparse Index */
 .rag-scroll-panel {
   flex: 1;
   min-height: 0;
@@ -5272,8 +5272,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 }
 
 .rag-filter-bar select,
-.rag-filter-bar input,
-.rag-inline-search {
+.rag-filter-bar input {
   padding: 0.42rem 0.65rem;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -5373,25 +5372,6 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 .rag-chunk-pre {
   max-height: 260px;
   overflow-y: auto;
-}
-
-.rag-chunk-bm25-details {
-  border-top: 1px solid var(--border);
-  padding-top: 0.55rem;
-  font-size: 0.78rem;
-}
-
-.rag-chunk-bm25-details summary {
-  cursor: pointer;
-  font-weight: 600;
-  color: var(--accent);
-}
-
-.rag-chunk-bm25-body {
-  margin-top: 0.55rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
 }
 
 .rag-token-stream {
@@ -5532,16 +5512,6 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
-}
-
-.rag-pid-pill {
-  display: inline-block;
-  margin-right: 0.3rem;
-  padding: 0.08rem 0.35rem;
-  border-radius: 5px;
-  background: var(--surface-soft);
-  border: 1px solid var(--border);
-  font-size: 0.7rem;
 }
 
 @media (max-width: 1200px) {
