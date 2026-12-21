@@ -867,8 +867,11 @@ export class UnauthorizedError extends Error {
   }
 }
 
-function toApiError(status: number, errMsg: string): Error {
+function toApiError(status: number, errMsg: string, hadAuth = true): Error {
   if (status === 401) {
+    if (!hadAuth) {
+      return new UnauthorizedError(errMsg || "Authentication required.");
+    }
     const expiredMessage = "Your session has expired. Please sign in again.";
     expireSession(expiredMessage);
     return new UnauthorizedError(expiredMessage);
@@ -903,6 +906,7 @@ async function tracedFetchWithHeaders<T>(
   requestPreview?: string
 ): Promise<{ data: T; headers: Headers }> {
   const method = (init.method ?? "GET").toUpperCase();
+  const hadAuth = new Headers(init.headers).has("Authorization");
   const started = performance.now();
   const id = crypto.randomUUID();
   const timestampMs = Date.now();
@@ -926,7 +930,7 @@ async function tracedFetchWithHeaders<T>(
         responsePreview: rawText.slice(0, 1500),
         error: errMsg,
       });
-      throw toApiError(res.status, errMsg);
+      throw toApiError(res.status, errMsg, hadAuth);
     }
 
     let parsed: T | undefined;
@@ -2106,11 +2110,11 @@ export async function fetchVisualAssetBlobUrl(
     : imageUrl.startsWith("/api/")
       ? `${API_BASE}${imageUrl.slice(4)}`
       : `${API_BASE}${imageUrl.startsWith("/") ? imageUrl : `/${imageUrl}`}`;
-  const res = await fetchWithAutoRefresh(normalizedUrl, {
-    headers: authHeaders(token),
-  });
+  const headers = authHeaders(token ?? getStoredAccessToken());
+  const hadAuth = Boolean(headers.Authorization);
+  const res = await fetchWithAutoRefresh(normalizedUrl, { headers });
   if (!res.ok) {
-    throw toApiError(res.status, `Failed to fetch visual (${res.status})`);
+    throw toApiError(res.status, `Failed to fetch visual (${res.status})`, hadAuth);
   }
   const blob = await res.blob();
   return URL.createObjectURL(blob);

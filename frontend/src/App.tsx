@@ -2402,7 +2402,13 @@ export function App() {
                                 <span className="muted-sm">{msg.traceCount} steps</span>
                               )}
                             </div>
-                            <MarkdownText content={msg.content} className="bubble-text" />
+                            <MarkdownText
+                              content={msg.content}
+                              className="bubble-text"
+                              visuals={msg.visuals}
+                              accessToken={accessToken}
+                              onOpenPaper={openPaperByIdOrTitle}
+                            />
                             {generatedFallbackVisuals.length > 0 && (
                               <VisualGallery
                                 visuals={generatedFallbackVisuals}
