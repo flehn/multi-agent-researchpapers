@@ -178,6 +178,7 @@ aws ce get-cost-and-usage --region us-east-1 \
 | SQS, Lambda | Cheap, unless retry storms multiply the AgentCore and LLM calls behind them |
 
 **Cost rules:**
+- The BFF rate limiter tracks requests per Lambda instance. Each instance has its own counters and cold starts reset them. A global quota would require a shared counter or WAF.
 - Prefer the smallest instance or task size that meets the latency gates. Never raise minimum capacity, instance counts or storage without the user's approval.
 - Every new log group gets a retention period. Never leave it at "never expire".
 - Retries must be bounded: SQS `max_receive_count`, boto `max_attempts`, agent tool quotas. A retry loop is also a cost leak.

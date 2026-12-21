@@ -689,3 +689,30 @@ pub async fn trigger_paper_reference_crawl(
     };
     Ok(Json(job))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(id: &str) -> AuthenticatedUser {
+        AuthenticatedUser {
+            user_id: id.to_string(),
+            email: String::new(),
+            username: id.to_string(),
+            groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn job_owner_can_access_own_job() {
+        let job = json!({"job_id": "j1", "user_id": "alice"});
+        assert!(assert_job_owner(&job, &user("alice"), true).is_ok());
+    }
+
+    #[test]
+    fn other_user_is_forbidden_from_someone_elses_job() {
+        let job = json!({"job_id": "j1", "user_id": "alice"});
+        let err = assert_job_owner(&job, &user("bob"), true).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+    }
+}
