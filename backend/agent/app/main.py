@@ -443,6 +443,8 @@ def create_app(
         model_id: str | None = None,
         deep_mode: bool = False,
         search_mode: Literal["web", "academic"] | None = None,
+        challenge_mode: bool = False,
+        challenge_fact_id: str | None = None,
     ) -> StreamingResponse:
         return _sse_from_event_stream(
             system.invoke_stream(
@@ -454,6 +456,8 @@ def create_app(
                 model_id=model_id,
                 deep_mode=deep_mode,
                 search_mode=search_mode,
+                challenge_mode=challenge_mode,
+                challenge_fact_id=challenge_fact_id,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -911,6 +915,10 @@ def create_app(
         search_mode: Literal["web", "academic"] | None = (
             raw_search_mode if raw_search_mode in {"web", "academic"} else None
         )
+        challenge_mode = bool(payload.metadata.get("challenge_mode"))
+        challenge_fact_id = (
+            str(payload.metadata.get("challenge_fact_id") or payload.fact_id or "").strip() or None
+        )
         if wants_stream:
             return _sse_stream_response(
                 prompt=prompt,
@@ -921,6 +929,8 @@ def create_app(
                 model_id=selected_model_id,
                 deep_mode=deep_mode,
                 search_mode=search_mode,
+                challenge_mode=challenge_mode,
+                challenge_fact_id=challenge_fact_id,
             )
 
         try:
@@ -933,6 +943,8 @@ def create_app(
                 model_id=selected_model_id,
                 deep_mode=deep_mode,
                 search_mode=search_mode,
+                challenge_mode=challenge_mode,
+                challenge_fact_id=challenge_fact_id,
                 request_id=str(uuid.uuid4()),
                 http_client=http_client,
             )
@@ -1003,6 +1015,10 @@ def create_app(
         search_mode: Literal["web", "academic"] | None = (
             raw_search_mode if raw_search_mode in {"web", "academic"} else None
         )
+        challenge_mode = bool(payload.metadata.get("challenge_mode"))
+        challenge_fact_id = (
+            str(payload.metadata.get("challenge_fact_id") or payload.fact_id or "").strip() or None
+        )
         return _sse_stream_response(
             prompt=prompt,
             user_id=user_id,
@@ -1012,6 +1028,8 @@ def create_app(
             model_id=selected_model_id,
             deep_mode=deep_mode,
             search_mode=search_mode,
+            challenge_mode=challenge_mode,
+            challenge_fact_id=challenge_fact_id,
         )
 
     @app.get("/config")

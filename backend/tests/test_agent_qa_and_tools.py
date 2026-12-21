@@ -732,3 +732,70 @@ def test_inline_paper_visual_embeds_validated_enriched_and_hallucinations_stripp
     assert sa["visuals"][0]["image_url"] == f"/api/papers/{saved.metadata.paper_id}/visuals/{real_asset.asset_id}"
     assert sa["paper_evaluations"][0]["citation_quote"] == "Magnesium lowered ISI scores by 3.9 points."
 
+
+def test_fact_challenge_chat_mode_attaches_external_search_and_prompt_guidance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify challenge_mode attaches external MCP/web search and counter-evidence guidance in sync & stream."""
+    from app.agents.orchestrator import _should_attach_paper_search_mcp
+
+    assert _should_attach_paper_search_mcp("Simple prompt", challenge_mode=False) is False
+    assert _should_attach_paper_search_mcp("Simple prompt", challenge_mode=True) is True
+
+    cfg = Settings(
+        paper_store_backend="local",
+        paper_store_path=str(tmp_path),
+        enable_web_search=True,
+        enable_download_agent=False,
+        enable_image_agent=False,
+    )
+    store = create_local_dynamodb_paper_store(tmp_path)
+    factory = AgentSystemFactory(cfg, paper_store=store)
+
+    captured_prompts: list[str] = []
+    captured_tool_kwargs: list[dict[str, Any]] = []
+    orig_build_tools = factory._build_qa_tools
+
+    def spy_build_tools(**kwargs: Any) -> list[Any]:
+        captured_tool_kwargs.append(dict(kwargs))
+        return orig_build_tools(**kwargs)
+
+    class FakeAgent:
+        async def invoke_async(self, prompt_input: Any, **_kwargs: Any) -> Any:
+            captured_prompts.append(str(prompt_input))
+            return SimpleNamespace(stop_reason="end_turn", metrics=None, __str__=lambda self: "Counter-evidence found.")
+
+        async def stream_async(self, prompt_input: Any, **_kwargs: Any) -> Any:
+            captured_prompts.append(str(prompt_input))
+            yield {"data": "Counter-evidence found."}
+            yield {"result": SimpleNamespace(stop_reason="end_turn", metrics=None, __str__=lambda self: "Counter-evidence found.")}
+
+    monkeypatch.setattr(factory, "_build_qa_tools", spy_build_tools)
+    monkeypatch.setattr(factory, "_build_paper_agent", lambda **_kw: FakeAgent())
+
+    client = TestClient(create_app(settings=cfg, paper_store=store, agent_system=factory))
+    payload = {
+        "prompt": "Find counter-evidence for this claim: Eating 35g breakfast protein lowers glucose.",
+        "metadata": {"challenge_mode": True, "challenge_fact_id": "fact-xyz"},
+    }
+
+    sync_res = client.post("/invocations", json=payload)
+    assert sync_res.status_code == 200
+    assert "Fact Challenge Mode" in captured_prompts[-1]
+    assert "fact_id=fact-xyz" in captured_prompts[-1]
+    assert captured_tool_kwargs[-1]["include_paper_search_mcp"] is True
+    assert captured_tool_kwargs[-1]["include_web_search_tool"] is True
+    assert any(
+        ev.get("event_name") == "FactChallengeChatTriggered"
+        for ev in sync_res.json().get("loop_trace", [])
+    )
+
+    with client.stream("POST", "/invocations/stream", json=payload) as sse_res:
+        assert sse_res.status_code == 200
+        sse_body = "".join(sse_res.iter_text())
+    assert "counter-evidence" in sse_body.lower()
+    assert "Fact Challenge Mode" in captured_prompts[-1]
+    assert captured_tool_kwargs[-1]["include_paper_search_mcp"] is True
+    assert captured_tool_kwargs[-1]["include_web_search_tool"] is True
+
+

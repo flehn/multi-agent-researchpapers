@@ -199,13 +199,14 @@ def _should_attach_paper_search_mcp(
     routing: QueryRoutingDecision | None = None,
     images: list[dict[str, Any]] | None = None,
     search_mode: SearchFollowUpMode | None = None,
+    challenge_mode: bool = False,
 ) -> bool:
     """Only attach the 18-tool paper-search MCP server when external discovery/ingestion is needed.
 
     Avoids both the 7-22s cold-start stdio subprocess spawn and ~9k extra tool-schema tokens on
     standard paper-library Q&A and chat turns.
     """
-    if search_mode == "academic":
+    if challenge_mode or search_mode == "academic":
         return True
     if images:
         return True
@@ -5466,9 +5467,24 @@ class AgentSystemFactory:
         routing: QueryRoutingDecision | None,
         paper_ids: list[str] | None,
         search_mode: SearchFollowUpMode | None = None,
+        challenge_mode: bool = False,
+        challenge_fact_id: str | None = None,
     ) -> str:
         effective = prompt
-        if search_mode == "web":
+        if challenge_mode:
+            fid_suffix = f", fact_id={challenge_fact_id}" if challenge_fact_id else ""
+            effective = (
+                f"{effective}\n\n"
+                f"[Fact Challenge Mode (challenge_mode=true{fid_suffix}): The user clicked 'Challenge Fact' "
+                "to stress-test this claim against counter-evidence. Actively search BOTH the paper "
+                "library (`search_papers`) AND external scholarly databases (`paper_search_*` MCP tools "
+                "and web search) for contradicting studies, failed replications, meta-analyses with null or "
+                "opposite effects, methodological critiques, confounders, or scope limitations. Compare "
+                "study designs and sample sizes objectively, clearly distinguish library papers from "
+                "external studies with titles/years/DOIs or URLs, and deliver a balanced verdict on "
+                "whether the claim holds, is nuanced, or is contested.]"
+            )
+        elif search_mode == "web":
             effective = (
                 f"{effective}\n\n"
                 "[Requested follow-up action (search_mode=web): The user clicked 'Search Internet'. "
@@ -5541,6 +5557,8 @@ class AgentSystemFactory:
         model_id: str | None = None,
         deep_mode: bool = False,
         search_mode: SearchFollowUpMode | None = None,
+        challenge_mode: bool = False,
+        challenge_fact_id: str | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -5613,11 +5631,20 @@ class AgentSystemFactory:
                     decisions={"routing": routing.to_dict()},
                 )
 
+            if challenge_mode:
+                wm.record_trace(
+                    "paper_agent",
+                    "middleware",
+                    "FactChallengeChatTriggered",
+                    fact_id=challenge_fact_id or "",
+                )
             effective_prompt = self._build_effective_prompt(
                 prompt,
                 routing=routing,
                 paper_ids=paper_ids,
                 search_mode=search_mode,
+                challenge_mode=challenge_mode,
+                challenge_fact_id=challenge_fact_id,
             )
             if routing is not None:
                 record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
@@ -5628,9 +5655,10 @@ class AgentSystemFactory:
                 routing=routing,
                 images=images,
                 search_mode=search_mode,
+                challenge_mode=challenge_mode,
             )
             include_web_search_tool = (
-                search_mode == "web"
+                (search_mode == "web" or challenge_mode)
                 and self.settings.enable_web_search
                 and effective_provider != "gemini"
             )
@@ -6103,6 +6131,8 @@ class AgentSystemFactory:
         model_id: str | None = None,
         deep_mode: bool = False,
         search_mode: SearchFollowUpMode | None = None,
+        challenge_mode: bool = False,
+        challenge_fact_id: str | None = None,
         request_id: str | None = None,
         cancel_signal: threading.Event | None = None,
         http_client: httpx.AsyncClient | None = None,
@@ -6250,11 +6280,26 @@ class AgentSystemFactory:
                 }
                 return
 
+            if challenge_mode:
+                wm.record_trace(
+                    "paper_agent",
+                    "middleware",
+                    "FactChallengeChatTriggered",
+                    fact_id=challenge_fact_id or "",
+                )
+                yield {
+                    "type": "status",
+                    "session_id": session_id,
+                    "message": "Searching library and external literature for counter-evidence...",
+                    "timestamp_ms": int(time.time() * 1000),
+                }
             effective_prompt = self._build_effective_prompt(
                 prompt,
                 routing=routing,
                 paper_ids=paper_ids,
                 search_mode=search_mode,
+                challenge_mode=challenge_mode,
+                challenge_fact_id=challenge_fact_id,
             )
             if routing is not None:
                 record_pre_screened_inputs(wm, texts=[prompt, effective_prompt], images=images)
@@ -6266,7 +6311,7 @@ class AgentSystemFactory:
                     "type": "thinking",
                     "cycle": 0,
                     "message": (
-                        f"Decision Model: external_search={'on' if routing.needs_external_search else 'off'}, "
+                        f"Decision Model: external_search={'on' if (routing.needs_external_search or challenge_mode) else 'off'}, "
                         f"skills=[{skills_label}]"
                     ),
                     "timestamp_ms": int(time.time() * 1000),
@@ -6278,9 +6323,10 @@ class AgentSystemFactory:
                 routing=routing,
                 images=images,
                 search_mode=search_mode,
+                challenge_mode=challenge_mode,
             )
             include_web_search_tool = (
-                search_mode == "web"
+                (search_mode == "web" or challenge_mode)
                 and self.settings.enable_web_search
                 and effective_provider != "gemini"
             )
