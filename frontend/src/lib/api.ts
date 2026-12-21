@@ -244,22 +244,6 @@ export interface FactChallengeEntry {
   grounding_probability?: number;
 }
 
-export interface ChallengeFactResponse {
-  fact_id?: string;
-  paper_id?: string;
-  facts_checked: number;
-  facts_updated: number;
-  previous_status?: ChallengeStatus;
-  new_status?: ChallengeStatus;
-  candidates_scanned?: number;
-  candidates_shortlisted?: number;
-  new_challenges_added: number;
-  retraction_detected?: boolean;
-  used_external_search?: boolean;
-  latency_ms?: number;
-  fact?: FeedFactCard;
-}
-
 export interface FeedFactCard {
   fact_id: string;
   paper_id: string;
@@ -1780,23 +1764,6 @@ export async function addPaperLinkStream(params: {
   });
 }
 
-export async function uploadPaper(
-  file: File,
-  token: string | null,
-  title?: string
-): Promise<PaperMetadata> {
-  const result = await uploadPaperStream({
-    file,
-    token,
-    title,
-    onEvent: () => {},
-  });
-  if (result.status !== "ingested" || !result.paper) {
-    throw new Error(result.message || "Upload failed");
-  }
-  return result.paper;
-}
-
 export async function listIngestionJobs(
   token: string | null,
   limit = 10
@@ -1833,23 +1800,6 @@ export async function cancelIngestionJob(
       method: "POST",
       headers: authHeaders(token),
     }
-  );
-}
-
-export async function triggerPaperReferenceCrawl(
-  paperId: string,
-  token: string | null,
-  options?: { max_depth?: number; max_papers?: number; max_refs_per_paper?: number }
-): Promise<BatchIngestionJob> {
-  const body = JSON.stringify(options ?? {});
-  return tracedFetch<BatchIngestionJob>(
-    `/papers/${encodeURIComponent(paperId)}/crawl-references`,
-    {
-      method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
   );
 }
 
@@ -2742,15 +2692,6 @@ export async function getRagEvalsOverview(
   });
 }
 
-export async function listRagEvalSearches(
-  token: string | null,
-  limit = 50
-): Promise<RagSearchTrace[]> {
-  return tracedFetch<RagSearchTrace[]>(`/rag-evals/searches?limit=${limit}`, {
-    headers: authHeaders(token),
-  });
-}
-
 export async function runRagEvalSearch(params: {
   query: string;
   mode?: "hybrid" | "semantic" | "keyword";
@@ -2878,29 +2819,6 @@ export async function getFactDetail(
   });
 }
 
-export async function challengeFeedFact(
-  factId: string,
-  token: string | null,
-  includeExternal = true
-): Promise<ChallengeFactResponse> {
-  const body = JSON.stringify({ include_external: includeExternal });
-  return tracedFetch<ChallengeFactResponse>(
-    `/feed/${encodeURIComponent(factId)}/challenge`,
-    {
-      method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
-  );
-}
-
-export async function getInterests(token: string | null): Promise<UserInterestProfile> {
-  return tracedFetch<UserInterestProfile>("/interests", {
-    headers: authHeaders(token),
-  });
-}
-
 export async function addInterest(
   label: string,
   token: string | null,
@@ -2911,23 +2829,6 @@ export async function addInterest(
     "/interests",
     {
       method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
-  );
-}
-
-export async function updateInterest(
-  slug: string,
-  patch: { pinned?: boolean; muted?: boolean },
-  token: string | null
-): Promise<UserInterestProfile> {
-  const body = JSON.stringify(patch);
-  return tracedFetch<UserInterestProfile>(
-    `/interests/${encodeURIComponent(slug)}`,
-    {
-      method: "PATCH",
       headers: authHeaders(token, { "Content-Type": "application/json" }),
       body,
     },
