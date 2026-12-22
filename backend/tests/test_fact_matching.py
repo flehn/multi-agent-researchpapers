@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from app.agents.fact_extractor import _remove_unused_papers
 from app.agents.fact_matching import (
     MAX_RELATED_FACTS,
+    check_sources,
     find_loose_lists,
     find_related_evidence,
     find_repeats,
     find_replaced,
-    find_source_problem,
     share_fairly,
 )
 from paper_core.feed import LocalFactStore, PaperFact
@@ -156,7 +158,8 @@ async def test_repeats_are_dropped_and_older_versions_replaced() -> None:
     assert await find_repeats([same], [old], broken) == set()
     assert await find_replaced([more], [single], [old], broken) == {"more": []}
     assert await find_loose_lists([same], broken) == set()
-    assert await find_source_problem("x", [{"title": "T", "text": "t"}], broken) == ""
+    doc = {"paper_id": "t", "title": "T", "text": "t"}
+    assert await check_sources("x", [doc], broken) == ("", set())
 
 
 @pytest.mark.asyncio
@@ -165,22 +168,29 @@ async def test_loose_lists_and_borrowed_or_wrong_sources_are_found() -> None:
     decisions = _decisions(lambda _s, q: 0.05 if "List of" in q else 0.7)
     assert await find_loose_lists([one, many], decisions) == {"many"}
 
-    docs = [{"title": t, "text": f"text of {t}"} for t in ("Trial", "Review")]
+    docs = [{"paper_id": t, "title": t, "text": f"text of {t}"} for t in ("Trial", "Review")]
 
-    def _sources(contradicts: float, review_has_own_result: float) -> Any:
+    def _sources(contradicts: float, review_has_own_result: float, review_used: float = 0.9) -> Any:
         def _score(state: str, question: str) -> float:
+            if "any part of the STATEMENT" in question or "lose a result" in question:
+                return review_used if "Review" in state else 0.9
             if "contradict" in question:
                 return contradicts if "Trial" in state else 0.0
             return review_has_own_result if "Review" in state else 0.9
 
         return _decisions(_score)
 
-    assert await find_source_problem("x", docs, _sources(0.1, 0.9)) == ""
-    assert await find_source_problem("x", docs, _sources(0.8, 0.9)) == "contradicts_paper"
-    assert await find_source_problem("x", docs, _sources(0.1, 0.05)) == "not_independent"
+    assert await check_sources("x", docs, _sources(0.1, 0.9)) == ("", set())
+    assert await check_sources("x", docs, _sources(0.8, 0.9)) == ("contradicts_paper", set())
+    assert await check_sources("x", docs, _sources(0.1, 0.05)) == ("not_independent", set())
+    # One used paper is left: no longer a combined fact. With a third one it still is.
+    unused = _sources(0.1, 0.9, review_used=0.1)
+    assert await check_sources("x", docs, unused) == ("not_independent", {"Review"})
+    third = {"paper_id": "Third", "title": "Third", "text": "text of Third"}
+    assert await check_sources("x", [*docs, third], unused) == ("", {"Review"})
     # A scanned paper without text cannot be judged, so it is not held against the fact.
-    scanned = [docs[0], {"title": "Scan", "text": ""}]
-    assert await find_source_problem("x", scanned, _sources(0.1, 0.9)) == ""
+    scanned = [docs[0], {"paper_id": "Scan", "title": "Scan", "text": ""}]
+    assert await check_sources("x", scanned, _sources(0.1, 0.9)) == ("", set())
 
 
 def test_search_can_be_limited_to_facts() -> None:
@@ -194,3 +204,34 @@ def test_search_can_be_limited_to_facts() -> None:
         "must": [{"key": "chunk_type", "match": {"any": ["verified_fact"]}}],
         "must_not": [{"key": "paper_id", "match": {"any": ["new"]}}],
     }
+
+
+@pytest.mark.asyncio
+async def test_unused_paper_is_taken_off_the_card() -> None:
+    fact = _fact("f", "a", papers=["a", "b", "c"]).model_copy(
+        update={
+            "framing": "Across 3 studies",
+            "key_caveat": "Trial A was short and trial C had no control group.",
+            "supporting_citations": ["A 2020", "B 2021", "C 2022"],
+        }
+    )
+    sent: list[dict[str, Any]] = []
+
+    async def _rewrite(_system: str, user: str) -> dict[str, str]:
+        sent.append(json.loads(user))
+        return {"framing": "Across 2 studies", "key_caveat": "Trial A was short."}
+
+    smaller = await _remove_unused_papers(fact, {"c": "Trial C"}, _rewrite)
+    assert smaller is not None
+    assert sent[0]["removed_papers"] == ["Trial C"]
+    assert smaller.supporting_paper_ids == ["a", "b"]
+    assert smaller.supporting_citations == ["A 2020", "B 2021"]
+    assert smaller.citation_short == "A 2020 + B 2021"
+    assert (smaller.framing, smaller.key_caveat) == ("Across 2 studies", "Trial A was short.")
+    assert smaller.claim_text == fact.claim_text
+
+    # Without clean texts the card would describe a study it does not list.
+    async def _broken(_system: str, _user: str) -> None:
+        return None
+
+    assert await _remove_unused_papers(fact, {"c": "Trial C"}, _broken) is None

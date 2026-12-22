@@ -796,10 +796,34 @@ async def test_plain_english_4_subsections_and_cross_paper_synthesis(
         # The combined fact includes the older paper's finding, but not every detail of the new one.
         def _yes(name: str, text: str) -> bool:
             told = "STATEMENT A" in text and f1.claim_text in text.split("STATEMENT B")[1]
-            good = any(part in text for part in ("same specific question", "one and the same", "own data"))
+            good = any(part in text for part in ("same specific question", "one and the same", "own data", "any part of the STATEMENT", "lose a result"))
             return told or good or name.startswith(("unsupported", "reports_paper"))
 
         return {k: {"noul": 0.9 if _yes(k, q["instructions"]) else 0.05} for k, q in questions.items()}
+
+    # If the claim uses nothing from the new paper, the earlier fact stays as it is.
+    async def _new_paper_unused(
+        *, state: list[str], questions: dict[str, Any], timeout_s: float
+    ) -> dict[str, Any]:
+        answers = await _answer(state=state, questions=questions, timeout_s=timeout_s)
+        if state[0].startswith(f'PAPER "{doc2.metadata.title}"'):
+            answers["reports"] = answers["needed"] = {"noul": 0.02}
+        return answers
+
+    verifier.answer_questions = _new_paper_unused  # type: ignore[attr-defined]
+    nothing_new = await synthesize_cross_paper_facts(
+        new_doc=doc2,
+        new_facts=[f2],
+        paper_store=store,
+        fact_store=fact_store,
+        settings=cfg,
+        model_factory=ModelProviderFactory(cfg),
+        decision_service=verifier,
+        use_llm=True,
+    )
+    assert nothing_new.combined_facts == []
+    kept = fact_store.get_fact("f-nutr-1")
+    assert kept is not None and kept.fact_status == "active"
 
     verifier.answer_questions = _answer  # type: ignore[attr-defined]
     synth = await synthesize_cross_paper_facts(

@@ -882,7 +882,7 @@ def build_agents_overview(
                 enabled=settings.enable_decision_model,
                 disabled_reason="" if settings.enable_decision_model else "ENABLE_DECISION_MODEL=false",
                 delegates_to_agent="decision_model",
-                description="Scores which facts address the same question, and drops combined facts that are loose lists, repeats, or not backed by each paper on its own.",
+                description="Scores which facts address the same question, and drops combined facts that are loose lists, repeats, or not backed by each paper on its own. Papers a fact does not use are removed from it.",
                 source="app.agents.fact_matching",
             ),
             AgentToolSpec(

@@ -46,6 +46,9 @@ ONE_QUESTION_ABOVE = 0.22
 # Asked per paper, set on 35 judged facts. Below the first, a paper only cites the result of others.
 OWN_RESULT_ABOVE = 0.3
 CONTRADICTS_ABOVE = 0.5
+# A paper is unused if both questions about it score lower. Set on 220 listed papers of 88 facts and
+# 88 papers on the same topic that were added on purpose: 2 listed (both unused) and 81 added are below.
+USED_ABOVE = 0.3
 # Up to three such steps, each tried twice, must fit the worker timeout next to the writing steps.
 DECISION_TIMEOUT_SECONDS = 8.0
 LOOKUP_CONCURRENCY = 8
@@ -346,19 +349,20 @@ async def find_loose_lists(
         return set()
 
 
-async def find_source_problem(
+async def check_sources(
     claim: str, evidence_docs: Sequence[Mapping[str, Any]], decision_service: DecisionService | None
-) -> str:
-    """Check a combined claim against one paper at a time. Returns "" or the reason to drop it.
+) -> tuple[str, set[str]]:
+    """Check a combined claim against one paper at a time.
 
-    Read together, papers hide two mistakes: a result credited to the wrong paper, and a review that
-    only cites the other paper but is counted as a second study.
+    Returns "" or the reason to drop the claim, and the ids of papers it reports nothing from.
+    Read together, papers hide three mistakes: a result credited to the wrong paper, a review that
+    only cites the other paper but is counted as a second study, and a paper that is only listed.
     """
     docs = [doc for doc in evidence_docs if str(doc.get("text") or "").strip()]
     if decision_service is None or not docs:
-        return ""
+        return "", set()
 
-    async def _ask(doc: Mapping[str, Any]) -> tuple[float, float]:
+    async def _ask(doc: Mapping[str, Any]) -> tuple[float, float, float]:
         answers = await decision_service.answer_questions(
             state=[f'PAPER "{doc["title"]}":\n{doc["text"]}'],
             questions={
@@ -384,21 +388,49 @@ async def find_source_problem(
                         "false_description": "The paper only cites a result of someone else for it.",
                     },
                 },
+                "reports": {
+                    "type": "noul",
+                    "instructions": f'STATEMENT: "{claim}"\nDoes any part of the STATEMENT report a '
+                    "result, method or argument of the study in this PAPER?",
+                    "criteria": {
+                        "true_description": "At least one part of the statement describes what this "
+                        "paper found, did or argues.",
+                        "false_description": "Every part of the statement describes other studies, "
+                        "even if this paper is about the same topic.",
+                    },
+                },
+                "needed": {
+                    "type": "noul",
+                    "instructions": f'STATEMENT: "{claim}"\nThe STATEMENT combines several papers. '
+                    "Would it lose a result if this PAPER were taken off the list of sources?",
+                    "criteria": {
+                        "true_description": "A result, number or argument in the statement comes "
+                        "from this paper.",
+                        "false_description": "Everything in the statement comes from other papers; "
+                        "this one only covers the same topic.",
+                    },
+                },
             },
             timeout_s=DECISION_TIMEOUT_SECONDS,
         )
-        return noul(answers["contradicts"]), noul(answers["own_result"])
+        used = max(noul(answers["reports"]), noul(answers["needed"]))
+        return noul(answers["contradicts"]), noul(answers["own_result"]), used
 
     try:
         scores = await asyncio.gather(*(_ask(doc) for doc in docs))
     except Exception as exc:  # the claim check that follows still decides
         logger.warning("Checking single papers failed: %s: %s", type(exc).__name__, exc)
-        return ""
-    if any(contradicts >= CONTRADICTS_ABOVE for contradicts, _ in scores):
-        return "contradicts_paper"
-    own = sum(result >= OWN_RESULT_ABOVE for _, result in scores)
+        return "", set()
+    unused = {
+        str(doc["paper_id"])
+        for doc, (_, _, used) in zip(docs, scores, strict=True)
+        if used < USED_ABOVE
+    }
+    if any(contradicts >= CONTRADICTS_ABOVE for contradicts, _, _ in scores):
+        return "contradicts_paper", unused
+    own = sum(result >= OWN_RESULT_ABOVE and used >= USED_ABOVE for _, result, used in scores)
     unread = len(evidence_docs) - len(docs)
-    return "" if own + unread >= 2 else "not_independent"
+    return "" if own + unread >= 2 else "not_independent", unused
 
 
 async def _told_by(
