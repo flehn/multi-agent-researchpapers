@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+from app.agents.decisions import GeminiDecisionService
 from app.agents.fact_extractor import extract_and_verify_paper_facts
 from app.agents.fact_intro import add_checked_intros
 from app.agents.models import ModelProviderFactory
@@ -20,30 +21,45 @@ GOOD = {
     "background": "Blood sugar rises after a meal. Large rises are a concern for people with diabetes.",
     "finding": "In 48 adults with diabetes, blood sugar was 12% lower when they walked after dinner.",
 }
-ALL_CORRECT = {k: "correct" for k in ("claim", "question", "background", "finding")}
 
 
 class _Models:
-    """Scripted OpenRouter: one reply per call, separately for writer and checker."""
+    """Scripted OpenRouter: one draft per writer call, one set of failed questions per opening check."""
 
-    def __init__(self, cfg: Settings, drafts: list[dict], checks: list[dict]) -> None:
-        self.cfg, self.drafts, self.checks = cfg, drafts, checks
+    def __init__(self, drafts: list[dict], failed: list[set[str]], bad_claim: float) -> None:
+        self.drafts, self.failed, self.bad_claim = drafts, failed, bad_claim
         self.writer_prompts: list[str] = []
-        self.checker_calls = 0
+        self.checked = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
+        if request.url.path.endswith("/decisions"):
+            assert body["model"] == "google/gemini-decision-2"
+            assert PAPER_TEXT in body["state"][0]
+            return httpx.Response(200, json={"answers": self._answers(body["questions"])})
         prompt = body["messages"][1]["content"]
         assert PAPER_TEXT in prompt
-        if body["model"] == self.cfg.fact_intro_checker_model_id:
-            reply: dict[str, Any] = {"checks": [{"id": "f1", **self.checks[self.checker_calls]}]}
-            self.checker_calls += 1
-        else:
-            reply = {"intros": [{"id": "f1", **self.drafts[len(self.writer_prompts)]}]}
-            self.writer_prompts.append(prompt)
+        reply = {"intros": [{"id": "f1", **self.drafts[len(self.writer_prompts)]}]}
+        self.writer_prompts.append(prompt)
         return httpx.Response(
             200, json={"choices": [{"message": {"content": json.dumps(reply)}}]}
         )
+
+    def _answers(self, questions: dict[str, Any]) -> dict[str, Any]:
+        if "unsupported_0" in questions:
+            return {
+                key: {"noul": 1 - self.bad_claim if key == "unsupported_0" else self.bad_claim}
+                for key in questions
+            }
+        failed = self.failed[self.checked]
+        self.checked += 1
+        inaccurate = bool(failed - {"jargon"})
+        answers: dict[str, Any] = {
+            key: {"noul": 0.95 if key in failed else 0.02} for key in questions
+        }
+        answers["worst_problem"] = {"probabilities": {"none": 0.1 if inaccurate else 0.9}}
+        answers["faithfulness"] = {"score": 0.5 if inaccurate else 2.8}
+        return answers
 
 
 def _fact(**extra: Any) -> PaperFact:
@@ -56,15 +72,38 @@ def _fact(**extra: Any) -> PaperFact:
     )
 
 
-async def _run(drafts: list[dict], checks: list[dict], fact: PaperFact | None = None):
+def _paper(pages: list[str]) -> PaperDocument:
+    return PaperDocument(
+        metadata=PaperMetadata(
+            paper_id="p1",
+            title="Walking after dinner",
+            source_type="upload",
+            source_ref="walking.pdf",
+            content_type="application/pdf",
+            page_count=len(pages),
+            char_count=sum(map(len, pages)),
+            has_raw_pdf=True,
+        ),
+        pages=[PaperPage(page_number=i, text=text) for i, text in enumerate(pages, 1)],
+    )
+
+
+def _decisions(cfg: Settings, client: httpx.AsyncClient) -> GeminiDecisionService:
+    service = GeminiDecisionService(cfg, ModelProviderFactory(cfg))
+    service._openrouter_http_client = client
+    return service
+
+
+async def _run(drafts: list[dict], failed: list[set[str]], bad_claim: float = 0.05):
     cfg = Settings(openrouter_api_key="test-key", paper_store_backend="local")
-    models = _Models(cfg, drafts, checks)
+    models = _Models(drafts, failed, bad_claim)
     async with httpx.AsyncClient(transport=httpx.MockTransport(models)) as client:
         [result] = await add_checked_intros(
-            [fact or _fact()],
+            [_fact()],
             paper_text=PAPER_TEXT,
             settings=cfg,
             model_factory=ModelProviderFactory(cfg),
+            decision_service=_decisions(cfg, client),
             http_client=client,
         )
     return result, models
@@ -72,70 +111,83 @@ async def _run(drafts: list[dict], checks: list[dict], fact: PaperFact | None = 
 
 @pytest.mark.asyncio
 async def test_confirmed_opening_is_saved_with_the_fact() -> None:
-    fact, models = await _run([GOOD], [ALL_CORRECT])
+    fact, models = await _run([GOOD], [set()])
     assert (fact.intro_question, fact.intro_background, fact.simple_finding) == tuple(GOOD.values())
     assert fact.ensure_defaults().simple_finding == GOOD["finding"]
-    assert models.checker_calls == 1
+    assert models.checked == 1
 
 
 @pytest.mark.asyncio
-async def test_rejected_opening_is_rewritten_once_with_the_objection() -> None:
+async def test_failed_questions_become_feedback_and_a_bad_opening_is_never_saved() -> None:
     too_broad = {**GOOD, "finding": "Walking after dinner lowers everyone's blood sugar."}
-    objection = {**ALL_CORRECT, "finding": "wrong", "problem": "Only adults with diabetes."}
-    fact, models = await _run([too_broad, GOOD], [objection, ALL_CORRECT])
+    fact, models = await _run([too_broad, GOOD], [{"scope", "overall"}, set()])
     assert fact.simple_finding == GOOD["finding"]
-    assert "Only adults with diabetes." in models.writer_prompts[1]
+    assert "Say exactly who or what was tested." in models.writer_prompts[1]
+    assert "gives away the result" not in models.writer_prompts[1]
 
-    fact, models = await _run([too_broad, too_broad], [objection, objection])
+    fact, models = await _run([too_broad] * 3, [{"scope", "overall"}] * 3)
     assert (fact.intro_question, fact.intro_background, fact.simple_finding) == ("", "", "")
-    assert len(models.writer_prompts) == 2
+    assert len(models.writer_prompts) == 3
 
 
 @pytest.mark.asyncio
-async def test_technical_wording_is_rewritten_and_dropped_if_it_stays() -> None:
-    jargon = {**ALL_CORRECT, "unclear": ["postprandial", "glycemic"]}
-    fact, models = await _run([GOOD, GOOD], [jargon, ALL_CORRECT])
-    assert fact.simple_finding and "Too technical: postprandial" in models.writer_prompts[1]
-    fact, _ = await _run([GOOD, GOOD], [jargon, jargon])
-    assert fact.simple_finding == ""
+async def test_technical_wording_is_rewritten_but_only_accuracy_decides_in_the_end() -> None:
+    fact, models = await _run([GOOD] * 2, [{"jargon"}, set()])
+    assert fact.simple_finding and "Too technical" in models.writer_prompts[1]
+    fact, models = await _run([GOOD] * 3, [{"jargon"}] * 3)
+    assert fact.simple_finding and len(models.writer_prompts) == 3
 
 
 @pytest.mark.asyncio
-async def test_wrong_claim_is_rejected_but_a_missing_passage_is_not() -> None:
-    fact, models = await _run([GOOD], [{**ALL_CORRECT, "claim": "wrong", "problem": "Not there."}])
-    assert fact.simple_finding == "" and fact.verification_status == "rejected"
-    assert len(models.writer_prompts) == 1
-
-    fact, _ = await _run([GOOD], [{**ALL_CORRECT, "claim": "not_found"}])
-    assert fact.simple_finding == "" and fact.verification_status == "unverified"
+@pytest.mark.parametrize(("bad_claim", "status"), [(0.8, "rejected"), (0.4, "unverified")])
+async def test_doubtful_claim_gets_no_opening(bad_claim: float, status: str) -> None:
+    fact, models = await _run([], [], bad_claim)
+    assert fact.simple_finding == "" and fact.verification_status == status
+    assert models.writer_prompts == []
 
 
 @pytest.mark.asyncio
-async def test_invented_number_never_reaches_the_checker() -> None:
+async def test_invented_number_never_reaches_the_check() -> None:
     invented = {**GOOD, "finding": "In 48 adults with diabetes, blood sugar was 35% lower."}
-    fact, models = await _run([invented, invented], [])
+    fact, models = await _run([invented] * 3, [])
     assert fact.simple_finding == ""
-    assert models.checker_calls == 0
+    assert models.checked == 0
     assert "35 is not in the paper" in models.writer_prompts[1]
 
 
 @pytest.mark.asyncio
-async def test_provider_failure_keeps_the_fact_and_rejected_facts_cost_nothing() -> None:
+async def test_without_the_primary_decision_model_facts_stay_unchanged() -> None:
     cfg = Settings(openrouter_api_key="test-key", paper_store_backend="local")
-    calls: list[int] = []
+    models_called: list[str] = []
 
-    def _fail(_: httpx.Request) -> httpx.Response:
-        calls.append(1)
-        return httpx.Response(402)
+    def _fail(request: httpx.Request) -> httpx.Response:
+        models_called.append(json.loads(request.content)["model"])
+        return httpx.Response(503)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_fail)) as client:
-        for status, expected_calls in (("verified", 1), ("rejected", 1)):
-            fact = _fact(verification_status=status)
-            kwargs = {"settings": cfg, "model_factory": ModelProviderFactory(cfg)}
+        kwargs = {"settings": cfg, "model_factory": ModelProviderFactory(cfg)}
+        for fact, service in (
+            (_fact(verification_status="rejected"), _decisions(cfg, client)),
+            (_fact(), None),
+        ):
             assert await add_checked_intros(
-                [fact], paper_text=PAPER_TEXT, http_client=client, **kwargs
+                [fact],
+                paper_text=PAPER_TEXT,
+                decision_service=service,
+                http_client=client,
+                **kwargs,
             ) == [fact]
-            assert len(calls) == expected_calls
+            assert models_called == []
+        fact = _fact(verification_status="verified")
+        assert await add_checked_intros(
+            [fact],
+            paper_text=PAPER_TEXT,
+            decision_service=_decisions(cfg, client),
+            http_client=client,
+            **kwargs,
+        ) == [fact]
+    # One retry, and no fallback model: the cutoffs were tuned for this model only.
+    assert models_called == ["google/gemini-decision-2"] * 2
 
 
 @pytest.mark.asyncio
@@ -147,20 +199,40 @@ async def test_failed_extraction_publishes_no_template_facts(
 
     monkeypatch.setattr("app.agents.fact_extractor._call_llm_for_analysis_and_facts", _no_result)
     cfg = Settings(paper_store_backend="local")
-    doc = PaperDocument(
-        metadata=PaperMetadata(
-            paper_id="p1",
-            title="Walking after dinner",
-            source_type="upload",
-            source_ref="walking.pdf",
-            content_type="application/pdf",
-            page_count=1,
-            char_count=400,
-        ),
-        pages=[PaperPage(page_number=1, text=f"{PAPER_TEXT} " * 5)],
-    )
+    doc = _paper([f"{PAPER_TEXT} " * 5])
     kwargs = {"settings": cfg, "model_factory": ModelProviderFactory(cfg)}
     assert await extract_and_verify_paper_facts(doc, **kwargs) == []
+
+@pytest.mark.asyncio
+async def test_claim_check_reads_the_same_text_as_the_extractor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    late_result = "Walking after dinner lowered blood sugar by 12%."
+    pages = [f"{number} " + "Method details. " * 250 for number in range(18)] + [late_result]
+    states: list[str] = []
+
+    async def _extracted(*_: Any, **__: Any) -> tuple[None, list[dict]]:
+        return None, [_fact().model_dump()]
+
+    def _reply(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        states.append("\n".join(body["state"]))
+        return httpx.Response(200, json={"answers": {k: {"noul": 0.9} for k in body["questions"]}})
+
+    monkeypatch.setattr("app.agents.fact_extractor._call_llm_for_analysis_and_facts", _extracted)
+    cfg = Settings(
+        openrouter_api_key="test-key", paper_store_backend="local", enable_fact_intros=False
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_reply)) as client:
+        facts = await extract_and_verify_paper_facts(
+            _paper(pages),
+            settings=cfg,
+            model_factory=ModelProviderFactory(cfg),
+            decision_service=_decisions(cfg, client),
+            raw_pdf_bytes=b"%PDF-1.4",
+        )
+    assert facts and len(states) == 1
+    assert late_result in states[0]
 
 
 @pytest.mark.parametrize(

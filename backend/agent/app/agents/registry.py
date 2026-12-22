@@ -784,15 +784,19 @@ def build_agents_overview(
         dynamic_prompt_notes=[
             f"Builds a section-aware main-body excerpt (up to {DEFAULT_PAPER_EXCERPT_MAX_CHARS:,} chars before References/Appendix).",
             "Every extracted candidate fact is verified against the source PDF/text via `decision_model` before saving.",
-            "Each card can open with a question, background and plain answer, written from the paper text and saved only if the checker model finds all three correct.",
+            "Each card can open with a question, background and plain answer, written from the paper text and saved only if the decision model, asked many narrow questions, finds it accurate; failed answers become feedback for a rewrite.",
         ],
         tools=[
             AgentToolSpec(
                 name="write_checked_fact_intro",
                 category="pipeline",
-                enabled=settings.enable_fact_intros,
-                disabled_reason="" if settings.enable_fact_intros else "ENABLE_FACT_INTROS=false",
-                description=f"Writes the plain opening of each card and checks it against the paper with {settings.fact_intro_checker_model_id}.",
+                enabled=settings.enable_fact_intros and settings.enable_decision_model,
+                disabled_reason=(
+                    ""
+                    if settings.enable_fact_intros and settings.enable_decision_model
+                    else "ENABLE_FACT_INTROS=false or ENABLE_DECISION_MODEL=false"
+                ),
+                description=f"Writes the plain opening of each card and checks it against the paper with {settings.gemini_decision_model_id}.",
                 source="app.agents.fact_intro.add_checked_intros",
             ),
             AgentToolSpec(
@@ -969,7 +973,7 @@ def build_agents_overview(
             f"general={settings.gemini_decision_model_id}, "
             f"fallback={settings.fallback_decision_model_id}"
         ),
-        provider="openrouter+gemini",
+        provider="openrouter",
         actions=[
             "ask",
             "ingest_upload",

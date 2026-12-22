@@ -597,8 +597,21 @@ async def test_guardian_handles_all_security_decisions_and_jev_handles_gemini_fa
     def or_handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/decisions")
         body = json.loads(request.content.decode("utf-8"))
-        or_calls.append(body)
         model = body["model"]
+        if model == "google/gemini-decision-2":
+            gemini_calls.append({"model": model, "questions": list(body["questions"])})
+            if state["fail_gemini"]:
+                raise httpx.ReadTimeout("Gemini timed out", request=request)
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        k: {"type": "noul", "noul": 0.92 if k == "is_research_paper" else 0.78}
+                        for k in body["questions"]
+                    }
+                },
+            )
+        or_calls.append(body)
         if model == "perplexity/guardian-1-decider" and state["fail_guardian"]:
             return httpx.Response(503, text="upstream unavailable")
         if state["reject_img_once"] and any(
@@ -622,15 +635,8 @@ async def test_guardian_handles_all_security_decisions_and_jev_handles_gemini_fa
                 answers[qid] = {"type": "noul", "noul": 0.12}
         return httpx.Response(200, json={"model": model, "answers": answers})
 
-    async def fake_gemini_create(*, model: str, input: Any, questions: dict[str, Any]) -> Any:
-        gemini_calls.append({"model": model, "questions": list(questions.keys())})
-        if state["fail_gemini"]:
-            raise TimeoutError()
-        answers = {
-            k: SimpleNamespace(type="noul", noul=0.92 if k == "is_research_paper" else 0.78, confidence=0.92)
-            for k in questions
-        }
-        return SimpleNamespace(answers=answers)
+    async def fail_direct_gemini(**_: Any) -> Any:
+        raise AssertionError("With an OpenRouter key, Gemini decisions must go through OpenRouter.")
 
     cfg = Settings(
         openrouter_api_key="or-test-key",
@@ -638,7 +644,7 @@ async def test_guardian_handles_all_security_decisions_and_jev_handles_gemini_fa
         enable_decision_model=True,
     )
     svc = GeminiDecisionService(cfg, ModelProviderFactory(cfg))
-    svc._client = SimpleNamespace(aio=SimpleNamespace(decisions=SimpleNamespace(create=fake_gemini_create)))
+    svc._client = SimpleNamespace(aio=SimpleNamespace(decisions=SimpleNamespace(create=fail_direct_gemini)))
     svc._openrouter_http_client = httpx.AsyncClient(transport=httpx.MockTransport(or_handler))
 
     try:

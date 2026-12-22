@@ -60,7 +60,6 @@ DEFAULT_PAPER_EXCERPT_MAX_CHARS = 80_000
 FACT_VERIFICATION_SUPPORTED_THRESHOLD = 0.70
 FACT_VERIFICATION_REJECTED_THRESHOLD = 0.35
 MAX_SYNTHESIS_VERIFICATION_TOTAL_CHARS = 90_000
-MAX_SINGLE_VERIFICATION_PDF_PAGES = 40
 MAX_SINGLE_VERIFICATION_PDF_BYTES = 12 * 1024 * 1024
 
 _YEAR_RE = re.compile(r"\b(19[89]\d|20[0-3]\d)\b")
@@ -1638,7 +1637,10 @@ async def _verify_facts_with_decision_model(
     if not facts or decision_service is None:
         return facts
 
-    excerpt_text = _build_paper_excerpt(doc, max_chars=60_000) or doc.full_text[:60_000]
+    # The same text the extractor read. A shorter excerpt rejected correct facts from later pages.
+    excerpt_text = (
+        _build_paper_excerpt(doc) or doc.full_text[:DEFAULT_PAPER_EXCERPT_MAX_CHARS]
+    )
     evidence_doc: dict[str, Any] = {
         "paper_id": doc.metadata.paper_id,
         "title": doc.metadata.title,
@@ -1647,7 +1649,8 @@ async def _verify_facts_with_decision_model(
     pdf_within_budget = (
         bool(raw_pdf_bytes)
         and len(raw_pdf_bytes) <= MAX_SINGLE_VERIFICATION_PDF_BYTES
-        and (len(doc.pages) <= MAX_SINGLE_VERIFICATION_PDF_PAGES or len(excerpt_text.strip()) < 400)
+        # The PDF is only needed for scans: its text would be cut shorter than the excerpt.
+        and len(excerpt_text.strip()) < 400
     )
     if pdf_within_budget and doc.metadata.has_raw_pdf:
         evidence_doc["pdf_bytes"] = raw_pdf_bytes
@@ -1749,6 +1752,7 @@ async def extract_and_verify_paper_facts(
             paper_text=_build_paper_excerpt(working_doc),
             settings=settings,
             model_factory=model_factory,
+            decision_service=decision_service,
             http_client=http_client,
             wm=wm,
         )
@@ -2400,6 +2404,7 @@ async def synthesize_cross_paper_facts(
                 paper_text=text,
                 settings=settings,
                 model_factory=model_factory,
+                decision_service=decision_service,
                 http_client=http_client,
                 wm=wm,
             )

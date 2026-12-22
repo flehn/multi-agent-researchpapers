@@ -676,7 +676,8 @@ class GeminiDecisionService:
       or Gemini only when OpenRouter is not configured.
     - Non-security decisions (paper classification, routing, skill selection,
       claim verification, goal completion, sufficiency, challenge screening):
-      primary ``gemini-decision-2`` (Gemini Decisions API),
+      primary ``gemini-decision-2`` (OpenRouter Decisions API; direct Gemini API only when
+      OpenRouter is not configured),
       fallback ``typesafe/jev-1.16`` (OpenRouter Decisions API) whenever Gemini fails or times out.
     """
 
@@ -897,7 +898,10 @@ class GeminiDecisionService:
         timeout_s: float | None = None,
         include_pdf_preview_images: bool = False,
     ) -> tuple[dict[str, Any], int, str]:
-        """Execute a non-security decision via Gemini Decision (fallback: TypeSafe Jev 1.16)."""
+        """Execute a non-security decision via Gemini Decision (fallback: TypeSafe Jev 1.16).
+
+        Both go through OpenRouter; the direct Gemini API is used only without an OpenRouter key.
+        """
         if (
             type(self)._create_decision is not GeminiDecisionService._create_decision
             or "_create_decision" in self.__dict__
@@ -909,51 +913,91 @@ class GeminiDecisionService:
             )
             return answers, latency_ms, self.settings.gemini_decision_model_id
 
-        has_openrouter = self._has_openrouter()
-        fallback_model = (
-            self.settings.fallback_decision_model_id or "typesafe/jev-1.16"
-        ).strip()
-
-        if self._has_gemini():
-            eff_timeout = timeout_s or self.settings.decision_timeout_seconds
-            # When an OpenRouter fallback is available, cap Gemini wait so outages fall over fast.
-            gemini_timeout = (
-                min(eff_timeout, 10.0) if (has_openrouter and fallback_model) else eff_timeout
-            )
-            try:
+        if not self._has_openrouter():
+            if self._has_gemini():
                 return await self._call_gemini_decision(
                     input_payload=input_payload,
                     questions=questions,
-                    timeout_s=gemini_timeout,
+                    timeout_s=timeout_s,
                 )
-            except Exception as gemini_exc:
-                if not (has_openrouter and fallback_model):
-                    raise
-                logger.warning(
-                    "Gemini decision model '%s' failed (%s: %s); falling back to '%s'.",
-                    self.settings.gemini_decision_model_id,
-                    type(gemini_exc).__name__,
-                    gemini_exc,
-                    fallback_model,
-                )
-                return await self._call_openrouter_decision(
-                    model_id=fallback_model,
-                    input_payload=input_payload,
-                    questions=questions,
-                    timeout_s=eff_timeout,
-                    include_pdf_preview_images=include_pdf_preview_images,
-                )
+            raise RuntimeError("No decision model provider is configured.")
 
-        if has_openrouter and fallback_model:
-            return await self._call_openrouter_decision(
-                model_id=fallback_model,
+        eff_timeout = timeout_s or self.settings.decision_timeout_seconds
+        fallback_model = (
+            self.settings.fallback_decision_model_id or "typesafe/jev-1.16"
+        ).strip()
+        try:
+            return await self._call_openrouter_gemini_decision(
                 input_payload=input_payload,
                 questions=questions,
-                timeout_s=timeout_s,
+                # Cap the wait so an outage falls over fast.
+                timeout_s=min(eff_timeout, 10.0),
                 include_pdf_preview_images=include_pdf_preview_images,
             )
+        except Exception as gemini_exc:
+            logger.warning(
+                "Gemini decision model '%s' failed (%s: %s); falling back to '%s'.",
+                self.settings.gemini_decision_model_id,
+                type(gemini_exc).__name__,
+                gemini_exc,
+                fallback_model,
+            )
+        return await self._call_openrouter_decision(
+            model_id=fallback_model,
+            input_payload=input_payload,
+            questions=questions,
+            timeout_s=eff_timeout,
+            include_pdf_preview_images=include_pdf_preview_images,
+        )
 
-        raise RuntimeError("No decision model provider is configured.")
+    async def _call_openrouter_gemini_decision(
+        self,
+        *,
+        input_payload: Any,
+        questions: dict[str, dict[str, Any]],
+        timeout_s: float | None = None,
+        include_pdf_preview_images: bool = False,
+    ) -> tuple[dict[str, Any], int, str]:
+        """Call Gemini Decision through OpenRouter, reporting the plain model id as before."""
+        model_id = self.settings.gemini_decision_model_id
+        answers, latency_ms, _ = await self._call_openrouter_decision(
+            model_id=model_id if "/" in model_id else f"google/{model_id}",
+            input_payload=input_payload,
+            questions=questions,
+            timeout_s=timeout_s,
+            include_pdf_preview_images=include_pdf_preview_images,
+        )
+        return answers, latency_ms, model_id
+
+    async def answer_questions(
+        self,
+        *,
+        state: list[str],
+        questions: dict[str, dict[str, Any]],
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        """Answer many questions about one input with the primary decision model only.
+
+        For checks whose cutoffs were tuned for that model: a fallback model's probabilities would
+        be compared with the wrong cutoffs. Tries twice, then raises.
+        """
+        if not self._is_enabled():
+            raise RuntimeError("The decision model is not configured.")
+        call = (
+            self._call_openrouter_gemini_decision
+            if self._has_openrouter()
+            else self._call_gemini_decision
+        )
+        try:
+            answers, _, _ = await call(
+                input_payload=state, questions=questions, timeout_s=timeout_s
+            )
+        except Exception as exc:
+            logger.warning("Decision check failed, retrying once: %s: %s", type(exc).__name__, exc)
+            answers, _, _ = await call(
+                input_payload=state, questions=questions, timeout_s=timeout_s
+            )
+        return answers
 
     async def _create_decision(
         self,
@@ -1479,7 +1523,12 @@ class GeminiDecisionService:
         # because each PDF page expands into hundreds/thousands of multimodal tokens. Use bounded
         # text excerpts when verifying across multiple papers (falling back to PDF only when text is absent).
         multi_doc = len(evidence_docs) > 1
-        per_doc_text_cap = max(8_000, min(40_000, max_total_text_chars // max(1, len(evidence_docs))))
+        # A single paper gets the whole budget: a claim from a later page must not look unsupported.
+        per_doc_text_cap = (
+            max(8_000, min(40_000, max_total_text_chars // len(evidence_docs)))
+            if multi_doc
+            else max_total_text_chars
+        )
         max_single_pdf_bytes = min(MAX_DECISION_PDF_BYTES, 15 * 1024 * 1024)
 
         def _build_blocks(*, text_only: bool, text_budget_total: int) -> tuple[list[dict[str, Any]], list[str], bool]:
