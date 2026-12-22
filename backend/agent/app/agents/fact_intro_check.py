@@ -126,6 +126,26 @@ OPENING_QUESTIONS: dict[str, CheckQuestion] = {
     ),
 }
 
+# Asked without the paper. Tuned on 336 openings: a stronger model called 101 questions unclear by
+# themselves (this one finds 68 of them, with 32 false alarms) and found empty phrases in 16.
+WORDING_QUESTIONS: dict[str, CheckQuestion] = {
+    "unclear_question": CheckQuestion(
+        'Would a reader who sees nothing but the QUESTION have to ask "which one?" or "what is this about?"',
+        "The subject is missing or only pointed to.",
+        "The subject is named in everyday words.",
+        0.75,
+        "The question does not make sense by itself. Name its subject in everyday words.",
+    ),
+    "vague": CheckQuestion(
+        "Does the BACKGROUND or PLAIN ANSWER use an empty phrase where the reader needs to know what is meant?",
+        'For example "some text", "certain tests" or "the sharing part": the reader cannot picture it.',
+        "Everything is described concretely enough to picture it.",
+        0.14,
+        'Too vague: a phrase such as "some text" or "certain tests" says nothing. Say what kind it is.',
+    ),
+}
+_WORDING = {"jargon", *WORDING_QUESTIONS}
+
 _WORST_PROBLEM: dict[str, Any] = {
     "type": "choice",
     "instructions": "Which is the most serious problem of the PLAIN ANSWER compared with the paper?",
@@ -192,22 +212,33 @@ def claim_risk(answers: dict[str, Any], index: int) -> float:
     return total / len(_CLAIM_QUESTIONS)
 
 
-def opening_questions() -> dict[str, dict[str, Any]]:
-    questions: dict[str, dict[str, Any]] = {
+def _noul_questions(questions: dict[str, CheckQuestion]) -> dict[str, dict[str, Any]]:
+    return {
         name: {
             "type": "noul",
             "instructions": q.instructions,
             "criteria": {"true_description": q.problem, "false_description": q.fine},
         }
-        for name, q in OPENING_QUESTIONS.items()
+        for name, q in questions.items()
     }
-    return {**questions, "worst_problem": _WORST_PROBLEM, "faithfulness": _FAITHFULNESS}
+
+
+def opening_questions() -> dict[str, dict[str, Any]]:
+    return {
+        **_noul_questions(OPENING_QUESTIONS),
+        "worst_problem": _WORST_PROBLEM,
+        "faithfulness": _FAITHFULNESS,
+    }
+
+
+def wording_questions() -> dict[str, dict[str, Any]]:
+    return _noul_questions(WORDING_QUESTIONS)
 
 
 @dataclass(frozen=True)
 class OpeningVerdict:
     risk: float
-    technical: bool
+    wording_problems: int
     feedback: str
 
     @property
@@ -217,7 +248,8 @@ class OpeningVerdict:
 
 def judge_opening(answers: dict[str, Any]) -> OpeningVerdict:
     """Turn the answers for one opening into a verdict. Raises if an answer is missing."""
-    p = {name: float(_field(answers[name], "noul")) for name in OPENING_QUESTIONS}
+    questions = {**OPENING_QUESTIONS, **WORDING_QUESTIONS}
+    p = {name: float(_field(answers[name], "noul")) for name in questions}
     no_problem = float((_field(answers["worst_problem"], "probabilities") or {}).get("none", 0.0))
     top_score = len(_FAITHFULNESS["criteria"]) - 1
     unfaithful = 1.0 - float(_field(answers["faithfulness"], "score")) / top_score
@@ -231,12 +263,12 @@ def judge_opening(answers: dict[str, Any]) -> OpeningVerdict:
     )
     # Most unusual answers first, so the writer sees the main problem at the top.
     flagged = sorted(
-        (n for n, q in OPENING_QUESTIONS.items() if p[n] > q.feedback_above),
-        key=lambda n: _log_odds(OPENING_QUESTIONS[n].feedback_above) - _log_odds(p[n]),
+        (n for n, q in questions.items() if p[n] > q.feedback_above),
+        key=lambda n: _log_odds(questions[n].feedback_above) - _log_odds(p[n]),
     )
-    feedback = " ".join(OPENING_QUESTIONS[n].feedback for n in flagged)
+    feedback = " ".join(questions[n].feedback for n in flagged)
     return OpeningVerdict(
         risk=sum(_log_odds(s) for s in signals) / len(signals),
-        technical="jargon" in flagged,
+        wording_problems=len(_WORDING.intersection(flagged)),
         feedback=feedback or "Not clearly confirmed by the paper. Stay closer to the passage.",
     )

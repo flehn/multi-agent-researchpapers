@@ -29,13 +29,13 @@ class _Models:
     def __init__(self, drafts: list[dict], failed: list[set[str]], bad_claim: float) -> None:
         self.drafts, self.failed, self.bad_claim = drafts, failed, bad_claim
         self.writer_prompts: list[str] = []
-        self.checked = 0
+        self.checked = self.worded = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         if request.url.path.endswith("/decisions"):
             assert body["model"] == "google/gemini-decision-2"
-            assert PAPER_TEXT in body["state"][0]
+            assert (PAPER_TEXT in body["state"][0]) == ("vague" not in body["questions"])
             return httpx.Response(200, json={"answers": self._answers(body["questions"])})
         prompt = body["messages"][1]["content"]
         assert PAPER_TEXT in prompt
@@ -51,9 +51,13 @@ class _Models:
                 key: {"noul": 1 - self.bad_claim if key == "unsupported_0" else self.bad_claim}
                 for key in questions
             }
-        failed = self.failed[self.checked]
-        self.checked += 1
-        inaccurate = bool(failed - {"jargon"})
+        failed = self.failed[min(self.checked, len(self.failed) - 1)]
+        if "vague" in questions:  # the wording check runs next to the accuracy check
+            failed = self.failed[self.worded]
+            self.worded += 1
+        else:
+            self.checked += 1
+        inaccurate = bool(failed - {"jargon", "vague", "unclear_question"})
         answers: dict[str, Any] = {
             key: {"noul": 0.95 if key in failed else 0.02} for key in questions
         }
@@ -131,11 +135,32 @@ async def test_failed_questions_become_feedback_and_a_bad_opening_is_never_saved
 
 
 @pytest.mark.asyncio
-async def test_technical_wording_is_rewritten_but_only_accuracy_decides_in_the_end() -> None:
-    fact, models = await _run([GOOD] * 2, [{"jargon"}, set()])
-    assert fact.simple_finding and "Too technical" in models.writer_prompts[1]
-    fact, models = await _run([GOOD] * 3, [{"jargon"}] * 3)
-    assert fact.simple_finding and len(models.writer_prompts) == 3
+@pytest.mark.parametrize(
+    ("problem", "feedback"),
+    [
+        ("jargon", "Too technical"),
+        ("vague", "Too vague"),
+        ("unclear_question", "does not make sense by itself"),
+    ],
+)
+async def test_unclear_wording_is_rewritten(problem: str, feedback: str) -> None:
+    fact, models = await _run([GOOD] * 2, [{problem}, set()])
+    assert fact.simple_finding and feedback in models.writer_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_accurate_opening_survives_a_worse_rewrite() -> None:
+    worse = {**GOOD, "finding": "Walking after dinner lowers everyone's blood sugar."}
+    fact, _ = await _run([GOOD, worse, worse], [{"jargon"}, {"scope"}, {"scope"}])
+    assert fact.simple_finding == GOOD["finding"]
+
+
+@pytest.mark.asyncio
+async def test_question_must_not_point_at_something_unnamed() -> None:
+    pointing = {**GOOD, "question": "Does this habit lower blood sugar?"}
+    fact, models = await _run([pointing, GOOD], [set()])
+    assert fact.intro_question == GOOD["question"]
+    assert "Name it." in models.writer_prompts[1]
 
 
 @pytest.mark.asyncio
