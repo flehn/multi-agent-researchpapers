@@ -65,3 +65,11 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22 (trace `7b45cba7-b836-458c-b54f-0ab8b2eb1e86`)
 - **Symptoms & evidence:** The text cites 3 external papers with DOIs. The model passed 3 `paper_evaluations`, and `_ground_structured_answer` kept 1 and dropped 2, because it only accepts papers stored in the library. The body says no opposite-effect study was found, while `confidence_summary` says external models show the effect "reverses or vanishes"; the OpenAlex abstracts of the 3 papers do not report a reversal. `extract_verifiable_claims_from_structured_answer` never checks `confidence_summary` or `caveats`, and evidence is limited to library papers.
 - **Next steps / hypotheses:** Track the title, DOI and URL of external search results per turn, and show matching ones in a separate "External sources (not in library)" list. Include `confidence_summary` in claim verification. Keep dropping citations that no tool returned.
+
+### ISS-20261222-agent-image-no-bytecode — Agent image has no compiled Python bytecode, which slows cold starts
+- **Severity:** P3
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-22 (while investigating `McpToolsConnected` in trace `7b45cba7-b836-458c-b54f-0ab8b2eb1e86`)
+- **Symptoms & evidence:** `backend/agent/Dockerfile` sets `PYTHONDONTWRITEBYTECODE=1` and runs `uv pip install` without `--compile-bytecode`, so each new process compiles its imports. On an agent VM, `import paper_search_mcp.server` took 2.9-3.8 s without bytecode and 1.0-1.2 s with it. Questions that need external search still waited 17-21 s for that server in production.
+- **Next steps / hypotheses:** Add `--compile-bytecode` to the install and run `python -m compileall` on `/app`, then compare `McpToolsConnected` and session start times. How much of the 17-21 s this explains is unverified; image loading and CPU limits may matter more.
