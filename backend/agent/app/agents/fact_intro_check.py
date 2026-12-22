@@ -190,6 +190,11 @@ def _field(answer: Any, name: str) -> Any:
     return answer.get(name) if isinstance(answer, dict) else getattr(answer, name, None)
 
 
+def noul(answer: Any) -> float:
+    """Probability that the answer to a yes/no question is yes."""
+    return float(_field(answer, "noul"))
+
+
 def _log_odds(probability: float) -> float:
     p = max(0.01, min(0.99, probability))
     return math.log(p / (1.0 - p))

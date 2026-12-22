@@ -788,6 +788,18 @@ def build_agents_overview(
         ],
         tools=[
             AgentToolSpec(
+                name="repair_doubtful_facts",
+                category="pipeline",
+                enabled=settings.enable_fact_repair and settings.enable_decision_model,
+                disabled_reason=(
+                    ""
+                    if settings.enable_fact_repair and settings.enable_decision_model
+                    else "ENABLE_FACT_REPAIR=false or ENABLE_DECISION_MODEL=false"
+                ),
+                description="Sends facts whose claim, study type, causation label, evidence rating, limits or method look wrong back to the writer once, with the objections.",
+                source="app.agents.fact_repair.repair_doubtful_facts",
+            ),
+            AgentToolSpec(
                 name="write_checked_fact_intro",
                 category="pipeline",
                 enabled=settings.enable_fact_intros and settings.enable_decision_model,
@@ -822,6 +834,7 @@ def build_agents_overview(
             "min_facts_per_paper": MIN_FACTS_PER_PAPER,
             "max_facts_per_paper": MAX_FACTS_PER_PAPER,
             "excerpt_max_chars": DEFAULT_PAPER_EXCERPT_MAX_CHARS,
+            "repair_timeout_seconds": settings.fact_repair_timeout_seconds,
             "intro_max_rounds": FACT_INTRO_MAX_ROUNDS,
             "intro_timeout_seconds": settings.fact_intro_timeout_seconds,
             "verification_supported_threshold": FACT_VERIFICATION_SUPPORTED_THRESHOLD,

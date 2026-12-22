@@ -43,6 +43,8 @@ MAX_QUESTION_WORDS = 20
 MAX_BACKGROUND_WORDS = 42
 MAX_FINDING_WORDS = 40
 MAX_ROUNDS = 4
+# After this round only an inaccurate text or an unclear question is worth another rewrite.
+MAX_WORDING_ROUNDS = 2
 WRITER_MAX_TOKENS = 14_000
 CHECK_TIMEOUT_SECONDS = 20.0
 
@@ -309,6 +311,12 @@ async def add_checked_intros(
                     pending.pop(fact_id)
                 elif fact_id not in usable or verdict.wording_problems <= usable[fact_id][0]:
                     usable[fact_id] = (verdict.wording_problems, drafts[fact_id])
+                if (
+                    verdict.wording_problems
+                    and round_no >= MAX_WORDING_ROUNDS
+                    and "unclear_question" not in verdict.flagged
+                ):
+                    pending.pop(fact_id)
             if not pending:
                 return
 

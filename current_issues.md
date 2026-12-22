@@ -26,6 +26,14 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 
 ## Open Issues
 
+### ISS-20261222-fact-repair-untuned — The feedback loop for extracted facts has not been measured with the real models
+- **Severity:** P2
+- **Status:** open
+- **Area:** facts
+- **Found:** 2026-12-22, when the loop was added on branch `claude/adoring-heisenberg-v13p01` (not on `main` yet)
+- **Symptoms & evidence:** Only tested with scripted model replies, because the development OpenRouter key had reached its limit. `DETAIL_FLAG_ABOVE = 0.5` in `backend/agent/app/agents/fact_repair.py` is a guess. The new evidence rating scale may shift ratings compared with existing facts.
+- **Next steps / hypotheses:** Run the pipeline on unused papers with the loop on and off, compare wrong claims, causation labels and ratings, and set a cutoff per question. The `FactRepair` trace has the counts.
+
 ### ISS-20261221-gemini-spending-cap — Gemini project is over its monthly spending cap, so `gemini-decision-2` never runs
 - **Severity:** P2
 - **Status:** open (needs the owner: Google AI Studio billing)

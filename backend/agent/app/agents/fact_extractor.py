@@ -48,6 +48,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.decisions import ClaimVerificationSummary, DecisionService
 from app.agents.fact_intro import add_checked_intros
+from app.agents.fact_repair import EVIDENCE_RATING_SCALE, repair_doubtful_facts
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
 from app.loop.working_memory import SharedWorkingMemory
@@ -617,6 +618,7 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "quasi-experimental designs—NEVER `true` for observational/survey studies, benchmark evaluations, "
     "theoretical reviews, null/no-difference findings, untested responder/subgroup counts, exploratory "
     "correlations, or descriptive adverse-event tallies.\n"
+    f"- `evidence_rating`: {EVIDENCE_RATING_SCALE}.\n"
     "- Provide `falsifiability` on EVERY fact to support downstream adversarial fact checking:\n"
     "  * `core_proposition`: 1 crisp sentence stating the exact quantitative/directional claim or threshold that could be refuted or narrowed.\n"
     "  * `scope_conditions`: population, protocol, endpoint, and statistical model assumptions (e.g., 'healthy resistance-training adults; breakpoint regression; fat-free mass only').\n"
@@ -681,6 +683,7 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "narrows, or challenges compared with the earlier paper(s).\n"
     "- `domains`: 1–2 canonical broad domain slugs chosen STRICTLY from `[\"ai\", \"neuroscience\", \"nutrition\", "
     "\"medicine\", \"psychology\", \"biology\", \"physics\", \"climate\", \"economics\", \"other\"]`.\n"
+    f"- `evidence_rating`: {EVIDENCE_RATING_SCALE}.\n"
     f"- {NO_DASHES_RULE} Copy `evidence_quote` exactly as printed.\n"
     "- Return STRICT JSON ONLY: `{\"combined_facts\": [...]}`."
 )
@@ -1523,6 +1526,21 @@ def _coerce_candidate_facts(
     return facts
 
 
+def _rebuild_fact(
+    doc: PaperDocument, fact: PaperFact, changes: dict[str, Any]
+) -> PaperFact | None:
+    """Apply changed fields to a fact with the same validation as a newly extracted one."""
+    raw = {**fact.model_dump(mode="json"), **changes}
+    if raw["claim_text"] != fact.claim_text:
+        raw["falsifiability"] = {**(raw.get("falsifiability") or {}), "core_proposition": ""}
+    rebuilt = _coerce_candidate_facts(doc, [raw])
+    if not rebuilt:
+        return None
+    return rebuilt[0].model_copy(
+        update={"fact_id": fact.fact_id, "visual_asset_id": fact.visual_asset_id}
+    )
+
+
 async def _verify_facts_against_evidence_docs(
     facts: list[PaperFact],
     *,
@@ -1742,8 +1760,27 @@ async def extract_and_verify_paper_facts(
             enriched_analysis_out.append(merge_paper_analysis(doc, raw_analysis=raw_analysis))
         return []
 
+    candidates = candidates[:MAX_FACTS_PER_PAPER]
+    if use_llm:
+        candidates = await repair_doubtful_facts(
+            candidates,
+            paper_text=_build_paper_excerpt(working_doc),
+            settings=settings,
+            decision_service=decision_service,
+            rewrite=lambda system_prompt, user_prompt: _call_structured_json_llm(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                title_header="Paper Fact Repair",
+                context_id=working_doc.metadata.paper_id,
+                settings=settings,
+                model_factory=model_factory,
+                http_client=http_client,
+            ),
+            rebuild=lambda fact, changes: _rebuild_fact(working_doc, fact, changes),
+            wm=wm,
+        )
     verified = await _verify_facts_with_decision_model(
-        candidates[:MAX_FACTS_PER_PAPER],
+        candidates,
         doc=working_doc,
         raw_pdf_bytes=raw_pdf_bytes,
         decision_service=decision_service,

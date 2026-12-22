@@ -131,9 +131,13 @@ class Settings(BaseSettings):
     enable_claim_verification: bool = True
     claim_verification_timeout_seconds: float = Field(default=15.0, gt=0.5)
 
+    # One round of feedback on extracted facts that the decision model doubts
+    enable_fact_repair: bool = True
+    fact_repair_timeout_seconds: float = Field(default=50.0, gt=1.0)
+
     # Plain opening of fact cards: written with the paper text, then checked by a stronger model
     enable_fact_intros: bool = True
-    fact_intro_timeout_seconds: float = Field(default=120.0, gt=1.0)
+    fact_intro_timeout_seconds: float = Field(default=100.0, gt=1.0)
 
     # Async post-ingest fact extraction & batch worker observability correlation
     async_fact_extraction: bool = True

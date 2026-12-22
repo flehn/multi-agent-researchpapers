@@ -248,7 +248,10 @@ async def test_claim_check_reads_the_same_text_as_the_extractor(
 
     monkeypatch.setattr("app.agents.fact_extractor._call_llm_for_analysis_and_facts", _extracted)
     cfg = Settings(
-        openrouter_api_key="test-key", paper_store_backend="local", enable_fact_intros=False
+        openrouter_api_key="test-key",
+        paper_store_backend="local",
+        enable_fact_intros=False,
+        enable_fact_repair=False,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(_reply)) as client:
         facts = await extract_and_verify_paper_facts(
@@ -300,3 +303,11 @@ async def test_trace_counts_what_the_check_changed() -> None:
     ]
     assert trace["flag_counts"]["scope"] == 1
     assert (trace["accepted_first_draft"], trace["accepted_after_rewrite"]) == (0, 1)
+
+
+@pytest.mark.asyncio
+async def test_minor_wording_is_not_rewritten_after_the_second_round() -> None:
+    fact, models = await _run([GOOD] * MAX_ROUNDS, [{"vague"}] * MAX_ROUNDS)
+    assert fact.simple_finding and len(models.writer_prompts) == 2
+    fact, models = await _run([GOOD] * MAX_ROUNDS, [{"unclear_question"}] * MAX_ROUNDS)
+    assert fact.simple_finding and len(models.writer_prompts) == MAX_ROUNDS
