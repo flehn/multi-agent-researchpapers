@@ -746,6 +746,7 @@ def test_fact_challenge_chat_mode_attaches_external_search_and_prompt_guidance(
         paper_store_backend="local",
         paper_store_path=str(tmp_path),
         enable_web_search=True,
+        enable_paper_search_mcp=False,
         enable_download_agent=False,
         enable_image_agent=False,
     )

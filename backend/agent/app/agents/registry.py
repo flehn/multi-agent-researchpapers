@@ -44,6 +44,7 @@ from app.agents.reference_crawler_agent import (
     REFERENCE_CRAWLER_AGENT_NAME,
     REFERENCE_CRAWLER_SYSTEM_PROMPT,
 )
+from app.agents.tool_names import CONNECT_PAPER_SEARCH_TOOL
 from app.config import Settings
 
 DECISION_MODEL_PROMPT_SUMMARY = (
@@ -60,7 +61,8 @@ DECISION_MODEL_PROMPT_SUMMARY = (
     "   - `contains_prompt_injection` + `contains_harmful_behavior`: Rejects adversarial or harmful "
     "user requests/images (p >= 0.85 & conf >= 0.85).\n"
     "   - `needs_external_search`: Lazily attaches external academic paper-search MCP tools "
-    "(p >= 0.45); library RAG is agentic and triggered on-demand by Main Agent (`paper_agent`) via `search_papers`.\n"
+    "(p >= 0.45); below that the answer never waits for them and Main Agent can attach them itself via "
+    "`connect_paper_search`; library RAG is agentic and triggered on-demand by Main Agent (`paper_agent`) via `search_papers`.\n"
     "   - `needs_skills` + per-skill `skill_<name>`: Scores each bundled/custom AgentSkill and "
     "pre-activates matching skills (p >= 0.55) into Main Agent (`paper_agent`)'s system prompt.\n\n"
     "3. In-Loop Model Input & Tool Output Safety Guard (`screen_model_input`):\n"
@@ -359,6 +361,19 @@ def build_agents_overview(
         ),
     ]
 
+    paper_agent_tools.append(
+        AgentToolSpec(
+            name=CONNECT_PAPER_SEARCH_TOOL,
+            category="mcp",
+            enabled=is_mcp_active,
+            disabled_reason="" if is_mcp_active else "ENABLE_PAPER_SEARCH_MCP=false",
+            description=(
+                "Connects the external academic search tools mid-answer when a question was "
+                "routed library-only but the library does not contain the answer."
+            ),
+            source="app.agents.mcp_connect.build_connect_paper_search_tool",
+        )
+    )
     for mcp_tool in settings.paper_search_mcp_allowed_tools_list:
         cred_disabled_reason = (
             paper_search_tool_disabled_reason(mcp_tool) if is_mcp_active else ""

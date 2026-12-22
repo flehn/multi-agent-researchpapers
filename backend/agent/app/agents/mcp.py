@@ -5,11 +5,14 @@ from __future__ import annotations
 import os
 import shlex
 import sys
+import threading
+from collections.abc import Sequence
 from typing import Any, cast
 
 from mcp import StdioServerParameters, stdio_client
 from strands.tools.mcp import MCPClient
 from strands.tools.mcp.mcp_client import ToolFilters
+from strands.types.tools import AgentTool
 
 from app.config import Settings
 
@@ -114,6 +117,23 @@ def build_paper_search_tool_filters(
     return filters
 
 
+class SingleStartMCPClient(MCPClient):
+    """``MCPClient`` whose concurrent ``load_tools`` calls share one server start.
+
+    The base class raises when a second caller starts it during startup, and with
+    ``continue_on_error`` that marks a healthy server as failed.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._load_lock = threading.Lock()
+
+    async def load_tools(self, **kwargs: Any) -> Sequence[AgentTool]:
+        # The base method blocks its thread and never yields, so a thread lock can't deadlock here.
+        with self._load_lock:
+            return await super().load_tools(**kwargs)
+
+
 def create_paper_search_mcp_client(settings: Settings) -> MCPClient | None:
     """Create a managed Strands ``MCPClient`` for ``paper-search-mcp`` if enabled.
 
@@ -137,7 +157,7 @@ def create_paper_search_mcp_client(settings: Settings) -> MCPClient | None:
         url = settings.paper_search_mcp_url.strip()
         if not url:
             return None
-        return MCPClient(
+        return SingleStartMCPClient(
             url=url,
             prefix=prefix,
             tool_filters=tool_filters,
@@ -161,7 +181,7 @@ def create_paper_search_mcp_client(settings: Settings) -> MCPClient | None:
         args=args,
         env=_build_stdio_env(),
     )
-    return MCPClient(
+    return SingleStartMCPClient(
         cast(Any, lambda: stdio_client(params)),
         prefix=prefix,
         tool_filters=tool_filters,

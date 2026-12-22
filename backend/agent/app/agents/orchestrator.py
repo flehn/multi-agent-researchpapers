@@ -124,6 +124,12 @@ from app.agents.image_agent import (
 from app.agents.library_overview_tool import build_library_overview_tool
 from app.agents.mcp import create_paper_search_mcp_client
 from app.agents.mcp_compact import McpToolResultCompactorHook
+from app.agents.mcp_connect import (
+    build_connect_paper_search_tool,
+    count_paper_search_tools,
+    record_mcp_connected,
+    warm_up_paper_search,
+)
 from app.agents.models import ModelProviderFactory
 from app.agents.reference_crawler_agent import (
     REFERENCE_CRAWLER_AGENT_NAME,
@@ -208,21 +214,23 @@ def _should_attach_paper_search_mcp(
     search_mode: SearchFollowUpMode | None = None,
     challenge_mode: bool = False,
 ) -> bool:
-    """Only attach the 18-tool paper-search MCP server when external discovery/ingestion is needed.
+    """Return True when the answer should wait for the 18-tool paper-search MCP server.
 
-    Avoids both the 7-22s cold-start stdio subprocess spawn and ~9k extra tool-schema tokens on
-    standard paper-library Q&A and chat turns.
+    The router's decision is final: selected skills, images and keywords do not override
+    "library only", because waiting costs 5-21 s in a new session plus ~9k tool-schema tokens.
+    The model can still connect the server itself via ``connect_paper_search``. The other
+    signals only count when the router gave no decision.
     """
     if challenge_mode or search_mode == "academic":
-        return True
-    if images:
         return True
     if routing is not None:
         if routing.needs_external_search:
             return True
+        if routing.external_search_decided:
+            return False
         if any(s in _EXTERNAL_MCP_SKILLS for s in (routing.selected_skills or [])):
             return True
-    return bool(_EXTERNAL_PAPER_SEARCH_RE.search(prompt or ""))
+    return bool(images) or bool(_EXTERNAL_PAPER_SEARCH_RE.search(prompt or ""))
 
 
 class _ShortAnswerStreamExtractor:
@@ -299,7 +307,8 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "`compact_context`/`read_context_state` when `<context_budget>` is high.\n"
     "- Library RAG is tool-driven: call `get_library_overview` for library totals, recent "
     "additions, fact counts, or themes; call `search_papers` then `read_paper` for paper "
-    "evidence, `paper_search_*` MCP for online discovery, `acquire_paper`/"
+    "evidence, `paper_search_*` MCP for online discovery (if absent, `connect_paper_search` "
+    "adds them), `acquire_paper`/"
     "`enqueue_paper_downloads` for downloads, and `present_answer` for UI cards.\n"
     "- Use `generate_image` for artwork; restrict `python_repl` to research math/plots (<= 50 MB) "
     "and refuse shell (`!`), OS/env probing, or dummy files."
@@ -723,6 +732,50 @@ class AgentSystemFactory:
     def _track_background_task(self, task: asyncio.Task[Any]) -> None:
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    @property
+    def _paper_search_tool_prefix(self) -> str:
+        return f"{self.settings.paper_search_mcp_prefix.strip() or 'paper_search'}_"
+
+    def _prewarm_paper_search_mcp(
+        self,
+        prompt: str,
+        *,
+        search_mode: SearchFollowUpMode | None,
+        challenge_mode: bool,
+    ) -> bool:
+        """Start the MCP server while the router runs if the question likely needs it.
+
+        A wrong guess never delays the answer; it only leaves the server warm for later turns.
+        """
+        client = self._paper_search_mcp_client
+        if client is None or not _should_attach_paper_search_mcp(
+            prompt, search_mode=search_mode, challenge_mode=challenge_mode
+        ):
+            return False
+        self._track_background_task(asyncio.create_task(warm_up_paper_search(client)))
+        return True
+
+    async def _build_agent_with_mcp(
+        self,
+        build_agent: Callable[[], Agent],
+        wm: SharedWorkingMemory,
+        *,
+        include_mcp: bool,
+        prewarmed: bool,
+    ) -> Agent:
+        """Build the agent, waiting for the MCP server only when its tools are attached."""
+        if not include_mcp or self._paper_search_mcp_client is None:
+            return build_agent()
+        started_at = time.perf_counter()
+        agent = await asyncio.to_thread(build_agent)
+        record_mcp_connected(
+            wm,
+            tool_count=count_paper_search_tools(agent, self._paper_search_tool_prefix),
+            started_at=started_at,
+            trigger="prewarmed" if prewarmed else "routing",
+        )
+        return agent
 
     async def drain_background_tasks(self, *, timeout: float = 30.0) -> None:
         """Await any locally scheduled background tasks (used by tests and graceful shutdown)."""
@@ -1891,8 +1944,14 @@ class AgentSystemFactory:
                     decision_service=self.decision_service,
                 )
             )
-        if include_paper_search_mcp and self._paper_search_mcp_client is not None:
-            tools.append(self._paper_search_mcp_client)
+        if self._paper_search_mcp_client is not None:
+            tools.append(
+                self._paper_search_mcp_client
+                if include_paper_search_mcp
+                else build_connect_paper_search_tool(
+                    self._paper_search_mcp_client, prefix=self._paper_search_tool_prefix
+                )
+            )
         # Strict isolation guard: only attach python_repl when backed by a real isolated Sandbox
         if (
             self.settings.enable_python_repl
@@ -5202,7 +5261,7 @@ class AgentSystemFactory:
         """Return ``(used_web_search, used_external_academic_search)`` for the current turn."""
         used_web = search_mode == "web"
         used_academic = search_mode == "academic"
-        mcp_prefix = f"{self.settings.paper_search_mcp_prefix.strip() or 'paper_search'}_"
+        mcp_prefix = self._paper_search_tool_prefix
         for entry in wm.get_trace():
             if entry.event_name != "BeforeToolsEvent":
                 continue
@@ -5633,6 +5692,9 @@ class AgentSystemFactory:
         try:
             # Focused Decision 1 pre-flight: safety gate, external MCP routing, and skills
             # (library RAG is agentic and triggered on-demand via the search_papers tool).
+            prewarmed_mcp = self._prewarm_paper_search_mcp(
+                prompt, search_mode=search_mode, challenge_mode=challenge_mode
+            )
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
@@ -5736,21 +5798,9 @@ class AgentSystemFactory:
                     on_follow_up_applied=lambda: request_watchdog.reset("user_follow_up"),
                 )
 
-            attach_mcp = include_mcp and self._paper_search_mcp_client is not None
-            if attach_mcp:
-                t_mcp = time.perf_counter()
-                agent = await asyncio.to_thread(_build_agent)
-                mcp_ms = round((time.perf_counter() - t_mcp) * 1000, 1)
-                servers = ["paper_search_mcp"]
-                wm.record_trace(
-                    "paper_agent",
-                    "middleware",
-                    "McpToolsConnected",
-                    servers=servers,
-                    latency_ms=mcp_ms,
-                )
-            else:
-                agent = _build_agent()
+            agent = await self._build_agent_with_mcp(
+                _build_agent, wm, include_mcp=include_mcp, prewarmed=prewarmed_mcp
+            )
 
             invocation_state: dict[str, Any] = {
                 WORKING_MEMORY_STATE_KEY: wm,
@@ -6070,6 +6120,7 @@ class AgentSystemFactory:
             "download_and_preview_paper": "Downloading & previewing paper",
             "save_paper": "Saving & indexing paper + figures in DynamoDBStorage",
             "search_web": "Searching the internet (Google Search)",
+            "connect_paper_search": "Connecting external academic search",
             "web_fetch": "Fetching web research page",
             "notebook": "Updating research notebook",
             "todo_write": "Updating goal task checklist",
@@ -6307,6 +6358,9 @@ class AgentSystemFactory:
 
         follow_up_inbox = self.follow_ups.open(user_id=user_id, session_id=session_id)
         try:
+            prewarmed_mcp = self._prewarm_paper_search_mcp(
+                prompt, search_mode=search_mode, challenge_mode=challenge_mode
+            )
             routing = await self._run_query_router(
                 wm,
                 prompt=prompt,
@@ -6435,21 +6489,9 @@ class AgentSystemFactory:
                     on_follow_up_applied=lambda: request_watchdog.reset("user_follow_up"),
                 )
 
-            attach_mcp = include_mcp and self._paper_search_mcp_client is not None
-            if attach_mcp:
-                t_mcp = time.perf_counter()
-                agent = await asyncio.to_thread(_build_agent)
-                mcp_ms = round((time.perf_counter() - t_mcp) * 1000, 1)
-                servers = ["paper_search_mcp"]
-                wm.record_trace(
-                    "paper_agent",
-                    "middleware",
-                    "McpToolsConnected",
-                    servers=servers,
-                    latency_ms=mcp_ms,
-                )
-            else:
-                agent = _build_agent()
+            agent = await self._build_agent_with_mcp(
+                _build_agent, wm, include_mcp=include_mcp, prewarmed=prewarmed_mcp
+            )
 
             invocation_state: dict[str, Any] = {
                 WORKING_MEMORY_STATE_KEY: wm,
