@@ -127,7 +127,6 @@ class ModelProviderFactory:
         temperature: float,
         fallback_model_id: str = "",
         base_url: str | None = None,
-        max_output_tokens: int | None = None,
     ) -> Model:
         from strands.models.openai import OpenAIModel
 
@@ -139,8 +138,6 @@ class ModelProviderFactory:
                 "'prod_openrouter_api_key_research_papers'."
             )
         params: dict[str, Any] = {"temperature": temperature}
-        if max_output_tokens is not None:
-            params["max_tokens"] = max_output_tokens
         if fallback_model_id and fallback_model_id != model_id:
             params["extra_body"] = {
                 "models": [model_id, fallback_model_id],
@@ -208,11 +205,6 @@ class ModelProviderFactory:
                     temperature=temperature,
                     fallback_model_id=fallback_id,
                     base_url=base_url,
-                    max_output_tokens=(
-                        self.settings.download_agent_max_output_tokens
-                        if role == "download_agent"
-                        else None
-                    ),
                 )
 
         effective_provider, effective_model_id = self.resolve_effective_model(

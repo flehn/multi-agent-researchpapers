@@ -124,10 +124,6 @@ async def test_download_agent_openrouter_fallback_and_concurrent_acquire(tmp_pat
     assert primary.get_config()["params"]["extra_body"]["route"] == "fallback"
     override = real_factory.build(role="download_agent", model_id_override="thinkingmachines/inkling-2-mini")
     assert "extra_body" not in (override.get_config().get("params") or {})
-    # Both attempts cap output: without max_tokens OpenRouter holds credits for its own larger cap
-    # per in-flight call, and parallel downloads fail with 402.
-    for model in (primary, override):
-        assert model.get_config()["params"]["max_tokens"] == cfg.download_agent_max_output_tokens
 
     # 2. Primary 429 falls back to inkling-2-mini and saves paper
     pdf_fb = build_multipage_pdf("Fallback Paper on Diffusion", num_pages=3)

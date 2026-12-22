@@ -186,9 +186,6 @@ class Settings(BaseSettings):
     download_agent_max_turns: int = Field(default=8, ge=1, le=20)
     download_agent_max_tool_calls: int = Field(default=16, ge=1, le=50)
     download_agent_max_total_tokens: int = Field(default=64000, ge=256)
-    # Per-call output cap. OpenRouter holds credits for max_tokens (or its own larger cap when unset)
-    # while a call runs, so uncapped parallel downloads fail with 402. Largest seen in prod: 4,341.
-    download_agent_max_output_tokens: int = Field(default=8192, ge=256)
     download_agent_timeout_seconds: float = Field(default=90.0, gt=1.0)
 
     # Dedicated Reference Crawler Agent (OpenRouter meta/muse-ember-1.1 + local staging + Todos)
