@@ -193,6 +193,15 @@ def build_agents_overview(
             source="app.agents.tools.build_answer_tools",
         ),
         AgentToolSpec(
+            name="submit_fact_challenge",
+            category="library",
+            description=(
+                "Challenge chats only: save a justified challenge with its evidence for later "
+                "review, without changing the shared fact."
+            ),
+            source="app.agents.chat_challenge_tool.build_submit_fact_challenge_tool",
+        ),
+        AgentToolSpec(
             name="save_paper",
             category="ingestion",
             description=(

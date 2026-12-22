@@ -27,6 +27,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from pydantic import BaseModel, Field, PrivateAttr, computed_field, field_validator
 
+from paper_core.chat_challenges import ChatFactChallenge
 from paper_core.models import (
     CausalStrength,
     PaperMetadata,
@@ -1646,6 +1647,14 @@ class FactStore(ABC):
         """Remove a fact from the temporal challenge watchlist."""
         return False
 
+    def save_chat_challenge(self, challenge: ChatFactChallenge) -> ChatFactChallenge:
+        """Store a challenge confirmed in chat for later review, without touching the fact."""
+        raise NotImplementedError
+
+    def list_pending_chat_challenges(self, fact_id: str | None = None) -> list[ChatFactChallenge]:
+        """Return all chat challenges awaiting review, grouped by fact (or for one fact)."""
+        raise NotImplementedError
+
 
 class LocalFactStore(FactStore):
     """Filesystem-backed global FactStore for local development and tests."""
@@ -1812,6 +1821,28 @@ class LocalFactStore(FactStore):
             data.pop(fact_id, None)
             self._save_watch_map(data)
             return True
+
+    def _chat_challenges_dir(self) -> Path:
+        # A subdirectory, so the fact files in ``_root`` never include these records.
+        return self._root / "chat_challenges"
+
+    def save_chat_challenge(self, challenge: ChatFactChallenge) -> ChatFactChallenge:
+        with self._lock:
+            folder = self._chat_challenges_dir()
+            folder.mkdir(exist_ok=True)
+            path = folder / f"{challenge.challenge_id}.json"
+            path.write_text(challenge.model_dump_json(indent=2), encoding="utf-8")
+        return challenge
+
+    def list_pending_chat_challenges(self, fact_id: str | None = None) -> list[ChatFactChallenge]:
+        with self._lock:
+            records = [
+                ChatFactChallenge.model_validate_json(p.read_text(encoding="utf-8"))
+                for p in self._chat_challenges_dir().glob("*.json")
+            ]
+        if fact_id is not None:
+            records = [r for r in records if r.fact_id == fact_id]
+        return sorted(records, key=lambda r: (r.fact_id, r.challenge_id))
 
 
 class DynamoDBFactStore(FactStore):
@@ -2077,6 +2108,33 @@ class DynamoDBFactStore(FactStore):
         for item in items:
             self._table.delete_item(Key={"PK": item["PK"], "SK": item["SK"]})
         return True
+
+    def save_chat_challenge(self, challenge: ChatFactChallenge) -> ChatFactChallenge:
+        """Store under ``PK = FACT_CHAT_CHALLENGE#PENDING``, apart from ``FACT#GLOBAL``."""
+        self._table.put_item(
+            Item={
+                "PK": "FACT_CHAT_CHALLENGE#PENDING",
+                "SK": f"FACT#{challenge.fact_id}#{challenge.challenge_id}",
+                "fact_id": challenge.fact_id,
+                "payload": challenge.model_dump_json(),
+            }
+        )
+        return challenge
+
+    def list_pending_chat_challenges(self, fact_id: str | None = None) -> list[ChatFactChallenge]:
+        condition = Key("PK").eq("FACT_CHAT_CHALLENGE#PENDING")
+        if fact_id is not None:
+            condition = condition & Key("SK").begins_with(f"FACT#{fact_id}#")
+        query_kwargs: dict[str, object] = {"KeyConditionExpression": condition}
+        out: list[ChatFactChallenge] = []
+        while True:
+            resp = self._table.query(**query_kwargs)
+            for item in resp.get("Items") or []:
+                out.append(ChatFactChallenge.model_validate_json(str(item["payload"])))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                return out
+            query_kwargs["ExclusiveStartKey"] = last_key
 
 
 # ---------------------------------------------------------------------------

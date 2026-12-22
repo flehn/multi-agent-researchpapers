@@ -34,13 +34,13 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** `POST /v1beta/decisions` returns 429 "Your project has exceeded its monthly spending cap" (seen with a development key; prod shows the same symptom). The latest 120 prod traces hold 210 `typesafe/jev-1.16` fallback decisions and no `gemini-decision-2` ones. SDK retries used to hide the 429 behind a 10 s `TimeoutError`; they are now disabled.
 - **Next steps / hypotheses:** Owner raises the cap at https://aistudio.google.com/spend or makes `typesafe/jev-1.16` the primary model. Confirm the prod key hits the same cap from the `Gemini decision model ... failed` warnings, which now include the real error.
 
-### ISS-20261222-challenge-chat-not-saved — "Challenge Fact in Chat" does not update the fact (owner decision)
+### ISS-20261222-chat-challenge-reviewer — Pending chat challenges have no reviewer yet
 - **Severity:** P3
-- **Status:** open (needs an owner decision; not a code defect)
+- **Status:** open (planned follow-up, owner asked for it to come later)
 - **Area:** facts
-- **Found:** 2026-12-22 (fact `2dfc17be777548`, trace `7b45cba7-b836-458c-b54f-0ab8b2eb1e86`)
-- **Symptoms & evidence:** `challenge_mode` in `orchestrator.py` only records `FactChallengeChatTriggered` and adds prompt guidance. No tool or later step writes to the fact store. Commit `784088e` replaced the button that called `POST /api/feed/{fact_id}/challenge` (which saves for everyone) with this chat flow; `2e8b4c8` then removed the unused client helper. The endpoint still exists but the UI no longer calls it. Nothing in the UI says that the chat result is not saved.
-- **Next steps / hypotheses:** Owner chooses: keep as is and say so in the UI; bring back a separate "Re-check" button on the existing endpoint; or save chat results privately or for review. Do not write chat verdicts straight to the shared fact.
+- **Found:** 2026-12-22
+- **Symptoms & evidence:** Challenge chats save justified challenges under `PK=FACT_CHAT_CHALLENGE#PENDING` in the sessions table (`paper_core/chat_challenges.py`), but nothing reads them yet, so facts are not updated.
+- **Next steps / hypotheses:** Build an agent that reads `FactStore.list_pending_chat_challenges()`, checks each record's evidence again (always when `quote_verified` is false), compares the stored `fact_version`/`challenge_version` with the current fact, then updates the fact and moves the record out of the pending partition. Treat the record text as untrusted model output.
 
 ### ISS-20261222-study-design-experiment-substring — "with experimental validation" is labelled as a randomized trial
 - **Severity:** P2

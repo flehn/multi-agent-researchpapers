@@ -79,6 +79,7 @@ from strands.vended_tools.python_repl import make_python_repl
 from strands.vended_tools.web_fetch import make_web_fetch
 
 from app.agents.batch_download_tool import build_enqueue_paper_downloads_tool
+from app.agents.chat_challenge_tool import build_submit_fact_challenge_tool
 from app.agents.context_management import (
     auto_compact_agent_context,
     build_context_budget_injector,
@@ -1796,6 +1797,7 @@ class AgentSystemFactory:
         inline_pdf_bytes: bool = True,
         include_paper_search_mcp: bool = True,
         include_web_search_tool: bool = False,
+        challenge_fact_id: str | None = None,
     ) -> list[Any]:
         """Assemble Q&A tools including Strands notebook and strictly sandboxed python_repl."""
         tools: list[Any] = [
@@ -1819,6 +1821,12 @@ class AgentSystemFactory:
             ),
             *build_answer_tools(),
         ]
+        if challenge_fact_id and self.fact_store is not None:
+            tools.append(
+                build_submit_fact_challenge_tool(
+                    fact_store=self.fact_store, fact_id=challenge_fact_id
+                )
+            )
         if self.settings.enable_download_agent:
             tools.append(
                 build_acquire_paper_tool(
@@ -5498,8 +5506,17 @@ class AgentSystemFactory:
                 "immediately call `present_answer` well before the turn limit). Compare study designs "
                 "and sample sizes objectively, clearly distinguish library papers from external studies "
                 "with titles/years/DOIs or URLs, and deliver a balanced verdict on whether the claim "
-                "holds, is nuanced, or is contested.]"
+                "holds, is nuanced, or is contested."
             )
+            if challenge_fact_id and self.fact_store is not None:
+                effective += (
+                    " If the evidence shows that the claim, its scope or its labels should change, "
+                    "call `submit_fact_challenge` once, just before `present_answer`, to save the "
+                    "challenge for review. If the claim holds, do not call it. Never say the shared "
+                    "fact was changed.]"
+                )
+            else:
+                effective += "]"
         elif search_mode == "web":
             effective = (
                 f"{effective}\n\n"
@@ -5688,6 +5705,7 @@ class AgentSystemFactory:
                 inline_pdf_bytes=inline_pdf_bytes,
                 include_paper_search_mcp=include_mcp,
                 include_web_search_tool=include_web_search_tool,
+                challenge_fact_id=challenge_fact_id if challenge_mode else None,
             )
             preactivated: list[str] | None = None
             if routing is not None:
@@ -6045,6 +6063,7 @@ class AgentSystemFactory:
             "search_papers": "Searching the paper library",
             "read_paper": "Reading research paper / figure from DynamoDBStorage",
             "get_library_overview": "Checking paper library overview",
+            "submit_fact_challenge": "Saving the challenge for review",
             "present_answer": "Building plain-English summary, caveats & sources",
             "inspect_webpage": "Inspecting paper webpage",
             "lookup_open_access_pdf": "Searching open-access PDFs",
@@ -6382,6 +6401,7 @@ class AgentSystemFactory:
                 inline_pdf_bytes=inline_pdf_bytes,
                 include_paper_search_mcp=include_mcp,
                 include_web_search_tool=include_web_search_tool,
+                challenge_fact_id=challenge_fact_id if challenge_mode else None,
             )
             preactivated: list[str] | None = None
             if routing is not None:
