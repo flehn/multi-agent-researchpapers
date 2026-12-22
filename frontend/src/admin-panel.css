@@ -1874,6 +1874,20 @@
   }
 }
 
+/* Same breakpoint as .mobile-bottom-nav in editorial.css: scroll inside the page so the
+   bottom navigation stays pinned instead of being pushed below the viewport. */
+@media (max-width: 980px) {
+  .admin-shell {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .admin-loading {
+    flex: 1;
+  }
+}
+
 @media (max-width: 720px) {
   .admin-subnav {
     padding: 10px 14px;
