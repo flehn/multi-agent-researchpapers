@@ -65,3 +65,27 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-21 (commit `7db1a9d`)
 - **Symptoms & evidence:** `_routing_block_reason` (`orchestrator.py`) says "Gemini Decision 2 security gate", but the security gate model is `perplexity/guardian-1-decider`. Observability also describes a blocked question as "searched your library, read relevant papers, and wrote a grounded answer".
 - **Next steps / hypotheses:** Use the configured security model id in the message and an outcome-aware description in the trace view.
+
+### ISS-20261222-template-fact-labels — Template fact cards claim strong causal evidence when the extraction model fails
+
+- **Severity:** P1
+- **Status:** open
+- **Area:** facts
+- **Symptoms / evidence:** `_build_fallback_facts` (`backend/agent/app/agents/fact_extractor.py:975`) builds cards from a template when extraction fails or returns too few facts. It gives every `causal_experiment` or `meta_analysis` paper rating 4 and `proves_causation=true`. On 2026-12-22, 28 live cards from 8 papers matched the template text; 7 claim cause and effect. Example: `2dfc17be777548` is labelled a randomized trial, but its paper (PMC12484930) is a computational framework. All 28 are `verified`, because only `claim_text` is checked.
+- **Next steps:** Do not publish template cards; retry extraction later. Re-extract the existing 28.
+
+### ISS-20261222-facts-too-dense — Fact cards assume prior knowledge of the topic
+
+- **Severity:** P2
+- **Status:** open
+- **Area:** facts, feed, frontend
+- **Symptoms / evidence:** Over 5,301 live facts on 2026-12-22: median claim 36 words, median 221 words of card text visible before any click, and 4,749 claims contain a term from the card's own glossary. No field introduces the topic (`framing` describes the study). The 20 newest facts came from 4 papers.
+- **Next steps:** Add an everyday question, a short background and a plain finding above the exact claim, check the plain finding against the paper too, and limit cards per paper in a row.
+
+### ISS-20261222-openrouter-credits — OpenRouter account credit is used up
+
+- **Severity:** P1
+- **Status:** open
+- **Area:** agent, worker
+- **Symptoms / evidence:** On 2026-12-22 at about 18:42 UTC `/api/v1/credits` showed total_credits 20 and total_usage 20.13. The key's own limit ($50/month) is separate and not reached. Requests fail intermittently with HTTP 402. In the 80 newest production traces, 36 of 44 `ingest_link` runs had failed; most errors read were 402.
+- **Next steps:** Owner adds account credit, then re-run the failed imports.
