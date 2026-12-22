@@ -278,18 +278,21 @@ export interface FeedDomainCount {
   count: number;
 }
 
-export function formatFactDomains(fact: {
-  domains?: string[];
-  visual_theme?: string;
-  category?: string;
-}): string {
+export function formatFactDomains(
+  fact: {
+    domains?: string[];
+    visual_theme?: string;
+    category?: string;
+  },
+  max = 2
+): string {
   const raw = Array.isArray(fact.domains) && fact.domains.length > 0
     ? fact.domains
     : fact.visual_theme && fact.visual_theme !== "editorial"
       ? [fact.visual_theme]
       : ["other"];
   const labels = raw
-    .slice(0, 2)
+    .slice(0, max)
     .map((slug) => FEED_DOMAIN_LABELS[slug as FeedDomain] ?? slug)
     .filter(Boolean);
   return labels.length > 0 ? labels.join(" · ") : "Other";

@@ -1,4 +1,5 @@
 import { factIntro } from "../lib/factIntro";
+import { FactByline, FactCaveat, FactMore, FactPapers } from "./FactCardParts";
 import { FactIntroBody } from "./FactIntro";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -33,7 +34,6 @@ interface FeedPageProps {
 }
 
 const FEED_PAGE_SIZE = 16;
-const factDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
 function evidenceBadgeMeta(rating: number): {
   label: string;
@@ -343,8 +343,6 @@ export function FeedPage({
 
   const [backfilling, setBackfilling] = useState(false);
   const [backfillResult, setBackfillResult] = useState<BackfillFactsResult | null>(null);
-  const [expandedQuotes, setExpandedQuotes] = useState<Record<string, boolean>>({});
-  const [expandedMethods, setExpandedMethods] = useState<Record<string, boolean>>({});
   const [expandedChallenges, setExpandedChallenges] = useState<Record<string, boolean>>({});
   const [busyFactIds, setBusyFactIds] = useState<Record<string, boolean>>({});
   const [copiedFactIds, setCopiedFactIds] = useState<Record<string, boolean>>({});
@@ -856,7 +854,6 @@ export function FeedPage({
           <>
             <div className="simple-feed-list" role="feed" aria-label="Verified research findings">
               {items.map((fact) => {
-                const added = new Date(fact.created_at_ms);
                 const badge = evidenceBadgeMeta(fact.evidence_rating);
                 const causation = causationBadgeMeta(fact);
                 const synthesis = synthesisBadgeMeta(fact);
@@ -866,8 +863,6 @@ export function FeedPage({
                 const framingKicker = formatFramingKicker(fact, Boolean(synthesis));
                 const isBusy = Boolean(busyFactIds[fact.fact_id]);
                 const isCopied = Boolean(copiedFactIds[fact.fact_id]);
-                const methodOpen = Boolean(expandedMethods[fact.fact_id]);
-                const quoteOpen = Boolean(expandedQuotes[fact.fact_id]);
                 const challengesOpen = Boolean(expandedChallenges[fact.fact_id]);
 
                 const intro = factIntro(fact);
@@ -876,115 +871,20 @@ export function FeedPage({
                   plainDesc !== "" &&
                   normalizeForCompare(plainDesc) !== normalizeForCompare(fact.claim_text ?? "");
                 const revisionNote = (fact.revision_note ?? "").trim();
-                const keyCaveat = (fact.key_caveat ?? "").trim();
-                const methodologySummary = (fact.methodology_summary ?? "").trim();
-                const evidenceQuote = (fact.evidence_quote ?? "").trim();
-                const sampleSize = (fact.sample_size ?? "").trim();
                 const terms = filterRelevantGlossary(fact, framingKicker, plainDesc, revisionNote);
 
-                const seenTopics = new Set<string>();
-                const cardTopics: string[] = [];
-                for (const rawTopic of fact.topics ?? []) {
-                  const cleaned = rawTopic.trim();
-                  if (!cleaned) continue;
-                  const lower = cleaned.toLowerCase();
-                  if (seenTopics.has(lower)) continue;
-                  seenTopics.add(lower);
-                  cardTopics.push(cleaned);
-                  if (cardTopics.length >= 3) break;
-                }
-
-                const firstPage = fact.citation_pages[0];
-                const extraPaperCount = synthesis ? Math.max(0, synthesis.paperCount - 1) : 0;
                 const supportingCitations = (fact.supporting_citations ?? [])
                   .map((c) => c.trim())
                   .filter(Boolean);
-                const hasMetaRow =
-                  cardTopics.length > 0 ||
-                  methodologySummary !== "" ||
-                  evidenceQuote !== "" ||
-                  challenges.length > 0;
-
                 const whySection = showSummary && (
                   <section className="simple-feed-why">
                     <span className="simple-feed-label">Why it matters</span>
                     <p className="simple-feed-summary">{plainDesc}</p>
                   </section>
                 );
-                const termsSection = terms.length > 0 && (
-                  <section className="simple-feed-terms">
-                    <span className="simple-feed-label">Key terms</span>
-                    <dl className="simple-feed-terms-list">
-                      {terms.map((g, idx) => (
-                        <div key={`${g.term}-${idx}`} className="simple-feed-term-row">
-                          <dt>{g.term}</dt>
-                          <dd>{g.plain_meaning}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  </section>
-                );
-
                 return (
                   <article key={fact.fact_id} className="simple-feed-card">
-                    <div className="simple-feed-card-top">
-                      <div className="feed-card-byline">
-                        <span>{formatFactDomains(fact)}</span>
-                        {Number.isFinite(added.getTime()) && fact.created_at_ms > 0 && (
-                          <time dateTime={added.toISOString()}>
-                            Added {factDate.format(added)}
-                          </time>
-                        )}
-                      </div>
-                      <div className="simple-feed-card-badges">
-                        <span
-                          className={`simple-evidence-pill ${badge.tone}`}
-                          title={badge.title}
-                        >
-                          {badge.label}
-                        </span>
-                        {challengeBadge && (
-                          <span
-                            className={`simple-feed-challenge-pill ${challengeBadge.tone}`}
-                            title={challengeBadge.title}
-                          >
-                            {challengeBadge.label}
-                          </span>
-                        )}
-                        {fact.evidence_updated && (
-                          <span
-                            className="simple-feed-updated-pill"
-                            title="New counter-evidence or status change arrived after you saved this finding"
-                          >
-                            Evidence Updated
-                          </span>
-                        )}
-                        {causation && (
-                          <span
-                            className={`simple-feed-causal-pill ${causation.tone}`}
-                            title={causation.title}
-                          >
-                            {causation.label}
-                          </span>
-                        )}
-                        {synthesis && (
-                          <span
-                            className={`simple-feed-synthesis-pill ${synthesis.tone}`}
-                            title={
-                              supportingCitations.length > 1
-                                ? `Synthesized from: ${supportingCitations.join(" · ")}`
-                                : "Synthesized across multiple verified papers"
-                            }
-                          >
-                            {synthesis.label}
-                          </span>
-                        )}
-                        {fact.study_design_label && (
-                          <span className="simple-feed-design">{fact.study_design_label}</span>
-                        )}
-                      </div>
-                      {sampleSize && <p className="simple-feed-sample">{sampleSize}</p>}
-                    </div>
+                    <FactByline category={formatFactDomains(fact, 1)} fact={fact} />
 
                     <div className="simple-feed-headline-block">
                       {!intro && framingKicker && (
@@ -1009,7 +909,9 @@ export function FeedPage({
                       </h3>
                     </div>
 
-                    {intro ? <FactIntroBody intro={intro} /> : whySection}
+                    {intro && <FactIntroBody intro={intro} />}
+
+                    {whySection}
 
                     {reconciledTakeaway && (
                       <section className="simple-feed-reconciled">
@@ -1018,116 +920,79 @@ export function FeedPage({
                       </section>
                     )}
 
-                    {revisionNote && (
-                      <section className="simple-feed-revision">
-                        <span className="simple-feed-label">What changed across papers</span>
-                        <p>{revisionNote}</p>
-                      </section>
-                    )}
+                    <FactMore
+                      fact={fact}
+                      framing={framingKicker}
+                      exactClaim={
+                        intro && renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)
+                      }
+                      terms={terms}
+                    />
 
-                    {keyCaveat && (
-                      <section className="simple-feed-caveat">
-                        <span className="simple-feed-label">Keep in mind</span>
-                        <p>{keyCaveat}</p>
-                      </section>
-                    )}
-
-                    {!intro && termsSection}
-
-                    {intro && (
-                      <details className="simple-feed-more">
-                        <summary>Exact finding and key terms</summary>
-                        <div className="simple-feed-more-body">
-                          {framingKicker && <p className="simple-feed-framing">{framingKicker}</p>}
-                          <p className="simple-feed-exact">
-                            {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
-                          </p>
-                          {whySection}
-                          {termsSection}
-                        </div>
-                      </details>
-                    )}
-
-                    {hasMetaRow && (
-                      <div className="simple-feed-meta-row">
-                        {cardTopics.length > 0 && (
-                          <div className="simple-feed-card-topics" aria-label="Topics">
-                            {cardTopics.map((topic) => {
-                              const isSelected =
-                                activeTopic?.toLowerCase() === topic.toLowerCase();
-                              return (
-                                <button
-                                  key={topic}
-                                  type="button"
-                                  className={`simple-feed-card-topic${isSelected ? " active" : ""}`}
-                                  aria-pressed={isSelected}
-                                  title={
-                                    isSelected
-                                      ? `Clear "${topic}" filter`
-                                      : `Filter feed by "${topic}"`
-                                  }
-                                  onClick={() => setActiveTopic(isSelected ? null : topic)}
-                                >
-                                  {topic}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {(methodologySummary || evidenceQuote || challenges.length > 0) && (
-                          <div className="simple-feed-disclosures">
-                            {challenges.length > 0 && (
-                              <button
-                                type="button"
-                                className={`simple-feed-disclosure-btn${challengesOpen ? " active" : ""}`}
-                                aria-expanded={challengesOpen}
-                                onClick={() =>
-                                  setExpandedChallenges((prev) => ({
-                                    ...prev,
-                                    [fact.fact_id]: !prev[fact.fact_id],
-                                  }))
-                                }
-                              >
-                                {challengesOpen
-                                  ? `Hide challenges (${challenges.length})`
-                                  : `Challenges (${challenges.length})`}
-                              </button>
-                            )}
-                            {methodologySummary && (
-                              <button
-                                type="button"
-                                className={`simple-feed-disclosure-btn${methodOpen ? " active" : ""}`}
-                                aria-expanded={methodOpen}
-                                onClick={() =>
-                                  setExpandedMethods((prev) => ({
-                                    ...prev,
-                                    [fact.fact_id]: !prev[fact.fact_id],
-                                  }))
-                                }
-                              >
-                                {methodOpen ? "Hide how it was studied" : "How it was studied"}
-                              </button>
-                            )}
-                            {evidenceQuote && (
-                              <button
-                                type="button"
-                                className={`simple-feed-disclosure-btn${quoteOpen ? " active" : ""}`}
-                                aria-expanded={quoteOpen}
-                                onClick={() =>
-                                  setExpandedQuotes((prev) => ({
-                                    ...prev,
-                                    [fact.fact_id]: !prev[fact.fact_id],
-                                  }))
-                                }
-                              >
-                                {quoteOpen ? "Hide quote" : "Source quote"}
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                    <FactCaveat fact={fact}>
+                      <span
+                        className={`simple-evidence-pill ${badge.tone}`}
+                        title={badge.title}
+                      >
+                        {badge.label}
+                      </span>
+                      {challengeBadge && (
+                        <span
+                          className={`simple-feed-challenge-pill ${challengeBadge.tone}`}
+                          title={challengeBadge.title}
+                        >
+                          {challengeBadge.label}
+                        </span>
+                      )}
+                      {fact.evidence_updated && (
+                        <span
+                          className="simple-feed-updated-pill"
+                          title="New counter-evidence or status change arrived after you saved this finding"
+                        >
+                          Evidence Updated
+                        </span>
+                      )}
+                      {causation && (
+                        <span
+                          className={`simple-feed-causal-pill ${causation.tone}`}
+                          title={causation.title}
+                        >
+                          {causation.label}
+                        </span>
+                      )}
+                      {synthesis && (
+                        <span
+                          className={`simple-feed-synthesis-pill ${synthesis.tone}`}
+                          title={
+                            supportingCitations.length > 1
+                              ? `Synthesized from: ${supportingCitations.join(" · ")}`
+                              : "Synthesized across multiple verified papers"
+                          }
+                        >
+                          {synthesis.label}
+                        </span>
+                      )}
+                      {fact.study_design_label && (
+                        <span className="simple-feed-design">{fact.study_design_label}</span>
+                      )}
+                      {challenges.length > 0 && (
+                        <button
+                          type="button"
+                          className={`simple-feed-disclosure-btn${challengesOpen ? " active" : ""}`}
+                          aria-expanded={challengesOpen}
+                          onClick={() =>
+                            setExpandedChallenges((prev) => ({
+                              ...prev,
+                              [fact.fact_id]: !prev[fact.fact_id],
+                            }))
+                          }
+                        >
+                          {challengesOpen
+                            ? `Hide challenges (${challenges.length})`
+                            : `Challenges (${challenges.length})`}
+                        </button>
+                      )}
+                    </FactCaveat>
 
                     {challengesOpen && challenges.length > 0 && (
                       <section
@@ -1216,104 +1081,56 @@ export function FeedPage({
                       </section>
                     )}
 
-                    {methodOpen && methodologySummary && (
-                      <section className="simple-feed-method">
-                        <span className="simple-feed-label">How it was studied</span>
-                        <p>{methodologySummary}</p>
-                        {supportingCitations.length > 1 && (
-                          <p className="simple-feed-method-sources">
-                            Contributing papers: {supportingCitations.join(" · ")}
-                          </p>
-                        )}
-                      </section>
-                    )}
-
-                    {quoteOpen && evidenceQuote && (
-                      <blockquote className="simple-feed-quote">
-                        <span className="simple-feed-label">Source quote</span>
-                        <p>“{evidenceQuote}”</p>
-                      </blockquote>
-                    )}
-
-                    <footer className="simple-feed-card-footer">
+                    <div className="simple-feed-card-actions">
                       <button
                         type="button"
-                        className="simple-feed-source-link"
-                        onClick={() => onOpenPaper(fact.paper_id, firstPage, fact.evidence_quote)}
-                        title={
-                          isGuest
-                            ? "Sign in to open source paper"
-                            : `Open "${fact.paper_title}"`
+                        className="simple-feed-action-btn primary"
+                        onClick={() => onAskAgentAboutFact(fact)}
+                      >
+                        Ask Main Agent
+                      </button>
+                      {!isGuest && (
+                        <button
+                          type="button"
+                          className="simple-feed-action-btn"
+                          title="Load this finding in Chat and search for counter-evidence"
+                          onClick={() => onChallengeFactInChat(fact)}
+                        >
+                          Challenge
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`simple-feed-action-btn${isCopied ? " active" : ""}`}
+                        title="Copy shareable link to this finding and its studies"
+                        onClick={() => void handleShareFact(fact)}
+                      >
+                        {isCopied ? "Link copied" : "Share"}
+                      </button>
+                      <button
+                        type="button"
+                        className={`simple-feed-action-btn${fact.saved ? " active" : ""}`}
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleFeedback(fact, fact.saved ? "unsave" : "save")
                         }
                       >
-                        <span className="simple-feed-source-title">{fact.paper_title}</span>
-                        {firstPage ? (
-                          <span className="simple-feed-source-page">p. {firstPage}</span>
-                        ) : null}
-                        {extraPaperCount > 0 && (
-                          <span
-                            className="simple-feed-source-more"
-                            title={
-                              supportingCitations.length > 1
-                                ? supportingCitations.join(" · ")
-                                : undefined
-                            }
-                          >
-                            +{extraPaperCount} more{" "}
-                            {extraPaperCount === 1 ? "paper" : "papers"}
-                          </span>
-                        )}
+                        {fact.saved ? "Saved" : "Save"}
                       </button>
-
-                      <div className="simple-feed-card-actions">
+                      {!isGuest && (
                         <button
                           type="button"
-                          className="simple-feed-action-btn primary"
-                          onClick={() => onAskAgentAboutFact(fact)}
-                        >
-                          Ask Main Agent
-                        </button>
-                        {!isGuest && (
-                          <button
-                            type="button"
-                            className="simple-feed-action-btn"
-                            title="Load this finding in Chat and search for counter-evidence"
-                            onClick={() => onChallengeFactInChat(fact)}
-                          >
-                            Challenge
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={`simple-feed-action-btn${isCopied ? " active" : ""}`}
-                          title="Copy shareable link to this finding and its studies"
-                          onClick={() => void handleShareFact(fact)}
-                        >
-                          {isCopied ? "Link copied" : "Share"}
-                        </button>
-                        <button
-                          type="button"
-                          className={`simple-feed-action-btn${fact.saved ? " active" : ""}`}
+                          className="simple-feed-action-btn muted"
                           disabled={isBusy}
-                          onClick={() =>
-                            void handleFeedback(fact, fact.saved ? "unsave" : "save")
-                          }
+                          aria-label="Dismiss finding"
+                          onClick={() => void handleFeedback(fact, "dismiss")}
                         >
-                          {fact.saved ? "Saved" : "Save"}
+                          Hide
                         </button>
-                        {!isGuest && (
-                          <button
-                            type="button"
-                            className="simple-feed-action-btn muted"
-                            disabled={isBusy}
-                            aria-label="Dismiss finding"
-                            onClick={() => void handleFeedback(fact, "dismiss")}
-                          >
-                            Hide
-                          </button>
-                        )}
-                      </div>
-                    </footer>
+                      )}
+                    </div>
+
+                    <FactPapers fact={fact} isGuest={isGuest} onOpenPaper={onOpenPaper} />
                   </article>
                 );
               })}

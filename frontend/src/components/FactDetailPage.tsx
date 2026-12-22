@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { factIntro } from "../lib/factIntro";
+import { FactByline, FactCaveat, FactMore } from "./FactCardParts";
 import { FactIntroBody } from "./FactIntro";
 import {
   ChallengeType,
@@ -9,6 +10,7 @@ import {
   PublicStudySummary,
   addPaperLink,
   buildFactShareUrl,
+  formatFactDomains,
   getFactDetail,
   sendFactFeedback,
 } from "../lib/api";
@@ -326,15 +328,9 @@ export function FactDetailPage({
   const challenges = fact.challenges ?? [];
   const plainDesc = (fact.plain_description ?? "").trim();
   const reconciledTakeaway = (fact.reconciled_takeaway ?? "").trim();
-  const revisionNote = (fact.revision_note ?? "").trim();
-  const keyCaveat = (fact.key_caveat ?? "").trim();
-  const methodologySummary = (fact.methodology_summary ?? "").trim();
-  const evidenceQuote = (fact.evidence_quote ?? "").trim();
-  const sampleSize = (fact.sample_size ?? "").trim();
   const framing = (fact.framing ?? "").trim();
   const intro = factIntro(fact);
   const glossary = (fact.glossary ?? []).filter((g) => g.term?.trim() && g.plain_meaning?.trim());
-  const topics = (fact.topics ?? []).filter((t) => t.trim());
   const firstPage = fact.citation_pages?.[0];
 
   const shareText = encodeURIComponent(`${fact.claim_text} — ${shareUrl}`);
@@ -401,27 +397,7 @@ export function FactDetailPage({
         )}
 
         <article className="simple-feed-card fact-detail-card">
-          <div className="simple-feed-card-top">
-            <div className="simple-feed-card-badges">
-              <span className={`simple-evidence-pill ${badge.tone}`} title={badge.title}>
-                {badge.label}
-              </span>
-              {challengeBadge && (
-                <span className={`simple-feed-challenge-pill ${challengeBadge.tone}`}>
-                  {challengeBadge.label}
-                </span>
-              )}
-              {causation && (
-                <span className={`simple-feed-causal-pill ${causation.tone}`}>
-                  {causation.label}
-                </span>
-              )}
-              {fact.study_design_label && (
-                <span className="simple-feed-design">{fact.study_design_label}</span>
-              )}
-            </div>
-            {sampleSize && <p className="simple-feed-sample">{sampleSize}</p>}
-          </div>
+          <FactByline category={formatFactDomains(fact, 1)} fact={fact} />
 
           <div className="simple-feed-headline-block">
             {!intro && framing && <p className="simple-feed-framing">{framing}</p>}
@@ -432,18 +408,7 @@ export function FactDetailPage({
             </h1>
           </div>
 
-          {intro && (
-            <>
-              <FactIntroBody intro={intro} />
-              <section>
-                <span className="simple-feed-label">Exact finding</span>
-                {framing && <p className="simple-feed-framing">{framing}</p>}
-                <p className="simple-feed-exact">
-                  {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
-                </p>
-              </section>
-            </>
-          )}
+          {intro && <FactIntroBody intro={intro} />}
 
           {plainDesc && (
             <section className="simple-feed-why">
@@ -459,57 +424,31 @@ export function FactDetailPage({
             </section>
           )}
 
-          {revisionNote && (
-            <section className="simple-feed-revision">
-              <span className="simple-feed-label">What changed across papers</span>
-              <p>{revisionNote}</p>
-            </section>
-          )}
+          <FactMore
+            fact={fact}
+            framing={framing}
+            exactClaim={intro && renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+            terms={glossary.slice(0, 6)}
+          />
 
-          {keyCaveat && (
-            <section className="simple-feed-caveat">
-              <span className="simple-feed-label">Keep in mind</span>
-              <p>{keyCaveat}</p>
-            </section>
-          )}
-
-          {methodologySummary && (
-            <section className="simple-feed-method">
-              <span className="simple-feed-label">How it was studied</span>
-              <p>{methodologySummary}</p>
-            </section>
-          )}
-
-          {evidenceQuote && (
-            <blockquote className="simple-feed-quote">
-              <span className="simple-feed-label">Source quote</span>
-              <p>“{evidenceQuote}”</p>
-            </blockquote>
-          )}
-
-          {glossary.length > 0 && (
-            <section className="simple-feed-terms">
-              <span className="simple-feed-label">Key terms</span>
-              <dl className="simple-feed-terms-list">
-                {glossary.slice(0, 6).map((g, idx) => (
-                  <div key={`${g.term}-${idx}`} className="simple-feed-term-row">
-                    <dt>{g.term}</dt>
-                    <dd>{g.plain_meaning}</dd>
-                  </div>
-                ))}
-              </dl>
-            </section>
-          )}
-
-          {topics.length > 0 && (
-            <div className="simple-feed-card-topics" aria-label="Topics">
-              {topics.slice(0, 6).map((t) => (
-                <span key={t} className="simple-feed-card-topic static">
-                  {t}
-                </span>
-              ))}
-            </div>
-          )}
+          <FactCaveat fact={fact}>
+            <span className={`simple-evidence-pill ${badge.tone}`} title={badge.title}>
+              {badge.label}
+            </span>
+            {challengeBadge && (
+              <span className={`simple-feed-challenge-pill ${challengeBadge.tone}`}>
+                {challengeBadge.label}
+              </span>
+            )}
+            {causation && (
+              <span className={`simple-feed-causal-pill ${causation.tone}`}>
+                {causation.label}
+              </span>
+            )}
+            {fact.study_design_label && (
+              <span className="simple-feed-design">{fact.study_design_label}</span>
+            )}
+          </FactCaveat>
 
           <div className="fact-detail-action-bar">
             {!isGuest ? (
@@ -560,7 +499,7 @@ export function FactDetailPage({
         <section className="fact-detail-studies" aria-label="Corresponding studies">
           <div className="fact-detail-section-head">
             <h2>
-              Corresponding {studies.length === 1 ? "Study" : "Studies"} (
+              Corresponding {studies.length > 1 ? "papers" : "paper"} (
               {Math.max(studies.length, 1)})
             </h2>
             <span className="fact-detail-section-sub">
