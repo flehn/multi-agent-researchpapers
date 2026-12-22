@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod chats;
 pub mod feed;
+pub mod follow_ups;
 pub mod invocations;
 pub mod jobs;
 pub mod papers;
@@ -125,6 +126,7 @@ fn api_routes() -> Router<AppState> {
         // Invocations & generated images
         .route("/invocations", post(invocations::invoke_agent))
         .route("/invocations/stream", post(invocations::invoke_agent_stream))
+        .route("/invocations/follow-up", post(follow_ups::add_follow_up))
         .route("/images/generate", post(invocations::generate_image))
         .route("/images/{image_id}", get(invocations::get_generated_image))
         // Papers CRUD, search, document/file/visuals, upload/link/staged ingestion

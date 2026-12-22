@@ -379,6 +379,7 @@ def build_agents_overview(
         "AgentLoopTracerPlugin",
         "ToolQuotaHook",
         "McpToolResultCompactorHook",
+        "FollowUpHook",
         "SummarizingConversationManager",
         "SnapshotSessionManager",
     ]

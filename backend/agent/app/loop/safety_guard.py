@@ -379,6 +379,49 @@ class ModelInputSafetyGuardHook(HookProvider):
             entry=decision.to_dict(),
         )
 
+    async def screen_follow_up(
+        self, text: str, *, wm: SharedWorkingMemory | None
+    ) -> str | None:
+        """Screen one mid-run user message; return why it must be dropped, or None to allow it."""
+        if not self._can_screen():
+            return None
+        entry: dict[str, Any] = {"source_kind": "model_input", "source_name": "user_follow_up"}
+        assert self.decision_service is not None
+        try:
+            decision: InputSafetyDecision | None = await self.decision_service.screen_model_input(
+                source_kind="model_input",
+                source_name="user_follow_up",
+                text_content=text,
+            )
+        except Exception as exc:
+            fail_closed = self.settings.safety_guard_fail_closed
+            self._record_check(
+                wm,
+                event_name=(
+                    "ModelInputSafetyErrorBlocked" if fail_closed else "ModelInputSafetyFallback"
+                ),
+                entry={
+                    **entry,
+                    "verdict": "error_blocked" if fail_closed else "fallback",
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            return "The safety check for this message failed." if fail_closed else None
+        if decision is None:
+            return None
+        self._record_check(
+            wm,
+            event_name=(
+                "ModelInputSafetyBlocked" if decision.is_blocked else "ModelInputSafetyChecked"
+            ),
+            entry=decision.to_dict(),
+        )
+        if decision.is_blocked:
+            return decision.reason
+        if wm is not None:
+            record_pre_screened_inputs(wm, texts=[text])
+        return None
+
     async def _screen_trailing_messages(
         self,
         *,
