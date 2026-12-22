@@ -398,7 +398,7 @@ async def _retrieve_internal_challenge_candidates(
             entry["doi"] = _clean_doi(meta.doi)
             pub_yr = analysis.publication_year if analysis else None
             entry["publication_year"] = pub_yr
-            entry["study_design"] = _normalize_study_design(analysis.study_type if analysis else "correlational")
+            entry["study_design"] = _normalize_study_design(analysis.study_type if analysis else "")
             entry["sample_size"] = (analysis.sample_size or "") if analysis else ""
             entry["citation_short"] = format_short_citation(
                 authors=analysis.authors if analysis else [],
@@ -1004,7 +1004,7 @@ async def challenge_single_fact(
             '"reconciled_takeaway": "1-2 balanced plain-English sentences synthesizing both sides (empty string if robust)", '
             '"challenges": [{"candidate_id": "exact candidate_id from input", '
             '"challenge_type": "direct_contradiction|methodological_critique|scope_boundary|different_outcome|newer_consensus|integrity_alert", '
-            '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
+            '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review|unknown", '
             '"sample_size": "sample/trial count if stated else empty string", '
             '"relative_strength": "stronger|comparable|weaker|different_scope", '
             '"why_it_challenges": "1-2 plain-English sentences strictly grounded in candidate text", '
@@ -1065,7 +1065,7 @@ async def challenge_single_fact(
                     openalex_id=str(cand.get("openalex_id") or ""),
                     publication_year=cand.get("publication_year"),
                     study_design=_normalize_study_design(
-                        raw_item.get("study_design") or cand.get("study_design") or "correlational"
+                        raw_item.get("study_design") or cand.get("study_design")
                     ),
                     sample_size=truncate_at_word_boundary(
                         str(raw_item.get("sample_size") or cand.get("sample_size") or ""),
@@ -1280,7 +1280,7 @@ async def challenge_existing_facts_with_new_paper(
         "doi": _clean_doi(new_doc.metadata.doi),
         "openalex_id": "",
         "publication_year": pub_year,
-        "study_design": _normalize_study_design(analysis.study_type if analysis else "correlational"),
+        "study_design": _normalize_study_design(analysis.study_type if analysis else ""),
         "sample_size": (analysis.sample_size or "") if analysis else "",
         "is_preprint": any(h in src_ref.lower() for h in _PREPRINT_HOSTS),
         "open_access_url": src_ref,

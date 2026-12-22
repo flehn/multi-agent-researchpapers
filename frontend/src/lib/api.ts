@@ -14,7 +14,8 @@ export type CausalStrength =
   | "meta_analysis"
   | "benchmark_simulation"
   | "qualitative_case_study"
-  | "theoretical_review";
+  | "theoretical_review"
+  | "unknown";
 
 export type SampleAdequacy = "large" | "moderate" | "small" | "not_applicable";
 

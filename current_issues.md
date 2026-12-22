@@ -42,13 +42,14 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** Challenge chats save justified challenges under `PK=FACT_CHAT_CHALLENGE#PENDING` in the sessions table (`paper_core/chat_challenges.py`), but nothing reads them yet, so facts are not updated.
 - **Next steps / hypotheses:** Build an agent that reads `FactStore.list_pending_chat_challenges()`, checks each record's evidence again (always when `quote_verified` is false), compares the stored `fact_version`/`challenge_version` with the current fact, then updates the fact and moves the record out of the pending partition. Treat the record text as untrusted model output.
 
-### ISS-20261222-study-design-experiment-substring — "with experimental validation" is labelled as a randomized trial
+### ISS-20261222-stored-facts-wrong-design — Stored facts still carry unsupported "Randomized Trial" labels (owner decision)
 - **Severity:** P2
-- **Status:** open
+- **Status:** open (needs the owner's approval to rewrite production facts)
 - **Area:** facts
-- **Found:** 2026-12-22 (all 4 facts of paper `a5dd43388d5d`)
-- **Symptoms & evidence:** `_normalize_study_design` (`paper_core/models.py`) matches the substring `experiment` before `computational`/`theoretical`, so "Theoretical / computational framework with experimental validation" becomes `causal_experiment`. When both extraction LLMs fail (here OpenRouter 402 and Gemini 429), `_build_fallback_facts` turns that into "Randomized Trial", `proves_causation=true` and rating 4 ("Strong Evidence").
-- **Next steps / hypotheses:** Require explicit trial wording before `causal_experiment`, and do not let fallback facts claim causation. Add a regression test with the string above. Then correct the 4 stored facts. Other affected papers were not counted.
+- **Found:** 2026-12-22 (read-only survey of all 5,129 visible facts)
+- **Symptoms & evidence:** New extractions are fixed, but stored facts keep their old label. 157 facts from 58 papers would change: 154 of 338 "Randomized Trial" facts state no random assignment, and 3 template facts of a meta-controller paper say "Meta-Analysis". The 154 become Controlled Experiment (80), Quasi-Experimental (54), Benchmark / Simulation (12), Observational (6) or Review / Theory (2). Includes papers `a5dd43388d5d` and `6096cafcaa76`. 28 visible facts from 8 papers are template cards; all 7 that claim causation are among the 157.
+  7 papers also have generic template text stored as their own `main_approach` (`18c7757dabf5`, `2285902f6dcc`, `6fc006996b67`, `7e5e25626d81`, `8bcf21b3ba5b`, `a5dd43388d5d`, `ac83cf617173`).
+- **Next steps / hypotheses:** Owner chooses: relabel in place with `_resolve_study_design` (keeps fact ids; also clear the template method text and "Randomized controlled trial" glossary term), or re-extract the 58 papers (new fact ids, LLM cost). Re-extraction is the better fit for the 8 template papers.
 
 ### ISS-20261222-challenge-failure-marked-robust — Failed fact challenges are saved as "Stress-tested"
 - **Severity:** P2

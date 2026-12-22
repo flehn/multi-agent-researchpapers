@@ -32,6 +32,7 @@ from paper_core.models import (
     CausalStrength,
     PaperMetadata,
     _normalize_study_design,
+    states_random_assignment,
 )
 
 InterestSource = Literal["explicit", "paper", "chat", "feedback"]
@@ -160,13 +161,21 @@ _DOMAIN_ALIASES: dict[str, FeedDomain] = {
 
 STUDY_DESIGN_LABELS: dict[str, str] = {
     "meta_analysis": "Meta-Analysis",
-    "causal_experiment": "Randomized Trial",
+    "causal_experiment": "Controlled Experiment",
     "quasi_experimental": "Quasi-Experimental",
     "correlational": "Observational",
     "benchmark_simulation": "Benchmark / Simulation",
     "qualitative_case_study": "Case Study",
     "theoretical_review": "Review / Theory",
+    "unknown": "Unknown Design",
 }
+
+
+def study_design_label(design: str, *evidence_texts: str) -> str:
+    """Display label for a design; "Randomized Trial" only if a text states random assignment."""
+    if design == "causal_experiment" and states_random_assignment(*evidence_texts):
+        return "Randomized Trial"
+    return STUDY_DESIGN_LABELS.get(design, STUDY_DESIGN_LABELS["unknown"])
 
 
 def normalize_domain_slug(raw: str | None) -> FeedDomain | None:
@@ -743,8 +752,8 @@ _STUDY_DESIGN_FALLBACK_GLOSSARY: dict[str, tuple[str, str]] = {
         "A statistical synthesis pooling results from multiple independent studies to produce a more reliable overall estimate than any single study alone.",
     ),
     "causal_experiment": (
-        "Randomized controlled trial",
-        "An experimental study where participants are randomly assigned to treatment or control conditions, the gold standard for testing cause and effect.",
+        "Controlled experiment",
+        "A study where researchers deliberately change one factor and compare the outcome with a control condition.",
     ),
     "quasi_experimental": (
         "Quasi-experimental study",
@@ -824,7 +833,7 @@ _OUTCOME_PRACTICAL_MEANINGS: tuple[tuple[tuple[str, ...], str], ...] = (
 
 _STUDY_DESIGN_METHOD_FALLBACKS: dict[str, str] = {
     "meta_analysis": "Researchers pooled and re-analyzed data from multiple independent studies to look for an overall pattern.",
-    "causal_experiment": "Researchers ran a controlled experiment (such as assigning participants to treatment vs. control groups) to test cause and effect.",
+    "causal_experiment": "Researchers ran a controlled experiment, changing one factor and comparing the outcome with a control condition.",
     "quasi_experimental": "Researchers compared naturally occurring or matched groups without full random assignment.",
     "correlational": "Researchers observed existing groups or survey/real-world data without assigning an intervention, which shows associations rather than proving cause and effect.",
     "benchmark_simulation": "Researchers evaluated systems or models on standardized tests or simulations under controlled conditions.",
@@ -866,6 +875,7 @@ _STUDY_DESIGN_FAMILY_STEMS: tuple[tuple[str, ...], ...] = (
         "randomized",
         "randomised",
         "rct",
+        "controlled experiment",
         "field experiment",
         "controlled trial",
         "clinical trial",
@@ -987,7 +997,7 @@ class FactChallengeEntry(BaseModel):
     doi: str = ""
     openalex_id: str = ""
     publication_year: int | None = None
-    study_design: CausalStrength = "correlational"
+    study_design: CausalStrength = "unknown"
     sample_size: str = ""
     is_preprint: bool = False
     open_access_url: str = ""
@@ -1043,7 +1053,7 @@ class PaperFact(BaseModel):
     citation_short: str = ""
     supporting_paper_ids: list[str] = Field(default_factory=list)
     supporting_citations: list[str] = Field(default_factory=list)
-    study_design: CausalStrength = "correlational"
+    study_design: CausalStrength = "unknown"
     study_design_label: str = ""
     evidence_rating: int = Field(default=3, ge=1, le=5)
     proves_causation: bool = False
@@ -1138,7 +1148,7 @@ class PaperFact(BaseModel):
         if self._defaults_ensured:
             return self
         design_label = self.study_design_label.strip() or STUDY_DESIGN_LABELS.get(
-            self.study_design, "Research Study"
+            self.study_design, STUDY_DESIGN_LABELS["unknown"]
         )
         domains = normalize_domains(self.domains, fallback_theme=self.visual_theme)
         theme = primary_visual_theme(domains, fallback=self.visual_theme)

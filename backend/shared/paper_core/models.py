@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import time
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -16,6 +17,7 @@ CausalStrength = Literal[
     "benchmark_simulation",
     "qualitative_case_study",
     "theoretical_review",
+    "unknown",
 ]
 SampleAdequacy = Literal["large", "moderate", "small", "not_applicable"]
 ClaimStance = Literal["supports", "partially_supports", "contradicts", "contextual"]
@@ -180,31 +182,85 @@ def _normalize_evidence_level(value: object) -> str:
     return mapping.get(raw, "moderate")
 
 
+_STUDY_DESIGNS: frozenset[str] = frozenset(get_args(CausalStrength))
+
+# "randomized <up to 5 words> trial/study/...", but not computational uses such as
+# "randomized algorithm", nor papers *about* trials ("simulation of randomized trials").
+_RANDOM_ASSIGNMENT_RE = re.compile(
+    r"(?<!non )(?<!not )(?<!without )(?<!of )(?<!for )\brandomi[sz]ed "
+    r"(?!algorithm|benchmark|smoothing|numerical|linear algebra|search|svd)"
+    r"(?:[a-z0-9]+ ){0,5}?(?:trials?|stud(?:y|ies)|experiments?|crossover|controlled|design)\b"
+    r"|(?<!not )\brandomi[sz]ed (?:in)?to\b"
+    r"|(?<!not )\brandomly (?:assigned|allocated)\b"
+    r"|(?<!no )(?<!without )\brandom (?:assignment|allocation)\b"
+    r"|(?<!of )(?<!for )(?<!no )\brcts?\b"
+)
+_CONTROLLED_EXPERIMENT_RE = re.compile(
+    r"(?<!non )\b(?:controlled (?:clinical )?(?:experiment|trial)|"
+    r"(?:placebo|sham) controlled|causal experiment)"
+)
+
+
+def states_random_assignment(*texts: str) -> bool:
+    """Return True only when a text explicitly says subjects were randomly assigned."""
+    return any(
+        _RANDOM_ASSIGNMENT_RE.search(re.sub(r"[^a-z0-9]+", " ", (text or "").lower()))
+        for text in texts
+    )
+
+
 def _normalize_study_design(value: object) -> str:
-    raw = str(value or "correlational").strip().lower().replace(" ", "_").replace("-", "_")
-    if raw in {
-        "causal_experiment",
-        "quasi_experimental",
-        "correlational",
-        "meta_analysis",
-        "benchmark_simulation",
-        "qualitative_case_study",
-        "theoretical_review",
-    }:
-        return raw
-    if any(k in raw for k in ("meta", "systematic_review")):
+    """Map a slug or free-text study type to a design; ``unknown`` when it is not stated.
+
+    The bare word "experiment(al)" says nothing about the design (simulations, recordings and
+    benchmarks all use it), so ``causal_experiment`` needs explicit trial or control wording.
+    """
+    text = re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+    slug = text.replace(" ", "_")
+    if slug in _STUDY_DESIGNS:
+        return slug
+    text = text.replace("peer review", "")
+
+    def has(*needles: str) -> bool:
+        return any(n in text for n in needles)
+
+    if has("meta analy", "metaanaly", "systematic review"):
         return "meta_analysis"
-    if any(k in raw for k in ("quasi", "natural_exp", "diff_in_diff", "instrumental")):
+    if has(
+        "quasi exp",
+        "natural exp",
+        "diff in diff",
+        "difference in diff",
+        "instrumental var",
+        "regression discontinuity",
+        "non randomized",
+        "non randomised",
+        "nonrandomized",
+        "nonrandomised",
+    ):
         return "quasi_experimental"
-    if any(k in raw for k in ("rct", "random", "causal", "controlled_exp", "experiment")):
+    if text in {"randomized", "randomised"} or states_random_assignment(text):
         return "causal_experiment"
-    if any(k in raw for k in ("benchmark", "simulation", "ablation", "computational", "empirical_eval")):
+    if has("benchmark", "simulation", "ablation", "computational", "in silico", "empirical eval"):
         return "benchmark_simulation"
-    if any(k in raw for k in ("qualitative", "case_study", "interview", "ethnog")):
+    if _CONTROLLED_EXPERIMENT_RE.search(text):
+        return "causal_experiment"
+    if has("qualitative", "case study", "interview", "ethnog"):
         return "qualitative_case_study"
-    if any(k in raw for k in ("theory", "theoretical", "review", "survey_paper", "opinion", "position")):
+    if has("theory", "theoretical", "conceptual", "review", "survey paper", "opinion", "position paper"):
         return "theoretical_review"
-    return "correlational"
+    if has(
+        "observational",
+        "correlation",
+        "cross sectional",
+        "cohort",
+        "case control",
+        "longitudinal",
+        "epidemiolog",
+        "survey",
+    ):
+        return "correlational"
+    return "unknown"
 
 
 def _normalize_sample_adequacy(value: object) -> str:
@@ -313,7 +369,7 @@ class PaperEvidenceEvaluation(BaseModel):
     relevance_stance: ClaimStance = "supports"
     evidence_rating: int = Field(default=3, ge=1, le=5)
     evidence_rating_label: str = ""
-    study_design: CausalStrength = "correlational"
+    study_design: CausalStrength = "unknown"
     study_design_label: str = ""
     proves_causation: bool = False
     sample_size: str = ""

@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 from paper_core.feed import (
-    STUDY_DESIGN_LABELS,
+    _STUDY_DESIGN_METHOD_FALLBACKS,
     FactGlossaryTerm,
     FactStore,
     FalsifiabilityFrame,
@@ -40,9 +40,15 @@ from paper_core.feed import (
     normalize_topic_slug,
     prettify_topic_label,
     primary_visual_theme,
+    study_design_label,
     truncate_at_word_boundary,
 )
-from paper_core.models import PaperAnalysis, PaperDocument, _normalize_study_design
+from paper_core.models import (
+    PaperAnalysis,
+    PaperDocument,
+    _normalize_study_design,
+    states_random_assignment,
+)
 from pydantic import BaseModel, Field
 
 from app.agents.decisions import ClaimVerificationSummary, DecisionService
@@ -205,9 +211,8 @@ _STUDY_DESIGN_PLAIN_IMPLICATIONS: dict[str, str] = {
         "depend on how closely your situation matches the groups studied."
     ),
     "causal_experiment": (
-        "Because researchers used a controlled experiment rather than simple observation, this "
-        "provides direct evidence that the intervention itself drove the measured change within "
-        "the study's conditions."
+        "Because researchers used a controlled experiment rather than simple observation, this is "
+        "a stronger clue about cause and effect than an observed link, within the study's conditions."
     ),
     "quasi_experimental": (
         "This comparison uses a structured natural or matched-group design, offering stronger "
@@ -265,6 +270,55 @@ def _is_near_duplicate_text(first: str, second: str) -> bool:
         return False
     jaccard = len(toks_a & toks_b) / max(1, len(toks_a | toks_b))
     return jaccard >= 0.82
+
+
+# Designs that outrank an LLM's unsupported ``causal_experiment`` when the paper itself states them.
+_NON_TRIAL_DESIGNS = frozenset(
+    {
+        "quasi_experimental",
+        "correlational",
+        "benchmark_simulation",
+        "qualitative_case_study",
+        "theoretical_review",
+    }
+)
+
+# ``key_caveat`` is left out: it often says that a trial was *not* randomized.
+_DESIGN_EVIDENCE_KEYS = (
+    "framing",
+    "claim_text",
+    "methodology_summary",
+    "sample_size",
+    "evidence_quote",
+)
+
+_STUDY_DESIGN_RULES = (
+    "- Choose `study_design` from what the paper says was done, never from the word 'experimental' alone: "
+    "`causal_experiment` = subjects or units were randomly assigned, or one factor was deliberately changed "
+    "against a control condition; `quasi_experimental` = groups or conditions compared without random "
+    "assignment; `correlational` = measuring or recording without changing anything (including neural "
+    "recordings in animals); `benchmark_simulation` = computational models, simulations or system "
+    "evaluations; `theoretical_review` = theory or literature review; `unknown` = the paper does not make "
+    "the design clear. Never call a study randomized unless the paper says so.\n"
+)
+
+
+def _resolve_study_design(
+    raw_design: object, *, paper_study_type: str, evidence_texts: tuple[str, ...]
+) -> tuple[str, str]:
+    """Return ``(design, label)``, checking the LLM's design against the paper's own study type."""
+    paper_design = _normalize_study_design(paper_study_type)
+    design = _normalize_study_design(raw_design)
+    if design == "unknown":
+        design = paper_design
+    evidence = (paper_study_type, *evidence_texts)
+    if (
+        design == "causal_experiment"
+        and paper_design in _NON_TRIAL_DESIGNS
+        and not states_random_assignment(*evidence)
+    ):
+        design = paper_design
+    return design, study_design_label(design, *evidence)
 
 
 def _ensure_distinct_plain_description(
@@ -577,8 +631,9 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "  * `topics`: 3–7 concise, clean subject-area topic tags in Title Case (e.g., 'Large Language Models', "
     "'Glycemic Control', 'Randomized Controlled Trials').\n"
     "  * `study_type`: concise human-readable study design label (e.g., 'Randomized Controlled Trial', "
-    "'Meta-Analysis', 'Observational Study', 'Benchmark / Simulation', 'Quasi-Experimental', 'Case Study', "
-    "'Review / Theory').\n"
+    "'Controlled Experiment', 'Meta-Analysis', 'Observational Study', 'Benchmark / Simulation', "
+    "'Quasi-Experimental', 'Case Study', 'Review / Theory'), or an empty string if the paper does not make "
+    "the design clear.\n"
     "  * `sample_size`: concrete sample/dataset/trial count from Methods or Results (empty string if not applicable).\n"
     "  * `main_approach`: 1–2 clear sentences summarizing how the study, experiment, or system works.\n"
     "  * `limitations`: 2–5 specific limitations or caveats noted in the paper.\n"
@@ -592,7 +647,8 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "analyzed vs. randomized sample sizes when they differ, and all non-significant secondary endpoints "
     "(including secondary sleep/symptom scales). Keep `key_caveat` 100% faithful to the paper—never "
     "attribute an overall group mean to a subgroup (such as responders) unless the paper explicitly reports it.\n"
-    "- Set `proves_causation` to `true` ONLY for positive, statistically tested causal treatment effects "
+    + _STUDY_DESIGN_RULES
+    + "- Set `proves_causation` to `true` ONLY for positive, statistically tested causal treatment effects "
     "from randomized controlled experiments, causal meta-analyses of randomized trials, or strong "
     "quasi-experimental designs—NEVER `true` for observational/survey studies, benchmark evaluations, "
     "theoretical reviews, null/no-difference findings, untested responder/subgroup counts, exploratory "
@@ -660,6 +716,8 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "narrows, or challenges compared with the earlier paper(s).\n"
     "- `domains`: 1–2 canonical broad domain slugs chosen STRICTLY from `[\"ai\", \"neuroscience\", \"nutrition\", "
     "\"medicine\", \"psychology\", \"biology\", \"physics\", \"climate\", \"economics\", \"other\"]`.\n"
+    + _STUDY_DESIGN_RULES
+    + "- Set `proves_causation` to `true` only if none of the studies behind the claim is merely correlational.\n"
     "- Return STRICT JSON ONLY: `{\"combined_facts\": [...]}`."
 )
 
@@ -975,8 +1033,9 @@ async def _call_structured_json_llm(
 def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
     """Deterministic fallback when no LLM API key is available or LLM extraction fails."""
     analysis = doc.metadata.analysis
-    study_design = _normalize_study_design(analysis.study_type if analysis else "correlational")
-    design_label = STUDY_DESIGN_LABELS.get(study_design, "Research Study")
+    study_design, design_label = _resolve_study_design(
+        "", paper_study_type=analysis.study_type if analysis else "", evidence_texts=()
+    )
     framing_map = {
         "meta_analysis": "Across multiple combined studies",
         "causal_experiment": "In a controlled experiment",
@@ -995,8 +1054,6 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
         if (analysis and analysis.limitations)
         else f"Single-paper finding ({design_label}); inspect the full study for methodology and scope."
     )
-    proves_causation = study_design in {"meta_analysis", "causal_experiment"}
-    base_rating = 4 if proves_causation else 3
 
     raw_sentences: list[str] = []
     if analysis and analysis.key_findings:
@@ -1056,11 +1113,13 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
             claim_text=clean,
             highlight_phrase=highlight,
             plain_description=plain_desc,
+            methodology_summary=_clean_truncate(analysis.main_approach if analysis else "", 520),
             citation_short=citation_short,
             study_design=study_design,
             study_design_label=design_label,
-            evidence_rating=base_rating,
-            proves_causation=proves_causation,
+            # Nothing has appraised this template card, so it claims neither causation nor strength.
+            evidence_rating=3,
+            proves_causation=False,
             sample_size=_clean_truncate(sample_size, 160),
             key_caveat=_clean_truncate(caveat, 320),
             evidence_quote=grounded_quote or _clean_truncate(sentence, 360),
@@ -1183,7 +1242,9 @@ def merge_paper_analysis(
     raw_study_type = _clean_truncate(str(raw.get("study_type") or ""), 80)
     existing_study_type = (existing.study_type or "").strip() if existing else ""
     fact_study_type = (
-        STUDY_DESIGN_LABELS.get(usable_facts[0].study_design, "") if usable_facts else ""
+        usable_facts[0].study_design_label
+        if usable_facts and usable_facts[0].study_design != "unknown"
+        else ""
     )
     study_type = raw_study_type or existing_study_type or fact_study_type
 
@@ -1195,7 +1256,13 @@ def merge_paper_analysis(
     raw_approach = _clean_truncate(str(raw.get("main_approach") or ""), 520)
     existing_approach = (existing.main_approach or "").strip() if existing else ""
     fact_approach = next(
-        (f.methodology_summary.strip() for f in usable_facts if f.methodology_summary.strip()),
+        (
+            f.methodology_summary.strip()
+            for f in usable_facts
+            # Generic per-design text says nothing about this paper.
+            if f.methodology_summary.strip()
+            and not f.methodology_summary.startswith(tuple(_STUDY_DESIGN_METHOD_FALLBACKS.values()))
+        ),
         "",
     )
     main_approach = raw_approach or existing_approach or fact_approach
@@ -1264,7 +1331,7 @@ async def _call_llm_for_analysis_and_facts(
         '"key_findings": ["concrete finding 1", "concrete finding 2", "concrete finding 3"], '
         '"topics": ["Topic One", "Topic Two", "Topic Three"], '
         '"domains": ["ai"], '
-        '"study_type": "Randomized Controlled Trial|Meta-Analysis|Observational Study|Benchmark / Simulation|Quasi-Experimental|Case Study|Review / Theory", '
+        '"study_type": "Randomized Controlled Trial|Controlled Experiment|Meta-Analysis|Observational Study|Benchmark / Simulation|Quasi-Experimental|Case Study|Review / Theory", '
         '"sample_size": "concrete sample/dataset/trial count or empty string", '
         '"main_approach": "1-2 clear sentences summarizing methodology or system design", '
         '"limitations": ["limitation 1", "limitation 2"], '
@@ -1277,7 +1344,7 @@ async def _call_llm_for_analysis_and_facts(
         '"methodology_summary": "1-3 plain-English sentences on how the research was done (control groups, questionnaire, pooled trials, etc.), or empty string if not applicable", '
         '"glossary": [{"term": "specialized term", "plain_meaning": "simple everyday explanation"}], '
         '"citation_short": "AUTHOR ET AL., JOURNAL, YEAR", '
-        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
+        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review|unknown", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
         '"evidence_quote": "verbatim quote (>= 40 chars) from main body of paper_excerpt", "citation_pages": [2], "topics": ["..."], '
         '"domains": ["ai"], '
@@ -1379,10 +1446,14 @@ def _coerce_candidate_facts(
         if not pages:
             pages = [1]
 
-        design = _normalize_study_design(
-            item.get("study_design") or (analysis.study_type if analysis else "correlational")
+        design, design_label = _resolve_study_design(
+            item.get("study_design"),
+            paper_study_type=analysis.study_type if analysis else "",
+            evidence_texts=(
+                doc.metadata.title,
+                *(str(item.get(key) or "") for key in _DESIGN_EVIDENCE_KEYS),
+            ),
         )
-        design_label = STUDY_DESIGN_LABELS.get(design, "Research Study")
         key_caveat = _clean_truncate(
             str(
                 item.get("key_caveat")
@@ -1390,13 +1461,8 @@ def _coerce_candidate_facts(
             ),
             420,
         )
-        raw_causal = (
-            bool(item.get("proves_causation"))
-            if item.get("proves_causation") is not None
-            else design in {"meta_analysis", "causal_experiment"}
-        )
         proves_causation = (
-            raw_causal
+            item.get("proves_causation") is True
             and (design in _CAUSAL_STUDY_DESIGNS)
             and not _is_non_causal_claim(claim_text, key_caveat)
         )
@@ -2090,7 +2156,7 @@ async def synthesize_cross_paper_facts(
         '"contradicting_paper_ids": [], '
         '"supersedes_fact_ids": ["optional_existing_fact_id"], '
         '"revision_note": "1 plain-English sentence explaining how the new paper updates or compares with earlier evidence", '
-        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
+        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review|unknown", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
         '"evidence_quote": "verbatim quote copied from input evidence_quote or related_paper_passages (never copy claim_text)", '
         '"topics": ["..."], "domains": ["ai"]}]}\n\n'
@@ -2181,8 +2247,12 @@ async def synthesize_cross_paper_facts(
         if not highlight or highlight not in claim_text:
             highlight = _pick_highlight_phrase(claim_text, framing)
 
-        design = _normalize_study_design(item.get("study_design") or "correlational")
-        design_label = STUDY_DESIGN_LABELS.get(design, "Multi-Study Synthesis")
+        new_analysis = new_doc.metadata.analysis
+        design, design_label = _resolve_study_design(
+            item.get("study_design"),
+            paper_study_type=new_analysis.study_type if new_analysis else "",
+            evidence_texts=tuple(str(item.get(key) or "") for key in _DESIGN_EVIDENCE_KEYS),
+        )
         key_caveat = _clean_truncate(str(item.get("key_caveat") or ""), 420)
         raw_causal = bool(item.get("proves_causation")) if item.get("proves_causation") is not None else False
         proves_causation = (

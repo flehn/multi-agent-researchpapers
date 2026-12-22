@@ -26,8 +26,8 @@ use paper_qa_bff::ddb_storage::{
 };
 use paper_qa_bff::feed::{
     FeedCategory, RankFeedOptions, apply_fact_feedback, apply_topic_signals,
-    compute_available_domains, decode_feed_cursor, encode_feed_cursor, normalize_domains,
-    normalize_topic_slug, prettify_topic_label, rank_feed_facts,
+    compute_available_domains, decode_feed_cursor, encode_feed_cursor, ensure_fact_defaults,
+    normalize_domains, normalize_topic_slug, prettify_topic_label, rank_feed_facts,
 };
 use paper_qa_bff::qdrant::encode_sparse_vector;
 use paper_qa_bff::reading_list::{
@@ -910,3 +910,18 @@ async fn queues_overview_includes_dedicated_reference_crawl_queue() {
     );
 }
 
+#[test]
+fn test_study_design_label_defaults_do_not_claim_randomization() {
+    let label = |fact: Value| ensure_fact_defaults(fact)["study_design_label"].clone();
+    assert_eq!(label(json!({"paper_id": "p"})), "Unknown Design");
+    assert_eq!(label(json!({"study_design": "unknown"})), "Unknown Design");
+    assert_eq!(
+        label(json!({"study_design": "causal_experiment"})),
+        "Controlled Experiment"
+    );
+    // A label that was stored explicitly is kept.
+    assert_eq!(
+        label(json!({"study_design": "causal_experiment", "study_design_label": "Randomized Trial"})),
+        "Randomized Trial"
+    );
+}

@@ -462,13 +462,14 @@ pub fn extract_topics_from_paper(paper: &Value) -> Vec<String> {
 fn study_design_label(design: &str) -> &'static str {
     match design {
         "meta_analysis" => "Meta-Analysis",
-        "causal_experiment" => "Randomized Trial",
+        // "Randomized Trial" is only ever stored explicitly, when the paper states randomization.
+        "causal_experiment" => "Controlled Experiment",
         "quasi_experimental" => "Quasi-Experimental",
         "correlational" => "Observational",
         "benchmark_simulation" => "Benchmark / Simulation",
         "qualitative_case_study" => "Case Study",
         "theoretical_review" => "Review / Theory",
-        _ => "Research Study",
+        _ => "Unknown Design",
     }
 }
 
@@ -492,7 +493,7 @@ pub fn ensure_fact_defaults(mut fact: Value) -> Value {
     let design = obj
         .get("study_design")
         .and_then(|v| v.as_str())
-        .unwrap_or("correlational")
+        .unwrap_or("unknown")
         .to_string();
     let label_empty = obj
         .get("study_design_label")
@@ -1034,7 +1035,7 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         let design = fact
             .get("study_design")
             .and_then(|v| v.as_str())
-            .unwrap_or("correlational");
+            .unwrap_or("unknown");
         let ver_prob = fact
             .get("verification_probability")
             .and_then(|v| v.as_f64())
