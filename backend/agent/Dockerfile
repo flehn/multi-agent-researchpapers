@@ -4,6 +4,7 @@ FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:latest AS uv_bin
 FROM --platform=linux/arm64 python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYC_INVALIDATION_MODE=unchecked-hash \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
     PYTHONPATH=/app \
@@ -14,11 +15,16 @@ WORKDIR /app
 
 COPY --from=uv_bin /uv /usr/local/bin/uv
 COPY agent/requirements.txt .
-RUN uv pip install --system --no-cache -r requirements.txt
+# Ship compiled bytecode for everything (the base image strips the stdlib's). Without it every new
+# session recompiles all imports, once for the agent and again for the paper-search MCP server.
+RUN uv pip install --system --no-cache --compile-bytecode -r requirements.txt \
+    && python -m compileall -q -j 0 --invalidation-mode unchecked-hash -x site-packages "$(python -c 'import os; print(os.path.dirname(os.__file__))')"
 
 COPY shared/paper_core ./paper_core
 COPY agent/app ./app
 COPY agent/skills ./skills
+
+RUN python -m compileall -q --invalidation-mode unchecked-hash /app/paper_core /app/app
 
 RUN useradd --create-home --uid 10001 agentuser \
     && mkdir -p /app/data /tmp/paper-stash \
