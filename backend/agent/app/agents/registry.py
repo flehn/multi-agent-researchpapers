@@ -536,6 +536,7 @@ def build_agents_overview(
         limits={
             "max_turns": settings.download_agent_max_turns,
             "max_total_tokens": settings.download_agent_max_total_tokens,
+            "max_output_tokens": settings.download_agent_max_output_tokens,
             "max_tool_calls": settings.download_agent_max_tool_calls,
             "timeout_seconds": settings.download_agent_timeout_seconds,
         },
