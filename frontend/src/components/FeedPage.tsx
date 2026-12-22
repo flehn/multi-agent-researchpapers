@@ -890,7 +890,7 @@ export function FeedPage({
                       {!intro && framingKicker && (
                         <p className="simple-feed-framing">{framingKicker}</p>
                       )}
-                      <h3 className="simple-feed-claim">
+                      <h3 className={`simple-feed-claim${intro ? " question" : ""}`}>
                         <a
                           href={`/facts/${encodeURIComponent(fact.fact_id)}`}
                           className="simple-feed-claim-link"

@@ -401,7 +401,7 @@ export function FactDetailPage({
 
           <div className="simple-feed-headline-block">
             {!intro && framing && <p className="simple-feed-framing">{framing}</p>}
-            <h1 className="simple-feed-claim fact-detail-claim">
+            <h1 className={`simple-feed-claim fact-detail-claim${intro ? " question" : ""}`}>
               {intro
                 ? intro.question
                 : renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
