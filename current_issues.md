@@ -33,6 +33,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-21 (3,546 failures in prod CloudWatch, 07:00Z–22:00Z)
 - **Symptoms & evidence:** `POST /v1beta/decisions` returns 429 "Your project has exceeded its monthly spending cap" (seen with a development key; prod shows the same symptom). The latest 120 prod traces hold 210 `typesafe/jev-1.16` fallback decisions and no `gemini-decision-2` ones. SDK retries used to hide the 429 behind a 10 s `TimeoutError`; they are now disabled.
 - **Next steps / hypotheses:** Owner raises the cap at https://aistudio.google.com/spend or makes `typesafe/jev-1.16` the primary model. Confirm the prod key hits the same cap from the `Gemini decision model ... failed` warnings, which now include the real error.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: `gemini-decision-2` is called through OpenRouter, where it works, so this cap no longer affects decisions. It still breaks the direct Gemini fallback of the fact extractor.
 
 ### ISS-20261221-fact-omits-condition — "Verified" facts can drop a condition that changes the meaning
 - **Severity:** P2
@@ -82,7 +83,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Area:** facts, feed, frontend
 - **Symptoms / evidence:** Over 5,301 live facts on 2026-12-22: median claim 36 words, median 221 words of card text visible before any click, and 4,749 claims contain a term from the card's own glossary. No field introduces the topic (`framing` describes the study). The 20 newest facts came from 4 papers.
 - **Next steps:** Add an everyday question, a short background and a plain finding above the exact claim, check the plain finding against the paper too, and limit cards per paper in a row.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: `fact_intro.py` writes a question, background and plain finding from the paper text and saves them only after a second model confirms them; both card pages show them. Without the plain-language check, both judges flagged 2 of 194 openings on 60 papers. The later plain-language check has not been tested with real models, because the OpenRouter key reached its $50 monthly limit.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: `fact_intro.py` writes a question, background and plain finding, and the decision model checks them against the paper (`fact_intro_check.py`). Final test on 29 unused papers with `google/gemini-4-neon` as judge: 119 of 135 published facts got an opening and 5 of the 119 were judged wrong. The limit on cards per paper in a row is not built.
 
 ### ISS-20261222-wrong-source-doi — Some facts link to a different paper
 
@@ -102,7 +103,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22, 424 facts from 101 papers checked against public full texts by two models
 - **Symptoms & evidence:** Both models called 17 facts wrong (13 of them stored as `verified`); on review 15 hold up, mostly a result for one model, dataset or animal stated for all, e.g. `691357f3fe634b`, `ae30514089124f`, `2fba6ed687f64f`. Both also rejected the design label on 93 facts, often real-robot experiments labelled `benchmark_simulation` and mathematical proofs labelled `theoretical_review`. The sample is mostly AI papers.
 - **Next steps / hypotheses:** Ask the verifier specifically about scope and conditions; add labels for real-world experiments and mathematical proofs.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: added the labels `real_world_experiment` and `mathematical_proof`. The extraction prompt now asks for the exact scope, and a claim the checker finds wrong is marked `rejected`. Neither is tested with real models yet; stored facts are unchanged.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: added the labels `real_world_experiment` and `mathematical_proof`. The extraction prompt now asks for the exact scope, and five narrow questions reject or hold back doubtful claims. In the 29-paper test the 3 rejected facts were judged wrong, and so were 5 of the 135 kept ones, mostly for scope. Stored facts are unchanged.
 
 ### ISS-20261222-chat-challenge-reviewer — Pending chat challenges have no reviewer yet
 - **Severity:** P3
@@ -152,3 +153,21 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22 (commit `f206743`)
 - **Symptoms & evidence:** `test_image_agent.py::test_orchestrator_invoke_and_stream_extend_deadline_for_image_iterations` failed once with "Timed out after 0.2s" while three pytest processes ran in parallel. It passed 5 of 5 times alone, and in CI.
 - **Next steps / hypotheses:** Make the test use a controlled clock or a less tight deadline.
+
+### ISS-20261222-claim-check-truncated — Claim check rejects correct facts from later pages
+
+- **Severity:** P2
+- **Status:** in progress
+- **Area:** facts
+- **Found:** 2026-12-22 (branch `claude/adoring-heisenberg-v13p01`)
+- **Symptoms & evidence:** The extractor reads up to 80,000 characters, but the claim check got at most 40,000 (text) or 60,000 (PDF). On 12 papers it rejected 9 of 54 facts; a second model found none of the 9 wrong. With the full excerpt it rejected 1 of 55.
+- **Next steps / hypotheses:** Fixed on the branch with a regression test, not deployed. Facts already rejected in production were not rechecked. Checks across several papers still cut each paper at 40,000 characters.
+
+### ISS-20261222-extraction-timeout — One paper never yields facts because extraction times out
+
+- **Severity:** P3
+- **Status:** open
+- **Area:** facts
+- **Found:** 2026-12-22, local runs of the pipeline
+- **Symptoms & evidence:** Paper `cc4233de8cd7` (42,457 characters) failed in 3 of 3 runs. OpenRouter answers with status 200 after 3 s, but no result arrives before the pipeline falls back to the direct Gemini API, which is over its spending cap. The run ended after 74 s.
+- **Next steps / hypotheses:** Unverified: the model reasons past the 60 s limit. Log the timeout, then try a lower reasoning effort or a retry.
