@@ -9,7 +9,7 @@ import httpx
 import pytest
 from app.agents.decisions import GeminiDecisionService
 from app.agents.fact_extractor import extract_and_verify_paper_facts
-from app.agents.fact_intro import add_checked_intros
+from app.agents.fact_intro import MAX_ROUNDS, add_checked_intros
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
 from paper_core.feed import STUDY_DESIGN_LABELS, PaperFact
@@ -129,9 +129,9 @@ async def test_failed_questions_become_feedback_and_a_bad_opening_is_never_saved
     assert "Say exactly who or what was tested." in models.writer_prompts[1]
     assert "gives away the result" not in models.writer_prompts[1]
 
-    fact, models = await _run([too_broad] * 3, [{"scope", "overall"}] * 3)
+    fact, models = await _run([too_broad] * MAX_ROUNDS, [{"scope", "overall"}] * MAX_ROUNDS)
     assert (fact.intro_question, fact.intro_background, fact.simple_finding) == ("", "", "")
-    assert len(models.writer_prompts) == 3
+    assert len(models.writer_prompts) == MAX_ROUNDS
 
 
 @pytest.mark.asyncio
@@ -174,7 +174,7 @@ async def test_doubtful_claim_gets_no_opening(bad_claim: float, status: str) -> 
 @pytest.mark.asyncio
 async def test_invented_number_never_reaches_the_check() -> None:
     invented = {**GOOD, "finding": "In 48 adults with diabetes, blood sugar was 35% lower."}
-    fact, models = await _run([invented] * 3, [])
+    fact, models = await _run([invented] * MAX_ROUNDS, [])
     assert fact.simple_finding == ""
     assert models.checked == 0
     assert "35 is not in the paper" in models.writer_prompts[1]
