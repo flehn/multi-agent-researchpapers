@@ -24,6 +24,7 @@ from app.agents.context_management import (
     build_ctx_archive_index,
 )
 from app.agents.decisions import DecisionService, GoalCompletionDecision
+from app.loop.follow_ups import prompt_with_follow_ups
 from app.loop.safety_guard import record_pre_screened_inputs
 from app.loop.working_memory import SharedWorkingMemory
 
@@ -223,7 +224,7 @@ def build_decision_goal_loop(
 
         try:
             eval_kwargs: dict[str, Any] = {
-                "user_prompt": user_prompt,
+                "user_prompt": prompt_with_follow_ups(working_memory, user_prompt),
                 "candidate_response": candidate_text,
                 "todos": todos,
                 "ctx_archive_index": archive_index,

@@ -147,6 +147,8 @@ class Settings(BaseSettings):
     max_token_budget_continuations: int = Field(default=2, ge=0, le=5)
     max_tool_calls_per_invocation: int = Field(default=200, ge=1, le=1000)
     request_timeout_seconds: float = Field(default=120.0, gt=0.1)
+    # Messages the user may add to one answer while the agent is still working on it
+    max_follow_ups_per_run: int = Field(default=10, ge=1, le=50)
     model_context_window_limit: int = Field(default=1_048_576, ge=4096, le=2_000_000)
     context_compression_threshold: float = Field(default=0.85, gt=0.0, le=1.0)
     context_compaction_advisory_threshold: float = Field(default=0.70, gt=0.0, le=1.0)

@@ -74,6 +74,7 @@ from pydantic import BaseModel, Field
 from app.agents.orchestrator import AgentSystemFactory
 from app.busy_tracker import BusyTracker, BusyTrackingMiddleware
 from app.config import Settings
+from app.loop.follow_ups import FollowUp
 
 MAX_CHAT_IMAGES = 4
 MAX_CHAT_IMAGE_BYTES = 6 * 1024 * 1024  # 6 MB decoded per inline chat image
@@ -100,6 +101,7 @@ class InvocationRequest(BaseModel):
         "crawl_references",
         "generate_image",
         "list_agents",
+        "add_follow_up",
     ] = "ask"
     prompt: str | None = Field(default=None, max_length=32000)
     stream: bool = False
@@ -111,6 +113,7 @@ class InvocationRequest(BaseModel):
     doi: str | None = None
     paper_id: str | None = None
     fact_id: str | None = None
+    follow_up_id: str | None = Field(default=None, min_length=1, max_length=64)
     job_id: str | None = None
     depth: int = Field(default=0, ge=0, le=10)
     max_refs_per_paper: int | None = Field(default=None, ge=1, le=500)
@@ -155,6 +158,7 @@ class InvocationResponse(BaseModel):
     crawl_result: dict[str, Any] | None = None
     generated_image: ImageGenerationResponse | None = None
     agents_overview: AgentsOverviewResponse | None = None
+    follow_up_accepted: bool | None = None
     error: str | None = None
     timestamp_ms: int
 
@@ -475,6 +479,16 @@ def create_app(
             )
         )
 
+    def _offer_follow_up(payload: InvocationRequest, *, session_id: str) -> bool:
+        text = (payload.prompt or "").strip()
+        if not text or not payload.follow_up_id:
+            raise HTTPException(status_code=400, detail="prompt and follow_up_id are required.")
+        return system.follow_ups.offer(
+            FollowUp(id=payload.follow_up_id, text=text),
+            user_id=payload.user_id or "anonymous",
+            session_id=session_id,
+        )
+
     @app.post("/invocations", response_model=None)
     async def invocations(
         payload: InvocationRequest,
@@ -506,6 +520,15 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 agents_overview=overview,
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "add_follow_up":
+            return InvocationResponse(
+                response="",
+                session_id=session_id,
+                model_id=cfg.active_model_id,
+                follow_up_accepted=_offer_follow_up(payload, session_id=session_id),
                 timestamp_ms=int(time.time() * 1000),
             )
 
@@ -1015,6 +1038,11 @@ def create_app(
             ingested_papers=output.ingested_papers,
             timestamp_ms=int(time.time() * 1000),
         )
+
+    @app.post("/invocations/follow-up")
+    async def add_follow_up(payload: InvocationRequest) -> dict[str, bool]:
+        """Same contract as the BFF route, for the SPA talking to the agent in local dev."""
+        return {"accepted": _offer_follow_up(payload, session_id=payload.session_id or "")}
 
     @app.post("/invocations/stream")
     async def invocations_stream(

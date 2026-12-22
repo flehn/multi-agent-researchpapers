@@ -142,6 +142,12 @@ from app.agents.tools import (
 )
 from app.agents.web_search_tool import build_web_search_tool
 from app.config import Settings
+from app.loop.follow_ups import (
+    FollowUpHook,
+    FollowUpInbox,
+    FollowUpRegistry,
+    prompt_with_follow_ups,
+)
 from app.loop.hooks import (
     AgentLoopTracerPlugin,
     PresentAnswerEndTurnHook,
@@ -597,6 +603,7 @@ class AgentSystemFactory:
         self.paper_store = paper_store
         self.trace_store = trace_store
         self.chat_store = chat_store
+        self.follow_ups = FollowUpRegistry(max_messages_per_run=settings.max_follow_ups_per_run)
         self.fact_store = fact_store
         self.interest_store = interest_store
         self.image_store: GeneratedImageStore = image_store or build_generated_image_store(
@@ -2125,6 +2132,9 @@ class AgentSystemFactory:
         goal_remaining_seconds_fn: Callable[[], float] | None = None,
         on_goal_decision: Callable[[GoalCompletionDecision, bool], None] | None = None,
         on_context_budget: Callable[[dict[str, Any]], None] | None = None,
+        follow_up_inbox: FollowUpInbox | None = None,
+        on_follow_up_event: Callable[[dict[str, Any]], None] | None = None,
+        on_follow_up_applied: Callable[[], None] | None = None,
         stash_workspace: StashWorkspace | None = None,
         model_id_override: str | None = None,
     ) -> Agent:
@@ -2306,6 +2316,19 @@ class AgentSystemFactory:
                         )
                     ]
                     if self.settings.enable_python_repl_guard
+                    else []
+                ),
+                *(
+                    [
+                        FollowUpHook(
+                            inbox=follow_up_inbox,
+                            safety_guard=safety_guard,
+                            working_memory=working_memory,
+                            on_event=on_follow_up_event,
+                            on_applied=on_follow_up_applied,
+                        )
+                    ]
+                    if follow_up_inbox is not None
                     else []
                 ),
                 safety_guard,
@@ -5589,6 +5612,7 @@ class AgentSystemFactory:
             model_id_override=model_id,
         )
         inline_pdf_bytes = self.model_factory.supports_inline_pdf_blocks(model_id)
+        follow_up_inbox = self.follow_ups.open(user_id=user_id, session_id=session_id)
         try:
             # Focused Decision 1 pre-flight: safety gate, external MCP routing, and skills
             # (library RAG is agentic and triggered on-demand via the search_papers tool).
@@ -5690,6 +5714,8 @@ class AgentSystemFactory:
                     goal_timeout_seconds=effective_timeout_s,
                     goal_remaining_seconds_fn=lambda: request_watchdog.remaining,
                     model_id_override=model_id,
+                    follow_up_inbox=follow_up_inbox,
+                    on_follow_up_applied=lambda: request_watchdog.reset("user_follow_up"),
                 )
 
             attach_mcp = include_mcp and self._paper_search_mcp_client is not None
@@ -5800,6 +5826,9 @@ class AgentSystemFactory:
                     continue
                 break
 
+            # No model call is left to pick up more messages; later ones become the next turn.
+            follow_up_inbox.close()
+            full_prompt = prompt_with_follow_ups(wm, prompt)
             metrics_summary = _extract_compact_metrics(result)
             metrics_summary["deep_mode"] = deep_mode
             latest_budget = wm.get("latest_context_budget")
@@ -5868,7 +5897,7 @@ class AgentSystemFactory:
                     ),
                     self._run_answer_sufficiency_bounded(
                         wm,
-                        prompt=prompt,
+                        prompt=full_prompt,
                         answer=answer,
                         cited_paper_ids=cited_paper_ids,
                         structured_answer=structured_answer,
@@ -5894,7 +5923,7 @@ class AgentSystemFactory:
                         ingested_papers.append(sanitize_paper_for_user(loaded.metadata, user_id))
 
             input_summary = (
-                f"{prompt} (+{len(images)} image(s))" if images else prompt
+                f"{full_prompt} (+{len(images)} image(s))" if images else full_prompt
             )
             trace_status = "rejected" if safety_blocked_reason else "ok"
             trace_record = self._build_trace_record(
@@ -5938,7 +5967,7 @@ class AgentSystemFactory:
                 ),
                 self._record_chat_interests(
                     user_id=user_id,
-                    prompt=prompt,
+                    prompt=full_prompt,
                     structured_answer=structured_answer,
                     read_paper_ids=list(wm.get("read_paper_ids") or []),
                 ),
@@ -5970,6 +5999,7 @@ class AgentSystemFactory:
             )
         except Exception as exc:
             is_timeout = isinstance(exc, TimeoutError)
+            full_prompt = prompt_with_follow_ups(wm, prompt)
             err_msg = (
                 "Agent invocation timed out."
                 if is_timeout
@@ -5988,7 +6018,7 @@ class AgentSystemFactory:
                     started_at_ms=started_ms,
                     session_id=session_id,
                     user_id=user_id,
-                    input_summary=prompt,
+                    input_summary=full_prompt,
                     error=err_msg,
                     metrics=err_metrics,
                 )
@@ -5997,7 +6027,9 @@ class AgentSystemFactory:
                 wm=wm,
                 user_id=user_id,
                 session_id=session_id,
-                user_text=f"{prompt} (+{len(images)} image(s))" if images else prompt,
+                user_text=(
+                    f"{full_prompt} (+{len(images)} image(s))" if images else full_prompt
+                ),
                 err_msg=err_msg,
                 is_timeout=is_timeout,
                 started_at_ms=started_ms,
@@ -6005,6 +6037,7 @@ class AgentSystemFactory:
             )
             raise
         finally:
+            self.follow_ups.close(follow_up_inbox, user_id=user_id, session_id=session_id)
             await close_sandbox(active_sandbox)
 
     def _friendly_tool_label(self, tool_name: str) -> str:
@@ -6250,6 +6283,10 @@ class AgentSystemFactory:
                     }
                 )
 
+        def _on_follow_up_event(event: dict[str, Any]) -> None:
+            pending_goal_events.append({**event, "timestamp_ms": int(time.time() * 1000)})
+
+        follow_up_inbox = self.follow_ups.open(user_id=user_id, session_id=session_id)
         try:
             routing = await self._run_query_router(
                 wm,
@@ -6373,6 +6410,9 @@ class AgentSystemFactory:
                     on_goal_decision=_on_goal_decision,
                     on_context_budget=_on_context_budget,
                     model_id_override=model_id,
+                    follow_up_inbox=follow_up_inbox,
+                    on_follow_up_event=_on_follow_up_event,
+                    on_follow_up_applied=lambda: request_watchdog.reset("user_follow_up"),
                 )
 
             attach_mcp = include_mcp and self._paper_search_mcp_client is not None
@@ -6697,6 +6737,9 @@ class AgentSystemFactory:
             while pending_goal_events:
                 yield pending_goal_events.pop(0)
 
+            # No model call is left to pick up more messages; later ones become the next turn.
+            follow_up_inbox.close()
+            full_prompt = prompt_with_follow_ups(wm, prompt)
             metrics_summary = _extract_compact_metrics(final_result)
             metrics_summary["deep_mode"] = deep_mode
             latest_budget = wm.get("latest_context_budget")
@@ -6764,7 +6807,7 @@ class AgentSystemFactory:
                     ),
                     self._run_answer_sufficiency_bounded(
                         wm,
-                        prompt=prompt,
+                        prompt=full_prompt,
                         answer=answer,
                         cited_paper_ids=cited_paper_ids,
                         structured_answer=structured_answer,
@@ -6790,7 +6833,7 @@ class AgentSystemFactory:
                         ingested_papers.append(
                             sanitize_paper_for_user(loaded.metadata, user_id).model_dump()
                         )
-            input_summary = f"{prompt} (+{len(images)} image(s))" if images else prompt
+            input_summary = f"{full_prompt} (+{len(images)} image(s))" if images else full_prompt
 
             output_summary = (answer or "").strip()
             if not output_summary and structured_answer is not None:
@@ -6836,7 +6879,7 @@ class AgentSystemFactory:
                 ),
                 self._record_chat_interests(
                     user_id=user_id,
-                    prompt=prompt,
+                    prompt=full_prompt,
                     structured_answer=structured_answer,
                     read_paper_ids=list(wm.get("read_paper_ids") or []),
                 ),
@@ -6879,6 +6922,7 @@ class AgentSystemFactory:
             }
         except Exception as exc:
             is_timeout = isinstance(exc, TimeoutError)
+            full_prompt = prompt_with_follow_ups(wm, prompt)
             err_msg = (
                 "Agent invocation timed out."
                 if is_timeout
@@ -6897,7 +6941,7 @@ class AgentSystemFactory:
                     started_at_ms=started_ms,
                     session_id=session_id,
                     user_id=user_id,
-                    input_summary=prompt,
+                    input_summary=full_prompt,
                     error=err_msg,
                     metrics=err_metrics,
                 )
@@ -6906,7 +6950,9 @@ class AgentSystemFactory:
                 wm=wm,
                 user_id=user_id,
                 session_id=session_id,
-                user_text=f"{prompt} (+{len(images)} image(s))" if images else prompt,
+                user_text=(
+                    f"{full_prompt} (+{len(images)} image(s))" if images else full_prompt
+                ),
                 err_msg=err_msg,
                 is_timeout=is_timeout,
                 started_at_ms=started_ms,
@@ -6919,5 +6965,6 @@ class AgentSystemFactory:
                 "timestamp_ms": int(time.time() * 1000),
             }
         finally:
+            self.follow_ups.close(follow_up_inbox, user_id=user_id, session_id=session_id)
             await close_sandbox(active_sandbox)
 
