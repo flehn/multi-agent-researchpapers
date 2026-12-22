@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
@@ -196,6 +197,10 @@ async def add_checked_intros(
     risks: dict[str, float] = {}
     # Accurate drafts whose wording could be better, with their number of wording problems.
     usable: dict[str, tuple[int, dict[str, str]]] = {}
+    # What the check changed, so its value can be measured over many papers.
+    round_stats: list[dict[str, int]] = []
+    flag_counts: Counter[str] = Counter()
+    first_drafts: set[str] = set()
     error = ""
     rounds = 0
 
@@ -283,12 +288,23 @@ async def add_checked_intros(
             verdicts = await asyncio.gather(
                 *(_check(pending[fact_id], drafts[fact_id]) for fact_id in to_check)
             )
+            stats = {
+                "written": len(pending),
+                "format_problem": len(pending) - len(to_check),
+                "inaccurate": sum(not v.accurate for v in verdicts),
+                "wording_only": sum(v.accurate and v.wording_problems > 0 for v in verdicts),
+            }
+            stats["passed"] = len(to_check) - stats["inaccurate"] - stats["wording_only"]
+            round_stats.append(stats)
             for fact_id, verdict in zip(to_check, verdicts, strict=True):
+                flag_counts.update(verdict.flagged)
                 risks[fact_id] = round(verdict.risk, 2)
                 problems[fact_id] = verdict.feedback
                 if not verdict.accurate:
                     continue
                 if not verdict.wording_problems:
+                    if round_no == 1:
+                        first_drafts.add(fact_id)
                     accepted[fact_id] = drafts[fact_id]
                     pending.pop(fact_id)
                 elif fact_id not in usable or verdict.wording_problems <= usable[fact_id][0]:
@@ -322,6 +338,10 @@ async def add_checked_intros(
             accepted=len(accepted),
             wrong_claims=sorted(wrong_claims),
             rounds=rounds,
+            round_stats=round_stats,
+            flag_counts=dict(flag_counts),
+            accepted_first_draft=len(first_drafts),
+            accepted_after_rewrite=len(accepted.keys() - first_drafts),
             risks=risks,
             wording_problems={k: n for k, (n, _) in usable.items()},
             dropped={k: v for k, v in problems.items() if v and k not in accepted},

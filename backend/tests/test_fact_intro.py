@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -98,7 +99,7 @@ def _decisions(cfg: Settings, client: httpx.AsyncClient) -> GeminiDecisionServic
     return service
 
 
-async def _run(drafts: list[dict], failed: list[set[str]], bad_claim: float = 0.05):
+async def _run(drafts: list[dict], failed: list[set[str]], bad_claim: float = 0.05, wm=None):
     cfg = Settings(openrouter_api_key="test-key", paper_store_backend="local")
     models = _Models(drafts, failed, bad_claim)
     async with httpx.AsyncClient(transport=httpx.MockTransport(models)) as client:
@@ -109,6 +110,7 @@ async def _run(drafts: list[dict], failed: list[set[str]], bad_claim: float = 0.
             model_factory=ModelProviderFactory(cfg),
             decision_service=_decisions(cfg, client),
             http_client=client,
+            wm=wm,
         )
     return result, models
 
@@ -283,3 +285,18 @@ async def test_opening_has_no_em_dashes() -> None:
     dashed = {**GOOD, "background": GOOD["background"].rstrip(".") + " — people often ask."}
     fact, _ = await _run([dashed], [set()])
     assert fact.intro_background.endswith(", people often ask.")
+
+
+@pytest.mark.asyncio
+async def test_trace_counts_what_the_check_changed() -> None:
+    traces: list[dict] = []
+    wm = SimpleNamespace(record_trace=lambda *_args, **fields: traces.append(fields))
+    too_broad = {**GOOD, "finding": "Walking after dinner lowers everyone's blood sugar."}
+    await _run([too_broad, GOOD], [{"scope"}, set()], wm=wm)
+    [trace] = traces
+    assert [(r["written"], r["inaccurate"], r["passed"]) for r in trace["round_stats"]] == [
+        (1, 1, 0),
+        (1, 0, 1),
+    ]
+    assert trace["flag_counts"]["scope"] == 1
+    assert (trace["accepted_first_draft"], trace["accepted_after_rewrite"]) == (0, 1)

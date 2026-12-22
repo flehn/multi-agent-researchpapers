@@ -240,6 +240,7 @@ class OpeningVerdict:
     risk: float
     wording_problems: int
     feedback: str
+    flagged: tuple[str, ...]
 
     @property
     def accurate(self) -> bool:
@@ -271,4 +272,5 @@ def judge_opening(answers: dict[str, Any]) -> OpeningVerdict:
         risk=sum(_log_odds(s) for s in signals) / len(signals),
         wording_problems=len(_WORDING.intersection(flagged)),
         feedback=feedback or "Not clearly confirmed by the paper. Stay closer to the passage.",
+        flagged=tuple(flagged),
     )
