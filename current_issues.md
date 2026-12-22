@@ -40,7 +40,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Area:** facts
 - **Found:** 2026-12-22
 - **Symptoms & evidence:** Challenge chats save justified challenges under `PK=FACT_CHAT_CHALLENGE#PENDING` in the sessions table (`paper_core/chat_challenges.py`), but nothing reads them yet, so facts are not updated.
-- **Next steps / hypotheses:** Build an agent that reads `FactStore.list_pending_chat_challenges()`, checks each record's evidence again (always when `quote_verified` is false), compares the stored `fact_version`/`challenge_version` with the current fact, then updates the fact and moves the record out of the pending partition. Treat the record text as untrusted model output.
+- **Next steps / hypotheses:** Build an agent that reads `FactStore.list_pending_chat_challenges()`, checks each record's evidence again (always when `quote_verified` is false), compares the stored `fact_version`/`challenge_version` with the current fact, then updates the fact and moves the record out of the pending partition. Treat the record text as untrusted model output. Two records from the first live test have no `proposed_change` (`91513b8b4f4b49b85a064a7f`, `d980da435b072d72ae2b7026`); the second lists only ordinary limitations and should be rejected. Agents have no `DeleteItem` on this table.
 
 ### ISS-20261222-study-design-experiment-substring — "with experimental validation" is labelled as a randomized trial
 - **Severity:** P2
@@ -73,3 +73,11 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22 (while investigating `McpToolsConnected` in trace `7b45cba7-b836-458c-b54f-0ab8b2eb1e86`)
 - **Symptoms & evidence:** `backend/agent/Dockerfile` sets `PYTHONDONTWRITEBYTECODE=1` and runs `uv pip install` without `--compile-bytecode`, so each new process compiles its imports. On an agent VM, `import paper_search_mcp.server` took 2.9-3.8 s without bytecode and 1.0-1.2 s with it. In production the server took 16.6-21.3 s to connect in five new sessions (and 4.9 s in a sixth) before 2026-12-22T19:15Z, 8.7 s about a minute after a deploy, and 2.5-3.4 s in five new sessions two to three minutes later.
 - **Next steps / hypotheses:** Add `--compile-bytecode` to the install and run `python -m compileall` on `/app`, then compare `McpToolsConnected` and session start times. Bytecode can explain only a few seconds of that. The spread suggests (unverified) that loading the container image on a cold host matters more, so measure after an idle period.
+
+### ISS-20261222-flaky-image-deadline-test — Image deadline test fails on a busy machine
+- **Severity:** P3
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-22 (commit `f206743`)
+- **Symptoms & evidence:** `test_image_agent.py::test_orchestrator_invoke_and_stream_extend_deadline_for_image_iterations` failed once with "Timed out after 0.2s" while three pytest processes ran in parallel. It passed 5 of 5 times alone, and in CI.
+- **Next steps / hypotheses:** Make the test use a controlled clock or a less tight deadline.
