@@ -33,7 +33,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-21 (3,546 failures in prod CloudWatch, 07:00Z–22:00Z)
 - **Symptoms & evidence:** `POST /v1beta/decisions` returns 429 "Your project has exceeded its monthly spending cap" (seen with a development key; prod shows the same symptom). The latest 120 prod traces hold 210 `typesafe/jev-1.16` fallback decisions and no `gemini-decision-2` ones. SDK retries used to hide the 429 behind a 10 s `TimeoutError`; they are now disabled.
 - **Next steps / hypotheses:** Owner raises the cap at https://aistudio.google.com/spend or makes `typesafe/jev-1.16` the primary model. Confirm the prod key hits the same cap from the `Gemini decision model ... failed` warnings, which now include the real error.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: `gemini-decision-2` is called through OpenRouter, where it works, so this cap no longer affects decisions. It still breaks the direct Gemini fallback of the fact extractor.
+- **Update 2026-12-22:** Deployed (`ea7ced5`): `gemini-decision-2` is called through OpenRouter, where it works, so this cap no longer affects decisions. It still breaks the direct Gemini fallback of the fact extractor.
 
 ### ISS-20261221-fact-omits-condition — "Verified" facts can drop a condition that changes the meaning
 - **Severity:** P2
@@ -74,7 +74,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Area:** facts
 - **Symptoms / evidence:** `_build_fallback_facts` (`backend/agent/app/agents/fact_extractor.py:975`) builds cards from a template when extraction fails or returns too few facts. It gives every `causal_experiment` or `meta_analysis` paper rating 4 and `proves_causation=true`. On 2026-12-22, 28 live cards from 8 papers matched the template text; 7 claim cause and effect. Example: `2dfc17be777548` is labelled a randomized trial, but its paper (PMC12484930) is a computational framework. All 28 are `verified`, because only `claim_text` is checked.
 - **Next steps:** Do not publish template cards; retry extraction later. Re-extract the existing 28.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: a failed extraction now publishes nothing and leaves the paper open for backfill. The 28 stored template cards still need re-extraction.
+- **Update 2026-12-22:** Deployed (`ea7ced5`): a failed extraction now publishes nothing and leaves the paper open for backfill. The 28 stored template cards still need re-extraction.
 
 ### ISS-20261222-facts-too-dense — Fact cards assume prior knowledge of the topic
 
@@ -83,7 +83,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Area:** facts, feed, frontend
 - **Symptoms / evidence:** Over 5,301 live facts on 2026-12-22: median claim 36 words, median 221 words of card text visible before any click, and 4,749 claims contain a term from the card's own glossary. No field introduces the topic (`framing` describes the study). The 20 newest facts came from 4 papers.
 - **Next steps:** Add an everyday question, a short background and a plain finding above the exact claim, check the plain finding against the paper too, and limit cards per paper in a row.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: `fact_intro.py` writes a question, background and plain finding, and the decision model checks them against the paper (`fact_intro_check.py`). Final test on 29 unused papers with `google/gemini-4-neon` as judge: 119 of 135 published facts got an opening and 5 of the 119 were judged wrong. The limit on cards per paper in a row is not built.
+- **Update 2026-12-22:** Deployed (`ea7ced5`): `fact_intro.py` writes a question, background and plain finding, and the decision model checks them against the paper (`fact_intro_check.py`). Final test on 29 unused papers with `google/gemini-4-neon` as judge: 119 of 135 published facts got an opening and 5 of the 119 were judged wrong. The limit on cards per paper in a row is not built.
 
 ### ISS-20261222-wrong-source-doi — Some facts link to a different paper
 
@@ -93,7 +93,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22, read-only comparison of stored DOIs with OpenAlex titles
 - **Symptoms & evidence:** 7 of 330 resolvable paper/DOI pairs (12 live facts) point to another paper, e.g. "Effective Harnesses for Long-Running Agents" has 10.48550/arxiv.2604.25850. `backend/agent/app/agents/fact_challenger.py:484-505` searches OpenAlex by title and takes the first hit without comparing titles. The same hit sets the retraction flag, so an unrelated retraction could be attached. The blueberry review (5 facts) may have another cause: not checked.
 - **Next steps / hypotheses:** Require a title match before using the hit; clear the 7 wrong DOIs.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: a title search now needs a matching title, and a hit for another paper is ignored. The 7 stored DOIs still need clearing.
+- **Update 2026-12-22:** Deployed (`ea7ced5`): a title search now needs a matching title, and a hit for another paper is ignored. The 7 stored DOIs still need clearing.
 
 ### ISS-20261222-fact-scope-and-design — Facts overstate scope and study design labels do not fit
 
@@ -103,7 +103,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22, 424 facts from 101 papers checked against public full texts by two models
 - **Symptoms & evidence:** Both models called 17 facts wrong (13 of them stored as `verified`); on review 15 hold up, mostly a result for one model, dataset or animal stated for all, e.g. `691357f3fe634b`, `ae30514089124f`, `2fba6ed687f64f`. Both also rejected the design label on 93 facts, often real-robot experiments labelled `benchmark_simulation` and mathematical proofs labelled `theoretical_review`. The sample is mostly AI papers.
 - **Next steps / hypotheses:** Ask the verifier specifically about scope and conditions; add labels for real-world experiments and mathematical proofs.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: added the labels `real_world_experiment` and `mathematical_proof`. The extraction prompt now asks for the exact scope, and five narrow questions reject or hold back doubtful claims. In the 29-paper test the 3 rejected facts were judged wrong, and so were 5 of the 135 kept ones, mostly for scope. Stored facts are unchanged.
+- **Update 2026-12-22:** Deployed (`ea7ced5`): added the labels `real_world_experiment` and `mathematical_proof`. The extraction prompt now asks for the exact scope, and five narrow questions reject or hold back doubtful claims. In the 29-paper test the 3 rejected facts were judged wrong, and so were 5 of the 135 kept ones, mostly for scope. Stored facts are unchanged.
 
 ### ISS-20261222-chat-challenge-reviewer — Pending chat challenges have no reviewer yet
 - **Severity:** P3
@@ -120,7 +120,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22 (all 4 facts of paper `a5dd43388d5d`)
 - **Symptoms & evidence:** `_normalize_study_design` (`paper_core/models.py`) matches the substring `experiment` before `computational`/`theoretical`, so "Theoretical / computational framework with experimental validation" becomes `causal_experiment`. When both extraction LLMs fail (here OpenRouter 402 and Gemini 429), `_build_fallback_facts` turns that into "Randomized Trial", `proves_causation=true` and rating 4 ("Strong Evidence").
 - **Next steps / hypotheses:** Require explicit trial wording before `causal_experiment`, and do not let fallback facts claim causation. Add a regression test with the string above. Then correct the 4 stored facts. Other affected papers were not counted.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: the string above now maps to `benchmark_simulation`, with a regression test. The 4 stored facts are unchanged.
+- **Update 2026-12-22:** Deployed (`ea7ced5`): the string above now maps to `benchmark_simulation`, with a regression test. The 4 stored facts are unchanged.
 
 ### ISS-20261222-challenge-failure-marked-robust — Failed fact challenges are saved as "Stress-tested"
 - **Severity:** P2
@@ -161,7 +161,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Area:** facts
 - **Found:** 2026-12-22 (branch `claude/adoring-heisenberg-v13p01`)
 - **Symptoms & evidence:** The extractor reads up to 80,000 characters, but the claim check got at most 40,000 (text) or 60,000 (PDF). On 12 papers it rejected 9 of 54 facts; a second model found none of the 9 wrong. With the full excerpt it rejected 1 of 55.
-- **Next steps / hypotheses:** Fixed on the branch with a regression test, not deployed. Facts already rejected in production were not rechecked. Checks across several papers still cut each paper at 40,000 characters.
+- **Next steps / hypotheses:** Fixed and deployed (`ea7ced5`) with a regression test. Facts already rejected in production were not rechecked. Checks across several papers still cut each paper at 40,000 characters.
 
 ### ISS-20261222-extraction-timeout — One paper never yields facts because extraction times out
 
@@ -171,3 +171,21 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22, local runs of the pipeline
 - **Symptoms & evidence:** Paper `cc4233de8cd7` (42,457 characters) failed in 3 of 3 runs. OpenRouter answers with status 200 after 3 s, but no result arrives before the pipeline falls back to the direct Gemini API, which is over its spending cap. The run ended after 74 s.
 - **Next steps / hypotheses:** Unverified: the model reasons past the 60 s limit. Log the timeout, then try a lower reasoning effort or a retry.
+
+### ISS-20261222-combined-facts-not-repaired — Facts that combine papers skip the feedback loop and can claim cause and effect wrongly
+
+- **Severity:** P2
+- **Status:** open
+- **Area:** facts
+- **Found:** 2026-12-22, production check after deploying `ea7ced5`
+- **Symptoms & evidence:** Combined facts `10dfc168762b41` and `5785ffe84b864f` (paper `fa24690a9db3`) show "Shows cause & effect". The first only reports how well a fitted model matches behaviour, and one of its two sources is a review. `repair_doubtful_facts` runs only in `extract_and_verify_paper_facts`, not in the cross-paper synthesis, so study type, causation label and rating of combined facts are never checked.
+- **Next steps / hypotheses:** Run `repair_doubtful_facts` for combined facts with the text of all their papers, within the worker's 280 s limit.
+
+### ISS-20261222-extract-button-timeout — The feed's Extract button shows an error although extraction succeeds
+
+- **Severity:** P3
+- **Status:** open
+- **Area:** bff, feed
+- **Found:** 2026-12-22, production check after deploying `ea7ced5`
+- **Symptoms & evidence:** `POST /api/feed/backfill` for one paper returned 504 after 61 s; CloudFront's origin read timeout is 60 s (`infra/stacks/edge_stack.py`). The agent finished after 71 s and saved all facts. Not checked: how often this happened before the deploy. The feedback loop took 6 s of this run.
+- **Next steps / hypotheses:** Enqueue `extract_facts` through SQS and return at once.
