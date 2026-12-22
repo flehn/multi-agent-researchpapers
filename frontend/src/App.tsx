@@ -29,6 +29,7 @@ import {
 import { PaperViewer } from "./components/PaperViewer";
 import { PapersPage } from "./components/PapersPage";
 import { ProfilePage } from "./components/ProfilePage";
+import { QueuedFollowUps } from "./components/QueuedFollowUps";
 import { SessionStateDrawer } from "./components/SessionStateDrawer";
 import { SuggestedActionsBar } from "./components/SuggestedActionsBar";
 import { VisualGallery } from "./components/VisualGallery";
@@ -60,6 +61,7 @@ import {
   listChats,
   listIngestionJobs,
   listPapers,
+  sendFollowUp,
   subscribeApiCallLogs,
   uploadPaperStream,
 } from "./lib/api";
@@ -67,6 +69,7 @@ import {
   mergePolledBatchJobs,
   startBatchJobPolling,
 } from "./lib/batchJobPolling";
+import { FollowUpQueue, QueuedFollowUp } from "./lib/followUpQueue";
 import {
   clearSession,
   expireSession,
@@ -677,6 +680,28 @@ export function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const accessTokenRef = useRef(accessToken);
+  accessTokenRef.current = accessToken;
+  const [queuedFollowUps, setQueuedFollowUps] = useState<QueuedFollowUp[]>([]);
+  const [followUpQueue] = useState(
+    () =>
+      new FollowUpQueue(
+        (targetSessionId, item) =>
+          sendFollowUp({
+            sessionId: targetSessionId,
+            followUpId: item.id,
+            prompt: item.text,
+            token: accessTokenRef.current,
+          }),
+        setQueuedFollowUps
+      )
+  );
+  /** Drop the running answer and its queued follow-ups when the user leaves this chat. */
+  const abandonAnswer = useCallback(() => {
+    followUpQueue.takeAll();
+    followUpQueue.runEnded();
+    streamAbortRef.current?.abort();
+  }, [followUpQueue]);
   const ingestionAbortRef = useRef<AbortController | null>(null);
   const ingestionPreviewUrlRef = useRef<string | null>(null);
   const cognitoReady = isCognitoConfigured();
@@ -788,7 +813,7 @@ export function App() {
   }, []);
 
   const handleNewChat = useCallback(() => {
-    streamAbortRef.current?.abort();
+    abandonAnswer();
     setMessages([]);
     setPendingImages([]);
     setChallengedFact(null);
@@ -807,7 +832,7 @@ export function App() {
   const handleSelectChat = useCallback(
     async (targetSessionId: string) => {
       if (loadingChatId === targetSessionId) return;
-      streamAbortRef.current?.abort();
+      abandonAnswer();
       setLoading(false);
       setError(null);
       setChallengedFact(null);
@@ -854,7 +879,7 @@ export function App() {
         setChats((prev) => prev.filter((c) => c.session_id !== targetSessionId));
         setConfirmDeleteChatId((curr) => (curr === targetSessionId ? null : curr));
         if (sessionId === targetSessionId) {
-          streamAbortRef.current?.abort();
+          abandonAnswer();
           setMessages([]);
           setPendingImages([]);
           setSessionNotebooks({});
@@ -873,7 +898,7 @@ export function App() {
 
   useEffect(() => {
     const unsubExpired = subscribeSessionExpired((reason) => {
-      streamAbortRef.current?.abort();
+      abandonAnswer();
       ingestionAbortRef.current?.abort();
       setAccessToken(null);
       setPapers([]);
@@ -1277,6 +1302,10 @@ export function App() {
       .filter((f): f is File => f !== null);
     if (imageFiles.length > 0) {
       event.preventDefault();
+      if (loading) {
+        setError("You can attach images once the current answer is finished.");
+        return;
+      }
       void addChatImageFiles(imageFiles);
     }
   }
@@ -1284,9 +1313,16 @@ export function App() {
   function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      if ((prompt.trim() || pendingImages.length > 0) && !loading) {
-        void submitQuestion(prompt, pendingImages);
-      }
+      sendComposerMessage();
+    }
+  }
+
+  function sendComposerMessage() {
+    if (!loading) {
+      void submitQuestion(prompt, pendingImages);
+    } else if (prompt.trim()) {
+      followUpQueue.add(prompt.trim());
+      setPrompt("");
     }
   }
 
@@ -1386,6 +1422,18 @@ export function App() {
         onEvent: (ev) => {
           if (ev.type === "status" && ev.session_id) {
             setSessionId(ev.session_id);
+            followUpQueue.runStarted(ev.session_id);
+          }
+          if (ev.type === "follow_up") {
+            followUpQueue.settle(ev.id);
+            if (ev.status === "applied") {
+              const followUp: ChatMessage = { id: ev.id, role: "user", content: ev.text };
+              setMessages((prev) =>
+                prev.flatMap((m) => (m.id === assistantMsgId ? [followUp, m] : [m]))
+              );
+            } else {
+              setError(ev.reason || "Your follow-up message was blocked.");
+            }
           }
           if (ev.type === "context_budget") {
             setLiveContextBudget(ev.context_budget);
@@ -1431,6 +1479,11 @@ export function App() {
       }
       void refreshChats(accessToken);
     } catch (err) {
+      // Hand unsent follow-ups back to the composer instead of retrying after a stop or failure.
+      if (streamAbortRef.current === controller) {
+        const unsent = followUpQueue.takeAll();
+        if (unsent) setPrompt((draft) => [unsent, draft].filter(Boolean).join("\n\n"));
+      }
       const isAbort = err instanceof DOMException && err.name === "AbortError";
       if (isAbort) {
         setMessages((prev) =>
@@ -1454,14 +1507,25 @@ export function App() {
         );
       }
     } finally {
-      streamAbortRef.current = null;
-      setLoading(false);
+      // A newer question may already be running (e.g. challenging a fact mid-answer).
+      if (streamAbortRef.current === controller) {
+        followUpQueue.runEnded();
+        streamAbortRef.current = null;
+        setLoading(false);
+      }
     }
   }
 
-  async function handleAsk(event: FormEvent) {
+  // Follow-ups that arrived too late for the finished answer become the next question.
+  useEffect(() => {
+    if (!loading && queuedFollowUps.length > 0) {
+      void submitQuestion(followUpQueue.takeAll());
+    }
+  });
+
+  function handleAsk(event: FormEvent) {
     event.preventDefault();
-    await submitQuestion(prompt, pendingImages);
+    sendComposerMessage();
   }
 
   function handleLoadPapersIntoChat(paperIds: string[]) {
@@ -1499,7 +1563,7 @@ export function App() {
       setView("login");
       return;
     }
-    streamAbortRef.current?.abort();
+    abandonAnswer();
     const freshSessionId = crypto.randomUUID();
     setSessionNotebooks({});
     setSessionState({});
@@ -1551,7 +1615,7 @@ export function App() {
   }
 
   function resetLocalAuthState() {
-    streamAbortRef.current?.abort();
+    abandonAnswer();
     ingestionAbortRef.current?.abort();
     clearSession();
     setAccessToken(null);
@@ -2526,6 +2590,8 @@ export function App() {
                 </div>
               )}
 
+              {queuedFollowUps.length > 0 && <QueuedFollowUps items={queuedFollowUps} />}
+
               <form className="composer" onSubmit={handleAsk}>
                 <label
                   className={`btn secondary attach-btn${
@@ -2554,7 +2620,9 @@ export function App() {
                   rows={1}
                   className="composer-textarea"
                   placeholder={
-                    loadedFact
+                    loading
+                      ? "Add a message while the agent works..."
+                      : loadedFact
                       ? "Ask anything about this loaded finding..."
                       : selectedPaperIds.length === 1
                         ? (() => {
@@ -2573,11 +2641,10 @@ export function App() {
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={handleComposerKeyDown}
                   onPaste={handleComposerPaste}
-                  disabled={loading}
                   aria-label="Ask a question about your papers"
                 />
 
-                {loading ? (
+                {loading && (
                   <button
                     id="btn-stop"
                     type="button"
@@ -2586,14 +2653,15 @@ export function App() {
                   >
                     Stop
                   </button>
-                ) : (
+                )}
+                {(!loading || prompt.trim()) && (
                   <button
                     id="btn-ask"
                     type="submit"
                     className="btn primary ask-btn"
                     disabled={!prompt.trim() && pendingImages.length === 0}
                   >
-                    Ask
+                    {loading ? "Send" : "Ask"}
                   </button>
                 )}
               </form>

@@ -1985,9 +1985,36 @@ export type AgentStreamEvent =
       will_resume?: boolean;
       timestamp_ms?: number;
     }
+  | {
+      type: "follow_up";
+      id: string;
+      status: "applied" | "rejected";
+      text: string;
+      reason?: string | null;
+      timestamp_ms?: number;
+    }
   | { type: "text_delta"; delta: string; timestamp_ms?: number }
   | ({ type: "done" } & InvocationResult)
   | { type: "error"; error: string; session_id?: string; timestamp_ms?: number };
+
+/** Add a message to the answer that is still running; false means it can no longer take one. */
+export async function sendFollowUp(params: {
+  sessionId: string;
+  followUpId: string;
+  prompt: string;
+  token: string | null;
+}): Promise<boolean> {
+  const { accepted } = await tracedFetch<{ accepted: boolean }>("/invocations/follow-up", {
+    method: "POST",
+    headers: authHeaders(params.token, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      session_id: params.sessionId,
+      follow_up_id: params.followUpId,
+      prompt: params.prompt,
+    }),
+  });
+  return accepted;
+}
 
 export async function searchPapers(
   query: string,
