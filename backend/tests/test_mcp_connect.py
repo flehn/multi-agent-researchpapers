@@ -204,7 +204,7 @@ async def test_answer_survives_when_the_server_is_down(tmp_path: Path, stream: b
 
 @both_paths
 @pytest.mark.asyncio
-async def test_likely_external_question_starts_the_server_during_routing(
+async def test_fact_challenge_starts_the_server_during_routing(
     tmp_path: Path, stream: bool
 ) -> None:
     server = FakeMcpServer()
@@ -237,6 +237,22 @@ async def test_router_alone_can_request_the_server(tmp_path: Path, stream: bool)
     assert router.server_started_during_routing is False
     assert EXTERNAL_TOOL in offered[0]
     assert _connected(trace)[0]["trigger"] == "routing"
+
+
+@both_paths
+@pytest.mark.asyncio
+async def test_keywords_alone_never_start_the_server(tmp_path: Path, stream: bool) -> None:
+    """Regression: a wasted start doubled routing time on cold hosts."""
+    server = FakeMcpServer()
+    await _ask(
+        tmp_path,
+        "Search the paper library for sleep and name one relevant paper",
+        decision=LIBRARY_ONLY,
+        server=server,
+        steps=[{"text": "Done."}],
+        stream=stream,
+    )
+    assert server.load_calls == 0
 
 
 def test_router_decision_beats_keywords_images_and_skills() -> None:

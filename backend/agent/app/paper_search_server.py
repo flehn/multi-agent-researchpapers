@@ -11,6 +11,7 @@ Run as a script (``python -P paper_search_server.py``) in its own process; it mu
 from __future__ import annotations
 
 import importlib
+import resource
 import sys
 import time
 from types import ModuleType
@@ -48,7 +49,15 @@ def main() -> None:
 
     # stdout carries the MCP protocol, so log to stderr.
     import_ms = round((time.perf_counter() - started_at) * 1000)
-    print(f"paper_search_server_ready import_ms={import_ms}", file=sys.stderr, flush=True)
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    # Little CPU time but a long import means the host was waiting for image files.
+    print(
+        f"paper_search_server_ready import_ms={import_ms} "
+        f"cpu_ms={round(time.process_time() * 1000)} "
+        f"read_mb={usage.ru_inblock * 512 / 1e6:.1f} major_faults={usage.ru_majflt}",
+        file=sys.stderr,
+        flush=True,
+    )
     serve()
 
 
