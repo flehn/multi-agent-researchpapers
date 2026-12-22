@@ -166,6 +166,8 @@ STUDY_DESIGN_LABELS: dict[str, str] = {
     "benchmark_simulation": "Benchmark / Simulation",
     "qualitative_case_study": "Case Study",
     "theoretical_review": "Review / Theory",
+    "real_world_experiment": "Real-World Test",
+    "mathematical_proof": "Mathematical Proof",
 }
 
 
@@ -766,6 +768,14 @@ _STUDY_DESIGN_FALLBACK_GLOSSARY: dict[str, tuple[str, str]] = {
         "Theoretical review",
         "A synthesis of existing research proposing a conceptual model or research agenda rather than presenting new experimental data.",
     ),
+    "real_world_experiment": (
+        "Real-world test",
+        "A test on physical systems, such as real robots, rather than in a simulation; results depend on the tasks and settings that were tried.",
+    ),
+    "mathematical_proof": (
+        "Mathematical proof",
+        "A result derived by logic from stated assumptions; it holds whenever those assumptions hold, without needing measurements.",
+    ),
 }
 
 _OUTCOME_GLOSSARY: tuple[tuple[tuple[str, ...], str, str], ...] = (
@@ -830,6 +840,8 @@ _STUDY_DESIGN_METHOD_FALLBACKS: dict[str, str] = {
     "benchmark_simulation": "Researchers evaluated systems or models on standardized tests or simulations under controlled conditions.",
     "qualitative_case_study": "Researchers examined specific cases or participants in depth rather than running a large statistical trial.",
     "theoretical_review": "Authors synthesized existing research and theory without collecting new experimental data.",
+    "real_world_experiment": "Researchers tested the system on physical equipment in real settings rather than in a simulation.",
+    "mathematical_proof": "Authors derived the result mathematically from stated assumptions.",
 }
 
 
@@ -1037,6 +1049,10 @@ class PaperFact(BaseModel):
     framing: str = ""
     claim_text: str
     highlight_phrase: str = ""
+    # Plain opening, set only after a model checked all three texts against the paper (fact_intro.py).
+    intro_question: str = ""
+    intro_background: str = ""
+    simple_finding: str = ""
     plain_description: str = ""
     methodology_summary: str = ""
     glossary: list[FactGlossaryTerm] = Field(default_factory=list)
@@ -1346,6 +1362,8 @@ _DESIGN_RIGOR_BONUS: dict[str, float] = {
     "benchmark_simulation": 0.55,
     "correlational": 0.4,
     "theoretical_review": 0.35,
+    "real_world_experiment": 0.6,
+    "mathematical_proof": 0.55,
     "qualitative_case_study": 0.25,
 }
 
@@ -1386,12 +1404,21 @@ def _score_fact_search_match(fact: PaperFact, query: str) -> float:
         return 0.0
 
     claim_blob = " ".join(
-        part for part in (fact.claim_text, fact.highlight_phrase, fact.framing) if part
+        part
+        for part in (
+            fact.claim_text,
+            fact.highlight_phrase,
+            fact.framing,
+            fact.intro_question,
+            fact.simple_finding,
+        )
+        if part
     ).lower()
     context_blob = " ".join(
         part
         for part in (
             fact.plain_description,
+            fact.intro_background,
             fact.key_caveat,
             fact.methodology_summary,
             fact.evidence_quote,

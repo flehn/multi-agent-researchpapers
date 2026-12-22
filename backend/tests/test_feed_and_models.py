@@ -406,7 +406,16 @@ def test_feed_groups_saved_search_and_stable_timestamp_ties(tmp_path: Path) -> N
     assert [card.fact_id for card in rank_feed_facts(facts, profile, domain="nutrition")] == ["f-5"]
 
 
-def test_agent_and_bff_feed_interests_and_model_switch_api(tmp_path: Path) -> None:
+def test_agent_and_bff_feed_interests_and_model_switch_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _fake_extract_llm(*args: Any, **kwargs: Any) -> tuple[None, list[dict[str, Any]]]:
+        return None, [
+            {"claim_text": "Whey protein before a meal lowered peak blood sugar in 48 adults."},
+            {"claim_text": "Stomach emptying was slower after whey protein in the same adults."},
+        ]
+
+    monkeypatch.setattr("app.agents.fact_extractor._call_llm_for_analysis_and_facts", _fake_extract_llm)
     cfg = Settings(data_dir=str(tmp_path), paper_store_backend="local")
     store = create_local_dynamodb_paper_store(tmp_path)
     fact_store = LocalFactStore(tmp_path)

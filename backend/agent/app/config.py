@@ -131,6 +131,11 @@ class Settings(BaseSettings):
     enable_claim_verification: bool = True
     claim_verification_timeout_seconds: float = Field(default=15.0, gt=0.5)
 
+    # Plain opening of fact cards: written with the paper text, then checked by a stronger model
+    enable_fact_intros: bool = True
+    fact_intro_checker_model_id: str = "google/gemini-4-neon"
+    fact_intro_timeout_seconds: float = Field(default=120.0, gt=1.0)
+
     # Async post-ingest fact extraction & batch worker observability correlation
     async_fact_extraction: bool = True
     ingestion_queue_url: str = ""

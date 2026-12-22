@@ -46,6 +46,7 @@ from paper_core.models import PaperAnalysis, PaperDocument, _normalize_study_des
 from pydantic import BaseModel, Field
 
 from app.agents.decisions import ClaimVerificationSummary, DecisionService
+from app.agents.fact_intro import add_checked_intros
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
 from app.loop.working_memory import SharedWorkingMemory
@@ -229,6 +230,14 @@ _STUDY_DESIGN_PLAIN_IMPLICATIONS: dict[str, str] = {
     "theoretical_review": (
         "This synthesis pulls together prior findings into a clearer framework to guide future "
         "experiments and practical decision-making."
+    ),
+    "real_world_experiment": (
+        "Tests on physical systems show how a method copes outside a simulation, although results "
+        "can differ on other equipment, tasks, or settings."
+    ),
+    "mathematical_proof": (
+        "A proof shows what must be true under stated assumptions; how much it matters in practice "
+        "depends on how well those assumptions match real systems."
     ),
 }
 
@@ -578,7 +587,7 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "'Glycemic Control', 'Randomized Controlled Trials').\n"
     "  * `study_type`: concise human-readable study design label (e.g., 'Randomized Controlled Trial', "
     "'Meta-Analysis', 'Observational Study', 'Benchmark / Simulation', 'Quasi-Experimental', 'Case Study', "
-    "'Review / Theory').\n"
+    "'Review / Theory', 'Real-World Test', 'Mathematical Proof').\n"
     "  * `sample_size`: concrete sample/dataset/trial count from Methods or Results (empty string if not applicable).\n"
     "  * `main_approach`: 1–2 clear sentences summarizing how the study, experiment, or system works.\n"
     "  * `limitations`: 2–5 specific limitations or caveats noted in the paper.\n"
@@ -592,6 +601,11 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "analyzed vs. randomized sample sizes when they differ, and all non-significant secondary endpoints "
     "(including secondary sleep/symptom scales). Keep `key_caveat` 100% faithful to the paper—never "
     "attribute an overall group mean to a subgroup (such as responders) unless the paper explicitly reports it.\n"
+    "- Choose `study_design` for how THIS finding was produced, not for the paper as a whole: "
+    "`real_world_experiment` for tests on physical systems such as real robots, `benchmark_simulation` only "
+    "for datasets, standardized tests, or simulators, `mathematical_proof` for results the authors derive or "
+    "prove, `theoretical_review` only for reviews of existing work or conceptual arguments, and "
+    "`causal_experiment` only when participants, animals, or samples were assigned to conditions.\n"
     "- Set `proves_causation` to `true` ONLY for positive, statistically tested causal treatment effects "
     "from randomized controlled experiments, causal meta-analyses of randomized trials, or strong "
     "quasi-experimental designs—NEVER `true` for observational/survey studies, benchmark evaluations, "
@@ -973,7 +987,7 @@ async def _call_structured_json_llm(
 
 
 def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
-    """Deterministic fallback when no LLM API key is available or LLM extraction fails."""
+    """Template facts for offline runs (``use_llm=False``) only; never a stand-in for a failed LLM call."""
     analysis = doc.metadata.analysis
     study_design = _normalize_study_design(analysis.study_type if analysis else "correlational")
     design_label = STUDY_DESIGN_LABELS.get(study_design, "Research Study")
@@ -995,8 +1009,9 @@ def _build_fallback_facts(doc: PaperDocument) -> list[PaperFact]:
         if (analysis and analysis.limitations)
         else f"Single-paper finding ({design_label}); inspect the full study for methodology and scope."
     )
-    proves_causation = study_design in {"meta_analysis", "causal_experiment"}
-    base_rating = 4 if proves_causation else 3
+    # A template has not read the paper, so it must not claim causation or strong evidence.
+    proves_causation = False
+    base_rating = 2
 
     raw_sentences: list[str] = []
     if analysis and analysis.key_findings:
@@ -1277,7 +1292,7 @@ async def _call_llm_for_analysis_and_facts(
         '"methodology_summary": "1-3 plain-English sentences on how the research was done (control groups, questionnaire, pooled trials, etc.), or empty string if not applicable", '
         '"glossary": [{"term": "specialized term", "plain_meaning": "simple everyday explanation"}], '
         '"citation_short": "AUTHOR ET AL., JOURNAL, YEAR", '
-        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
+        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review|real_world_experiment|mathematical_proof", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
         '"evidence_quote": "verbatim quote (>= 40 chars) from main body of paper_excerpt", "citation_pages": [2], "topics": ["..."], '
         '"domains": ["ai"], '
@@ -1686,7 +1701,18 @@ async def extract_and_verify_paper_facts(
                 working_doc, raw_items, paper_domains=raw_paper_domains
             )
 
-    if len(candidates) < MIN_FACTS_PER_PAPER:
+    if use_llm and not candidates:
+        logger.warning("No facts extracted for %s; the paper stays open for backfill.", doc.metadata.paper_id)
+        if wm is not None:
+            wm.record_trace(
+                "fact_extractor",
+                "tool",
+                "FactExtractionFailed",
+                status="error",
+                paper_id=doc.metadata.paper_id,
+                analysis_returned=bool(raw_analysis),
+            )
+    if not use_llm:
         fallback = _build_fallback_facts(working_doc)
         existing_norms = {
             re.sub(r"[^a-z0-9]+", " ", f.claim_text.lower()).strip() for f in candidates
@@ -1711,6 +1737,15 @@ async def extract_and_verify_paper_facts(
         decision_service=decision_service,
         wm=wm,
     )
+    if use_llm:
+        verified = await add_checked_intros(
+            verified,
+            paper_text=_build_paper_excerpt(working_doc),
+            settings=settings,
+            model_factory=model_factory,
+            http_client=http_client,
+            wm=wm,
+        )
     if enriched_analysis_out is not None:
         enriched_analysis_out.append(
             merge_paper_analysis(doc, raw_analysis=raw_analysis, facts=verified)
@@ -2090,7 +2125,7 @@ async def synthesize_cross_paper_facts(
         '"contradicting_paper_ids": [], '
         '"supersedes_fact_ids": ["optional_existing_fact_id"], '
         '"revision_note": "1 plain-English sentence explaining how the new paper updates or compares with earlier evidence", '
-        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
+        '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review|real_world_experiment|mathematical_proof", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
         '"evidence_quote": "verbatim quote copied from input evidence_quote or related_paper_passages (never copy claim_text)", '
         '"topics": ["..."], "domains": ["ai"]}]}\n\n'
@@ -2291,6 +2326,7 @@ async def synthesize_cross_paper_facts(
     # Verify each combined fact against ALL contributing papers via Gemini Decision 2 using a bounded
     # total character budget (never attaching multiple large raw PDFs that exceed 262,144 tokens).
     accepted: list[tuple[PaperFact, list[str]]] = []
+    intro_texts: list[str] = []
     for candidate_fact, supersedes_ids in candidates:
         evidence_docs: list[dict[str, Any]] = []
         paper_ids_to_verify = list(
@@ -2343,10 +2379,30 @@ async def synthesize_cross_paper_facts(
         final_fact = verified_list[0] if verified_list else candidate_fact
         if final_fact.verification_status == "rejected":
             continue
+        intro_text = "\n\n".join(f"# {ev['title']}\n{ev['text']}" for ev in evidence_docs)
+        intro_texts.append(intro_text)
         accepted.append((final_fact, supersedes_ids))
 
     if not accepted:
         return result
+
+    # In parallel, so several combined facts still fit the worker's read timeout.
+    with_intros = await asyncio.gather(
+        *(
+            add_checked_intros(
+                [fact],
+                paper_text=text,
+                settings=settings,
+                model_factory=model_factory,
+                http_client=http_client,
+                wm=wm,
+            )
+            for (fact, _), text in zip(accepted, intro_texts, strict=True)
+        )
+    )
+    accepted = [
+        (facts[0], ids) for facts, (_, ids) in zip(with_intros, accepted, strict=True)
+    ]
 
     affected_paper_ids: set[str] = {new_pid}
     for combined_fact, supersedes_ids in accepted:

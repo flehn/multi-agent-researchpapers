@@ -468,6 +468,8 @@ fn study_design_label(design: &str) -> &'static str {
         "benchmark_simulation" => "Benchmark / Simulation",
         "qualitative_case_study" => "Case Study",
         "theoretical_review" => "Review / Theory",
+        "real_world_experiment" => "Real-World Test",
+        "mathematical_proof" => "Mathematical Proof",
         _ => "Research Study",
     }
 }
@@ -480,6 +482,8 @@ fn design_rigor_bonus(design: &str) -> f64 {
         "benchmark_simulation" => 0.55,
         "correlational" => 0.4,
         "theoretical_review" => 0.35,
+        "real_world_experiment" => 0.6,
+        "mathematical_proof" => 0.55,
         "qualitative_case_study" => 0.25,
         _ => 0.4,
     }
@@ -630,6 +634,8 @@ fn score_fact_search_match(fact: &Value, query: &str) -> f64 {
         get_s("claim_text"),
         get_s("highlight_phrase"),
         get_s("framing"),
+        get_s("intro_question"),
+        get_s("simple_finding"),
     ]
     .into_iter()
     .filter(|s| !s.is_empty())
@@ -639,6 +645,7 @@ fn score_fact_search_match(fact: &Value, query: &str) -> f64 {
 
     let context_blob = [
         get_s("plain_description"),
+        get_s("intro_background"),
         get_s("key_caveat"),
         get_s("methodology_summary"),
         get_s("evidence_quote"),

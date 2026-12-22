@@ -35,6 +35,7 @@ from app.agents.fact_extractor import (
     MAX_FACTS_PER_PAPER,
     MIN_FACTS_PER_PAPER,
 )
+from app.agents.fact_intro import MAX_ROUNDS as FACT_INTRO_MAX_ROUNDS
 from app.agents.image_agent import (
     IMAGE_GENERATION_AGENT_NAME,
     IMAGE_GENERATION_SYSTEM_PROMPT,
@@ -783,8 +784,17 @@ def build_agents_overview(
         dynamic_prompt_notes=[
             f"Builds a section-aware main-body excerpt (up to {DEFAULT_PAPER_EXCERPT_MAX_CHARS:,} chars before References/Appendix).",
             "Every extracted candidate fact is verified against the source PDF/text via `decision_model` before saving.",
+            "Each card can open with a question, background and plain answer, written from the paper text and saved only if the checker model finds all three correct.",
         ],
         tools=[
+            AgentToolSpec(
+                name="write_checked_fact_intro",
+                category="pipeline",
+                enabled=settings.enable_fact_intros,
+                disabled_reason="" if settings.enable_fact_intros else "ENABLE_FACT_INTROS=false",
+                description=f"Writes the plain opening of each card and checks it against the paper with {settings.fact_intro_checker_model_id}.",
+                source="app.agents.fact_intro.add_checked_intros",
+            ),
             AgentToolSpec(
                 name="structured_json_extraction",
                 category="pipeline",
@@ -808,6 +818,8 @@ def build_agents_overview(
             "min_facts_per_paper": MIN_FACTS_PER_PAPER,
             "max_facts_per_paper": MAX_FACTS_PER_PAPER,
             "excerpt_max_chars": DEFAULT_PAPER_EXCERPT_MAX_CHARS,
+            "intro_max_rounds": FACT_INTRO_MAX_ROUNDS,
+            "intro_timeout_seconds": settings.fact_intro_timeout_seconds,
             "verification_supported_threshold": FACT_VERIFICATION_SUPPORTED_THRESHOLD,
         },
     )

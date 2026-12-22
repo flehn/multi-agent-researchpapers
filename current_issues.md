@@ -69,36 +69,40 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 ### ISS-20261222-template-fact-labels — Template fact cards claim strong causal evidence when the extraction model fails
 
 - **Severity:** P1
-- **Status:** open
+- **Status:** in progress
 - **Area:** facts
 - **Symptoms / evidence:** `_build_fallback_facts` (`backend/agent/app/agents/fact_extractor.py:975`) builds cards from a template when extraction fails or returns too few facts. It gives every `causal_experiment` or `meta_analysis` paper rating 4 and `proves_causation=true`. On 2026-12-22, 28 live cards from 8 papers matched the template text; 7 claim cause and effect. Example: `2dfc17be777548` is labelled a randomized trial, but its paper (PMC12484930) is a computational framework. All 28 are `verified`, because only `claim_text` is checked.
 - **Next steps:** Do not publish template cards; retry extraction later. Re-extract the existing 28.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: a failed extraction now publishes nothing and leaves the paper open for backfill. The 28 stored template cards still need re-extraction.
 
 ### ISS-20261222-facts-too-dense — Fact cards assume prior knowledge of the topic
 
 - **Severity:** P2
-- **Status:** open
+- **Status:** in progress
 - **Area:** facts, feed, frontend
 - **Symptoms / evidence:** Over 5,301 live facts on 2026-12-22: median claim 36 words, median 221 words of card text visible before any click, and 4,749 claims contain a term from the card's own glossary. No field introduces the topic (`framing` describes the study). The 20 newest facts came from 4 papers.
 - **Next steps:** Add an everyday question, a short background and a plain finding above the exact claim, check the plain finding against the paper too, and limit cards per paper in a row.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: `fact_intro.py` writes a question, background and plain finding from the paper text and saves them only after a second model confirms them; both card pages show them. Without the plain-language check, both judges flagged 2 of 194 openings on 60 papers. The later plain-language check has not been tested with real models, because the OpenRouter key reached its $50 monthly limit.
 
 ### ISS-20261222-wrong-source-doi — Some facts link to a different paper
 
 - **Severity:** P2
-- **Status:** open
+- **Status:** in progress
 - **Area:** facts
 - **Found:** 2026-12-22, read-only comparison of stored DOIs with OpenAlex titles
 - **Symptoms & evidence:** 7 of 330 resolvable paper/DOI pairs (12 live facts) point to another paper, e.g. "Effective Harnesses for Long-Running Agents" has 10.48550/arxiv.2604.25850. `backend/agent/app/agents/fact_challenger.py:484-505` searches OpenAlex by title and takes the first hit without comparing titles. The same hit sets the retraction flag, so an unrelated retraction could be attached. The blueberry review (5 facts) may have another cause: not checked.
 - **Next steps / hypotheses:** Require a title match before using the hit; clear the 7 wrong DOIs.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: a title search now needs a matching title, and a hit for another paper is ignored. The 7 stored DOIs still need clearing.
 
 ### ISS-20261222-fact-scope-and-design — Facts overstate scope and study design labels do not fit
 
 - **Severity:** P2
-- **Status:** open
+- **Status:** in progress
 - **Area:** facts
 - **Found:** 2026-12-22, 424 facts from 101 papers checked against public full texts by two models
 - **Symptoms & evidence:** Both models called 17 facts wrong (13 of them stored as `verified`); on review 15 hold up, mostly a result for one model, dataset or animal stated for all, e.g. `691357f3fe634b`, `ae30514089124f`, `2fba6ed687f64f`. Both also rejected the design label on 93 facts, often real-robot experiments labelled `benchmark_simulation` and mathematical proofs labelled `theoretical_review`. The sample is mostly AI papers.
 - **Next steps / hypotheses:** Ask the verifier specifically about scope and conditions; add labels for real-world experiments and mathematical proofs.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: added the labels `real_world_experiment` and `mathematical_proof`. The scope check of the exact claim is still open, and stored labels are unchanged.
 
 ### ISS-20261222-chat-challenge-reviewer — Pending chat challenges have no reviewer yet
 - **Severity:** P3
@@ -110,11 +114,12 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 
 ### ISS-20261222-study-design-experiment-substring — "with experimental validation" is labelled as a randomized trial
 - **Severity:** P2
-- **Status:** open
+- **Status:** in progress
 - **Area:** facts
 - **Found:** 2026-12-22 (all 4 facts of paper `a5dd43388d5d`)
 - **Symptoms & evidence:** `_normalize_study_design` (`paper_core/models.py`) matches the substring `experiment` before `computational`/`theoretical`, so "Theoretical / computational framework with experimental validation" becomes `causal_experiment`. When both extraction LLMs fail (here OpenRouter 402 and Gemini 429), `_build_fallback_facts` turns that into "Randomized Trial", `proves_causation=true` and rating 4 ("Strong Evidence").
 - **Next steps / hypotheses:** Require explicit trial wording before `causal_experiment`, and do not let fallback facts claim causation. Add a regression test with the string above. Then correct the 4 stored facts. Other affected papers were not counted.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: the string above now maps to `benchmark_simulation`, with a regression test. The 4 stored facts are unchanged.
 
 ### ISS-20261222-challenge-failure-marked-robust — Failed fact challenges are saved as "Stress-tested"
 - **Severity:** P2

@@ -16,6 +16,8 @@ CausalStrength = Literal[
     "benchmark_simulation",
     "qualitative_case_study",
     "theoretical_review",
+    "real_world_experiment",
+    "mathematical_proof",
 ]
 SampleAdequacy = Literal["large", "moderate", "small", "not_applicable"]
 ClaimStance = Literal["supports", "partially_supports", "contradicts", "contextual"]
@@ -190,19 +192,31 @@ def _normalize_study_design(value: object) -> str:
         "benchmark_simulation",
         "qualitative_case_study",
         "theoretical_review",
+        "real_world_experiment",
+        "mathematical_proof",
     }:
         return raw
     if any(k in raw for k in ("meta", "systematic_review")):
         return "meta_analysis"
     if any(k in raw for k in ("quasi", "natural_exp", "diff_in_diff", "instrumental")):
         return "quasi_experimental"
-    if any(k in raw for k in ("rct", "random", "causal", "controlled_exp", "experiment")):
+    if any(k in raw for k in ("rct", "randomi", "clinical_trial")):
         return "causal_experiment"
+    if any(k in raw for k in ("proof", "theorem", "mathematical")):
+        return "mathematical_proof"
+    # Before the generic "experiment" match: "computational framework with experimental validation"
+    # is not a randomized trial.
     if any(k in raw for k in ("benchmark", "simulation", "ablation", "computational", "empirical_eval")):
         return "benchmark_simulation"
+    if any(k in raw for k in ("real_world_exp", "real_robot", "field_test", "hardware_exp")):
+        return "real_world_experiment"
+    if any(k in raw for k in ("theory", "theoretical")):
+        return "theoretical_review"
+    if any(k in raw for k in ("causal", "controlled_exp", "experiment")):
+        return "causal_experiment"
     if any(k in raw for k in ("qualitative", "case_study", "interview", "ethnog")):
         return "qualitative_case_study"
-    if any(k in raw for k in ("theory", "theoretical", "review", "survey_paper", "opinion", "position")):
+    if any(k in raw for k in ("review", "survey_paper", "opinion", "position")):
         return "theoretical_review"
     return "correlational"
 
