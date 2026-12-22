@@ -768,8 +768,8 @@ _STUDY_DESIGN_FALLBACK_GLOSSARY: dict[str, tuple[str, str]] = {
         "A statistical synthesis pooling results from multiple independent studies to produce a more reliable overall estimate than any single study alone.",
     ),
     "causal_experiment": (
-        "Randomized controlled trial",
-        "An experimental study where participants are randomly assigned to treatment or control conditions, the gold standard for testing cause and effect.",
+        "Controlled experiment",
+        "A study where researchers deliberately change one factor and compare the outcome with a control condition.",
     ),
     "quasi_experimental": (
         "Quasi-experimental study",
