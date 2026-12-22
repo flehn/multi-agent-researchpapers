@@ -138,13 +138,21 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** The text cites 3 external papers with DOIs. The model passed 3 `paper_evaluations`, and `_ground_structured_answer` kept 1 and dropped 2, because it only accepts papers stored in the library. The body says no opposite-effect study was found, while `confidence_summary` says external models show the effect "reverses or vanishes"; the OpenAlex abstracts of the 3 papers do not report a reversal. `extract_verifiable_claims_from_structured_answer` never checks `confidence_summary` or `caveats`, and evidence is limited to library papers.
 - **Next steps / hypotheses:** Track the title, DOI and URL of external search results per turn, and show matching ones in a separate "External sources (not in library)" list. Include `confidence_summary` in claim verification. Keep dropping citations that no tool returned.
 
-### ISS-20261222-agent-image-no-bytecode — Agent image has no compiled Python bytecode, which slows cold starts
+### ISS-20261222-paper-search-cold-import — Paper-search server still waits on disk reads in new sessions
 - **Severity:** P3
 - **Status:** open
 - **Area:** agent
-- **Found:** 2026-12-22 (while investigating `McpToolsConnected` in trace `7b45cba7-b836-458c-b54f-0ab8b2eb1e86`)
-- **Symptoms & evidence:** `backend/agent/Dockerfile` sets `PYTHONDONTWRITEBYTECODE=1` and runs `uv pip install` without `--compile-bytecode`, so each new process compiles its imports. On an agent VM, `import paper_search_mcp.server` took 2.9-3.8 s without bytecode and 1.0-1.2 s with it. In production the server took 16.6-21.3 s to connect in five new sessions (and 4.9 s in a sixth) before 2026-12-22T19:15Z, 8.7 s about a minute after a deploy, and 2.5-3.4 s in five new sessions two to three minutes later.
-- **Next steps / hypotheses:** Add `--compile-bytecode` to the install and run `python -m compileall` on `/app`, then compare `McpToolsConnected` and session start times. Bytecode can explain only a few seconds of that. The spread suggests (unverified) that loading the container image on a cold host matters more, so measure after an idle period.
+- **Found:** 2026-12-22 (commit `2f09fe9`)
+- **Symptoms & evidence:** Bytecode and a deferred `pypdf` are deployed, but in six new sessions the `paper_search_server_ready` log line showed `import_ms` of 3560-13107 with only 685-936 ms of CPU and about 25 MB read. Within a minute of a deploy, answers waited about 10 s for the server; later new sessions waited 0.6-3.5 s.
+- **Next steps / hypotheses:** The server's files are almost all files the agent also loads (about 0.9 MB is unique, measured locally), so running it inside the agent process should avoid most of this (unverified). That gives third-party code access to the agent's credentials, so ask the owner first. A slimmer entrypoint that keeps the separate process is the alternative.
+
+### ISS-20261222-external-step-limit — External questions can hit the per-turn step limit
+- **Severity:** P3
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-22 (trace `2b720724-e006-4200-9e6b-6dcfd86d1f70`)
+- **Symptoms & evidence:** Two test questions that needed external search ended with "I reached the per-turn step limit before finishing my final summary" instead of an answer.
+- **Next steps / hypotheses:** Not investigated. Check how many steps go to `todo_write` and repeated searches, and whether a final answer can be forced on the last step.
 
 ### ISS-20261222-flaky-image-deadline-test — Image deadline test fails on a busy machine
 - **Severity:** P3
