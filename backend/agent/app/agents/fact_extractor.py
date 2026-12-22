@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import re
@@ -681,6 +682,10 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "narrows, or challenges compared with the earlier paper(s).\n"
     "- `domains`: 1–2 canonical broad domain slugs chosen STRICTLY from `[\"ai\", \"neuroscience\", \"nutrition\", "
     "\"medicine\", \"psychology\", \"biology\", \"physics\", \"climate\", \"economics\", \"other\"]`.\n"
+    f"- `study_design`: {STUDY_DESIGN_DEFINITIONS}.\n"
+    "- `proves_causation`: `true` only if randomized experiments, or a meta-analysis of them, tested and "
+    "found every effect in `claim_text`. A model that fits the data, a comparison of methods or an "
+    "association in any part means `false`.\n"
     f"- `evidence_rating`: {EVIDENCE_RATING_SCALE}.\n"
     f"- {NO_DASHES_RULE} Copy `evidence_quote` exactly as printed.\n"
     "- Return STRICT JSON ONLY: `{\"combined_facts\": [...]}`."
@@ -1539,6 +1544,69 @@ def _rebuild_fact(
     )
 
 
+def _rebuild_combined_fact(fact: PaperFact, changes: dict[str, Any]) -> PaperFact | None:
+    """Apply changed fields to a fact that combines papers, with the rules for combined facts.
+
+    The quote stays: it was matched to one of the papers together with its page number.
+    """
+    raw = {**fact.model_dump(mode="json"), **changes}
+    claim_text = _clean_truncate(_strip_dangling_opener(str(raw["claim_text"])), 600)
+    if len(claim_text) < 20:
+        return None
+    design = _normalize_study_design(raw["study_design"])
+    key_caveat = _clean_truncate(str(raw["key_caveat"]), 420)
+    sample_size = _clean_truncate(str(raw["sample_size"]), 160)
+    updated: dict[str, Any] = {
+        "claim_text": claim_text,
+        "study_design": design,
+        "study_design_label": STUDY_DESIGN_LABELS.get(design, "Multi-Study Synthesis"),
+        "proves_causation": (
+            raw["proves_causation"] is True
+            and design in _CAUSAL_STUDY_DESIGNS
+            and fact.fact_status != "contested"
+            and not _is_non_causal_claim(claim_text, key_caveat)
+        ),
+        "evidence_rating": raw["evidence_rating"],
+        "sample_size": sample_size,
+        "methodology_summary": _clean_truncate(str(raw["methodology_summary"]), 520),
+        "key_caveat": key_caveat,
+        "plain_description": _ensure_distinct_plain_description(
+            str(raw["plain_description"]),
+            claim_text=claim_text,
+            framing=fact.framing,
+            study_design=design,
+            sample_size=sample_size,
+        ),
+    }
+    if fact.highlight_phrase not in claim_text:
+        updated["highlight_phrase"] = _pick_highlight_phrase(claim_text, fact.framing)
+    if claim_text != fact.claim_text and fact.falsifiability is not None:
+        updated["falsifiability"] = fact.falsifiability.model_copy(
+            update={"core_proposition": _clean_truncate(claim_text, 300)}
+        )
+    return PaperFact(**{**fact.model_dump(), **updated}).ensure_defaults()
+
+
+async def _call_fact_repair_llm(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    context_id: str,
+    settings: Settings,
+    model_factory: ModelProviderFactory,
+    http_client: httpx.AsyncClient | None,
+) -> dict[str, Any] | list[Any] | None:
+    return await _call_structured_json_llm(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        title_header="Paper Fact Repair",
+        context_id=context_id,
+        settings=settings,
+        model_factory=model_factory,
+        http_client=http_client,
+    )
+
+
 async def _verify_facts_against_evidence_docs(
     facts: list[PaperFact],
     *,
@@ -1765,10 +1833,8 @@ async def extract_and_verify_paper_facts(
             paper_text=_build_paper_excerpt(working_doc),
             settings=settings,
             decision_service=decision_service,
-            rewrite=lambda system_prompt, user_prompt: _call_structured_json_llm(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                title_header="Paper Fact Repair",
+            rewrite=functools.partial(
+                _call_fact_repair_llm,
                 context_id=working_doc.metadata.paper_id,
                 settings=settings,
                 model_factory=model_factory,
@@ -2373,9 +2439,8 @@ async def synthesize_cross_paper_facts(
 
     # Verify each combined fact against ALL contributing papers via Gemini Decision 2 using a bounded
     # total character budget (never attaching multiple large raw PDFs that exceed 262,144 tokens).
-    accepted: list[tuple[PaperFact, list[str]]] = []
-    intro_texts: list[str] = []
-    for candidate_fact, supersedes_ids in candidates:
+    evidence_per_fact: list[list[dict[str, Any]]] = []
+    for candidate_fact, _ in candidates:
         evidence_docs: list[dict[str, Any]] = []
         paper_ids_to_verify = list(
             dict.fromkeys(
@@ -2417,24 +2482,59 @@ async def synthesize_cross_paper_facts(
                     ev["pdf_bytes"] = candidate_pdf
             evidence_docs.append(ev)
 
-        verified_list = await _verify_facts_against_evidence_docs(
-            [candidate_fact],
+        evidence_per_fact.append(evidence_docs)
+
+    async def _repair_and_verify(
+        fact: PaperFact, evidence_docs: list[dict[str, Any]], paper_text: str
+    ) -> PaperFact:
+        [fact] = await repair_doubtful_facts(
+            [fact],
+            paper_text=paper_text,
+            settings=settings,
+            decision_service=decision_service,
+            rewrite=functools.partial(
+                _call_fact_repair_llm,
+                context_id=f"synthesis:{new_pid}",
+                settings=settings,
+                model_factory=model_factory,
+                http_client=http_client,
+            ),
+            rebuild=_rebuild_combined_fact,
+            paper_titles=[str(ev["title"]) for ev in evidence_docs],
+            wm=wm,
+        )
+        paper_ids = [*fact.supporting_paper_ids, *fact.contradicting_paper_ids]
+        verified = await _verify_facts_against_evidence_docs(
+            [fact],
             evidence_docs=evidence_docs,
-            context_label=f"synthesis:{'+'.join(paper_ids_to_verify[:3])}",
+            context_label=f"synthesis:{'+'.join(paper_ids[:3])}",
             decision_service=decision_service,
             wm=wm,
         )
-        final_fact = verified_list[0] if verified_list else candidate_fact
-        if final_fact.verification_status == "rejected":
-            continue
-        intro_text = "\n\n".join(f"# {ev['title']}\n{ev['text']}" for ev in evidence_docs)
-        intro_texts.append(intro_text)
-        accepted.append((final_fact, supersedes_ids))
+        return verified[0] if verified else fact
+
+    # In parallel, so several combined facts still fit the worker's read timeout.
+    paper_texts = [
+        "\n\n".join(f"# {ev['title']}\n{ev['text']}" for ev in docs) for docs in evidence_per_fact
+    ]
+    checked = await asyncio.gather(
+        *(
+            _repair_and_verify(fact, docs, text)
+            for (fact, _), docs, text in zip(
+                candidates, evidence_per_fact, paper_texts, strict=True
+            )
+        )
+    )
+    accepted: list[tuple[PaperFact, list[str]]] = []
+    intro_texts: list[str] = []
+    for final_fact, (_, supersedes_ids), text in zip(checked, candidates, paper_texts, strict=True):
+        if final_fact.verification_status != "rejected":
+            accepted.append((final_fact, supersedes_ids))
+            intro_texts.append(text)
 
     if not accepted:
         return result
 
-    # In parallel, so several combined facts still fit the worker's read timeout.
     with_intros = await asyncio.gather(
         *(
             add_checked_intros(

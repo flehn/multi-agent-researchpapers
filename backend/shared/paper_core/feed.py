@@ -190,7 +190,8 @@ STUDY_DESIGN_DEFINITIONS = (
     "summary of earlier work without pooling; "
     "real_world_experiment (Real-World Test) = a physical system, such as a robot, was tested outside "
     "a simulation; "
-    "mathematical_proof (Mathematical Proof) = the authors derive or prove it"
+    "mathematical_proof (Mathematical Proof) = the authors derive or prove it. "
+    "If a finding rests on several papers, use the type of the study behind its main result"
 )
 
 

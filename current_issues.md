@@ -172,15 +172,6 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** Paper `cc4233de8cd7` (42,457 characters) failed in 3 of 3 runs. OpenRouter answers with status 200 after 3 s, but no result arrives before the pipeline falls back to the direct Gemini API, which is over its spending cap. The run ended after 74 s.
 - **Next steps / hypotheses:** Unverified: the model reasons past the 60 s limit. Log the timeout, then try a lower reasoning effort or a retry.
 
-### ISS-20261222-combined-facts-not-repaired — Facts that combine papers skip the feedback loop and can claim cause and effect wrongly
-
-- **Severity:** P2
-- **Status:** open
-- **Area:** facts
-- **Found:** 2026-12-22, production check after deploying `ea7ced5`
-- **Symptoms & evidence:** Combined facts `10dfc168762b41` and `5785ffe84b864f` (paper `fa24690a9db3`) show "Shows cause & effect". The first only reports how well a fitted model matches behaviour, and one of its two sources is a review. `repair_doubtful_facts` runs only in `extract_and_verify_paper_facts`, not in the cross-paper synthesis, so study type, causation label and rating of combined facts are never checked.
-- **Next steps / hypotheses:** Run `repair_doubtful_facts` for combined facts with the text of all their papers, within the worker's 280 s limit.
-
 ### ISS-20261222-extract-button-timeout — The feed's Extract button shows an error although extraction succeeds
 
 - **Severity:** P3

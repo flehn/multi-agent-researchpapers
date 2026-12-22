@@ -796,7 +796,7 @@ def build_agents_overview(
                     if settings.enable_fact_repair and settings.enable_decision_model
                     else "ENABLE_FACT_REPAIR=false or ENABLE_DECISION_MODEL=false"
                 ),
-                description="Sends facts whose claim, study type, causation label, evidence rating, limits or method look wrong back to the writer once, with the objections.",
+                description="Sends facts whose claim, study type, causation label, evidence rating, limits or method look wrong back to the writer once, with the objections. Combined facts must also report on every paper they list.",
                 source="app.agents.fact_repair.repair_doubtful_facts",
             ),
             AgentToolSpec(

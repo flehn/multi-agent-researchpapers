@@ -9,7 +9,8 @@ from typing import Any
 import httpx
 import pytest
 from app.agents.decisions import GeminiDecisionService
-from app.agents.fact_extractor import extract_and_verify_paper_facts
+from app.agents.fact_extractor import _rebuild_combined_fact, extract_and_verify_paper_facts
+from app.agents.fact_repair import repair_doubtful_facts
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
 from paper_core.feed import PaperFact
@@ -176,3 +177,63 @@ async def test_a_wrong_claim_names_the_reason(monkeypatch: pytest.MonkeyPatch) -
     assert "The claim covers more than was tested." in models.rewrites[0]
     assert "wrong side" not in models.rewrites[0]
     assert fact.claim_text == FIXED
+
+
+@pytest.mark.parametrize("drops_paper", [False, True])
+@pytest.mark.asyncio
+async def test_combined_fact_is_corrected_but_keeps_every_paper(drops_paper: bool) -> None:
+    old = PaperFact(
+        paper_id="p1",
+        paper_title="Walking",
+        claim_text="Walking after dinner reduces blood sugar in a survey and in a small trial.",
+        highlight_phrase="reduces blood sugar in a survey and in a small trial",
+        supporting_paper_ids=["p1", "p2"],
+        study_design="causal_experiment",
+        proves_causation=True,
+        evidence_quote=QUOTE,
+        fact_status="updated",
+        version=3,
+    )
+    new_claim = "Walking after dinner was linked to lower blood sugar in a survey of 48 adults."
+    asked: list[dict[str, Any]] = []
+
+    async def _answer(*, state: list[str], questions: dict[str, Any], timeout_s: float) -> dict:
+        asked.append(questions)
+        repaired = new_claim in json.dumps(questions)
+        answers = {}
+        for key in questions:
+            bad = key.startswith("causation_label") and not repaired
+            good_yes = key.startswith(("unsupported", "reports_paper"))
+            if key == "reports_paper1_0" and repaired and drops_paper:
+                bad = True
+            answers[key] = {"noul": 0.95 if bad != good_yes else 0.02}
+        return answers
+
+    async def _rewrite(_system: str, _user: str) -> dict:
+        change = {"study_design": "correlational", "proves_causation": False}
+        return {"facts": [{"id": "0", "claim_text": new_claim, "evidence_quote": "x", **change}]}
+
+    [fact] = await repair_doubtful_facts(
+        [old],
+        paper_text=PAPER_TEXT,
+        settings=Settings(paper_store_backend="local"),
+        decision_service=SimpleNamespace(answer_questions=_answer),
+        rewrite=_rewrite,
+        rebuild=_rebuild_combined_fact,
+        paper_titles=["Walking", "A small trial"],
+    )
+    assert "A small trial" in asked[0]["reports_paper1_0"]["instructions"]
+    assert fact.proves_causation is False  # removed even when the new version is not kept
+    assert fact.claim_text == (old.claim_text if drops_paper else new_claim)
+    if not drops_paper:
+        assert fact.study_design_label == "Observational"
+        assert fact.highlight_phrase in fact.claim_text
+    assert (fact.fact_id, fact.version, fact.evidence_quote) == (old.fact_id, 3, QUOTE)
+    assert fact.supporting_paper_ids == ["p1", "p2"]
+
+
+@pytest.mark.asyncio
+async def test_text_that_would_be_cut_off_is_not_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    models = _Models({CLAIM: {"rating"}}, {"claim_text": FIXED + " And more detail." * 30})
+    fact, _ = await _run(monkeypatch, models)
+    assert fact.claim_text == CLAIM
