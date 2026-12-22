@@ -102,7 +102,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22, 424 facts from 101 papers checked against public full texts by two models
 - **Symptoms & evidence:** Both models called 17 facts wrong (13 of them stored as `verified`); on review 15 hold up, mostly a result for one model, dataset or animal stated for all, e.g. `691357f3fe634b`, `ae30514089124f`, `2fba6ed687f64f`. Both also rejected the design label on 93 facts, often real-robot experiments labelled `benchmark_simulation` and mathematical proofs labelled `theoretical_review`. The sample is mostly AI papers.
 - **Next steps / hypotheses:** Ask the verifier specifically about scope and conditions; add labels for real-world experiments and mathematical proofs.
-- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: added the labels `real_world_experiment` and `mathematical_proof`. The scope check of the exact claim is still open, and stored labels are unchanged.
+- **Update 2026-12-22:** Branch `claude/adoring-heisenberg-v13p01`, not deployed: added the labels `real_world_experiment` and `mathematical_proof`. The extraction prompt now asks for the exact scope, and a claim the checker finds wrong is marked `rejected`. Neither is tested with real models yet; stored facts are unchanged.
 
 ### ISS-20261222-chat-challenge-reviewer — Pending chat challenges have no reviewer yet
 - **Severity:** P3

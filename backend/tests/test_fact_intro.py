@@ -101,10 +101,13 @@ async def test_technical_wording_is_rewritten_and_dropped_if_it_stays() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wrong_claim_gets_no_opening_and_no_rewrite() -> None:
+async def test_wrong_claim_is_rejected_but_a_missing_passage_is_not() -> None:
     fact, models = await _run([GOOD], [{**ALL_CORRECT, "claim": "wrong", "problem": "Not there."}])
-    assert fact.simple_finding == ""
+    assert fact.simple_finding == "" and fact.verification_status == "rejected"
     assert len(models.writer_prompts) == 1
+
+    fact, _ = await _run([GOOD], [{**ALL_CORRECT, "claim": "not_found"}])
+    assert fact.simple_finding == "" and fact.verification_status == "unverified"
 
 
 @pytest.mark.asyncio
