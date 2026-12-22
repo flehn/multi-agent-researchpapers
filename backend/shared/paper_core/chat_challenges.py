@@ -49,8 +49,9 @@ class ChatFactChallenge(BaseModel):
     challenge_version: int
     verdict: ChatChallengeVerdict
     summary: str
-    # The corrected claim wording or label the reviewer should consider.
-    proposed_change: str = Field(min_length=1)
+    # The corrected claim wording or label the reviewer should consider. The tool requires it;
+    # it is empty only on the first production records, saved before this field existed.
+    proposed_change: str = ""
     evidence: list[ChatChallengeEvidence] = Field(min_length=1)
     user_id: str
     session_id: str

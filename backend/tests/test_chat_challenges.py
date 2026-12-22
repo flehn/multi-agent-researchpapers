@@ -213,3 +213,26 @@ def test_tool_is_only_attached_for_a_challenged_fact(tmp_path: Path) -> None:
 
     assert "submit_fact_challenge" in prompt("fact-1")
     assert "submit_fact_challenge" not in prompt(None)
+
+
+def test_records_saved_before_proposed_change_existed_still_load(tmp_path: Path) -> None:
+    store, _ = _store(tmp_path)
+    old = {
+        "challenge_id": "c1",
+        "fact_id": "fact-1",
+        "paper_id": "paper-1",
+        "claim_text": "Claim",
+        "fact_version": 1,
+        "challenge_version": 1,
+        "verdict": "nuanced",
+        "summary": "Too broad.",
+        "evidence": [{"kind": "wrong_label", "explanation": "x", "paper_id": "paper-1"}],
+        "user_id": "a",
+        "session_id": "s",
+        "status": "pending",
+        "created_at_ms": 1,
+    }
+    folder = tmp_path / "facts" / "chat_challenges"
+    folder.mkdir()
+    (folder / "c1.json").write_text(json.dumps(old), encoding="utf-8")
+    assert store.list_pending_chat_challenges()[0].proposed_change == ""
