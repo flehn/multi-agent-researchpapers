@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from paper_core.card_text import NO_DASHES_RULE
-from paper_core.feed import STUDY_DESIGN_LABELS, PaperFact
+from paper_core.feed import STUDY_DESIGN_DEFINITIONS, STUDY_DESIGN_LABELS, PaperFact
 
 from app.agents.fact_intro_check import (
     MAX_CLAIM_RISK_FOR_OPENING,
@@ -35,7 +35,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger("app.fact_repair")
 
 CHECK_TIMEOUT_SECONDS = 20.0
-# Not tuned yet: "more likely than not". Tune on judged facts before relying on the counts.
+# Set on 104 judged fact versions from 20 papers. Study type and rating need a higher cutoff (below),
+# because the checker objects to them too easily.
 DETAIL_FLAG_ABOVE = 0.5
 
 EVIDENCE_RATING_SCALE = (
@@ -56,7 +57,7 @@ Look up the passage behind each fact and check every objection against the paper
 
 Fields:
 - "claim_text": 1-2 plain sentences that stand on their own.
-- "study_design": how THIS finding was produced, one of {", ".join(STUDY_DESIGN_LABELS)}.
+- "study_design": how THIS finding was produced. {STUDY_DESIGN_DEFINITIONS}.
 - "proves_causation": true only for a positive, statistically tested effect from a randomized experiment, a meta-analysis of randomized trials or a strong quasi-experiment.
 - "evidence_rating": {EVIDENCE_RATING_SCALE}.
 - "sample_size", "methodology_summary", "key_caveat" (the most important limits), "plain_description" (why it matters; no result or benefit the paper does not support).
@@ -92,6 +93,7 @@ class _DetailQuestion:
     problem: str
     fine: str
     feedback: str
+    flag_above: float = DETAIL_FLAG_ABOVE
 
 
 _DETAILS: dict[str, _DetailQuestion] = {
@@ -114,16 +116,16 @@ _DETAILS: dict[str, _DetailQuestion] = {
     "study_type": _DetailQuestion(
         lambda f: f'The study type for this finding is given as "{STUDY_DESIGN_LABELS.get(f.study_design, f.study_design)}". Is that wrong?',
         "The finding was produced in a clearly different way.",
-        "It fits how this finding was produced, or is the closest of these: "
-        + ", ".join(STUDY_DESIGN_LABELS.values())
-        + ".",
+        f"It fits how this finding was produced, or is the closest of these: {STUDY_DESIGN_DEFINITIONS}.",
         "The study type does not fit how this finding was produced.",
+        flag_above=0.8,
     ),
     "rating": _DetailQuestion(
         lambda f: f"The evidence for this finding is rated {f.evidence_rating} of 5. Scale: {EVIDENCE_RATING_SCALE}. Is the rating too high?",
         "The study is smaller, less controlled or less certain than the rating says.",
         "The rating fits the scale or is too low.",
         "The evidence rating is too high for this study. Apply the scale again.",
+        flag_above=0.6,
     ),
     "limits": _DetailQuestion(
         lambda f: f'Does this limitation say something false, or miss the main limit of the finding? Limitation: "{f.key_caveat}"',
@@ -189,7 +191,7 @@ def _verdict(answers: dict[str, Any], index: int, fact: PaperFact) -> _Verdict:
     flags += [
         name
         for name, detail in _DETAILS.items()
-        if detail.ask(fact) and noul(answers[f"{name}_{index}"]) > DETAIL_FLAG_ABOVE
+        if detail.ask(fact) and noul(answers[f"{name}_{index}"]) > detail.flag_above
     ]
     return _Verdict(claim_risk=risk, flags=tuple(flags))
 

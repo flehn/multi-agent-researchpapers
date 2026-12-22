@@ -161,7 +161,7 @@ _DOMAIN_ALIASES: dict[str, FeedDomain] = {
 
 STUDY_DESIGN_LABELS: dict[str, str] = {
     "meta_analysis": "Meta-Analysis",
-    "causal_experiment": "Randomized Trial",
+    "causal_experiment": "Controlled Experiment",
     "quasi_experimental": "Quasi-Experimental",
     "correlational": "Observational",
     "benchmark_simulation": "Benchmark / Simulation",
@@ -170,6 +170,28 @@ STUDY_DESIGN_LABELS: dict[str, str] = {
     "real_world_experiment": "Real-World Test",
     "mathematical_proof": "Mathematical Proof",
 }
+
+
+# Shared by the writer and the checker of facts, so both mean the same by each study type.
+STUDY_DESIGN_DEFINITIONS = (
+    "meta_analysis (Meta-Analysis) = results of several studies are pooled, or a systematic review "
+    "compares them, for this finding; not a model that only uses such results as input; "
+    "causal_experiment (Controlled Experiment) = the researchers set the conditions and compared "
+    "them, for example a randomized trial or a lab or brain-scan test in which the same people do "
+    "every task; "
+    "quasi_experimental (Quasi-Experimental) = conditions differed, but not by the researchers' "
+    "assignment, such as before and after a new law; "
+    "correlational (Observational) = groups, habits or measurements were only observed, including "
+    "surveys and estimates modelled from such data; "
+    "benchmark_simulation (Benchmark / Simulation) = software or a model was tested on datasets, "
+    "standard tests or simulated data; "
+    "qualitative_case_study (Case Study) = a few cases, systems or interviews were examined in depth; "
+    "theoretical_review (Review / Theory) = an argument, a proposed method without a test, or a "
+    "summary of earlier work without pooling; "
+    "real_world_experiment (Real-World Test) = a physical system, such as a robot, was tested outside "
+    "a simulation; "
+    "mathematical_proof (Mathematical Proof) = the authors derive or prove it"
+)
 
 
 def normalize_domain_slug(raw: str | None) -> FeedDomain | None:

@@ -462,7 +462,7 @@ pub fn extract_topics_from_paper(paper: &Value) -> Vec<String> {
 fn study_design_label(design: &str) -> &'static str {
     match design {
         "meta_analysis" => "Meta-Analysis",
-        "causal_experiment" => "Randomized Trial",
+        "causal_experiment" => "Controlled Experiment",
         "quasi_experimental" => "Quasi-Experimental",
         "correlational" => "Observational",
         "benchmark_simulation" => "Benchmark / Simulation",

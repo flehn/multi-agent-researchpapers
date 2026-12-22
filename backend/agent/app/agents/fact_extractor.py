@@ -28,6 +28,7 @@ from typing import Any
 import httpx
 from paper_core.card_text import NO_DASHES_RULE
 from paper_core.feed import (
+    STUDY_DESIGN_DEFINITIONS,
     STUDY_DESIGN_LABELS,
     FactGlossaryTerm,
     FactStore,
@@ -609,10 +610,7 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "(including secondary sleep/symptom scales). Keep `key_caveat` 100% faithful to the paper—never "
     "attribute an overall group mean to a subgroup (such as responders) unless the paper explicitly reports it.\n"
     "- Choose `study_design` for how THIS finding was produced, not for the paper as a whole: "
-    "`real_world_experiment` for tests on physical systems such as real robots, `benchmark_simulation` only "
-    "for datasets, standardized tests, or simulators, `mathematical_proof` for results the authors derive or "
-    "prove, `theoretical_review` only for reviews of existing work or conceptual arguments, and "
-    "`causal_experiment` only when participants, animals, or samples were assigned to conditions.\n"
+    f"{STUDY_DESIGN_DEFINITIONS}.\n"
     "- Set `proves_causation` to `true` ONLY for positive, statistically tested causal treatment effects "
     "from randomized controlled experiments, causal meta-analyses of randomized trials, or strong "
     "quasi-experimental designs—NEVER `true` for observational/survey studies, benchmark evaluations, "

@@ -125,7 +125,7 @@ def build_submit_fact_challenge_tool(*, fact_store: FactStore, fact_id: str) -> 
                 (credible conflicting evidence) or "weakened" (overturned by stronger evidence).
             summary: 1-3 plain sentences saying what is wrong.
             proposed_change: The exact wrong wording or label and its replacement, for example
-                "Study design: Randomized Trial -> Computational model".
+                "Study design: Controlled Experiment -> Computational model".
             evidence: 1-6 items from this chat's tool results. Each item:
                 {"kind": "direct_contradiction|methodological_critique|scope_boundary|
                 different_outcome|newer_consensus|wrong_label", "explanation": "why it challenges
