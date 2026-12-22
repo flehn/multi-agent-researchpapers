@@ -30,6 +30,7 @@ from difflib import SequenceMatcher
 from typing import Any
 
 import httpx
+from paper_core.card_text import NO_DASHES_RULE, without_em_dashes
 from paper_core.feed import (
     ChallengeCheckLog,
     ChallengeScope,
@@ -117,7 +118,8 @@ FACT_CHALLENGE_ADJUDICATION_SYSTEM_PROMPT = (
     "`contested`, or `weakened`, write 1–2 crisp, balanced everyday sentences synthesizing BOTH sides "
     "(e.g., '~1.6 g/kg/day is a solid practical floor rather than a proven hard ceiling; larger spline "
     "models and athlete/deficit studies suggest smaller but nonzero benefits at higher intakes').\n"
-    "7. Return STRICT JSON ONLY — no prose or markdown fences outside JSON."
+    f"7. {NO_DASHES_RULE}\n"
+    "8. Return STRICT JSON ONLY, no prose or markdown fences outside JSON."
 )
 
 
@@ -1212,7 +1214,7 @@ async def challenge_single_fact(
             "challenge_scope": next_scope,
             "challenge_version": next_challenge_version,
             "challenges": merged_challenges,
-            "reconciled_takeaway": reconciled_takeaway,
+            "reconciled_takeaway": without_em_dashes(reconciled_takeaway),
             "last_challenged_at_ms": now_ms,
             "next_challenge_after_ms": next_due_ms,
             "status_changed_at_ms": now_ms if status_changed else fact.status_changed_at_ms,

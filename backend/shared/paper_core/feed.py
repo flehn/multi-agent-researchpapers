@@ -27,6 +27,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from pydantic import BaseModel, Field, PrivateAttr, computed_field, field_validator
 
+from paper_core.card_text import CardText
 from paper_core.chat_challenges import ChatFactChallenge
 from paper_core.models import (
     CausalStrength,
@@ -693,7 +694,7 @@ class FactGlossaryTerm(BaseModel):
     """Plain-English explanation of a technical/scientific term referenced in a PaperFact."""
 
     term: str
-    plain_meaning: str
+    plain_meaning: CardText
 
 
 _STUDY_METHOD_GLOSSARY: tuple[tuple[tuple[str, ...], str, str], ...] = (
@@ -1003,8 +1004,8 @@ class FactChallengeEntry(BaseModel):
     sample_size: str = ""
     is_preprint: bool = False
     open_access_url: str = ""
-    why_it_challenges: str = ""
-    why_they_differ: str = ""
+    why_it_challenges: CardText = ""
+    why_they_differ: CardText = ""
     relative_strength: RelativeStrength = "comparable"
     evidence_snippet: str = ""
     grounding_probability: float = 0.0
@@ -1046,15 +1047,15 @@ class PaperFact(BaseModel):
     fact_id: str = Field(default_factory=lambda: uuid.uuid4().hex[:14])
     paper_id: str
     paper_title: str
-    framing: str = ""
-    claim_text: str
-    highlight_phrase: str = ""
+    framing: CardText = ""
+    claim_text: CardText
+    highlight_phrase: CardText = ""
     # Plain opening, set only after a model checked all three texts against the paper (fact_intro.py).
-    intro_question: str = ""
-    intro_background: str = ""
-    simple_finding: str = ""
-    plain_description: str = ""
-    methodology_summary: str = ""
+    intro_question: CardText = ""
+    intro_background: CardText = ""
+    simple_finding: CardText = ""
+    plain_description: CardText = ""
+    methodology_summary: CardText = ""
     glossary: list[FactGlossaryTerm] = Field(default_factory=list)
     citation_short: str = ""
     supporting_paper_ids: list[str] = Field(default_factory=list)
@@ -1063,8 +1064,8 @@ class PaperFact(BaseModel):
     study_design_label: str = ""
     evidence_rating: int = Field(default=3, ge=1, le=5)
     proves_causation: bool = False
-    sample_size: str = ""
-    key_caveat: str = ""
+    sample_size: CardText = ""
+    key_caveat: CardText = ""
     evidence_quote: str = ""
     citation_pages: list[int] = Field(default_factory=list)
     topics: list[str] = Field(default_factory=list)
@@ -1080,7 +1081,7 @@ class PaperFact(BaseModel):
     supersedes_fact_id: str | None = None
     superseded_by_fact_id: str | None = None
     contradicting_paper_ids: list[str] = Field(default_factory=list)
-    revision_note: str = ""
+    revision_note: CardText = ""
     # 5-stage + temporal adversarial challenge fields (all optional/defaulted for backward compatibility)
     falsifiability: FalsifiabilityFrame | None = None
     source_doi: str = ""
@@ -1089,7 +1090,7 @@ class PaperFact(BaseModel):
     challenge_scope: ChallengeScope = "none"
     challenge_version: int = Field(default=0, ge=0)
     challenges: list[FactChallengeEntry] = Field(default_factory=list)
-    reconciled_takeaway: str = ""
+    reconciled_takeaway: CardText = ""
     last_challenged_at_ms: int | None = None
     next_challenge_after_ms: int | None = None
     status_changed_at_ms: int | None = None

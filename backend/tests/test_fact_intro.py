@@ -276,3 +276,10 @@ async def test_claim_check_reads_the_same_text_as_the_extractor(
 def test_study_design_labels(raw: str, expected: str) -> None:
     assert _normalize_study_design(raw) == expected
     assert expected in STUDY_DESIGN_LABELS
+
+
+@pytest.mark.asyncio
+async def test_opening_has_no_em_dashes() -> None:
+    dashed = {**GOOD, "background": GOOD["background"].rstrip(".") + " — people often ask."}
+    fact, _ = await _run([dashed], [set()])
+    assert fact.intro_background.endswith(", people often ask.")

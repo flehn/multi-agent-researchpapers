@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import httpx
+from paper_core.card_text import without_em_dashes
 from paper_core.feed import PaperFact
 
 from app.agents.decisions import DecisionService
@@ -68,6 +69,7 @@ The reader left school at 16 and must understand every word. Write the way a goo
 - Describe things by what they do instead of naming them: "an AI program that reads text one word at a time", not "a state-space model"; "a test with school maths questions", not "GSM8K"; "a robot-control program", not "Octo". Say "AI program", "brain scans", "people with diabetes".
 - No acronyms, model names, benchmark names, statistics terms, method names or brain areas. If the fact makes no sense without one name, put it in the background and explain it there in everyday words.
 - Plain is not vague. Never use an empty phrase such as "some text", "certain tests", "other methods" or "the sharing part". Say what kind it is: "web pages and books", "school maths tests", "methods that repeat the same step".
+- Never use an em dash ("—"), or " - " in its place. Use a comma, a colon or a new sentence.
 - Say "no clear link was found" instead of "not significantly linked".
 - A description may be general, but the scope may not: "one AI program", "on two maths tests", "in a simulated kitchen" are plain and exact.
 - If a detail is too technical to say plainly, leave it out only when leaving it out does not change the meaning. The exact claim is shown below your text."""
@@ -122,7 +124,7 @@ def _by_id(payload: dict[str, Any], key: str) -> dict[str, dict[str, Any]]:
 
 
 def _clean_draft(item: dict[str, Any]) -> dict[str, str]:
-    return {key: " ".join(str(item.get(key) or "").split()) for key in _TEXT_KEYS}
+    return {key: without_em_dashes(" ".join(str(item.get(key) or "").split())) for key in _TEXT_KEYS}
 
 
 def _format_problem(draft: dict[str, str], source_text: str) -> str:

@@ -26,6 +26,7 @@ import re
 from typing import Any
 
 import httpx
+from paper_core.card_text import NO_DASHES_RULE
 from paper_core.feed import (
     STUDY_DESIGN_LABELS,
     FactGlossaryTerm,
@@ -631,6 +632,7 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "physics, materials, chemistry, and engineering; `\"climate\"` for climate, ecology, and energy; `\"economics\"` "
     "for economics, policy, and social sciences; `\"other\"` only if none fit. Include 2 domains only when the "
     "finding genuinely spans two fields (e.g., `[\"ai\", \"neuroscience\"]` for LLMs decoding fMRI).\n"
+    f"- {NO_DASHES_RULE} Copy `evidence_quote` exactly as printed.\n"
     "- Return STRICT JSON ONLY (an object with keys `paper_analysis` and `facts` containing a list of 2–5 objects), "
     "with no markdown or prose outside JSON."
 )
@@ -679,6 +681,7 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "narrows, or challenges compared with the earlier paper(s).\n"
     "- `domains`: 1–2 canonical broad domain slugs chosen STRICTLY from `[\"ai\", \"neuroscience\", \"nutrition\", "
     "\"medicine\", \"psychology\", \"biology\", \"physics\", \"climate\", \"economics\", \"other\"]`.\n"
+    f"- {NO_DASHES_RULE} Copy `evidence_quote` exactly as printed.\n"
     "- Return STRICT JSON ONLY: `{\"combined_facts\": [...]}`."
 )
 
