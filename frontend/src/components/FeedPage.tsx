@@ -1,3 +1,5 @@
+import { factIntro } from "../lib/factIntro";
+import { FactIntroBody } from "./FactIntro";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BackfillFactsResult,
@@ -294,6 +296,9 @@ function matchesFactLocally(fact: FeedFactCard, query: string): boolean {
     fact.claim_text,
     fact.highlight_phrase ?? "",
     fact.framing ?? "",
+    fact.intro_question ?? "",
+    fact.intro_background ?? "",
+    fact.simple_finding ?? "",
     fact.plain_description ?? "",
     fact.methodology_summary ?? "",
     fact.revision_note ?? "",
@@ -865,6 +870,7 @@ export function FeedPage({
                 const quoteOpen = Boolean(expandedQuotes[fact.fact_id]);
                 const challengesOpen = Boolean(expandedChallenges[fact.fact_id]);
 
+                const intro = factIntro(fact);
                 const plainDesc = (fact.plain_description ?? "").trim();
                 const showSummary =
                   plainDesc !== "" &&
@@ -898,6 +904,26 @@ export function FeedPage({
                   methodologySummary !== "" ||
                   evidenceQuote !== "" ||
                   challenges.length > 0;
+
+                const whySection = showSummary && (
+                  <section className="simple-feed-why">
+                    <span className="simple-feed-label">Why it matters</span>
+                    <p className="simple-feed-summary">{plainDesc}</p>
+                  </section>
+                );
+                const termsSection = terms.length > 0 && (
+                  <section className="simple-feed-terms">
+                    <span className="simple-feed-label">Key terms</span>
+                    <dl className="simple-feed-terms-list">
+                      {terms.map((g, idx) => (
+                        <div key={`${g.term}-${idx}`} className="simple-feed-term-row">
+                          <dt>{g.term}</dt>
+                          <dd>{g.plain_meaning}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </section>
+                );
 
                 return (
                   <article key={fact.fact_id} className="simple-feed-card">
@@ -961,7 +987,9 @@ export function FeedPage({
                     </div>
 
                     <div className="simple-feed-headline-block">
-                      {framingKicker && <p className="simple-feed-framing">{framingKicker}</p>}
+                      {!intro && framingKicker && (
+                        <p className="simple-feed-framing">{framingKicker}</p>
+                      )}
                       <h3 className="simple-feed-claim">
                         <a
                           href={`/facts/${encodeURIComponent(fact.fact_id)}`}
@@ -974,17 +1002,14 @@ export function FeedPage({
                             onOpenFact(fact.fact_id);
                           }}
                         >
-                          {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+                          {intro
+                            ? intro.question
+                            : renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
                         </a>
                       </h3>
                     </div>
 
-                    {showSummary && (
-                      <section className="simple-feed-why">
-                        <span className="simple-feed-label">Why it matters</span>
-                        <p className="simple-feed-summary">{plainDesc}</p>
-                      </section>
-                    )}
+                    {intro ? <FactIntroBody intro={intro} /> : whySection}
 
                     {reconciledTakeaway && (
                       <section className="simple-feed-reconciled">
@@ -1007,18 +1032,20 @@ export function FeedPage({
                       </section>
                     )}
 
-                    {terms.length > 0 && (
-                      <section className="simple-feed-terms">
-                        <span className="simple-feed-label">Key terms</span>
-                        <dl className="simple-feed-terms-list">
-                          {terms.map((g, idx) => (
-                            <div key={`${g.term}-${idx}`} className="simple-feed-term-row">
-                              <dt>{g.term}</dt>
-                              <dd>{g.plain_meaning}</dd>
-                            </div>
-                          ))}
-                        </dl>
-                      </section>
+                    {!intro && termsSection}
+
+                    {intro && (
+                      <details className="simple-feed-more">
+                        <summary>Exact finding and key terms</summary>
+                        <div className="simple-feed-more-body">
+                          {framingKicker && <p className="simple-feed-framing">{framingKicker}</p>}
+                          <p className="simple-feed-exact">
+                            {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+                          </p>
+                          {whySection}
+                          {termsSection}
+                        </div>
+                      </details>
                     )}
 
                     {hasMetaRow && (

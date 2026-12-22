@@ -14,7 +14,9 @@ export type CausalStrength =
   | "meta_analysis"
   | "benchmark_simulation"
   | "qualitative_case_study"
-  | "theoretical_review";
+  | "theoretical_review"
+  | "real_world_experiment"
+  | "mathematical_proof";
 
 export type SampleAdequacy = "large" | "moderate" | "small" | "not_applicable";
 
@@ -302,6 +304,9 @@ export interface FeedFactCard {
   framing: string;
   claim_text: string;
   highlight_phrase: string;
+  intro_question?: string;
+  intro_background?: string;
+  simple_finding?: string;
   plain_description?: string;
   methodology_summary?: string;
   glossary?: FactGlossaryTerm[];

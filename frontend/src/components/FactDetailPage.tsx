@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+import { factIntro } from "../lib/factIntro";
+import { FactIntroBody } from "./FactIntro";
 import {
   ChallengeType,
   FactChallengeEntry,
@@ -330,6 +332,7 @@ export function FactDetailPage({
   const evidenceQuote = (fact.evidence_quote ?? "").trim();
   const sampleSize = (fact.sample_size ?? "").trim();
   const framing = (fact.framing ?? "").trim();
+  const intro = factIntro(fact);
   const glossary = (fact.glossary ?? []).filter((g) => g.term?.trim() && g.plain_meaning?.trim());
   const topics = (fact.topics ?? []).filter((t) => t.trim());
   const firstPage = fact.citation_pages?.[0];
@@ -421,11 +424,26 @@ export function FactDetailPage({
           </div>
 
           <div className="simple-feed-headline-block">
-            {framing && <p className="simple-feed-framing">{framing}</p>}
+            {!intro && framing && <p className="simple-feed-framing">{framing}</p>}
             <h1 className="simple-feed-claim fact-detail-claim">
-              {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+              {intro
+                ? intro.question
+                : renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
             </h1>
           </div>
+
+          {intro && (
+            <>
+              <FactIntroBody intro={intro} />
+              <section>
+                <span className="simple-feed-label">Exact finding</span>
+                {framing && <p className="simple-feed-framing">{framing}</p>}
+                <p className="simple-feed-exact">
+                  {renderHighlightedClaim(fact.claim_text, fact.highlight_phrase)}
+                </p>
+              </section>
+            </>
+          )}
 
           {plainDesc && (
             <section className="simple-feed-why">
