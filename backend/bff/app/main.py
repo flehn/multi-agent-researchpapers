@@ -143,6 +143,13 @@ class BffInvocationRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class BffFollowUpRequest(BaseModel):
+    # Must be the running session's exact AgentCore id: padding a short one starts a new session.
+    session_id: str = Field(..., min_length=33, max_length=256)
+    follow_up_id: str = Field(..., min_length=1, max_length=64)
+    prompt: str = Field(..., max_length=32000)
+
+
 class BffPaperLinkRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=2048)
     title: str | None = Field(default=None, max_length=300)
@@ -1026,6 +1033,30 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    @app.post("/api/invocations/follow-up")
+    @app.post("/invocations/follow-up")
+    def add_follow_up(
+        payload: BffFollowUpRequest,
+        authorization: str | None = Header(default=None),
+        x_origin_verify: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        """Hand a message to the answer that is still running in this user's chat session."""
+        user = _authenticate(authorization, x_origin_verify)
+        prompt = payload.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail="prompt is required.")
+        resp = _invoke_runtime(
+            {
+                "action": "add_follow_up",
+                "prompt": prompt,
+                "follow_up_id": payload.follow_up_id,
+                "user_id": user.user_id,
+                "session_id": payload.session_id,
+            },
+            session_id=payload.session_id,
+        )
+        return {"accepted": resp.get("follow_up_accepted") is True}
 
     @app.post("/api/invocations/stream")
     @app.post("/invocations/stream")
