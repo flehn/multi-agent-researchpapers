@@ -180,3 +180,11 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-22, production check after deploying `ea7ced5`
 - **Symptoms & evidence:** `POST /api/feed/backfill` for one paper returned 504 after 61 s; CloudFront's origin read timeout is 60 s (`infra/stacks/edge_stack.py`). The agent finished after 71 s and saved all facts. Not checked: how often this happened before the deploy. The feedback loop took 6 s of this run.
 - **Next steps / hypotheses:** Enqueue `extract_facts` through SQS and return at once.
+
+### ISS-20261222-stored-combined-fact-repeats — The library still holds repeated and loosely combined facts from before the new checks
+- **Severity:** P3
+- **Status:** open
+- **Area:** facts
+- **Found:** 2026-12-22 (in a copy of the live facts)
+- **Symptoms & evidence:** 85 groups of papers have more than one current combined fact, some nearly word for word ("Anchoring and availability bias are repeatedly among the most reported biases..." appears three times). New facts are checked (`backend/agent/app/agents/fact_matching.py`), stored ones are not. Two papers processed at the same moment can also still write the same combined fact, because neither sees the other's.
+- **Next steps / hypotheses:** Run `find_repeats` and `find_loose_lists` over the stored combined facts and mark hits as superseded, after a backup and the owner's approval.

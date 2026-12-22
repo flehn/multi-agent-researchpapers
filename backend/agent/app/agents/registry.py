@@ -874,7 +874,16 @@ def build_agents_overview(
                 name="hybrid_cross_paper_retrieval",
                 category="pipeline",
                 description="Hybrid dense and sparse search across other library papers to surface related facts and passages.",
-                source="app.agents.fact_extractor.synthesize_cross_paper_facts",
+                source="app.agents.fact_matching.find_related_evidence",
+            ),
+            AgentToolSpec(
+                name="check_combined_facts",
+                category="control_plane",
+                enabled=settings.enable_decision_model,
+                disabled_reason="" if settings.enable_decision_model else "ENABLE_DECISION_MODEL=false",
+                delegates_to_agent="decision_model",
+                description="Scores which facts address the same question, and drops combined facts that are loose lists, repeats, or not backed by each paper on its own.",
+                source="app.agents.fact_matching",
             ),
             AgentToolSpec(
                 name="verify_answer_claims",

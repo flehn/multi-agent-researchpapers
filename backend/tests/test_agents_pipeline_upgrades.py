@@ -26,11 +26,11 @@ from app.agents.download_agent import run_paper_download_agent
 from app.agents.fact_extractor import (
     _clean_truncate,
     _coerce_candidate_facts,
-    _retrieve_similar_other_paper_content,
     _validate_and_ground_evidence_quote,
     extract_and_verify_paper_facts,
     synthesize_cross_paper_facts,
 )
+from app.agents.fact_matching import find_related_evidence
 from app.agents.image_agent import build_generate_image_tool
 from app.agents.models import ModelProviderFactory
 from app.agents.orchestrator import AgentSystemFactory
@@ -288,16 +288,16 @@ async def test_fact_extractor_hit_content_fix_paper_scoped_lookup_and_verificati
         verification_status="verified",
     ).ensure_defaults()
 
-    related_facts, related_passages, other_ids = await _retrieve_similar_other_paper_content(
-        new_doc=doc_new,
+    related = await find_related_evidence(
+        new_paper_id="paper-new",
         new_facts=[new_fact],
         paper_store=_FakePaperStore(),
         fact_store=fact_store,
+        decision_service=None,
     )
-    assert "paper-old" in other_ids
-    assert any(f.fact_id == "old-fact-450" for f in related_facts)
-    assert len(related_passages) == 1
-    assert "Compound scaling improves ImageNet accuracy" in related_passages[0]["text"]
+    assert related.paper_ids == {"paper-old"}
+    assert [f.fact_id for f in related.facts] == ["old-fact-450"]
+    assert "Compound scaling improves ImageNet accuracy" in related.passages[0]["text"]
 
     # Also verify FactVerification trace event & real quote fallback in synthesize_cross_paper_facts
     class _FakeDecisionService:

@@ -17,6 +17,7 @@ from app.agents.fact_extractor import (
     extract_and_verify_paper_facts,
     synthesize_cross_paper_facts,
 )
+from app.agents.fact_matching import RelatedEvidence
 from app.agents.models import ModelProviderFactory
 from app.agents.orchestrator import AgentSystemFactory
 from app.config import Settings
@@ -768,7 +769,6 @@ async def test_plain_english_4_subsections_and_cross_paper_synthesis(
                     ],
                     "supporting_paper_ids": ["nutr-002", "nutr-001"],
                     "contradicting_paper_ids": [],
-                    "supersedes_fact_ids": ["f-nutr-1"],
                     "revision_note": "Smith et al. (2024) extends earlier single-meal lab trials into a 4-week real-world trial.",
                     "study_design": "meta_analysis",
                     "evidence_rating": 5,
@@ -790,6 +790,18 @@ async def test_plain_english_4_subsections_and_cross_paper_synthesis(
 
     verifier.verify_claims_list = _recording_verify  # type: ignore[method-assign]
 
+    async def _answer(
+        *, state: list[str], questions: dict[str, Any], timeout_s: float
+    ) -> dict[str, Any]:
+        # The combined fact includes the older paper's finding, but not every detail of the new one.
+        def _yes(name: str, text: str) -> bool:
+            told = "STATEMENT A" in text and f1.claim_text in text.split("STATEMENT B")[1]
+            good = any(part in text for part in ("same specific question", "one and the same", "own data"))
+            return told or good or name.startswith(("unsupported", "reports_paper"))
+
+        return {k: {"noul": 0.9 if _yes(k, q["instructions"]) else 0.05} for k, q in questions.items()}
+
+    verifier.answer_questions = _answer  # type: ignore[attr-defined]
     synth = await synthesize_cross_paper_facts(
         new_doc=doc2,
         new_facts=[f2],
@@ -1323,7 +1335,6 @@ async def test_fact_quality_guards_truncation_glossary_pruning_and_synthesis_cap
                     "glossary": [{"term": "UnusedAcronymXYZ", "plain_meaning": "Should be pruned."}],
                     "supporting_paper_ids": ["cap-b", "cap-a"],
                     "contradicting_paper_ids": [],
-                    "supersedes_fact_ids": [],
                     "revision_note": "Second trial confirmed the earlier blood sugar finding.",
                     "study_design": "causal_experiment",
                     "proves_causation": True,
@@ -1835,7 +1846,6 @@ async def test_single_and_combined_fact_guards_causation_disjoint_ids_and_quote_
                     "proves_causation": True,
                     "supporting_paper_ids": ["rct-b", "rct-a"],
                     "contradicting_paper_ids": ["rct-a"],
-                    "supersedes_fact_ids": [saved_a.fact_id],
                     "revision_note": "The pilot challenges the larger trial's null mood finding.",
                     "evidence_quote": saved_b.evidence_quote,
                     "topics": ["Mood", "Sleep Quality"],
@@ -1847,11 +1857,11 @@ async def test_single_and_combined_fact_guards_causation_disjoint_ids_and_quote_
     async def _fake_synth_llm(*args: Any, **kwargs: Any) -> dict[str, Any]:
         return json.loads(synth_payload)
 
-    async def _fake_retrieve(*args: Any, **kwargs: Any) -> tuple[list[PaperFact], list[dict[str, Any]], set[str]]:
-        return [saved_a], [], {"rct-a"}
+    async def _fake_related(*args: Any, **kwargs: Any) -> RelatedEvidence:
+        return RelatedEvidence(facts=[saved_a])
 
     monkeypatch.setattr("app.agents.fact_extractor._call_structured_json_llm", _fake_synth_llm)
-    monkeypatch.setattr("app.agents.fact_extractor._retrieve_similar_other_paper_content", _fake_retrieve)
+    monkeypatch.setattr("app.agents.fact_extractor.find_related_evidence", _fake_related)
 
     synth = await synthesize_cross_paper_facts(
         new_doc=doc_b,

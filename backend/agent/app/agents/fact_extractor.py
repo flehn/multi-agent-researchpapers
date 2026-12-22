@@ -50,6 +50,15 @@ from pydantic import BaseModel, Field
 
 from app.agents.decisions import ClaimVerificationSummary, DecisionService
 from app.agents.fact_intro import add_checked_intros
+from app.agents.fact_matching import (
+    all_papers,
+    find_loose_lists,
+    find_related_evidence,
+    find_repeats,
+    find_replaced,
+    find_source_problem,
+    is_current,
+)
 from app.agents.fact_repair import EVIDENCE_RATING_SCALE, repair_doubtful_facts
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
@@ -654,6 +663,10 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "(explain both sides clearly and note why they may differ, such as study design or population).\n"
     "- Do NOT force a merge if the papers merely share broad keywords or cover different sub-questions. "
     "If no genuinely useful combination exists, return `{\"combined_facts\": []}`.\n"
+    "- Each combined fact answers ONE question with ONE comparison. Take from each paper only the result "
+    "that belongs to it, and leave out all other results, even if they are interesting.\n"
+    "- Combine only independent evidence. A paper that merely cites the other paper's result is not a "
+    "second study.\n"
     "- Return at most 3 combined facts.\n\n"
     "Style & Structure for each combined fact (written for readers with ZERO prior background):\n"
     "- Write `claim_text` as an insight-first, standalone plain-English takeaway (1–2 crisp sentences, "
@@ -675,9 +688,11 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "- `supporting_paper_ids`: List paper IDs that SUPPORT/CORROBORATE the primary direction (MUST include "
     "the new paper's ID; do NOT duplicate contradicting paper IDs here).\n"
     "- `contradicting_paper_ids`: List ONLY paper IDs that disagree when `relationship` is `\"contested\"`, else `[]`.\n"
-    "- `supersedes_fact_ids`: List any existing `fact_id`(s) from `related_existing_facts` that are "
-    "directly replaced/updated by this combined fact (ALWAYS supersede an older combined fact on the same claim; "
-    "only supersede single-paper facts when the combined fact fully captures and explicitly includes that exact finding).\n"
+    "- `same_question_as` lists the ids of the new facts that an item was matched with. Matches can be "
+    "wrong: judge for yourself.\n"
+    "- Never write two combined facts with the same finding. If an existing fact with several "
+    "`supporting_paper_ids` already says it, write a new one only if the new paper adds to it, and then "
+    "list ALL of its papers plus the new one.\n"
     "- `revision_note`: 1 clear plain-English sentence explaining what the new paper adds, strengthens, "
     "narrows, or challenges compared with the earlier paper(s).\n"
     "- `domains`: 1–2 canonical broad domain slugs chosen STRICTLY from `[\"ai\", \"neuroscience\", \"nutrition\", "
@@ -1989,117 +2004,6 @@ def _resolve_combined_evidence_quote(
     return cleaned, []
 
 
-async def _retrieve_similar_other_paper_content(
-    *,
-    new_doc: PaperDocument,
-    new_facts: list[PaperFact],
-    paper_store: Any,
-    fact_store: FactStore,
-    max_results_per_fact: int = 5,
-) -> tuple[list[PaperFact], list[dict[str, Any]], set[str]]:
-    """Use hybrid retrieval (dense and sparse vectors) to find similar facts and passages from OTHER papers."""
-    new_pid = new_doc.metadata.paper_id
-    search_fn = getattr(paper_store, "asearch_memory", None)
-    if not callable(search_fn):
-        return [], [], set()
-
-    # Paper-scoped fact cache (O(1) GSI1 query per retrieved paper — no global 300-fact cap!),
-    # offloaded to a worker thread so sync FactStore I/O never blocks the event loop.
-    paper_facts_cache: dict[str, list[PaperFact]] = {}
-
-    async def _active_facts_for_paper(pid: str) -> list[PaperFact]:
-        if pid in paper_facts_cache:
-            return paper_facts_cache[pid]
-        loaded: list[PaperFact] = []
-        with contextlib.suppress(Exception):
-            paper_facts = await asyncio.to_thread(fact_store.list_facts_for_paper, pid)
-            for ef in paper_facts:
-                if ef.fact_status == "superseded" or ef.verification_status == "rejected":
-                    continue
-                if ef.paper_id == new_pid and set(ef.supporting_paper_ids or [ef.paper_id]) == {new_pid}:
-                    continue
-                loaded.append(ef)
-        paper_facts_cache[pid] = loaded
-        return loaded
-
-    related_facts_by_id: dict[str, PaperFact] = {}
-    related_passages: list[dict[str, Any]] = []
-    seen_passages: set[tuple[str, int, str]] = set()
-    other_paper_ids: set[str] = set()
-
-    for fact in new_facts[:MAX_FACTS_PER_PAPER]:
-        if fact.verification_status == "rejected":
-            continue
-        query = f"{fact.claim_text} {fact.plain_description}".strip()
-        if not query:
-            continue
-        try:
-            hits = await search_fn(
-                query,
-                max_search_results=max_results_per_fact,
-                mode="hybrid",
-                excluded_paper_ids=[new_pid],
-                trace_source="fact_synthesis",
-                record_trace=False,
-            )
-        except Exception as exc:
-            logger.warning("Cross-paper retrieval failed for %s: %s", new_pid, exc)
-            continue
-
-        for hit in hits or []:
-            meta = getattr(hit, "metadata", None) or {}
-            hit_pid = str(meta.get("paper_id") or "").strip()
-            if not hit_pid or hit_pid == new_pid:
-                continue
-            other_paper_ids.add(hit_pid)
-
-            chunk_type = str(meta.get("chunk_type") or "")
-            if chunk_type == "verified_fact":
-                fid = str(meta.get("fact_id") or "").strip()
-                active_for_hit = await _active_facts_for_paper(hit_pid)
-                matched_fact = next(
-                    (ef for ef in active_for_hit if ef.fact_id == fid),
-                    None,
-                )
-                if matched_fact is None and fid:
-                    with contextlib.suppress(Exception):
-                        looked_up = await asyncio.to_thread(fact_store.get_fact, fid)
-                        if (
-                            looked_up is not None
-                            and looked_up.fact_status != "superseded"
-                            and looked_up.verification_status != "rejected"
-                        ):
-                            matched_fact = looked_up
-                if matched_fact is not None:
-                    related_facts_by_id[matched_fact.fact_id] = matched_fact
-                continue
-
-            # Raw paper passage from another paper (`MemorySearchHit` exposes `.content`; mocks may use `.text`).
-            page_num = int(meta.get("page_number") or 1)
-            raw_hit_text = getattr(hit, "content", None) or getattr(hit, "text", None) or ""
-            text = _clean_truncate(str(raw_hit_text), 900)
-            sig = (hit_pid, page_num, text[:80])
-            if text and sig not in seen_passages:
-                seen_passages.add(sig)
-                related_passages.append(
-                    {
-                        "paper_id": hit_pid,
-                        "title": str(meta.get("title") or hit_pid),
-                        "page_number": page_num,
-                        "text": text,
-                    }
-                )
-            # Also surface active facts from that retrieved paper so synthesis can link/update them
-            for ef in (await _active_facts_for_paper(hit_pid))[:3]:
-                related_facts_by_id[ef.fact_id] = ef
-
-    return (
-        list(related_facts_by_id.values())[:12],
-        related_passages[:12],
-        other_paper_ids,
-    )
-
-
 async def synthesize_cross_paper_facts(
     *,
     new_doc: PaperDocument,
@@ -2119,33 +2023,43 @@ async def synthesize_cross_paper_facts(
     eligible_new_facts = [
         f
         for f in (new_facts or [])
-        if f.verification_status != "rejected" and f.fact_status != "superseded"
-    ]
+        # A repeated run also sees the combined facts of earlier runs; those are not new.
+        if is_current(f) and len(all_papers(f)) == 1
+    ][:MAX_FACTS_PER_PAPER]
     if not eligible_new_facts:
         return result
 
-    related_facts, related_passages, other_paper_ids = await _retrieve_similar_other_paper_content(
-        new_doc=new_doc,
+    new_pid = new_doc.metadata.paper_id
+    related = await find_related_evidence(
+        new_paper_id=new_pid,
         new_facts=eligible_new_facts,
         paper_store=paper_store,
         fact_store=fact_store,
+        decision_service=decision_service,
+        wm=wm,
     )
-    result.retrieved_candidate_count = len(related_facts) + len(related_passages)
+    related_facts, related_passages = related.facts, related.passages
+    other_paper_ids = related.paper_ids - {new_pid}
+    result.retrieved_candidate_count = related.candidate_count
     result.other_paper_ids_considered = sorted(other_paper_ids)
 
-    if not other_paper_ids or (not related_facts and not related_passages) or not use_llm:
+    # Nothing addresses the same question: no need to ask the writer.
+    if not other_paper_ids or not use_llm:
         return result
 
-    new_pid = new_doc.metadata.paper_id
     new_citation = _build_citation_for_doc(new_doc)
 
     # Load metadata for retrieved other papers so we always have accurate titles & citations
-    other_docs: dict[str, PaperDocument] = {}
-    for pid in sorted(other_paper_ids)[:8]:
+    async def _load(pid: str) -> PaperDocument | None:
         with contextlib.suppress(Exception):
-            loaded = await paper_store.aget(pid)
-            if loaded is not None:
-                other_docs[pid] = loaded
+            return await paper_store.aget(pid)
+        return None
+
+    ordered_ids = sorted(other_paper_ids)
+    loaded_docs = await asyncio.gather(*(_load(pid) for pid in ordered_ids))
+    other_docs = {
+        pid: loaded for pid, loaded in zip(ordered_ids, loaded_docs, strict=True) if loaded
+    }
 
     citation_map = _build_citation_map_for_candidates(new_doc, related_facts, other_docs)
     title_map: dict[str, str] = {new_pid: new_doc.metadata.title}
@@ -2210,6 +2124,7 @@ async def synthesize_cross_paper_facts(
                 "study_design": rf.study_design,
                 "sample_size": rf.sample_size,
                 "topics": rf.topics,
+                "same_question_as": related.matches.get(rf.fact_id, []),
             }
             for rf in related_facts
         ],
@@ -2217,8 +2132,9 @@ async def synthesize_cross_paper_facts(
             {
                 **p,
                 "citation": citation_map.get(p["paper_id"], p["title"]),
+                "same_question_as": related.matches.get(number, []),
             }
-            for p in related_passages
+            for number, p in enumerate(related_passages)
         ],
     }
 
@@ -2237,7 +2153,6 @@ async def synthesize_cross_paper_facts(
         '"glossary": [{"term": "specialized term", "plain_meaning": "simple everyday explanation"}], '
         '"supporting_paper_ids": ["new_paper_id", "other_paper_id"], '
         '"contradicting_paper_ids": [], '
-        '"supersedes_fact_ids": ["optional_existing_fact_id"], '
         '"revision_note": "1 plain-English sentence explaining how the new paper updates or compares with earlier evidence", '
         '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review|real_world_experiment|mathematical_proof", '
         '"evidence_rating": 1-5, "proves_causation": true|false, "sample_size": "...", '
@@ -2264,11 +2179,9 @@ async def synthesize_cross_paper_facts(
     if not raw_combined:
         return result
 
-    related_facts_map = {rf.fact_id: rf for rf in related_facts}
-    new_facts_map = {nf.fact_id: nf for nf in eligible_new_facts}
     base_topics = extract_topics_from_paper(new_doc.metadata)
 
-    candidates: list[tuple[PaperFact, list[str]]] = []
+    candidates: list[PaperFact] = []
     seen_claims: set[str] = set()
 
     for item in raw_combined[:MAX_COMBINED_FACTS_PER_PAPER]:
@@ -2310,17 +2223,6 @@ async def synthesize_cross_paper_facts(
 
         relationship = str(item.get("relationship") or "corroborated").strip().lower()
         fact_status = "contested" if relationship == "contested" or valid_contra else "updated"
-
-        # Resolve superseded existing facts and compute next version number
-        raw_supersedes = [str(fid).strip() for fid in (item.get("supersedes_fact_ids") or []) if str(fid).strip()]
-        valid_supersedes = [fid for fid in raw_supersedes if fid in related_facts_map or fid in new_facts_map]
-        prev_versions = [
-            related_facts_map[fid].version
-            for fid in valid_supersedes
-            if fid in related_facts_map
-        ]
-        next_version = max(prev_versions, default=1) + 1
-        primary_supersedes_id = next((fid for fid in valid_supersedes if fid in related_facts_map), None)
 
         framing = _clean_truncate(
             str(item.get("framing") or "") or f"Across {len(all_involved_ids)} papers",
@@ -2428,19 +2330,23 @@ async def synthesize_cross_paper_facts(
             visual_theme=primary_visual_theme(synth_domains),
             verification_status="unverified",
             fact_status=fact_status,  # type: ignore[arg-type]
-            version=next_version,
-            supersedes_fact_id=primary_supersedes_id,
             revision_note=revision_note,
         ).ensure_defaults()
-        candidates.append((combined_fact, valid_supersedes))
+        candidates.append(combined_fact)
 
     if not candidates:
         return result
 
+    repeats, loose_lists = await asyncio.gather(
+        find_repeats(candidates, related.combined_facts, decision_service),
+        find_loose_lists(candidates, decision_service),
+    )
+    candidates = [f for f in candidates if f.fact_id not in repeats | loose_lists]
+
     # Verify each combined fact against ALL contributing papers via Gemini Decision 2 using a bounded
     # total character budget (never attaching multiple large raw PDFs that exceed 262,144 tokens).
     evidence_per_fact: list[list[dict[str, Any]]] = []
-    for candidate_fact, _ in candidates:
+    for candidate_fact in candidates:
         evidence_docs: list[dict[str, Any]] = []
         paper_ids_to_verify = list(
             dict.fromkeys(
@@ -2484,6 +2390,8 @@ async def synthesize_cross_paper_facts(
 
         evidence_per_fact.append(evidence_docs)
 
+    source_problems: list[str] = []
+
     async def _repair_and_verify(
         fact: PaperFact, evidence_docs: list[dict[str, Any]], paper_text: str
     ) -> PaperFact:
@@ -2504,14 +2412,21 @@ async def synthesize_cross_paper_facts(
             wm=wm,
         )
         paper_ids = [*fact.supporting_paper_ids, *fact.contradicting_paper_ids]
-        verified = await _verify_facts_against_evidence_docs(
-            [fact],
-            evidence_docs=evidence_docs,
-            context_label=f"synthesis:{'+'.join(paper_ids[:3])}",
-            decision_service=decision_service,
-            wm=wm,
+        verified, problem = await asyncio.gather(
+            _verify_facts_against_evidence_docs(
+                [fact],
+                evidence_docs=evidence_docs,
+                context_label=f"synthesis:{'+'.join(paper_ids[:3])}",
+                decision_service=decision_service,
+                wm=wm,
+            ),
+            find_source_problem(fact.claim_text, evidence_docs, decision_service),
         )
-        return verified[0] if verified else fact
+        fact = verified[0] if verified else fact
+        if problem:
+            source_problems.append(problem)
+            fact = fact.model_copy(update={"verification_status": "rejected"})
+        return fact
 
     # In parallel, so several combined facts still fit the worker's read timeout.
     paper_texts = [
@@ -2520,16 +2435,28 @@ async def synthesize_cross_paper_facts(
     checked = await asyncio.gather(
         *(
             _repair_and_verify(fact, docs, text)
-            for (fact, _), docs, text in zip(
+            for fact, docs, text in zip(
                 candidates, evidence_per_fact, paper_texts, strict=True
             )
         )
     )
-    accepted: list[tuple[PaperFact, list[str]]] = []
+    if wm is not None:
+        wm.record_trace(
+            "fact_synthesizer",
+            "tool",
+            "CombinedFactChecks",
+            paper_id=new_pid,
+            written=len(candidates) + len(repeats | loose_lists),
+            repeats=len(repeats),
+            loose_lists=len(loose_lists),
+            source_problems=source_problems,
+            rejected=sum(f.verification_status == "rejected" for f in checked),
+        )
+    accepted: list[PaperFact] = []
     intro_texts: list[str] = []
-    for final_fact, (_, supersedes_ids), text in zip(checked, candidates, paper_texts, strict=True):
+    for final_fact, text in zip(checked, paper_texts, strict=True):
         if final_fact.verification_status != "rejected":
-            accepted.append((final_fact, supersedes_ids))
+            accepted.append(final_fact)
             intro_texts.append(text)
 
     if not accepted:
@@ -2546,20 +2473,37 @@ async def synthesize_cross_paper_facts(
                 http_client=http_client,
                 wm=wm,
             )
-            for (fact, _), text in zip(accepted, intro_texts, strict=True)
+            for fact, text in zip(accepted, intro_texts, strict=True)
         )
     )
-    accepted = [
-        (facts[0], ids) for facts, (_, ids) in zip(with_intros, accepted, strict=True)
-    ]
+    accepted = [facts[0] for facts in with_intros]
 
+    # Decided on the final wording, for every fact a reader could see twice.
+    replaced = await find_replaced(
+        accepted,
+        [f for f in (*eligible_new_facts, *related_facts) if len(all_papers(f)) == 1],
+        related.combined_facts,
+        decision_service,
+    )
+    older = {f.fact_id: f for f in (*related.combined_facts, *related_facts, *eligible_new_facts)}
+
+    own_fact_ids = {f.fact_id for f in eligible_new_facts}
     affected_paper_ids: set[str] = {new_pid}
-    for combined_fact, supersedes_ids in accepted:
+    for combined_fact in accepted:
+        supersedes_ids = replaced[combined_fact.fact_id]
+        # Its own paper's facts are as new as this one; anything else is an earlier version.
+        earlier = [older[fid] for fid in supersedes_ids if fid not in own_fact_ids]
+        combined_fact = combined_fact.model_copy(
+            update={
+                "version": max((f.version for f in earlier), default=1) + 1,
+                "supersedes_fact_id": earlier[0].fact_id if earlier else None,
+            }
+        )
         saved_combined = await asyncio.to_thread(fact_store.upsert_fact, combined_fact)
         result.combined_facts.append(saved_combined)
         superseded_for_fact: list[str] = []
         for old_fid in supersedes_ids:
-            old_fact = related_facts_map.get(old_fid) or new_facts_map.get(old_fid)
+            old_fact = older.get(old_fid)
             if old_fact is None or old_fact.fact_id == saved_combined.fact_id:
                 continue
             updated_old = old_fact.model_copy(
