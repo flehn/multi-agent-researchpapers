@@ -81,3 +81,21 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Area:** facts, feed, frontend
 - **Symptoms / evidence:** Over 5,301 live facts on 2026-12-22: median claim 36 words, median 221 words of card text visible before any click, and 4,749 claims contain a term from the card's own glossary. No field introduces the topic (`framing` describes the study). The 20 newest facts came from 4 papers.
 - **Next steps:** Add an everyday question, a short background and a plain finding above the exact claim, check the plain finding against the paper too, and limit cards per paper in a row.
+
+### ISS-20261222-wrong-source-doi — Some facts link to a different paper
+
+- **Severity:** P2
+- **Status:** open
+- **Area:** facts
+- **Found:** 2026-12-22, read-only comparison of stored DOIs with OpenAlex titles
+- **Symptoms & evidence:** 7 of 330 resolvable paper/DOI pairs (12 live facts) point to another paper, e.g. "Effective Harnesses for Long-Running Agents" has 10.48550/arxiv.2604.25850. `backend/agent/app/agents/fact_challenger.py:484-505` searches OpenAlex by title and takes the first hit without comparing titles. The same hit sets the retraction flag, so an unrelated retraction could be attached. The blueberry review (5 facts) may have another cause: not checked.
+- **Next steps / hypotheses:** Require a title match before using the hit; clear the 7 wrong DOIs.
+
+### ISS-20261222-fact-scope-and-design — Facts overstate scope and study design labels do not fit
+
+- **Severity:** P2
+- **Status:** open
+- **Area:** facts
+- **Found:** 2026-12-22, 424 facts from 101 papers checked against public full texts by two models
+- **Symptoms & evidence:** Both models called 17 facts wrong (13 of them stored as `verified`); on review 15 hold up, mostly a result for one model, dataset or animal stated for all, e.g. `691357f3fe634b`, `ae30514089124f`, `2fba6ed687f64f`. Both also rejected the design label on 93 facts, often real-robot experiments labelled `benchmark_simulation` and mathematical proofs labelled `theoretical_review`. The sample is mostly AI papers.
+- **Next steps / hypotheses:** Ask the verifier specifically about scope and conditions; add labels for real-world experiments and mathematical proofs.
