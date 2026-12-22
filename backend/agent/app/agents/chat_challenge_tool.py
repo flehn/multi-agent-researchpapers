@@ -109,18 +109,23 @@ def build_submit_fact_challenge_tool(*, fact_store: FactStore, fact_id: str) -> 
         tool_context: ToolContext,
         verdict: str,
         summary: str,
+        proposed_change: str,
         evidence: list[dict[str, Any]],
     ) -> str:
         """Save a justified challenge to the current fact for later review.
 
-        Call this only when the evidence you found shows that the claim, its scope or its labels
-        (such as study design) should change. Do not call it when the claim holds. The shared
-        fact is not changed.
+        Call this only when the evidence shows that something the fact states is wrong: a
+        specific statement in the claim, or a label such as study design. Ordinary limitations
+        (small sample, one setup, needs replication, assumptions in the methods) do not count
+        unless the claim's own wording contradicts them. If you cannot name the wrong words and
+        their correction, do not call this. The shared fact is not changed.
 
         Args:
             verdict: "nuanced" (holds, but narrower than stated or mislabelled), "contested"
                 (credible conflicting evidence) or "weakened" (overturned by stronger evidence).
-            summary: 1-3 plain sentences saying what is wrong and what should change.
+            summary: 1-3 plain sentences saying what is wrong.
+            proposed_change: The exact wrong wording or label and its replacement, for example
+                "Study design: Randomized Trial -> Computational model".
             evidence: 1-6 items from this chat's tool results. Each item:
                 {"kind": "direct_contradiction|methodological_critique|scope_boundary|
                 different_outcome|newer_consensus|wrong_label", "explanation": "why it challenges
@@ -141,6 +146,8 @@ def build_submit_fact_challenge_tool(*, fact_store: FactStore, fact_id: str) -> 
             return reject("verdict must be nuanced, contested or weakened; do not submit if it holds.")
         if not summary.strip():
             return reject("summary must not be empty.")
+        if not proposed_change.strip():
+            return reject("proposed_change must name the wrong wording or label and its correction.")
 
         strings = _tool_result_strings(tool_context.agent.messages)
         keys = [_key(s) for s in strings]
@@ -167,6 +174,7 @@ def build_submit_fact_challenge_tool(*, fact_store: FactStore, fact_id: str) -> 
                 challenge_version=fact.challenge_version,
                 verdict=verdict,  # type: ignore[arg-type]
                 summary=summary.strip()[:MAX_TEXT_CHARS],
+                proposed_change=proposed_change.strip()[:MAX_TEXT_CHARS],
                 evidence=grounded,
                 user_id=user_id,
                 session_id=session_id,

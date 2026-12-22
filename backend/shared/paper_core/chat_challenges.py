@@ -49,6 +49,8 @@ class ChatFactChallenge(BaseModel):
     challenge_version: int
     verdict: ChatChallengeVerdict
     summary: str
+    # The corrected claim wording or label the reviewer should consider.
+    proposed_change: str = Field(min_length=1)
     evidence: list[ChatChallengeEvidence] = Field(min_length=1)
     user_id: str
     session_id: str

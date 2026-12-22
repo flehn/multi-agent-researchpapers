@@ -73,7 +73,7 @@ async def _submit(store: LocalFactStore, fact_id: str = "fact-1", **kwargs: Any)
         agent=SimpleNamespace(messages=_messages()),
         invocation_state={"user_id": "user-a", "session_id": "s-1", "request_id": "trace-1"},
     )
-    args = {"verdict": "nuanced", "summary": "Too broad.", "evidence": [EVIDENCE], **kwargs}
+    args = {"verdict": "nuanced", "summary": "Too broad.", "proposed_change": "x -> y", "evidence": [EVIDENCE], **kwargs}
     return json.loads(await submit._tool_func(tool_context=context, **args))
 
 
@@ -89,6 +89,7 @@ async def test_justified_challenge_is_stored_and_fact_is_unchanged(tmp_path: Pat
     assert (record.fact_id, record.verdict, record.user_id) == ("fact-1", "contested", "user-a")
     assert record.claim_text == fact.claim_text
     assert record.trace_id == "trace-1"
+    assert record.proposed_change == "x -> y"
     assert record.evidence[0].doi == "10.3389/fncom.2014.00124"
     assert record.evidence[0].quote_verified is True
     assert store.list_pending_chat_challenges("other-fact") == []
@@ -102,6 +103,7 @@ async def test_justified_challenge_is_stored_and_fact_is_unchanged(tmp_path: Pat
     [
         {"verdict": "robust"},
         {"evidence": []},
+        {"proposed_change": " "},
         {"evidence": [{**EVIDENCE, "title": "", "doi": "10.9999/only-in-user-text"}]},
         # A prefix of a real DOI is not that DOI.
         {"evidence": [{**EVIDENCE, "title": "", "doi": "10.3389/fncom.2014"}]},
@@ -175,6 +177,7 @@ def test_dynamodb_store_keeps_challenges_apart_from_facts_and_paginates() -> Non
                 challenge_version=0,
                 verdict="nuanced",
                 summary="Too broad.",
+                proposed_change="x -> y",
                 evidence=[ChatChallengeEvidence(kind="scope_boundary", explanation="x", doi="10.1/x")],
                 user_id=user_id,
                 session_id="s",

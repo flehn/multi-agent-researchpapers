@@ -5569,10 +5569,11 @@ class AgentSystemFactory:
             )
             if challenge_fact_id and self.fact_store is not None:
                 effective += (
-                    " If the evidence shows that the claim, its scope or its labels should change, "
+                    " If the evidence shows that specific wording or a label of this fact is wrong, "
                     "call `submit_fact_challenge` once, just before `present_answer`, to save the "
-                    "challenge for review. If the claim holds, do not call it. Never say the shared "
-                    "fact was changed.]"
+                    "correction for review. Many facts are fine: if the claim holds as worded and "
+                    "you only found ordinary study limitations, do not call it. Never say the "
+                    "shared fact was changed.]"
                 )
             else:
                 effective += "]"
