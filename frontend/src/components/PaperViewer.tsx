@@ -12,6 +12,7 @@ import {
   getPaperDocument,
   getPaperFacts,
 } from "../lib/api";
+import { loadRawTextFallback } from "../lib/paperRawText";
 
 interface PaperViewerProps {
   paperId: string;
@@ -427,10 +428,10 @@ export function PaperViewer({
             createdObjectUrl = URL.createObjectURL(pdfBlob);
             setFileUrl(createdObjectUrl);
           }
-        } else if (!docData.full_text && docData.has_raw_file) {
-          const { blob } = await fetchPaperFileBlob(paperId, accessToken);
-          if (!active) return;
-          const text = await blob.text();
+        } else {
+          const text = await loadRawTextFallback(docData, () =>
+            fetchPaperFileBlob(paperId, accessToken)
+          );
           if (!active) return;
           setRawTextFallback(text);
         }
