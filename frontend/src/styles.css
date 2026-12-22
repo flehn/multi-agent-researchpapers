@@ -7575,7 +7575,8 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 
 .simple-feed-shell {
   width: 100%;
-  max-width: 780px;
+  /* Keeps nearly all rows of card text at 14 words or fewer. */
+  max-width: 580px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
@@ -8291,6 +8292,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 .simple-feed-source-link:hover .simple-feed-source-title {
   color: var(--text);
   text-decoration: underline;
+  overflow-wrap: anywhere;
 }
 
 .simple-feed-source-title {
@@ -9168,7 +9170,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
 }
 
 .fact-detail-shell {
-  max-width: 820px;
+  max-width: 580px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
