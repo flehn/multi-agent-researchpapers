@@ -4,7 +4,7 @@ FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:latest AS uv_bin
 FROM --platform=linux/arm64 python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYC_INVALIDATION_MODE=unchecked-hash \
+    PYC_INVALIDATION_MODE=UNCHECKED_HASH \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
     PYTHONPATH=/app \
