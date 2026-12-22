@@ -59,7 +59,7 @@ class Settings(BaseSettings):
     paper_search_mcp_transport: Literal["stdio", "http"] = "stdio"
     paper_search_mcp_url: str = ""
     paper_search_mcp_command: str = ""
-    paper_search_mcp_args: str = "-m paper_search_mcp.server"
+    paper_search_mcp_args: str = ""  # Empty runs app/paper_search_server.py
     paper_search_mcp_prefix: str = "paper_search"
     paper_search_mcp_allowed_tools: str = (
         "search_papers,search_openalex,search_arxiv,search_pubmed,search_europepmc,"

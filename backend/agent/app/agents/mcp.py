@@ -7,6 +7,7 @@ import shlex
 import sys
 import threading
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any, cast
 
 from mcp import StdioServerParameters, stdio_client
@@ -15,6 +16,9 @@ from strands.tools.mcp.mcp_client import ToolFilters
 from strands.types.tools import AgentTool
 
 from app.config import Settings
+
+# -P keeps this script's folder off sys.path, where our modules could shadow library ones.
+_PAPER_SEARCH_LAUNCHER = Path(__file__).resolve().parents[1] / "paper_search_server.py"
 
 # Always block paywall-bypassing tools on openags/paper-search-mcp regardless of allowlist overrides.
 ALWAYS_REJECTED_PAPER_SEARCH_TOOLS: tuple[str, ...] = ("download_scihub",)
@@ -138,7 +142,7 @@ def create_paper_search_mcp_client(settings: Settings) -> MCPClient | None:
     """Create a managed Strands ``MCPClient`` for ``paper-search-mcp`` if enabled.
 
     Supports:
-    - ``stdio`` (default): spawns ``python -m paper_search_mcp.server`` as a local subprocess.
+    - ``stdio`` (default): spawns ``app/paper_search_server.py`` as a local subprocess.
     - ``http``: connects to a remote Streamable HTTP ``paper-search-mcp`` endpoint at
       ``settings.paper_search_mcp_url``.
 
@@ -171,10 +175,7 @@ def create_paper_search_mcp_client(settings: Settings) -> MCPClient | None:
     args = (
         shlex.split(settings.paper_search_mcp_args)
         if settings.paper_search_mcp_args.strip()
-        else [
-            "-m",
-            "paper_search_mcp.server",
-        ]
+        else ["-P", str(_PAPER_SEARCH_LAUNCHER)]
     )
     params = StdioServerParameters(
         command=command,

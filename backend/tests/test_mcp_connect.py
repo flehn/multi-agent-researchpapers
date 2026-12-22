@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import app.agents.mcp as mcp_module
 import pytest
 from app.agents.decisions import GeminiDecisionService, InputSafetyDecision, QueryRoutingDecision
 from app.agents.mcp import SingleStartMCPClient
@@ -201,7 +204,7 @@ async def test_answer_survives_when_the_server_is_down(tmp_path: Path, stream: b
 
 @both_paths
 @pytest.mark.asyncio
-async def test_likely_external_question_starts_the_server_during_routing(
+async def test_fact_challenge_starts_the_server_during_routing(
     tmp_path: Path, stream: bool
 ) -> None:
     server = FakeMcpServer()
@@ -234,6 +237,22 @@ async def test_router_alone_can_request_the_server(tmp_path: Path, stream: bool)
     assert router.server_started_during_routing is False
     assert EXTERNAL_TOOL in offered[0]
     assert _connected(trace)[0]["trigger"] == "routing"
+
+
+@both_paths
+@pytest.mark.asyncio
+async def test_keywords_alone_never_start_the_server(tmp_path: Path, stream: bool) -> None:
+    """Regression: a wasted start doubled routing time on cold hosts."""
+    server = FakeMcpServer()
+    await _ask(
+        tmp_path,
+        "Search the paper library for sleep and name one relevant paper",
+        decision=LIBRARY_ONLY,
+        server=server,
+        steps=[{"text": "Done."}],
+        stream=stream,
+    )
+    assert server.load_calls == 0
 
 
 def test_router_decision_beats_keywords_images_and_skills() -> None:
@@ -314,3 +333,49 @@ def test_concurrent_loads_share_one_server_start(monkeypatch: pytest.MonkeyPatch
     for thread in threads:
         thread.join()
     assert overlaps == 0
+
+
+def _run_python(code: str) -> str:
+    """Run code in a fresh interpreter, since import side effects need clean ``sys.modules``."""
+    launcher_dir = str(Path(mcp_module._PAPER_SEARCH_LAUNCHER).parent)
+    result = subprocess.run(
+        [sys.executable, "-c", f"import sys; sys.path.append({launcher_dir!r})\n{code}"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_server_starts_without_the_pdf_stack() -> None:
+    """Regression: pypdf pulled ~21 MB of cold files into every server start."""
+    assert _run_python(
+        "from paper_search_server import defer_pypdf\n"
+        "defer_pypdf()\n"
+        "import paper_search_mcp.server\n"
+        "print([m for m in ('pypdf._reader', 'cryptography', 'PIL') if m in sys.modules])"
+    ) == "[]"
+
+
+def test_deferred_pypdf_still_reads_pdfs() -> None:
+    assert _run_python(
+        "import io\n"
+        "from paper_search_server import defer_pypdf\n"
+        "defer_pypdf()\n"
+        "from pypdf import PdfReader\n"
+        "from pypdf import PdfWriter\n"
+        "writer = PdfWriter(); writer.add_blank_page(72, 72)\n"
+        "buffer = io.BytesIO(); writer.write(buffer)\n"
+        "print(len(PdfReader(buffer).pages))"
+    ) == "1"
+
+
+def test_default_client_runs_the_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(mcp_module, "stdio_client", seen.append)
+    client = mcp_module.create_paper_search_mcp_client(Settings(enable_paper_search_mcp=True))
+    assert client is not None
+    client._transport_callable()
+    assert seen[0].args == ["-P", str(mcp_module._PAPER_SEARCH_LAUNCHER)]
+    assert Path(seen[0].args[1]).is_file()

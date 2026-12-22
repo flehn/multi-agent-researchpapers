@@ -3,7 +3,7 @@
 Starting the stdio server takes 5-21 s in a new AgentCore session, so:
 
 - a "library only" routing decision never waits for it;
-- likely external questions start it in the background while the router runs;
+- fact challenges and academic searches start it in the background while the router runs;
 - ``connect_paper_search`` lets the model connect it mid-answer if "library only" was wrong.
 """
 

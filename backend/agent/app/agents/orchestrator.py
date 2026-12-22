@@ -739,19 +739,17 @@ class AgentSystemFactory:
 
     def _prewarm_paper_search_mcp(
         self,
-        prompt: str,
         *,
         search_mode: SearchFollowUpMode | None,
         challenge_mode: bool,
     ) -> bool:
-        """Start the MCP server while the router runs if the question likely needs it.
+        """Start the MCP server while the router runs, for modes that always need it.
 
-        A wrong guess never delays the answer; it only leaves the server warm for later turns.
+        Don't guess from keywords: on a cold host the start slows routing from ~4.5 s to ~9 s,
+        which a library-only question would pay for nothing.
         """
         client = self._paper_search_mcp_client
-        if client is None or not _should_attach_paper_search_mcp(
-            prompt, search_mode=search_mode, challenge_mode=challenge_mode
-        ):
+        if client is None or not (challenge_mode or search_mode == "academic"):
             return False
         self._track_background_task(asyncio.create_task(warm_up_paper_search(client)))
         return True
@@ -5694,7 +5692,7 @@ class AgentSystemFactory:
             # Focused Decision 1 pre-flight: safety gate, external MCP routing, and skills
             # (library RAG is agentic and triggered on-demand via the search_papers tool).
             prewarmed_mcp = self._prewarm_paper_search_mcp(
-                prompt, search_mode=search_mode, challenge_mode=challenge_mode
+                search_mode=search_mode, challenge_mode=challenge_mode
             )
             routing = await self._run_query_router(
                 wm,
@@ -6360,7 +6358,7 @@ class AgentSystemFactory:
         follow_up_inbox = self.follow_ups.open(user_id=user_id, session_id=session_id)
         try:
             prewarmed_mcp = self._prewarm_paper_search_mcp(
-                prompt, search_mode=search_mode, challenge_mode=challenge_mode
+                search_mode=search_mode, challenge_mode=challenge_mode
             )
             routing = await self._run_query_router(
                 wm,
