@@ -26,6 +26,14 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 
 ## Open Issues
 
+### ISS-20261222-openrouter-budget-exhausted — Live chat is blocked: the OpenRouter workspace budget is used up
+- **Severity:** P0
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-22 (by asking one question in production as the test user)
+- **Symptoms & evidence:** Every question ends in "Request blocked by security gate: safety screening failed before model call". CloudWatch: `OpenRouter Decisions HTTP 403 ... Workspace monthly budget of $100.00 exceeded` ($102.15 used, resets 2027-01-01). About $82 of it came from offline fact-card evaluations run with the development key, which shares this workspace budget with production.
+- **Next steps / hypotheses:** The owner raises the workspace budget in the OpenRouter settings; then ask a question in production to confirm. Move development and evaluation to a separate workspace with its own budget. Before an evaluation, check `effective_budget.remaining_usd` in `GET /api/v1/key`, not only `limit_remaining`, which covers the key alone.
+
 ### ISS-20261221-gemini-spending-cap — Gemini project is over its monthly spending cap, so `gemini-decision-2` never runs
 - **Severity:** P2
 - **Status:** open (needs the owner: Google AI Studio billing)
