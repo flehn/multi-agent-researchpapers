@@ -103,6 +103,7 @@ class InMemoryQdrantHybridEngine:
         top_k: int = 20,
         allowed_paper_ids: list[str] | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]:
         t0 = time.perf_counter()
@@ -111,6 +112,8 @@ class InMemoryQdrantHybridEngine:
         scored: list[tuple[float, int]] = []
         for idx, chunk in enumerate(self._chunks):
             if idx in self._deleted:
+                continue
+            if chunk_types and chunk.metadata.get("chunk_type") not in chunk_types:
                 continue
             if not self._matches_filter(
                 chunk, allowed_set=allowed_set, excluded_set=excluded_set, tenant_id=tenant_id
@@ -138,6 +141,7 @@ class InMemoryQdrantHybridEngine:
         top_k: int = 20,
         allowed_paper_ids: list[str] | set[str] | None = None,
         excluded_paper_ids: list[str] | set[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]:
         t0 = time.perf_counter()
@@ -164,6 +168,8 @@ class InMemoryQdrantHybridEngine:
             weight = idf * q_tf
             for doc_idx, d_tf in plist:
                 if doc_idx in deleted:
+                    continue
+                if chunk_types and chunks[doc_idx].metadata.get("chunk_type") not in chunk_types:
                     continue
                 if allowed_set is not None and chunks[doc_idx].paper_id not in allowed_set:
                     continue
@@ -195,6 +201,7 @@ class InMemoryQdrantHybridEngine:
         top_k: int = 20,
         allowed_paper_ids: list[str] | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]:
         return self.search_sparse_sync(
@@ -202,6 +209,7 @@ class InMemoryQdrantHybridEngine:
             top_k=top_k,
             allowed_paper_ids=allowed_paper_ids,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
         )
 
@@ -214,6 +222,7 @@ class InMemoryQdrantHybridEngine:
         mode: str = "hybrid",
         allowed_paper_ids: list[str] | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]:
         if mode == "keyword" or query_vector is None:
@@ -222,6 +231,7 @@ class InMemoryQdrantHybridEngine:
                 top_k=top_k,
                 allowed_paper_ids=allowed_paper_ids,
                 excluded_paper_ids=excluded_paper_ids,
+                chunk_types=chunk_types,
                 tenant_id=tenant_id,
             )
         return await self.search_vector(
@@ -229,6 +239,7 @@ class InMemoryQdrantHybridEngine:
             top_k=top_k,
             allowed_paper_ids=allowed_paper_ids,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
         )
 

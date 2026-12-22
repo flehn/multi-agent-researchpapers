@@ -255,6 +255,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         rrf_k: int = 60,
         mode: str | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
         search_engine: HybridSearchEngine | None = None,
         embedder: Any | None = None,
@@ -281,6 +282,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
         self._rrf_k = rrf_k
         self._excluded = set(excluded_paper_ids) if excluded_paper_ids else None
         self._excluded_list = list(excluded_paper_ids) if excluded_paper_ids else None
+        self._chunk_types = list(chunk_types) if chunk_types else None
         self._tenant_id = tenant_id.strip() if tenant_id and tenant_id.strip() else None
         self._search_engine = search_engine
         self._embedder = embedder
@@ -310,6 +312,8 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             item_tenant = m.get("tenant_id")
             if item_tenant and item_tenant != self._tenant_id:
                 return False
+        if self._chunk_types is not None and m.get("chunk_type") not in self._chunk_types:
+            return False
         pid = m.get("paper_id")
         if self._allowed is not None and pid not in self._allowed:
             return False
@@ -318,7 +322,12 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
     async def _vector_search(self, query: str, target: int) -> tuple[list[MemoryEntry], float]:
         t0 = time.perf_counter()
         try:
-            if self._allowed is None and self._excluded is None and self._tenant_id is None:
+            if (
+                self._allowed is None
+                and self._excluded is None
+                and self._tenant_id is None
+                and self._chunk_types is None
+            ):
                 entries = await self._inner.search(query, {"max_search_results": min(100, target)})
                 return entries, round((time.perf_counter() - t0) * 1000.0, 2)
             overfetch = min(100, max(target * 5, 25))
@@ -531,6 +540,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     top_k=target,
                     allowed_paper_ids=self._allowed_list,
                     excluded_paper_ids=self._excluded_list,
+                    chunk_types=self._chunk_types,
                     tenant_id=self._tenant_id,
                 )
                 telemetry.dense_ms = knn_ms
@@ -542,6 +552,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
                     top_k=bm25_target,
                     allowed_paper_ids=self._allowed_list,
                     excluded_paper_ids=self._excluded_list,
+                    chunk_types=self._chunk_types,
                     tenant_id=self._tenant_id,
                 )
                 telemetry.sparse_ms = bm25_ms
@@ -680,6 +691,7 @@ class ScopedDynamoDBMemoryStore(MemoryStore):
             mode=self.mode,
             allowed_paper_ids=self._allowed_list,
             excluded_paper_ids=self._excluded_list,
+            chunk_types=self._chunk_types,
             tenant_id=self._tenant_id,
         )
         if self.mode == "keyword":
@@ -1150,6 +1162,7 @@ class DynamoDBPaperStore(PaperStore):
         max_search_results: int,
         mode: str | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
         telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
         visual_hit_sink: Callable[[dict[str, Any]], None] | None = None,
@@ -1174,6 +1187,7 @@ class DynamoDBPaperStore(PaperStore):
             bm25_candidates=self._bm25_candidates,
             mode=mode,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
             search_engine=self.search_engine,
             embedder=self.embedder,
@@ -2699,6 +2713,7 @@ class DynamoDBPaperStore(PaperStore):
         allowed_paper_ids: list[str] | None = None,
         mode: str | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
         telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
         trace_source: str = "direct",
@@ -2713,6 +2728,7 @@ class DynamoDBPaperStore(PaperStore):
             allowed_paper_ids=allowed_paper_ids,
             mode=mode,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
             telemetry_sink=telemetry_sink,
             trace_source=trace_source,
@@ -2730,6 +2746,7 @@ class DynamoDBPaperStore(PaperStore):
         allowed_paper_ids: list[str] | None = None,
         mode: str | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
         telemetry_sink: Callable[[RetrievalTelemetry], None] | None = None,
         trace_source: str = "direct",
@@ -2744,6 +2761,7 @@ class DynamoDBPaperStore(PaperStore):
             max_search_results=top_k,
             mode=mode,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
             telemetry_sink=telemetry_sink,
             trace_source=trace_source,

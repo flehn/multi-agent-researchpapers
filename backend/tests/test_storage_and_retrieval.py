@@ -357,6 +357,11 @@ async def test_hybrid_qdrant_sparse_dense_rrf_recovery_and_delete(tmp_path: Path
 
     assert all("BRCA1" not in h.content for h in await vector_only.asearch_memory("BRCA1 PARP", max_search_results=3))
     hybrid_hits = await hybrid.asearch_memory("BRCA1 PARP", max_search_results=3)
+    # Limiting the kind of entry works in both the dense and the sparse branch
+    for kind, found in (("page", True), ("verified_fact", False)):
+        only = await hybrid.asearch_memory("BRCA1 PARP", max_search_results=3, chunk_types=[kind])
+        assert bool(only) is found
+        assert all((h.metadata or {})["chunk_type"] == kind for h in only)
     brca_hits = [h for h in hybrid_hits if "BRCA1" in h.content]
     assert brca_hits and "bm25" in (brca_hits[0].metadata or {})["_retrieval_sources"]
     keys = [(h.metadata or {})["_key"] for h in hybrid_hits]

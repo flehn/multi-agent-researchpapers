@@ -101,6 +101,7 @@ class HybridSearchEngine(Protocol):
         mode: str = "hybrid",
         allowed_paper_ids: list[str] | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]: ...
 
@@ -361,6 +362,7 @@ class QdrantHybridSearchEngine:
         allowed_paper_ids: list[str] | None,
         excluded_paper_ids: list[str] | None,
         tenant_id: str | None,
+        chunk_types: list[str] | None = None,
     ) -> dict[str, Any] | None:
         must: list[dict[str, Any]] = []
         must_not: list[dict[str, Any]] = []
@@ -368,6 +370,8 @@ class QdrantHybridSearchEngine:
             must.append({"key": "tenant_id", "match": {"value": tenant_id}})
         if allowed_paper_ids:
             must.append({"key": "paper_id", "match": {"any": list(allowed_paper_ids)}})
+        if chunk_types:
+            must.append({"key": "chunk_type", "match": {"any": list(chunk_types)}})
         if excluded_paper_ids:
             must_not.append({"key": "paper_id", "match": {"any": list(excluded_paper_ids)}})
         if not must and not must_not:
@@ -388,6 +392,7 @@ class QdrantHybridSearchEngine:
         mode: str = "hybrid",
         allowed_paper_ids: list[str] | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]:
         await self.ensure_collection()
@@ -396,6 +401,7 @@ class QdrantHybridSearchEngine:
         flt = self._build_filter(
             allowed_paper_ids=allowed_paper_ids,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
         )
         sparse = text_to_sparse_vector(query)
@@ -676,6 +682,7 @@ class QdrantHybridSearchEngine:
         top_k: int,
         allowed_paper_ids: list[str] | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]:
         """Run Qdrant INT8 HNSW dense cosine search with float32 rescoring."""
@@ -686,6 +693,7 @@ class QdrantHybridSearchEngine:
             mode="semantic",
             allowed_paper_ids=allowed_paper_ids,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
         )
 
@@ -696,6 +704,7 @@ class QdrantHybridSearchEngine:
         top_k: int,
         allowed_paper_ids: list[str] | None = None,
         excluded_paper_ids: list[str] | None = None,
+        chunk_types: list[str] | None = None,
         tenant_id: str | None = None,
     ) -> tuple[list[SearchHit], float]:
         """Run Qdrant IDF-weighted sparse lexical search."""
@@ -706,6 +715,7 @@ class QdrantHybridSearchEngine:
             mode="keyword",
             allowed_paper_ids=allowed_paper_ids,
             excluded_paper_ids=excluded_paper_ids,
+            chunk_types=chunk_types,
             tenant_id=tenant_id,
         )
 
