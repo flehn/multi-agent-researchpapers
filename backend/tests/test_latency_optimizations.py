@@ -52,9 +52,12 @@ def test_mcp_gating_and_trivial_prompt_heuristics() -> None:
         "Any related recent work?",
         routing=QueryRoutingDecision(needs_rag=True, needs_external_search=True),
     ) is True
+    # Without a router decision, skills and keywords still count
     assert _should_attach_paper_search_mcp(
         "Synthesize recent literature",
-        routing=QueryRoutingDecision(needs_rag=True, selected_skills=["literature-review"]),
+        routing=QueryRoutingDecision(
+            external_search_decided=False, selected_skills=["literature-review"]
+        ),
     ) is True
 
 

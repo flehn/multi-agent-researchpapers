@@ -22,6 +22,9 @@ SEARCH_PAPERS_TOOL = "search_papers"
 READ_PAPER_TOOL = "read_paper"
 GET_LIBRARY_OVERVIEW_TOOL = "get_library_overview"
 SEARCH_WEB_TOOL = "search_web"
+SUBMIT_FACT_CHALLENGE_TOOL = "submit_fact_challenge"
+# Must not start with the MCP prefix (`paper_search_`), which marks real external searches.
+CONNECT_PAPER_SEARCH_TOOL = "connect_paper_search"
 COMPACT_CONTEXT_TOOL = "compact_context"
 READ_CONTEXT_STATE_TOOL = "read_context_state"
 

@@ -143,6 +143,8 @@ class QueryRoutingDecision:
     needs_rag_prob: float | None = None
     needs_external_search: bool = False
     needs_external_search_prob: float = 0.0
+    # False when the router gave no answer, so `needs_external_search=False` is only a default.
+    external_search_decided: bool = True
     needs_skills: bool = False
     selected_skills: list[str] = field(default_factory=list)
     skill_scores: dict[str, float] = field(default_factory=dict)
@@ -1294,6 +1296,7 @@ class GeminiDecisionService:
             thinking_level="low",
             needs_external_search=needs_external_search,
             needs_external_search_prob=needs_ext_prob,
+            external_search_decided=answers.get("needs_external_search") is not None,
             needs_skills=needs_skills,
             selected_skills=selected_skills,
             skill_scores=skill_scores,
