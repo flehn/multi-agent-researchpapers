@@ -26,6 +26,7 @@ import logging
 import re
 import time
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from typing import Any
 
 import httpx
@@ -83,7 +84,7 @@ FACT_CHALLENGE_ADJUDICATION_SYSTEM_PROMPT = (
     "1. **Anti-overcorrection (CRITICAL)**: NEVER blindly overturn a strong claim just because a single "
     "small trial, observational paper, or unreviewed preprint disagrees. Explicitly weigh:\n"
     "   - Study design hierarchy: `meta_analysis` > `causal_experiment` (RCT) > `quasi_experimental` > "
-    "`correlational` > `benchmark_simulation` / `theoretical_review` / `qualitative_case_study`.\n"
+    "`correlational` > `real_world_experiment` / `benchmark_simulation` / `theoretical_review` / `qualitative_case_study`.\n"
     "   - Sample size (`n` / trial count), peer-reviewed vs. preprint status, recency, and whether the "
     "challenger actually tests the SAME endpoint/question or a DIFFERENT outcome/population.\n"
     "2. **Only emit genuine challenges**: Ignore candidates that are off-topic OR merely corroborate/repeat "
@@ -154,6 +155,24 @@ def _clean_doi(raw: str | None) -> str:
 
 def _norm_title_key(title: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+
+
+def _is_same_work(paper_title: str, found_title: str | None, *, searched_by_title: bool) -> bool:
+    """Check that an OpenAlex hit is the fact's own paper.
+
+    A title search returns the nearest paper even when ours is not indexed, so it needs a full
+    match. A lookup by stored DOI or id only has to be plausible, because titles are often edited.
+    """
+    ours = _norm_title_key(paper_title)
+    found = re.sub(r"^(?:retracted(?: article)?|withdrawn) ", "", _norm_title_key(found_title))
+    if not ours or not found:
+        return not searched_by_title
+    shorter, longer = sorted((ours, found), key=len)
+    if ours == found or (len(shorter.split()) >= 4 and longer.startswith(shorter + " ")):
+        return True
+    if searched_by_title:
+        return False
+    return shorter in longer or SequenceMatcher(None, ours, found).ratio() >= 0.6
 
 
 def _reconstruct_openalex_abstract(inverted_index: Any) -> str:
@@ -496,6 +515,14 @@ async def check_fact_external_deltas(
                         if work_lookup_params is not None
                         else data
                     )
+                    if isinstance(work, dict) and not _is_same_work(
+                        fact.paper_title,
+                        work.get("title") or work.get("display_name"),
+                        searched_by_title=work_lookup_params is not None,
+                    ):
+                        # Another paper: its DOI, citations and retraction flag must not be used.
+                        source_oa_id = ""
+                        work = None
                     if isinstance(work, dict):
                         oa_full = str(work.get("id") or "")
                         if oa_full:
@@ -1004,7 +1031,7 @@ async def challenge_single_fact(
             '"reconciled_takeaway": "1-2 balanced plain-English sentences synthesizing both sides (empty string if robust)", '
             '"challenges": [{"candidate_id": "exact candidate_id from input", '
             '"challenge_type": "direct_contradiction|methodological_critique|scope_boundary|different_outcome|newer_consensus|integrity_alert", '
-            '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review", '
+            '"study_design": "meta_analysis|causal_experiment|quasi_experimental|correlational|benchmark_simulation|qualitative_case_study|theoretical_review|real_world_experiment|mathematical_proof", '
             '"sample_size": "sample/trial count if stated else empty string", '
             '"relative_strength": "stronger|comparable|weaker|different_scope", '
             '"why_it_challenges": "1-2 plain-English sentences strictly grounded in candidate text", '

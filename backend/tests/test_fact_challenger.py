@@ -806,3 +806,36 @@ async def test_stage3a_and_reverse_search_validate_with_real_dynamodb_paper_stor
     )
     assert any((getattr(h, "metadata", None) or {}).get("paper_id") == "morton-2018" for h in rev_hits)
 
+
+
+@pytest.mark.asyncio
+async def test_title_search_never_adopts_another_papers_doi_or_retraction() -> None:
+    found = {"title": "Agentic Harness Engineering: Observability-Driven Evolution"}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if "api.openalex.org/works" in str(request.url):
+            work = {
+                "id": "https://openalex.org/W1",
+                "ids": {"doi": "https://doi.org/10.48550/arxiv.2604.25850"},
+                "is_retracted": True,
+                **found,
+            }
+            return httpx.Response(200, json={"results": [work]})
+        return httpx.Response(200, json={"resultList": {"result": []}})
+
+    fact = _make_morton_fact().model_copy(
+        update={
+            "paper_title": "Effective Harnesses for Long-Running Agents",
+            "source_doi": "",
+            "source_openalex_id": "",
+        }
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        _, meta = await check_fact_external_deltas(fact=fact, http_client=client)
+        assert not meta["source_doi"] and not meta["source_openalex_id"]
+        assert meta["retraction_detected"] is False
+
+        found["title"] = "RETRACTED: Effective harnesses for long-running agents."
+        _, meta = await check_fact_external_deltas(fact=fact, http_client=client)
+        assert meta["source_doi"] == "10.48550/arxiv.2604.25850"
+        assert meta["retraction_detected"] is True
