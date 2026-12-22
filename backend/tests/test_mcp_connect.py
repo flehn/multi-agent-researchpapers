@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import app.agents.mcp as mcp_module
 import pytest
 from app.agents.decisions import GeminiDecisionService, InputSafetyDecision, QueryRoutingDecision
 from app.agents.mcp import SingleStartMCPClient
@@ -314,3 +317,49 @@ def test_concurrent_loads_share_one_server_start(monkeypatch: pytest.MonkeyPatch
     for thread in threads:
         thread.join()
     assert overlaps == 0
+
+
+def _run_python(code: str) -> str:
+    """Run code in a fresh interpreter, since import side effects need clean ``sys.modules``."""
+    launcher_dir = str(Path(mcp_module._PAPER_SEARCH_LAUNCHER).parent)
+    result = subprocess.run(
+        [sys.executable, "-c", f"import sys; sys.path.append({launcher_dir!r})\n{code}"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def test_server_starts_without_the_pdf_stack() -> None:
+    """Regression: pypdf pulled ~21 MB of cold files into every server start."""
+    assert _run_python(
+        "from paper_search_server import defer_pypdf\n"
+        "defer_pypdf()\n"
+        "import paper_search_mcp.server\n"
+        "print([m for m in ('pypdf._reader', 'cryptography', 'PIL') if m in sys.modules])"
+    ) == "[]"
+
+
+def test_deferred_pypdf_still_reads_pdfs() -> None:
+    assert _run_python(
+        "import io\n"
+        "from paper_search_server import defer_pypdf\n"
+        "defer_pypdf()\n"
+        "from pypdf import PdfReader\n"
+        "from pypdf import PdfWriter\n"
+        "writer = PdfWriter(); writer.add_blank_page(72, 72)\n"
+        "buffer = io.BytesIO(); writer.write(buffer)\n"
+        "print(len(PdfReader(buffer).pages))"
+    ) == "1"
+
+
+def test_default_client_runs_the_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(mcp_module, "stdio_client", seen.append)
+    client = mcp_module.create_paper_search_mcp_client(Settings(enable_paper_search_mcp=True))
+    assert client is not None
+    client._transport_callable()
+    assert seen[0].args == ["-P", str(mcp_module._PAPER_SEARCH_LAUNCHER)]
+    assert Path(seen[0].args[1]).is_file()
