@@ -544,9 +544,9 @@ async def aresolve_paper_file_bytes(store: Any, paper_id: str) -> tuple[bytes, s
     meta = doc.metadata
     filename = safe_download_filename(meta)
     raw = (
-        await store.aget_raw_bytes(paper_id)
+        await store.aget_raw_bytes(meta.paper_id)
         if hasattr(store, "aget_raw_bytes")
-        else store.get_raw_bytes(paper_id)
+        else store.get_raw_bytes(meta.paper_id)
     )
     if raw is not None:
         media_type = meta.content_type or (

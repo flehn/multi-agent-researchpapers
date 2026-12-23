@@ -96,6 +96,10 @@ flowchart TB
 
 ---
 
+## One copy of each paper
+
+A save first claims the paper's file hash, DOI, arXiv ID and link (`paper_core/paper_claims.py`, `pk=papers/claims` in the storage table), so that two downloads at once store it once. Two copies that exist anyway can be merged by an admin with `POST /api/admin/papers/{id}/merge/{extra_id}`. The worker hands it to the agent (`app/agents/paper_merge.py`), which moves owners, projects, My papers entries and combined facts to the first paper and deletes the extra copy with its own facts. The old id then leads to the kept paper (`alias/<id>` in the catalog).
+
 ## My papers and projects
 
 "My papers" is each user's private selection from the shared library. Its search covers the user's own papers or the whole library, and adding or removing a paper there never changes the library itself.

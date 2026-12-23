@@ -1188,7 +1188,12 @@ pub async fn get_paper_file(
         }
     }
 
-    if let Some(raw_bytes) = state.agent_storage.get_paper_raw_bytes(&paper_id).await? {
+    // The id of a merged copy leads to the record of the paper that was kept.
+    let stored_id = meta
+        .get("paper_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&paper_id);
+    if let Some(raw_bytes) = state.agent_storage.get_paper_raw_bytes(stored_id).await? {
         return Ok((
             StatusCode::OK,
             [

@@ -476,6 +476,7 @@ def test_admin_stealth_and_user_promotion_flow(tmp_path: Path, monkeypatch: Any)
     assert queues_by_id["ingestion_dlq"]["live_metrics"]["messages_visible"] == 1
     assert {ev["task_type"] for ev in queues_by_id["ingestion_queue"]["event_types"]} == {
         "acquire_paper",
+        "merge_papers",
         "extract_facts",
         "cross_paper_synthesis",
         "challenge_facts",

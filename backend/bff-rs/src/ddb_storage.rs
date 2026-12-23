@@ -356,10 +356,22 @@ impl AgentStorageClient {
         Ok(papers)
     }
 
+    /// Read a paper's record, or the one of the paper it was merged into.
+    async fn read_paper(&self, kind: &str, paper_id: &str) -> ApiResult<Option<Vec<u8>>> {
+        const CATALOG: &str = "papers/catalog";
+        let own = self.read_bytes(CATALOG, &format!("{kind}/{paper_id}.json")).await?;
+        if own.is_some() {
+            return Ok(own);
+        }
+        let Some(target) = self.read_bytes(CATALOG, &format!("alias/{paper_id}")).await? else {
+            return Ok(None);
+        };
+        let target = String::from_utf8_lossy(&target);
+        self.read_bytes(CATALOG, &format!("{kind}/{target}.json")).await
+    }
+
     pub async fn get_paper_meta(&self, paper_id: &str) -> ApiResult<Option<Value>> {
-        let Some(bytes) = self
-            .read_bytes("papers/catalog", &format!("meta/{paper_id}.json"))
-            .await?
+        let Some(bytes) = self.read_paper("meta", paper_id).await?
         else {
             return Ok(None);
         };
@@ -369,9 +381,7 @@ impl AgentStorageClient {
     }
 
     pub async fn get_paper_doc(&self, paper_id: &str) -> ApiResult<Option<Value>> {
-        let Some(bytes) = self
-            .read_bytes("papers/catalog", &format!("doc/{paper_id}.json"))
-            .await?
+        let Some(bytes) = self.read_paper("doc", paper_id).await?
         else {
             return Ok(None);
         };

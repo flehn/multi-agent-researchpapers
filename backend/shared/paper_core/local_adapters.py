@@ -15,6 +15,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from botocore.exceptions import ClientError
+
 
 def _serialize_ddb_attr(attr: dict[str, Any]) -> dict[str, Any]:
     if "B" in attr:
@@ -52,6 +54,10 @@ def _unmarshal_meta(attr: dict[str, Any] | None) -> dict[str, Any] | None:
         else:
             out[key] = value.get("S")
     return out
+
+
+def _condition_failed(operation: str) -> ClientError:
+    return ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, operation)
 
 
 class LocalDynamoDBClient:
@@ -100,12 +106,20 @@ class LocalDynamoDBClient:
         TableName: str,
         Item: dict[str, Any],
         ReturnValues: str | None = None,
+        ConditionExpression: str | None = None,
+        ExpressionAttributeValues: dict[str, Any] | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
         with self._lock:
             table = self._tables.setdefault(TableName, {})
             key = (Item["pk"]["S"], Item["sk"]["S"])
             old = table.get(key)
+            if ConditionExpression is not None:
+                # The one condition in use: free, or held by someone whose time ran out.
+                assert ConditionExpression == "attribute_not_exists(pk) OR claimed_until < :now"
+                now = float((ExpressionAttributeValues or {})[":now"]["N"])
+                if old is not None and float(old["claimed_until"]["N"]) >= now:
+                    raise _condition_failed("PutItem")
             table[key] = dict(Item)
             self._flush_to_disk()
             if ReturnValues == "ALL_OLD" and old is not None:
@@ -123,9 +137,16 @@ class LocalDynamoDBClient:
         TableName: str,
         Key: dict[str, Any],
         ReturnValues: str | None = None,
+        ConditionExpression: str | None = None,
+        ExpressionAttributeValues: dict[str, Any] | None = None,
         **_kwargs: Any,
     ) -> dict[str, Any]:
         with self._lock:
+            if ConditionExpression is not None:
+                assert ConditionExpression == "#t = :token"
+                now_held = self._tables.get(TableName, {}).get((Key["pk"]["S"], Key["sk"]["S"]), {})
+                if now_held.get("token") != (ExpressionAttributeValues or {})[":token"]:
+                    raise _condition_failed("DeleteItem")
             old = self._tables.get(TableName, {}).pop((Key["pk"]["S"], Key["sk"]["S"]), None)
             self._flush_to_disk()
             if ReturnValues == "ALL_OLD" and old is not None:

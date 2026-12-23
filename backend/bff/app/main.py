@@ -3514,6 +3514,7 @@ def create_app(
         from .account_routes import register_account_routes
         from .admin_routes import register_admin_routes
         from .fact_reextraction import register_fact_reextraction_route
+        from .paper_merge import register_paper_merge_route
         from .project_routes import register_project_routes
         from .workspace_routes import register_workspace_routes
     except ImportError:
@@ -3527,6 +3528,7 @@ def create_app(
         from fact_reextraction import (  # type: ignore[no-redef]
             register_fact_reextraction_route,
         )
+        from paper_merge import register_paper_merge_route  # type: ignore[no-redef]
         from project_routes import register_project_routes  # type: ignore[no-redef]
         from workspace_routes import register_workspace_routes  # type: ignore[no-redef]
 
@@ -3576,6 +3578,9 @@ def create_app(
         store=store,
         sqs_client=sqs,
         queue_url=ingestion_queue_url,
+    )
+    register_paper_merge_route(
+        app, require_admin=_require_admin, sqs_client=sqs, queue_url=ingestion_queue_url
     )
 
     return app

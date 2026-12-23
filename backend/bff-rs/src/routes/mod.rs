@@ -5,6 +5,7 @@ pub mod feed;
 pub mod follow_ups;
 pub mod invocations;
 pub mod jobs;
+pub mod paper_merge;
 pub mod papers;
 pub mod projects;
 pub mod workspace;
@@ -227,6 +228,10 @@ fn api_routes() -> Router<AppState> {
             post(admin::grant_admin_by_email),
         )
         .route("/admin/queues", get(admin::get_admin_queues))
+        .route(
+            "/admin/papers/{paper_id}/merge/{extra_paper_id}",
+            post(paper_merge::merge_papers),
+        )
         .route(
             "/admin/papers/{paper_id}/reextract-facts",
             post(fact_reextraction::reextract_paper_facts),
