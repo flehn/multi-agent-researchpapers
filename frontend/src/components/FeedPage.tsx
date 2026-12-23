@@ -416,6 +416,7 @@ export function FeedPage({
         const appended = page.items.filter((item) => !existingIds.has(item.fact_id));
         // An offset can point into newer results after the server refreshes its snapshot.
         const items = [...prev.items, ...appended].sort((a, b) =>
+          (b.published_year ?? 0) - (a.published_year ?? 0) ||
           (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0) ||
           (a.fact_id > b.fact_id ? -1 : a.fact_id < b.fact_id ? 1 : 0)
         );
@@ -611,7 +612,7 @@ export function FeedPage({
               <h2 className="simple-feed-title">Feed</h2>
               {feed && (
                 <span className="simple-feed-subtitle">
-                  {feed.total_verified_facts} verified findings · {feed.papers_total} papers · Newest first
+                  {feed.total_verified_facts} verified findings · {feed.papers_total} papers · Newest research first
                 </span>
               )}
             </div>

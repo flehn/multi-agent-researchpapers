@@ -804,8 +804,33 @@ pub struct RankFeedOptions<'a> {
     pub now_ms: i64,
 }
 
+/// Newest publication year among the papers behind a fact, or 0 when none is known.
+///
+/// A citation ends with its year; an earlier number can belong to the journal name. Papers under
+/// review can name next year's venue, so the year is capped at the current one.
+fn fact_published_year(fact: &Value, current_year: i64) -> i64 {
+    static YEAR: OnceLock<Regex> = OnceLock::new();
+    let re = YEAR.get_or_init(|| Regex::new(r"\b(?:19|20)[0-9]{2}\b").expect("valid year regex"));
+    let last_year = |citation: &str| {
+        re.find_iter(citation).last().and_then(|m| m.as_str().parse::<i64>().ok())
+    };
+    let newest = match fact.get("supporting_citations").and_then(|v| v.as_array()) {
+        Some(cites) if !cites.is_empty() => {
+            cites.iter().filter_map(|c| last_year(c.as_str()?)).max()
+        }
+        _ => fact.get("citation_short").and_then(|v| v.as_str()).and_then(last_year),
+    };
+    newest.unwrap_or(0).min(current_year)
+}
+
+/// Sort key (publication year, date added), index of the fact, relevance score, matched interests.
+type ScoredFact = ((i64, i64), usize, f64, Vec<String>);
+
+/// Filters the feed and annotates relevance: newest publication year first, then newest added.
 pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<'_>) -> Vec<Value> {
     let now = opts.now_ms;
+    let current_year = chrono::DateTime::from_timestamp_millis(now)
+        .map_or(i64::MAX, |t| i64::from(chrono::Datelike::year(&t)));
     let raw_domain = opts.domain.unwrap_or("").trim().to_ascii_lowercase();
     let domain_filter = if !raw_domain.is_empty() && raw_domain != "all" {
         match normalize_domain_slug(&raw_domain) {
@@ -891,7 +916,7 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         || (!muted_slugs.is_empty() && !opts.saved_only && cleaned_query.is_empty());
     let need_tokens = !filter_tokens.is_empty() || !active_interest_specs.is_empty();
 
-    let mut scored: Vec<(f64, i64, usize, Vec<String>)> = Vec::new();
+    let mut scored: Vec<ScoredFact> = Vec::new();
 
     for (idx, fact) in facts.iter().enumerate() {
         if let Some(dom) = domain_filter
@@ -1064,16 +1089,17 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         };
         let total_score = (raw_total * 10_000.0).round() / 10_000.0;
 
-        scored.push((total_score, created_at_ms, idx, matched_labels));
+        let order = (fact_published_year(fact, current_year), created_at_ms);
+        scored.push((order, idx, total_score, matched_labels));
     }
 
-    // Match the descending DynamoDB sort key even when a batch shares one timestamp.
+    // The fact ID keeps the order stable when a batch shares one timestamp.
     scored.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| facts[b.2]["fact_id"].as_str().cmp(&facts[a.2]["fact_id"].as_str()))
+        b.0.cmp(&a.0)
+            .then_with(|| facts[b.1]["fact_id"].as_str().cmp(&facts[a.1]["fact_id"].as_str()))
     });
 
-    let to_card = |total_score: f64, idx: usize, matched_labels: Vec<String>| -> Value {
+    let to_card = |total_score: f64, year: i64, idx: usize, matched_labels: Vec<String>| -> Value {
         let mut fact = ensure_fact_defaults(facts[idx].clone());
         let mut dedup_matched = Vec::new();
         let mut seen = HashSet::new();
@@ -1113,6 +1139,7 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         if let Some(obj) = fact.as_object_mut() {
             obj.insert("category".into(), json!(category));
             obj.insert("relevance_score".into(), json!(total_score));
+            obj.insert("published_year".into(), json!(year));
             obj.insert("matched_interests".into(), json!(dedup_matched));
             obj.insert("saved".into(), json!(is_saved));
             obj.insert("liked".into(), json!(liked_set.contains(&fid)));
@@ -1125,7 +1152,7 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
     scored
         .into_iter()
         .take(opts.limit)
-        .map(|(score, _, idx, labels)| to_card(score, idx, labels))
+        .map(|((year, _), idx, score, labels)| to_card(score, year, idx, labels))
         .collect()
 }
 

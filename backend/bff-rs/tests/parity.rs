@@ -263,6 +263,23 @@ fn feed_cursor_chronology_categories_and_feedback() {
     assert_eq!(ranked[0]["category"], "health");
     assert_eq!(ranked[2]["category"], "ai");
 
+    // Publication year comes first, then the date added. Unknown years go last.
+    let mut dated = facts.clone();
+    dated[0]["citation_short"] = json!("LEE ET AL., NEURIPS 2024, 2019");
+    dated[1]["supporting_citations"] = json!(["KIM ET AL., 2015", "PARK ET AL., CELL, 2023"]);
+    let order: Vec<_> = rank_feed_facts(&dated, &prof, &opts)
+        .iter()
+        .map(|f| (f["fact_id"].as_str().unwrap().to_string(), f["published_year"].clone()))
+        .collect();
+    let expected = [("f2", 2023), ("f1", 2019), ("f3", 0)];
+    assert_eq!(order, expected.map(|(id, year)| (id.to_string(), json!(year))));
+    // A venue in the future counts as this year, so the date added decides.
+    dated[2]["citation_short"] = json!("VARDI ET AL., ICLR, 2099");
+    dated[1]["supporting_citations"] = json!(["PARK ET AL., 2098"]);
+    let capped = rank_feed_facts(&dated, &prof, &opts);
+    assert_eq!(capped[0]["fact_id"], "f2");
+    assert_eq!(capped[0]["published_year"], capped[1]["published_year"]);
+
     opts.limit = 1;
     opts.category = Some(FeedCategory::Ai);
     assert_eq!(rank_feed_facts(&facts, &prof, &opts)[0]["fact_id"], "f3");

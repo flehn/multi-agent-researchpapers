@@ -1907,3 +1907,34 @@ async def test_single_and_combined_fact_guards_causation_disjoint_ids_and_quote_
     assert cf.citation_pages == [2]
 
 
+def test_feed_orders_by_publication_year_then_date_added(tmp_path: Path) -> None:
+    now = 1_798_000_000_000  # December 2026
+    rows = [
+        ("old-new", "LEE ET AL., NEURIPS 2024, 2019", [], now),
+        ("combined", "KIM ET AL., 2015", ["KIM ET AL., 2015", "PARK ET AL., CELL, 2023"], now - 5),
+        ("undated", "SCHULER ET AL., PREPRINT", [], now),
+        ("this-year", "PARK ET AL., 2026", [], now - 1),
+        ("under-review", "VARDI ET AL., ICLR, 2027", [], now - 2),
+    ]
+    facts = [
+        PaperFact(
+            fact_id=fid,
+            paper_id=fid,
+            paper_title="Title",
+            framing="In a trial",
+            claim_text="A finding.",
+            citation_short=cite,
+            supporting_citations=cites,
+            verification_status="verified",
+            created_at_ms=added,
+        )
+        for fid, cite, cites, added in rows
+    ]
+    cards = rank_feed_facts(facts, LocalInterestStore(tmp_path).get_profile("u"), now_ms=now)
+    assert [(c.fact_id, c.published_year) for c in cards] == [
+        ("this-year", 2026),
+        ("under-review", 2026),
+        ("combined", 2023),
+        ("old-new", 2019),
+        ("undated", 0),
+    ]

@@ -1337,6 +1337,7 @@ class FeedFactCard(PaperFact):
     """Personalized view of a PaperFact served to a user's timeline."""
 
     relevance_score: float = 0.0
+    published_year: int = 0
     matched_interests: list[str] = Field(default_factory=list)
     saved: bool = False
     liked: bool = False
@@ -1378,6 +1379,8 @@ class BackfillFactsResult(BaseModel):
 # ---------------------------------------------------------------------------
 # Personalized Feed Ranking
 # ---------------------------------------------------------------------------
+
+_CITATION_YEAR_RE = re.compile(r"\b(?:19|20)[0-9]{2}\b")
 
 _DESIGN_RIGOR_BONUS: dict[str, float] = {
     "meta_analysis": 1.0,
@@ -1482,6 +1485,17 @@ def _score_fact_search_match(fact: PaperFact, query: str) -> float:
     return round(score, 4)
 
 
+def fact_published_year(fact: PaperFact, *, now_ms: int) -> int:
+    """Newest publication year among the papers behind a fact, or 0 when none is known.
+
+    A citation ends with its year; an earlier number can belong to the journal name. Papers under
+    review can name next year's venue, so the year is capped at the current one.
+    """
+    citations = fact.supporting_citations or [fact.citation_short]
+    years = [int(found[-1]) for c in citations if (found := _CITATION_YEAR_RE.findall(c or ""))]
+    return min(max(years, default=0), time.gmtime(now_ms / 1000).tm_year)
+
+
 def rank_feed_facts(
     facts: list[PaperFact],
     profile: UserInterestProfile,
@@ -1496,7 +1510,7 @@ def rank_feed_facts(
     limit: int = 40,
     now_ms: int | None = None,
 ) -> list[FeedFactCard]:
-    """Filter the timeline and annotate relevance without changing newest-first order."""
+    """Filter the timeline and annotate relevance, newest publication year first, then newest added."""
     now = now_ms or int(time.time() * 1000)
     saved_set = set(profile.saved_fact_ids)
     liked_set = set(profile.liked_fact_ids)
@@ -1532,7 +1546,7 @@ def rank_feed_facts(
     need_tokens = bool(filter_tokens or active_interest_specs)
 
     # Score lightweight tuples first and only construct FeedFactCard for the final top-K slice.
-    scored: list[tuple[float, int, PaperFact, list[str]]] = []
+    scored: list[tuple[float, int, PaperFact, list[str]]] = []  # (score, year, fact, labels)
     for raw_fact in facts:
         fact = raw_fact.ensure_defaults()
         if domain_filter and domain_filter not in fact.domains:
@@ -1606,14 +1620,16 @@ def rank_feed_facts(
         else:
             total_score = round(interest_score + rigor_score + freshness_score + saved_boost, 4)
 
-        scored.append((total_score, fact.created_at_ms, fact, matched_labels))
+        scored.append((total_score, fact_published_year(fact, now_ms=now), fact, matched_labels))
 
-    # Match the descending DynamoDB sort key, including facts created in the same millisecond.
-    scored.sort(key=lambda item: (item[1], item[2].fact_id), reverse=True)
+    # The fact ID keeps the order stable for facts created in the same millisecond.
+    scored.sort(key=lambda item: (item[1], item[2].created_at_ms, item[2].fact_id), reverse=True)
 
     saved_versions = profile.saved_fact_versions or {}
 
-    def _to_card(total_score: float, fact: PaperFact, matched_labels: list[str]) -> FeedFactCard:
+    def _to_card(
+        total_score: float, year: int, fact: PaperFact, matched_labels: list[str]
+    ) -> FeedFactCard:
         visual_url = (
             f"/api/papers/{fact.paper_id}/visuals/{fact.visual_asset_id}"
             if fact.visual_asset_id
@@ -1630,6 +1646,7 @@ def rank_feed_facts(
         return FeedFactCard(
             **fact.model_dump(),
             relevance_score=total_score,
+            published_year=year,
             matched_interests=list(dict.fromkeys(matched_labels))[:3],
             saved=is_saved,
             liked=is_liked,
@@ -1637,7 +1654,7 @@ def rank_feed_facts(
             visual_image_url=visual_url,
         )
 
-    return [_to_card(score, fact, labels) for score, _, fact, labels in scored[:limit]]
+    return [_to_card(*item) for item in scored[:limit]]
 
 
 # ---------------------------------------------------------------------------

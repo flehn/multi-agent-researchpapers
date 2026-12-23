@@ -91,14 +91,14 @@ flowchart TB
    - **Direct reading, routing & verification**: `gemini-decision-2` routes each query (`metadata_only`, `single_paper_low_thinking`, `deep_multimodal_high_thinking`, or `web_research`). The agent discovers papers via `search_papers`, reads full PDFs/images via `read_paper`, keeps notes (`notebook`), and returns structured plain-English answer cards (`present_answer`) backed by post-answer **`gemini-decision-2` claim verification**.
 
 4. **Frontend Views**:
-   - **Consumer Workspace**: Curated **Feed** with All, Health, AI, Neuroscience, and Others views, newest findings first, cursor pagination, and figure thumbnails; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
+   - **Consumer Workspace**: Curated **Feed** with All, Health, AI, Neuroscience, and Others views, newest research first, cursor pagination, and figure thumbnails; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
    - **Admin Console (Visible Only to Admins)**: Invisible to standard users and guests. Consolidates **Agent Loops** (interactive per-agent Strands loop visualizer with iteration stepper, context size trajectory, `ctx` & memory options, model I/O, and tool execution/storage lineage), **Observability**, **RAG Evals**, **Architecture**, **Message Queues** (live SQS + DLQ metrics, SNS/EventBridge/Streams audit, timeout invariants, and event schemas), and **Users & Access** (promote/demote admins with immediate Role Store + Cognito sync).
 
 ---
 
 ## Feed topics and ordering
 
-`GET /api/feed` returns the newest facts first by creation time, with descending fact ID breaking ties. This applies to search, saved items, and every topic. Interest matches still annotate cards. The date shown is when the finding was added, independent of the study's publication year.
+`GET /api/feed` returns facts by publication year, newest first, then by when they were added, with descending fact ID breaking ties. The year is the newest one in the fact's citations, capped at the current year; facts without a year come last. This applies to search, saved items, and every topic. Interest matches still annotate cards. Cards show both the study's year and the date the finding was added.
 
 Omit `category` for All, or use `health` (medicine, nutrition, psychology), `ai`, `neuroscience`, or `others` (remaining themes). Each card gets one category from its existing visual theme, inferred from topics, title and claim when needed. No backfill is required. Category filtering happens before pagination and combines with the existing `topic`, `theme`, `q` and `saved_only` filters. Start a new cursor when changing filters.
 

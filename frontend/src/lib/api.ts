@@ -304,6 +304,8 @@ export function formatFactDomains(
 }
 
 export interface FeedFactCard {
+  /** Newest publication year behind the fact, 0 when unknown. The feed is sorted by it. */
+  published_year?: number;
   category: FeedCategory;
   domains?: FeedDomain[];
   fact_id: string;
