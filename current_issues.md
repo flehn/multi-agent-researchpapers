@@ -213,3 +213,43 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-23 (commit `3356881`)
 - **Symptoms & evidence:** `scripts/mark_reference_papers.py --apply` fails with `AccessDeniedException` on `dynamodb:PutItem` for `paper-qa-prod-agent-storage`; nothing was written. The dry run finds 825 of 1,134 papers to mark. Until then the test account sees 253 papers instead of 35, and older papers have no reference count.
 - **Next steps / hypotheses:** Run the script with credentials that may write to that table: `--region eu-north-1 --bucket <paper bucket> --crawled-before 2026-12-23T09:59:04+00:00 --apply`. Use the version of `references.py` that splits "P. Bartlett, D. Foster" style lists, or the stored counts are too low.
+
+### ISS-20261223-llm-budget-low — The AI budget shared by production and development is almost used up
+- **Severity:** P1
+- **Status:** open (needs the owner: OpenRouter workspace budget)
+- **Area:** agent
+- **Found:** 2026-12-23 (commit `39f70a8`, capacity analysis)
+- **Symptoms & evidence:** `GET /api/v1/key` showed 9.92 USD of the 150 USD workspace budget left until 2027-01-01. When it runs out, chat fails closed for everyone, as on 2026-12-22 (CHG-20261222-204525-2320db). Rough use: 0.005 USD per longer chat answer with the default model (from trace tokens and list prices, decision models not included) and 0.03 USD per paper for facts (`frontend/src/lib/myPapers.ts`).
+- **Next steps / hypotheses:** Owner raises the budget and gives development its own workspace. Add a warning before the budget is empty.
+
+### ISS-20261223-no-user-limits — Signed-in users have no limit on chats, uploads or reference crawls
+- **Severity:** P2
+- **Status:** open
+- **Area:** bff
+- **Found:** 2026-12-23 (commit `39f70a8`, capacity analysis)
+- **Symptoms & evidence:** `unauthenticated_rate_limit_middleware` (`backend/bff-rs/src/routes/mod.rs`) only counts requests without a valid token, and per Lambda instance. `WAF_AUTHENTICATED_RATE_LIMIT` is only displayed: `enable_waf` is false and the web ACL exists only in the ECS setup. `CRAWL_MAX_ACTIVE_JOBS=0` allows unlimited crawls of up to 200 papers each. One account can use up the AI budget and the worker slots.
+- **Next steps / hypotheses:** Add per-user counters in DynamoDB (atomic update with TTL) for asks, uploads and active crawls, with limits in config.
+
+### ISS-20261223-feed-full-read — Feed and library read whole DynamoDB partitions, which limits concurrent users
+- **Severity:** P2
+- **Status:** open
+- **Area:** feed, bff
+- **Found:** 2026-12-23 (commit `39f70a8`, measured with `ReturnConsumedCapacity`)
+- **Symptoms & evidence:** `list_all_facts` reads all 6,533 facts under `FACT#GLOBAL`: 3,317 read units in 27 pages, per Lambda instance and about once a minute while in use. DynamoDB allows about 3,000 per second per partition. `list_all_papers_meta` reads 1,136 papers (248 units, not cached) on every `/papers` and `/workspace` request. Estimate, not load tested: throttling from about 50 busy instances, earlier in a sudden rush. No throttling seen yet; the peak was 18 concurrent BFF executions. The cost grows with every fact.
+- **Next steps / hypotheses:** Write one prepared, compressed feed snapshot (for example to S3) when facts change and let instances load that; cache paper metadata the same way.
+
+### ISS-20261223-chat-burst — A burst of new chats would fail instead of waiting
+- **Severity:** P2
+- **Status:** open
+- **Area:** bff, infra
+- **Found:** 2026-12-23 (commit `39f70a8`, from code and AWS default quotas, not load tested)
+- **Symptoms & evidence:** AgentCore starts 25 new sessions per second per account by default. `invoke_stream_channel` (`backend/bff-rs/src/agentcore.rs`) has only the SDK's default retries and then sends an error. Each chat also holds one BFF Lambda for the whole answer (mean 24 s over 53 production asks), sharing the account's concurrency (owner reports 1,000) with the feed and the workers. 1,000 chats at once would therefore mostly fail and block other requests.
+- **Next steps / hypotheses:** Retry throttled starts with jitter for about 60 s and show a waiting status. Confirm the real quotas, then request increases. Consider reserved concurrency for the worker. Load test in `dev` with 50, 200 and 500 users.
+
+### ISS-20261223-signup-email-limit — Only about 50 people can register per day
+- **Severity:** P2
+- **Status:** open (needs the owner: a verified Amazon SES sender)
+- **Area:** infra
+- **Found:** 2026-12-23 (commit `39f70a8`, from code and AWS documentation)
+- **Symptoms & evidence:** `infra/stacks/auth_stack.py` sets no email sender, so Cognito uses its built-in one, limited to 50 emails per day per account (not adjustable). Verification and password reset emails share it. The live pool setting was not checked.
+- **Next steps / hypotheses:** Verify a domain in SES, leave the SES sandbox, and set `email=UserPoolEmail.with_ses(...)`. Check with `cdk diff` that the user pool is updated and not replaced.
