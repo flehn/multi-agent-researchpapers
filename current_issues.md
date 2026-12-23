@@ -214,14 +214,6 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** The newer run diffs only its own push (`github.event.before`), so it planned `agent=false` although `c845fcb` changed the agent and the worker. All runs looked fine, but both kept the old code. AGENTS.md §4 says the newer run contains the change; for the deploy plan that is not true.
 - **Next steps / hypotheses:** In "Detect changed paths", diff against the commit of the last successful deploy on `main` instead of `github.event.before`. Until then, after a cancelled run check that the newer run's `Plan ->` line covers your paths.
 
-### ISS-20261223-duplicate-papers — The same paper can be in the library twice
-- **Severity:** P3
-- **Status:** open
-- **Area:** rag
-- **Found:** 2026-12-23 (commit `efcf6da`, live library search for "agent harness")
-- **Symptoms & evidence:** "HarnessDev: Can LLMs Create and Evolve Their Own Agent Harness?" is stored as `2d42d6bf2de0` and `5f6109a014fb`, both added by link. Search and My papers list it twice, and a chat cites both copies as separate sources.
-- **Next steps / hypotheses:** Count papers with the same normalized title or DOI. Hypothesis: the two links differ (for example abstract and PDF page), so the duplicate check by content does not match. Merging must keep owners, facts and project memberships.
-
 ### ISS-20261223-reference-papers-unlabelled — "My papers" still lists papers from the old automatic crawls
 - **Severity:** P2
 - **Status:** open (needs the owner: AWS permission). The crawl jobs start to expire on 2026-12-28 12:33 UTC, after which their papers can no longer be recognized.
