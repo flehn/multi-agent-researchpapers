@@ -234,5 +234,6 @@ async def merge_papers_action(
     try:
         result = await merge_papers(store, facts, table, keep_id=keep_id, extra_id=extra_id)
     except ValueError as exc:
+        logger.warning("Merge refused: %s", exc)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return json.dumps(result)

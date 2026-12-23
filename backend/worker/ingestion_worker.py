@@ -951,7 +951,8 @@ def _process_merge_papers_record(
             ).encode("utf-8"),
         )
         answer = json.loads(response["response"].read().decode("utf-8"))
-        logger.info(
+        # A warning, because Lambda hides INFO here and this is the only record of a rare deletion.
+        logger.warning(
             "merge_papers keep=%s extra=%s result=%s", keep_id, extra_id, answer.get("response")
         )
     except Exception as exc:
