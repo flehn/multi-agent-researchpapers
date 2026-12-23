@@ -2869,8 +2869,10 @@ def create_app(
         x_origin_verify: str | None = Header(default=None),
     ) -> BackfillFactsResult:
         """Trigger AgentCore Runtime to extract & verify PaperFact cards for existing papers."""
-        user = _authenticate(authorization, x_origin_verify)
         req = payload or BackfillFactsRequest()
+        # Overwriting facts that everyone sees is for admins only.
+        check = _require_admin if req.force else _authenticate
+        user = check(authorization, x_origin_verify)
         session_id = _normalize_runtime_session_id(f"backfill-{uuid.uuid4().hex[:12]}")
         resp = _invoke_runtime(
             {
