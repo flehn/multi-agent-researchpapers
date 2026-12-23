@@ -1,4 +1,14 @@
-import { FormEvent, RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  FormEvent,
+  ReactNode,
+  RefObject,
+  UIEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   BatchIngestionJob,
   FeedFactCard,
@@ -51,6 +61,11 @@ interface MyPapersPageProps {
   onDismissIngestion: () => void;
   onReferencesStarted: (job: BatchIngestionJob) => void;
   onAskPaper: (paperId: string) => void;
+  /** The chat at the end of an opened paper. */
+  renderPaperChat: (paper: PaperMetadata) => ReactNode;
+  onFocusPaperChat: () => void;
+  onCenterScroll: (event: UIEvent<HTMLElement>) => void;
+  onBackToMain: () => void;
   onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
   onAskAgentAboutFact: (fact: FeedFactCard) => void;
   onChallengeFactInChat: (fact: FeedFactCard) => void;
@@ -265,6 +280,9 @@ export function MyPapersPage(props: MyPapersPageProps) {
   return (
     <div className={`workspace my-workspace${selection ? " show-detail" : ""}`}>
       <aside className="sidebar" aria-label="My papers">
+        <button type="button" className="my-papers-back-to-main" onClick={props.onBackToMain}>
+          ← Back to main
+        </button>
         <div className="sidebar-head">
           <h2>My papers</h2>
           <button
@@ -448,7 +466,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
         )}
       </aside>
 
-      <div className="my-workspace-center">
+      <div className="my-workspace-center" onScroll={props.onCenterScroll}>
         <button
           type="button"
           className="text-toggle-btn my-workspace-back"
@@ -494,7 +512,8 @@ export function MyPapersPage(props: MyPapersPageProps) {
             factsExpectedSinceMs={expectedSince(addedAt[paper.paper_id] ?? paper.created_at_ms)}
             isAdmin={props.isAdmin}
             referenceJob={referenceJobFor(batchJobs, paper.paper_id)}
-            onAsk={() => props.onAskPaper(paper.paper_id)}
+            onAsk={props.onFocusPaperChat}
+            chat={props.renderPaperChat(paper)}
             onOpenPaper={props.onOpenPaper}
             onOpenFact={(id) => setSelection({ kind: "fact", id })}
             onFactsLoaded={addLiveFacts}

@@ -3,6 +3,7 @@ import {
   FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
   Suspense,
+  UIEvent,
   lazy,
   useCallback,
   useEffect,
@@ -25,6 +26,7 @@ import {
   ModelContextGoalsStrip,
   extractModelContextAndGoals,
 } from "./components/ModelContextGoals";
+import { PaperChat } from "./components/PaperChat";
 import { PaperViewer } from "./components/PaperViewer";
 import { useProjects } from "./lib/useProjects";
 import { MyPapersPage } from "./components/MyPapersPage";
@@ -691,7 +693,6 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const chatImageInputRef = useRef<HTMLInputElement | null>(null);
   const questionInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef<boolean>(true);
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -794,9 +795,8 @@ export function App() {
     });
   }, []);
 
-  const handleMessagesScroll = useCallback(() => {
-    const el = messagesContainerRef.current;
-    if (!el) return;
+  const handleMessagesScroll = useCallback((event: UIEvent<HTMLElement>) => {
+    const el = event.currentTarget;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     shouldAutoScrollRef.current = distanceFromBottom <= 80;
   }, []);
@@ -833,7 +833,8 @@ export function App() {
     return owner && <span>{owner.name}</span>;
   };
 
-  const handleNewChat = useCallback(() => {
+  /** Empties the open chat; the next question starts a new one. */
+  const resetChat = useCallback(() => {
     abandonAnswer();
     setMessages([]);
     setPendingImages([]);
@@ -848,9 +849,13 @@ export function App() {
     setChatProjectId(null);
     setSearchWholeLibrary(false);
     setError(null);
+  }, [abandonAnswer]);
+
+  const handleNewChat = useCallback(() => {
+    resetChat();
     setView("workspace");
     setTimeout(() => questionInputRef.current?.focus(), 40);
-  }, [setView]);
+  }, [resetChat, setView]);
 
   const startProjectChat = useCallback(
     (projectId: string) => {
@@ -1349,7 +1354,7 @@ export function App() {
     }
   }
 
-  function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+  function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>, busy: boolean) {
     const items = Array.from(event.clipboardData?.items ?? []);
     const imageFiles = items
       .filter((item) => item.kind === "file" && /^image\/(png|jpeg|jpg)$/i.test(item.type))
@@ -1357,7 +1362,7 @@ export function App() {
       .filter((f): f is File => f !== null);
     if (imageFiles.length > 0) {
       event.preventDefault();
-      if (loading) {
+      if (busy) {
         setError("You can attach images once the current answer is finished.");
         return;
       }
@@ -1365,10 +1370,13 @@ export function App() {
     }
   }
 
-  function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+  function handleComposerKeyDown(
+    event: ReactKeyboardEvent<HTMLTextAreaElement>,
+    send: () => void
+  ) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      sendComposerMessage();
+      send();
     }
   }
 
@@ -1381,6 +1389,36 @@ export function App() {
     }
   }
 
+  /** True when the open chat was started on this paper's page. */
+  const isPaperChat = (paperId: string) => messages[0]?.startedOnPaperId === paperId;
+
+  /** Asks from a paper's page. The answer appears on that page, in a chat about this paper. */
+  function askOnPaperPage(paperId: string) {
+    if (!prompt.trim() && pendingImages.length === 0) return;
+    const continues = isPaperChat(paperId);
+    if (continues && loading) {
+      sendComposerMessage();
+      return;
+    }
+    if (!continues) {
+      resetChat();
+      setChatProjectId(openProjectId);
+    }
+    setChallengedFact(null);
+    setLoadedFact(null);
+    setSelectedPaperIds([paperId]);
+    void submitQuestion(prompt, pendingImages, [paperId], undefined, {
+      startedOnPaperId: paperId,
+      ...(continues
+        ? {}
+        : {
+            sessionIdOverride: crypto.randomUUID(),
+            resetMessages: true,
+            projectIdOverride: openProjectId,
+          }),
+    });
+  }
+
   function handleStopStreaming() {
     streamAbortRef.current?.abort();
   }
@@ -1390,18 +1428,28 @@ export function App() {
     attachedImages: PendingChatImage[] = [],
     paperIdsOverride?: string[],
     metadata?: Record<string, unknown>,
-    options?: { sessionIdOverride?: string; resetMessages?: boolean }
+    options?: {
+      sessionIdOverride?: string;
+      resetMessages?: boolean;
+      startedOnPaperId?: string;
+      /** The project of a new chat; without it the open chat's project is used. */
+      projectIdOverride?: string | null;
+    }
   ) {
     const trimmed = questionText.trim();
     if ((!trimmed && attachedImages.length === 0) || (loading && !options?.resetMessages)) return;
 
     const effectivePaperIds = paperIdsOverride ?? scopePaperIds;
     // Challenging a fact always happens in a chat of its own.
-    const linkedProjectId = metadata?.challenge_mode ? null : (chatProject?.project_id ?? null);
-    const linkedSessions = [...(chatProject?.session_ids ?? [])];
+    const linkedProject =
+      options?.projectIdOverride !== undefined
+        ? projects.list?.find((p) => p.project_id === options.projectIdOverride)
+        : chatProject;
+    const linkedProjectId = metadata?.challenge_mode ? null : (linkedProject?.project_id ?? null);
+    const linkedSessions = [...(linkedProject?.session_ids ?? [])];
     const effectiveSessionId = options?.sessionIdOverride ?? sessionId;
     const effectiveMetadata: Record<string, unknown> | undefined =
-      loadedFact && !metadata?.challenge_mode
+      loadedFact && !metadata?.challenge_mode && !options?.startedOnPaperId
         ? {
             ...(metadata ?? {}),
             loaded_fact: {
@@ -1435,6 +1483,7 @@ export function App() {
         id: userMsgId,
         role: "user",
         content: displayText,
+        startedOnPaperId: options?.startedOnPaperId,
         images: attachedImages.map((img) => ({
           filename: img.filename,
           previewUrl: img.previewUrl,
@@ -1591,11 +1640,6 @@ export function App() {
     void submitQuestion(action.prompt, [], undefined, { search_mode: action.search_mode });
   }
 
-  function handleAsk(event: FormEvent) {
-    event.preventDefault();
-    sendComposerMessage();
-  }
-
   function handleLoadPapersIntoChat(paperIds: string[], projectId: string | null = null) {
     enterChatOf(projectId);
     const uniqueIds = Array.from(
@@ -1735,7 +1779,22 @@ export function App() {
   const authAvailable = cognitoReady || isDirectCognitoConfigured();
   const isGuest = authAvailable && !accessToken && (authReady || !hasValidRefreshSession());
 
-  const composer = (
+  function chatPlaceholder(): string {
+    if (loadedFact) return "Ask anything about this loaded finding...";
+    if (selectedPaperIds.length === 1) {
+      const title = papers.find((p) => p.paper_id === selectedPaperIds[0])?.title;
+      return title
+        ? `Ask anything about "${title.length > 48 ? `${title.slice(0, 47).trimEnd()}…` : title}"...`
+        : "Ask anything about this loaded paper...";
+    }
+    if (selectedPaperIds.length > 1) {
+      return `Ask anything about the ${selectedPaperIds.length} loaded papers...`;
+    }
+    return chatProject ? `Ask about ${chatProject.name}...` : "Ask a question about your papers...";
+  }
+
+  /** The question field, on the chat page and on a paper's page. */
+  const renderComposer = (busy: boolean, placeholder: string, send: () => void) => (
     <div className="composer-wrap">
       <div className="composer-model-bar" aria-label="Main model and mode selection">
         <div className="composer-model-group">
@@ -1746,7 +1805,7 @@ export function App() {
             id="select-main-model"
             className="composer-model-select"
             value={selectedModelId}
-            disabled={loading}
+            disabled={busy}
             aria-label="Choose model"
             onChange={(e) => setSelectedModelId(e.target.value)}
           >
@@ -1763,7 +1822,7 @@ export function App() {
           type="button"
           role="switch"
           aria-checked={deepMode}
-          disabled={loading}
+          disabled={busy}
           className={
             deepMode ? "composer-deep-toggle active" : "composer-deep-toggle"
           }
@@ -1799,12 +1858,15 @@ export function App() {
         </div>
       )}
 
-      {queuedFollowUps.length > 0 && <QueuedFollowUps items={queuedFollowUps} />}
+      {busy && queuedFollowUps.length > 0 && <QueuedFollowUps items={queuedFollowUps} />}
 
-      <form className="composer" onSubmit={handleAsk}>
+      <form className="composer" onSubmit={(event) => {
+          event.preventDefault();
+          send();
+        }}>
         <label
           className={`btn secondary attach-btn${
-            loading || pendingImages.length >= MAX_CHAT_IMAGES ? " disabled" : ""
+            busy || pendingImages.length >= MAX_CHAT_IMAGES ? " disabled" : ""
           }`}
           title="Attach PNG/JPEG image (up to 4)"
         >
@@ -1814,7 +1876,7 @@ export function App() {
             type="file"
             accept="image/png,image/jpeg,.png,.jpg,.jpeg"
             multiple
-            disabled={loading || pendingImages.length >= MAX_CHAT_IMAGES}
+            disabled={busy || pendingImages.length >= MAX_CHAT_IMAGES}
             onChange={(e) => {
               const files = Array.from(e.target.files ?? []);
               void addChatImageFiles(files);
@@ -1828,34 +1890,15 @@ export function App() {
           ref={questionInputRef}
           rows={1}
           className="composer-textarea"
-          placeholder={
-            loading
-              ? "Add a message while the agent works..."
-              : loadedFact
-              ? "Ask anything about this loaded finding..."
-              : selectedPaperIds.length === 1
-                ? (() => {
-                    const title = papers.find(
-                      (p) => p.paper_id === selectedPaperIds[0]
-                    )?.title;
-                    return title
-                      ? `Ask anything about "${title.length > 48 ? `${title.slice(0, 47).trimEnd()}…` : title}"...`
-                      : "Ask anything about this loaded paper...";
-                  })()
-                : selectedPaperIds.length > 1
-                  ? `Ask anything about the ${selectedPaperIds.length} loaded papers...`
-                  : chatProject
-                    ? `Ask about ${chatProject.name}...`
-                    : "Ask a question about your papers..."
-          }
+          placeholder={busy ? "Add a message while the agent works..." : placeholder}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={handleComposerKeyDown}
-          onPaste={handleComposerPaste}
+          onKeyDown={(event) => handleComposerKeyDown(event, send)}
+          onPaste={(event) => handleComposerPaste(event, busy)}
           aria-label="Ask a question about your papers"
         />
 
-        {loading && (
+        {busy && (
           <button
             id="btn-stop"
             type="button"
@@ -1865,19 +1908,45 @@ export function App() {
             Stop
           </button>
         )}
-        {(!loading || prompt.trim()) && (
+        {(!busy || prompt.trim()) && (
           <button
             id="btn-ask"
             type="submit"
             className="btn primary ask-btn"
             disabled={!prompt.trim() && pendingImages.length === 0}
           >
-            {loading ? "Send" : "Ask"}
+            {busy ? "Send" : "Ask"}
           </button>
         )}
       </form>
     </div>
   );
+
+  const chatThread = (
+    <ChatThread
+      messages={messages}
+      accessToken={accessToken}
+      loading={loading}
+      onOpenPaper={openPaperByIdOrTitle}
+      onSuggestedAction={handleSuggestedAction}
+    />
+  );
+
+  const renderPaperChat = (paper: PaperMetadata) => {
+    const open = isPaperChat(paper.paper_id);
+    return (
+      <PaperChat
+        thread={open ? chatThread : null}
+        composer={renderComposer(open && loading, "Ask about this paper...", () =>
+          askOnPaperPage(paper.paper_id)
+        )}
+        error={error}
+        onDismissError={() => setError(null)}
+        onOpenInChat={() => setView("workspace")}
+        endRef={messagesEndRef}
+      />
+    );
+  };
 
   return (
     <div className="shell">
@@ -2169,6 +2238,10 @@ export function App() {
               setBatchJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)])
             }
             onAskPaper={(pid) => handleLoadPapersIntoChat([pid], openProjectId)}
+            renderPaperChat={renderPaperChat}
+            onFocusPaperChat={() => questionInputRef.current?.focus()}
+            onCenterScroll={handleMessagesScroll}
+            onBackToMain={() => setView("feed")}
             onOpenPaper={openPaperAtPage}
             onAskAgentAboutFact={(fact) => handleLoadFactIntoChat(fact, openProjectId)}
             onChallengeFactInChat={handleChallengeFactInChat}
@@ -2634,7 +2707,6 @@ export function App() {
             )}
 
             <div
-              ref={messagesContainerRef}
               className="messages"
               onScroll={handleMessagesScroll}
             >
@@ -2709,13 +2781,7 @@ export function App() {
                   </div>
                 </div>
               ) : (
-                <ChatThread
-                  messages={messages}
-                  accessToken={accessToken}
-                  loading={loading}
-                  onOpenPaper={openPaperByIdOrTitle}
-                  onSuggestedAction={handleSuggestedAction}
-                />
+                chatThread
               )}
               <div ref={messagesEndRef} />
             </div>
@@ -2726,7 +2792,7 @@ export function App() {
               onInspectDetails={() => setSideWindowOpen(true)}
             />
 
-            {composer}
+            {renderComposer(loading, chatPlaceholder(), sendComposerMessage)}
           </section>
 
           {sideWindowOpen && (

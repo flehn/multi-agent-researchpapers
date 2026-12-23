@@ -14,6 +14,8 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  /** Set when the question was asked on the page of a paper in "My papers". */
+  startedOnPaperId?: string;
   images?: { filename: string; previewUrl: string }[];
   structuredAnswer?: StructuredAnswer | null;
   visuals?: VisualEvidence[];
