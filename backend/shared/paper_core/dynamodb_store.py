@@ -21,6 +21,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,7 @@ from paper_core.local_adapters import (
     make_local_vector_search_adapter,
 )
 from paper_core.models import PaperAnalysis, PaperDocument, PaperMetadata, PaperVisualAsset
+from paper_core.paper_claims import PaperClaims
 from paper_core.parser import (
     PDF_VISUAL_EXTRACTION_VERSION,
     extract_pdf_visual_assets_and_blocks,
@@ -1138,6 +1140,7 @@ class DynamoDBPaperStore(PaperStore):
         self.search_engine: HybridSearchEngine | None = search_engine
         self.base_storage: DynamoDBStorage = storage
         self.catalog_storage: DynamoDBStorage = storage.namespace(PAPERS_CATALOG_NAMESPACE)
+        self._claims = PaperClaims(storage._get_client(), storage._table_name)
         self.memory_storage: DynamoDBStorage = storage.namespace(PAPERS_MEMORY_NAMESPACE)
         self.rag_search_store: RagEvalSearchStore = RagEvalSearchStore(storage)
         self.embedder = embedder
@@ -1318,6 +1321,17 @@ class DynamoDBPaperStore(PaperStore):
     @staticmethod
     def _arxiv_key(normalized_arxiv_id: str) -> str:
         return f"arxiv/{normalized_arxiv_id}"
+
+    def _identity_keys(self, meta: PaperMetadata) -> list[str]:
+        """The index entries through which a stored paper is found again."""
+        keys = []
+        if meta.content_sha256:
+            keys.append(self._hash_key(meta.content_sha256))
+        if meta.doi:
+            keys.append(self._doi_key(normalize_doi(meta.doi) or meta.doi))
+        if meta.arxiv_id:
+            keys.append(self._arxiv_key(normalize_arxiv_id(meta.arxiv_id) or meta.arxiv_id))
+        return keys
 
     def _memory_key_for(self, content: str) -> str:
         return f"memory/{self.memory_store.name}/{_content_hash(content)}"
@@ -2322,6 +2336,22 @@ class DynamoDBPaperStore(PaperStore):
                 return meta
         return None
 
+    def aclaim_paper(
+        self, *, doi: str = "", url: str = "", content_sha256: str = ""
+    ) -> AbstractAsyncContextManager[None]:
+        """Hold this paper while checking for it and saving it (see ``paper_claims``)."""
+        norm_doi = normalize_doi(doi) or normalize_doi(url)
+        norm_arxiv = normalize_arxiv_id(doi) or normalize_arxiv_id(url)
+        norm_url = (url or "").strip().rstrip("/").lower()
+        return self._claims.hold(
+            [
+                content_sha256 and f"sha/{content_sha256.strip().lower()}",
+                norm_doi and f"doi/{norm_doi}",
+                norm_arxiv and f"arxiv/{norm_arxiv}",
+                norm_url and f"url/{norm_url}",
+            ]
+        )
+
     async def aadd_owner_if_missing(
         self,
         paper_id: str,
@@ -2696,17 +2726,11 @@ class DynamoDBPaperStore(PaperStore):
         with contextlib.suppress(Exception):
             await self.catalog_storage.delete(self._raw_key(paper_id))
         if existing_meta is not None:
-            if existing_meta.content_sha256:
+            for index_key in self._identity_keys(existing_meta):
                 with contextlib.suppress(Exception):
-                    await self.catalog_storage.delete(self._hash_key(existing_meta.content_sha256))
-            if existing_meta.doi:
-                with contextlib.suppress(Exception):
-                    await self.catalog_storage.delete(self._doi_key(normalize_doi(existing_meta.doi) or existing_meta.doi))
-            if existing_meta.arxiv_id:
-                with contextlib.suppress(Exception):
-                    await self.catalog_storage.delete(
-                        self._arxiv_key(normalize_arxiv_id(existing_meta.arxiv_id) or existing_meta.arxiv_id)
-                    )
+                    # Another copy of the paper may have taken the entry over; that one stays findable.
+                    if await self.catalog_storage.read(index_key) == paper_id.encode("utf-8"):
+                        await self.catalog_storage.delete(index_key)
             if (
                 self._s3_bucket
                 and existing_meta.raw_storage_key

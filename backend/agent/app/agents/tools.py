@@ -1051,147 +1051,154 @@ def build_ingestion_tools(
             or None
         )
 
-        # Deduplicate by SHA-256, DOI, arXiv ID, or URL — skip re-uploading & re-embedding if already present.
-        existing = await store.afind_existing_paper(
+        # The same paper may be saved twice at once, by one run or by two; the second one waits here
+        # and then finds the first.
+        async with store.aclaim_paper(
             doi=doc.metadata.doi,
             url=entry.get("resolved_url") or doc.metadata.source_ref,
             content_sha256=doc.metadata.content_sha256,
-        )
-        if existing is not None:
-            updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
-            backfilled_visuals = 0
-            if (
-                updated_meta.content_type == "text/html"
-                and updated_meta.visual_asset_count == 0
-                and entry.get("raw_bytes")
-            ):
-                backfill_fn = getattr(store, "abackfill_html_visuals", None)
-            elif updated_meta.has_raw_pdf:
-                backfill_fn = getattr(store, "abackfill_pdf_visuals", None)
-            else:
-                backfill_fn = None
-            if callable(backfill_fn):
-                try:
-                    backfilled_visuals = int(
-                        await backfill_fn(
-                            updated_meta.paper_id,
-                            raw_bytes=entry.get("raw_bytes"),
-                            on_progress=on_progress,
+        ):
+            # Deduplicate by SHA-256, DOI, arXiv ID, or URL — skip re-uploading & re-embedding if already present.
+            existing = await store.afind_existing_paper(
+                doi=doc.metadata.doi,
+                url=entry.get("resolved_url") or doc.metadata.source_ref,
+                content_sha256=doc.metadata.content_sha256,
+            )
+            if existing is not None:
+                updated_meta = await store.aadd_owner_if_missing(existing.paper_id, owner_id) or existing
+                backfilled_visuals = 0
+                if (
+                    updated_meta.content_type == "text/html"
+                    and updated_meta.visual_asset_count == 0
+                    and entry.get("raw_bytes")
+                ):
+                    backfill_fn = getattr(store, "abackfill_html_visuals", None)
+                elif updated_meta.has_raw_pdf:
+                    backfill_fn = getattr(store, "abackfill_pdf_visuals", None)
+                else:
+                    backfill_fn = None
+                if callable(backfill_fn):
+                    try:
+                        backfilled_visuals = int(
+                            await backfill_fn(
+                                updated_meta.paper_id,
+                                raw_bytes=entry.get("raw_bytes"),
+                                on_progress=on_progress,
+                            )
                         )
-                    )
-                    if backfilled_visuals > 0:
-                        updated_meta = await store.aget_meta(updated_meta.paper_id) or updated_meta
-                except Exception:
-                    backfilled_visuals = 0
+                        if backfilled_visuals > 0:
+                            updated_meta = await store.aget_meta(updated_meta.paper_id) or updated_meta
+                    except Exception:
+                        backfilled_visuals = 0
+                saved_ids = list(wm.get("saved_paper_ids") or [])
+                if updated_meta.paper_id not in saved_ids:
+                    saved_ids.append(updated_meta.paper_id)
+                    wm.put("saved_paper_ids", saved_ids, author="paper_agent")
+                wm.put("saved_paper_id", updated_meta.paper_id, author="paper_agent")
+                wm.put("resolved_url", entry.get("resolved_url"), author="paper_agent")
+                wm.put("ingest_method", entry.get("method") or "upload", author="paper_agent")
+                wm.record_trace(
+                    "paper_agent",
+                    "tool",
+                    "save_paper",
+                    paper_id=updated_meta.paper_id,
+                    paper_key=resolved_key,
+                    title=updated_meta.title,
+                    already_exists=True,
+                    skipped_reindex=backfilled_visuals == 0,
+                    visual_assets=updated_meta.visual_asset_count,
+                    backfilled_visuals=backfilled_visuals,
+                    storage="strands-dynamodb-storage",
+                )
+                return json.dumps(
+                    {
+                        "saved": True,
+                        "already_exists": True,
+                        "skipped_reindex": backfilled_visuals == 0,
+                        "backfilled_visuals": backfilled_visuals,
+                        "paper_key": resolved_key,
+                        "paper_id": updated_meta.paper_id,
+                        "title": updated_meta.title,
+                        "doi": updated_meta.doi,
+                        "page_count": updated_meta.page_count,
+                        "visual_asset_count": updated_meta.visual_asset_count,
+                    }
+                )
+
+            if owner_id:
+                doc.metadata = with_owner(doc.metadata, owner_id)
+            doc.metadata.reference_count = extract_reference_candidates(
+                doc.full_text or "\n\n".join(p.text for p in doc.pages)
+            ).total_detected
+
+            analysis = PaperAnalysis(
+                title=title.strip() or doc.metadata.title,
+                authors=[str(a) for a in (authors or []) if str(a).strip()],
+                journal=journal.strip(),
+                publication_year=publication_year if (publication_year and 1900 <= publication_year <= 2100) else None,
+                summary=summary.strip(),
+                key_findings=[str(f) for f in (key_findings or []) if str(f).strip()],
+                topics=normalize_topic_list([str(t) for t in (topics or [])], max_items=8),
+                sections=[str(s) for s in (sections or []) if str(s).strip()],
+                study_type=study_type.strip(),
+                sample_size=sample_size.strip(),
+                main_approach=main_approach.strip(),
+                limitations=[str(item) for item in (limitations or []) if str(item).strip()],
+            )
+            doc.metadata.analysis = analysis
+            if analysis.title:
+                doc.metadata.title = analysis.title
+            if page_count is not None and page_count > 0:
+                doc.metadata.page_count = page_count
+            doc.metadata.status = "processed"
+
+            indexing_warnings: list[str] = []
+            await store.asave(
+                doc,
+                raw_bytes=entry.get("raw_bytes"),
+                raw_filename=entry.get("filename"),
+                on_progress=on_progress,
+                warnings_out=indexing_warnings,
+            )
+
+            if indexing_warnings:
+                existing_warnings = list(wm.get("indexing_warnings") or [])
+                for w in indexing_warnings:
+                    if w not in existing_warnings:
+                        existing_warnings.append(w)
+                wm.put("indexing_warnings", existing_warnings, author="paper_agent")
+
             saved_ids = list(wm.get("saved_paper_ids") or [])
-            if updated_meta.paper_id not in saved_ids:
-                saved_ids.append(updated_meta.paper_id)
+            if doc.metadata.paper_id not in saved_ids:
+                saved_ids.append(doc.metadata.paper_id)
                 wm.put("saved_paper_ids", saved_ids, author="paper_agent")
-            wm.put("saved_paper_id", updated_meta.paper_id, author="paper_agent")
+            wm.put("saved_paper_id", doc.metadata.paper_id, author="paper_agent")
             wm.put("resolved_url", entry.get("resolved_url"), author="paper_agent")
             wm.put("ingest_method", entry.get("method") or "upload", author="paper_agent")
             wm.record_trace(
                 "paper_agent",
                 "tool",
                 "save_paper",
-                paper_id=updated_meta.paper_id,
+                paper_id=doc.metadata.paper_id,
                 paper_key=resolved_key,
-                title=updated_meta.title,
-                already_exists=True,
-                skipped_reindex=backfilled_visuals == 0,
-                visual_assets=updated_meta.visual_asset_count,
-                backfilled_visuals=backfilled_visuals,
+                title=doc.metadata.title,
+                visual_assets=doc.metadata.visual_asset_count,
+                warnings=len(indexing_warnings),
                 storage="strands-dynamodb-storage",
             )
-            return json.dumps(
-                {
-                    "saved": True,
-                    "already_exists": True,
-                    "skipped_reindex": backfilled_visuals == 0,
-                    "backfilled_visuals": backfilled_visuals,
-                    "paper_key": resolved_key,
-                    "paper_id": updated_meta.paper_id,
-                    "title": updated_meta.title,
-                    "doi": updated_meta.doi,
-                    "page_count": updated_meta.page_count,
-                    "visual_asset_count": updated_meta.visual_asset_count,
-                }
-            )
-
-        if owner_id:
-            doc.metadata = with_owner(doc.metadata, owner_id)
-        doc.metadata.reference_count = extract_reference_candidates(
-            doc.full_text or "\n\n".join(p.text for p in doc.pages)
-        ).total_detected
-
-        analysis = PaperAnalysis(
-            title=title.strip() or doc.metadata.title,
-            authors=[str(a) for a in (authors or []) if str(a).strip()],
-            journal=journal.strip(),
-            publication_year=publication_year if (publication_year and 1900 <= publication_year <= 2100) else None,
-            summary=summary.strip(),
-            key_findings=[str(f) for f in (key_findings or []) if str(f).strip()],
-            topics=normalize_topic_list([str(t) for t in (topics or [])], max_items=8),
-            sections=[str(s) for s in (sections or []) if str(s).strip()],
-            study_type=study_type.strip(),
-            sample_size=sample_size.strip(),
-            main_approach=main_approach.strip(),
-            limitations=[str(item) for item in (limitations or []) if str(item).strip()],
-        )
-        doc.metadata.analysis = analysis
-        if analysis.title:
-            doc.metadata.title = analysis.title
-        if page_count is not None and page_count > 0:
-            doc.metadata.page_count = page_count
-        doc.metadata.status = "processed"
-
-        indexing_warnings: list[str] = []
-        await store.asave(
-            doc,
-            raw_bytes=entry.get("raw_bytes"),
-            raw_filename=entry.get("filename"),
-            on_progress=on_progress,
-            warnings_out=indexing_warnings,
-        )
-
-        if indexing_warnings:
-            existing_warnings = list(wm.get("indexing_warnings") or [])
-            for w in indexing_warnings:
-                if w not in existing_warnings:
-                    existing_warnings.append(w)
-            wm.put("indexing_warnings", existing_warnings, author="paper_agent")
-
-        saved_ids = list(wm.get("saved_paper_ids") or [])
-        if doc.metadata.paper_id not in saved_ids:
-            saved_ids.append(doc.metadata.paper_id)
-            wm.put("saved_paper_ids", saved_ids, author="paper_agent")
-        wm.put("saved_paper_id", doc.metadata.paper_id, author="paper_agent")
-        wm.put("resolved_url", entry.get("resolved_url"), author="paper_agent")
-        wm.put("ingest_method", entry.get("method") or "upload", author="paper_agent")
-        wm.record_trace(
-            "paper_agent",
-            "tool",
-            "save_paper",
-            paper_id=doc.metadata.paper_id,
-            paper_key=resolved_key,
-            title=doc.metadata.title,
-            visual_assets=doc.metadata.visual_asset_count,
-            warnings=len(indexing_warnings),
-            storage="strands-dynamodb-storage",
-        )
-        result_payload: dict[str, Any] = {
-            "saved": True,
-            "paper_key": resolved_key,
-            "paper_id": doc.metadata.paper_id,
-            "title": doc.metadata.title,
-            "page_count": doc.metadata.page_count,
-            "visual_asset_count": doc.metadata.visual_asset_count,
-            "raw_storage_key": doc.metadata.raw_storage_key,
-            "document_storage_key": doc.metadata.document_storage_key,
-        }
-        if indexing_warnings:
-            result_payload["warnings"] = indexing_warnings
-        return json.dumps(result_payload)
+            result_payload: dict[str, Any] = {
+                "saved": True,
+                "paper_key": resolved_key,
+                "paper_id": doc.metadata.paper_id,
+                "title": doc.metadata.title,
+                "page_count": doc.metadata.page_count,
+                "visual_asset_count": doc.metadata.visual_asset_count,
+                "raw_storage_key": doc.metadata.raw_storage_key,
+                "document_storage_key": doc.metadata.document_storage_key,
+            }
+            if indexing_warnings:
+                result_payload["warnings"] = indexing_warnings
+            return json.dumps(result_payload)
 
     if original_url is not None or allow_url_tools:
         return [inspect_webpage, lookup_open_access_pdf, download_and_preview_paper, save_paper]
