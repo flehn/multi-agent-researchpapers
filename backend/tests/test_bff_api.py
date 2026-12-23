@@ -183,6 +183,11 @@ def test_bff_auth_endpoints_and_session_id_padding(tmp_path: Path) -> None:
     search = client.get("/api/papers/search?q=transformers", headers=headers)
     assert search.status_code == 200 and search.json()[0]["paper"]["paper_id"] == pid
 
+    related = client.get(
+        f"/api/papers/search?q=transformers&exclude_paper_id={pid}", headers=headers
+    )
+    assert related.status_code == 200 and related.json() == []
+
     doc = client.get(f"/api/papers/{pid}/document", headers=headers)
     assert doc.status_code == 200 and "transformers" in doc.json()["full_text"]
 
@@ -1477,8 +1482,51 @@ def test_bff_shareable_fact_detail_og_html_and_png(tmp_path: Path) -> None:
         "items": [],
         "stored_fact_count": None,
     }
+    # Only signed-in users may bypass the cache.
+    guest_live = client.get("/api/papers/paper-primary/facts?live=true", headers=edge_headers)
+    assert guest_live.json()["stored_fact_count"] is None
 
 
 
 
 
+
+
+def test_live_paper_facts_skip_the_feed_cache_and_count_rejected_ones(tmp_path: Path) -> None:
+    class SignedIn(CognitoJwtVerifier):
+        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
+            return AuthenticatedUser(user_id="test-reader")
+
+    fact_store = LocalFactStore(tmp_path)
+    client = TestClient(
+        create_bff_app(
+            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+            require_auth=True,
+            jwt_verifier=SignedIn(region="eu-north-1"),
+            agentcore_client=FakeAgentCoreClient(create_local_dynamodb_paper_store(tmp_path)),
+            paper_store=create_local_dynamodb_paper_store(tmp_path),
+            fact_store=fact_store,
+            interest_store=LocalInterestStore(tmp_path),
+        ),
+        headers={"Authorization": "Bearer valid-jwt"},
+    )
+    url = "/api/papers/p-new/facts"
+    assert client.get(url).json()["total"] == 0  # Fills the feed cache.
+
+    def add(fact_id: str, status: str) -> None:
+        fact_store.upsert_fact(
+            PaperFact(
+                fact_id=fact_id,
+                paper_id="p-new",
+                paper_title="New paper",
+                claim_text=f"Claim {fact_id}",
+                verification_status=status,
+            )
+        )
+
+    add("rejected", "rejected")
+    waiting_over = client.get(f"{url}?live=true").json()
+    assert (waiting_over["total"], waiting_over["stored_fact_count"]) == (0, 1)
+    add("good", "verified")
+    live = client.get(f"{url}?live=true").json()
+    assert [f["fact_id"] for f in live["items"]] == ["good"] and live["stored_fact_count"] == 2

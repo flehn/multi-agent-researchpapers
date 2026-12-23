@@ -2860,6 +2860,7 @@ class DynamoDBPaperStore(PaperStore):
         *,
         max_results: int = 10,
         tenant_id: str | None = None,
+        excluded_paper_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Search papers for UI/BFF hydrating ONLY matched paper_ids (zero N+1 full catalog scan)."""
         cleaned = query.strip()
@@ -2869,6 +2870,7 @@ class DynamoDBPaperStore(PaperStore):
 
         entries = await self.asearch_memory(
             cleaned,
+            excluded_paper_ids=excluded_paper_ids,
             max_search_results=max_results,
             tenant_id=tenant_id,
             trace_source="ui_search",

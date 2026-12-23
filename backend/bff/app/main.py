@@ -2487,13 +2487,18 @@ def create_app(
         q: str = "",
         limit: int = 10,
         scope: Literal["all", "mine"] = "all",
+        exclude_paper_id: str = "",
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> list[dict[str, Any]]:
         """Search the paper library and hydrate metadata only for matched papers."""
         user = _authenticate(authorization, x_origin_verify)
         if isinstance(store, DynamoDBPaperStore):
-            hits = await store.asearch_papers(q, max_results=max(1, min(limit, 50)))
+            hits = await store.asearch_papers(
+                q,
+                max_results=max(1, min(limit, 50)),
+                excluded_paper_ids=[exclude_paper_id] if exclude_paper_id else None,
+            )
         else:
             hits = store.search_papers(q)
         sanitized: list[dict[str, Any]] = []

@@ -51,6 +51,9 @@ pub struct SearchPapersQuery {
     pub limit: usize,
     #[serde(default = "default_scope")]
     pub scope: String,
+    /// Leaves one paper out, to find papers related to it.
+    #[serde(default)]
+    pub exclude_paper_id: Option<String>,
 }
 
 fn default_search_limit() -> usize {
@@ -897,7 +900,14 @@ pub async fn search_papers(
 
     let trace = state
         .qdrant
-        .execute_rag_search_trace(cleaned, "hybrid", max_results, None, None, "ui_search")
+        .execute_rag_search_trace(
+            cleaned,
+            "hybrid",
+            max_results,
+            None,
+            query.exclude_paper_id.as_ref().map(std::slice::from_ref),
+            "ui_search",
+        )
         .await?;
     let hits: Vec<Value> = trace
         .get("reranked_results")
