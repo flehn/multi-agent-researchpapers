@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { ReactNode, useEffect, useState } from "react";
 import {
   addPaperReferences,
   BatchIngestionJob,
@@ -21,6 +21,14 @@ import { PaperProjects } from "./PaperProjects";
 
 const RELATED_PAPERS_SHOWN = 5;
 
+type Panel = "projects" | "related" | "references";
+
+const PANEL_BUTTONS: { panel: Panel; label: string; adminOnly?: boolean }[] = [
+  { panel: "projects", label: "Projects" },
+  { panel: "related", label: "Find related papers" },
+  { panel: "references", label: "Add its references", adminOnly: true },
+];
+
 interface MyPaperDetailProps {
   paper: PaperMetadata;
   /** False for a paper opened from the search in the whole library. */
@@ -31,6 +39,7 @@ interface MyPaperDetailProps {
   factsExpectedSinceMs: number | null;
   referenceJob?: BatchIngestionJob;
   onAsk: () => void;
+  chat: ReactNode;
   onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
   onOpenFact: (factId: string) => void;
   onFactsLoaded: (facts: WorkspaceFact[]) => void;
@@ -49,6 +58,7 @@ export function MyPaperDetail({
   factsExpectedSinceMs,
   referenceJob,
   onAsk,
+  chat,
   onOpenPaper,
   onOpenFact,
   onFactsLoaded,
@@ -57,7 +67,7 @@ export function MyPaperDetail({
   onWorkspaceChanged,
   onRemove,
 }: MyPaperDetailProps) {
-  const [panel, setPanel] = useState<"related" | "references" | "projects" | null>(null);
+  const [panel, setPanel] = useState<Panel | null>(null);
   const [extracting, setExtracting] = useState(false);
   const [factsReplaced, setFactsReplaced] = useState(0);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -69,7 +79,10 @@ export function MyPaperDetail({
   ]
     .filter(Boolean)
     .join(", ");
-  const toggle = (next: "related" | "references" | "projects") =>
+  // While references are being added, their progress line replaces the form.
+  const addingReferences = referenceJob !== undefined && isActiveJob(referenceJob);
+  const openPanel = panel === "references" && addingReferences ? null : panel;
+  const toggle = (next: Panel) =>
     setPanel((current) => (current === next ? null : next));
 
   async function remove() {
@@ -114,42 +127,27 @@ export function MyPaperDetail({
         <button type="button" className="btn secondary" onClick={onAsk}>
           Ask about this paper
         </button>
-        <button
-          type="button"
-          className="btn secondary"
-          aria-expanded={panel === "projects"}
-          onClick={() => toggle("projects")}
-        >
-          Projects
-        </button>
-        <button
-          type="button"
-          className="btn secondary"
-          aria-expanded={panel === "related"}
-          onClick={() => toggle("related")}
-        >
-          Find related papers
-        </button>
+        {PANEL_BUTTONS.filter((item) => isAdmin || !item.adminOnly).map((item) => (
+          <button
+            key={item.panel}
+            type="button"
+            className="btn secondary"
+            aria-expanded={openPanel === item.panel}
+            onClick={() => toggle(item.panel)}
+          >
+            {item.label}
+          </button>
+        ))}
         {isAdmin && (
-          <>
-            <button
-              type="button"
-              className="btn secondary"
-              aria-expanded={panel === "references"}
-              onClick={() => toggle("references")}
-            >
-              Add its references
-            </button>
-            <button
-              type="button"
-              className="btn secondary"
-              disabled={extracting}
-              onClick={() => setExtracting(true)}
-              title="Admin: replace this paper's facts with a new extraction"
-            >
-              Extract facts again
-            </button>
-          </>
+          <button
+            type="button"
+            className="btn secondary"
+            disabled={extracting}
+            onClick={() => setExtracting(true)}
+            title="Admin: replace this paper's facts with a new extraction"
+          >
+            Extract facts again
+          </button>
         )}
       </div>
 
@@ -162,30 +160,42 @@ export function MyPaperDetail({
         />
       )}
 
-      {panel === "projects" && (
-        <PaperProjects
-          paperId={paper.paper_id}
-          projects={projects}
-          onChanged={onWorkspaceChanged}
-        />
-      )}
-      {panel === "related" && (
-        <RelatedPapers
-          paper={paper}
-          accessToken={accessToken}
-          onOpenPaper={onOpenPaper}
-          onAdded={onWorkspaceChanged}
-        />
-      )}
-      {isAdmin && panel === "references" && !(referenceJob && isActiveJob(referenceJob)) && (
-        <AddReferences
-          paper={paper}
-          accessToken={accessToken}
-          onStarted={(job) => {
-            setPanel(null);
-            onReferencesStarted(job);
-          }}
-        />
+      {openPanel && (
+        <div className="my-paper-panel-wrap">
+          <button
+            type="button"
+            className="my-paper-link my-paper-panel-hide"
+            aria-label="Hide this section"
+            onClick={() => setPanel(null)}
+          >
+            Hide
+          </button>
+          {openPanel === "projects" && (
+            <PaperProjects
+              paperId={paper.paper_id}
+              projects={projects}
+              onChanged={onWorkspaceChanged}
+            />
+          )}
+          {openPanel === "related" && (
+            <RelatedPapers
+              paper={paper}
+              accessToken={accessToken}
+              onOpenPaper={onOpenPaper}
+              onAdded={onWorkspaceChanged}
+            />
+          )}
+          {isAdmin && openPanel === "references" && (
+            <AddReferences
+              paper={paper}
+              accessToken={accessToken}
+              onStarted={(job) => {
+                setPanel(null);
+                onReferencesStarted(job);
+              }}
+            />
+          )}
+        </div>
       )}
       {referenceJob && (
         <p className="my-papers-note" aria-live="polite">
@@ -214,6 +224,7 @@ export function MyPaperDetail({
         onOpenFact={onOpenFact}
         onLoaded={onFactsLoaded}
       />
+      {chat}
     </main>
   );
 }

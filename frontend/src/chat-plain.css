@@ -1,0 +1,145 @@
+/* The chat is written straight on the page: no white behind the question field or the answers. */
+.composer-wrap,
+.chat-scope,
+.chat-project-bar,
+.chat-pane > .model-hud,
+.composer-model-select {
+  background-color: var(--bg);
+}
+
+.composer-wrap {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.answer-card,
+.fallback-card,
+.answer-hero,
+.answer-caveats-section,
+.answer-footer,
+.msg-row .confidence-note,
+.msg-row .visual-gallery-section,
+.answer-source-chip,
+.activity-panel,
+.activity-panel.is-streaming,
+.tool-step-pill,
+.tool-step-pill.running,
+.thinking-box,
+.verification-panel,
+.verification-item,
+.suggested-actions-bar,
+.suggested-action-btn {
+  background: transparent;
+  box-shadow: none;
+}
+
+.answer-card,
+.fallback-card {
+  border: 0;
+  border-radius: 0;
+}
+
+.fallback-card {
+  padding: 0;
+}
+
+.answer-hero,
+.answer-section,
+.answer-footer {
+  padding-inline: 0;
+}
+
+.answer-card > :last-child {
+  border-bottom: 0;
+}
+
+/* The chat on a paper's page (My papers). */
+.my-paper:has(.paper-chat-composer) {
+  flex: 1 0 auto;
+  padding-bottom: 0;
+}
+
+.paper-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.paper-chat-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid #111110;
+  font-size: 0.84rem;
+}
+
+.paper-chat-composer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: auto;
+  background: var(--bg);
+}
+
+.paper-chat-composer > .my-papers-error {
+  padding: 0.6rem 0;
+}
+
+.paper-chat-composer .composer-model-bar,
+.paper-chat-composer .composer,
+.paper-chat-composer .composer-attachments,
+.paper-chat-composer .queued-follow-ups {
+  padding-inline: 0;
+}
+
+/* Takes back the gap of the column, so that nothing shows below the question field. */
+.paper-chat-end {
+  margin-top: -1rem;
+}
+
+.my-papers-back-to-main {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+
+.my-papers-back-to-main:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.my-paper-panel-wrap {
+  position: relative;
+}
+
+.my-paper-panel-hide {
+  position: absolute;
+  top: 1rem;
+  right: 1rem;
+  font-size: 0.86rem;
+}
+
+/* Room for "Hide" beside the first line. */
+.my-paper-panel-wrap > .my-paper-panel > :first-child {
+  max-width: calc(100% - 3.5rem);
+}
+
+@media (max-width: 980px) {
+  .my-papers-back-to-main {
+    min-height: 44px;
+  }
+
+  .my-paper-panel-hide {
+    top: 0;
+    right: 0;
+    padding: 0 1rem;
+    min-height: 44px;
+  }
+}
