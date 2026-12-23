@@ -1177,11 +1177,7 @@ def create_app(
                 detail="Async ingestion queue (INGESTION_QUEUE_URL) is not enabled in this environment.",
             )
         job_id = uuid.uuid4().hex
-        effective_auto_crawl = (
-            auto_crawl
-            if auto_crawl is not None
-            else (payload.auto_crawl if payload.auto_crawl is not None else enable_auto_crawl)
-        )
+        effective_auto_crawl = _crawl_after_ingest(user, auto_crawl, payload.auto_crawl)
         message_body = json.dumps(
             {
                 "job_id": job_id,
@@ -1789,15 +1785,19 @@ def create_app(
             seeds.append((pid, str(p.get("title") or "").strip()))
         return seeds
 
-    def _resolve_auto_crawl(
+    def _crawl_after_ingest(
+        user: AuthenticatedUser,
         query_override: bool | None = None,
         body_override: bool | None = None,
     ) -> bool:
-        if query_override is not None:
-            return query_override
-        if body_override is not None:
-            return body_override
-        return enable_auto_crawl
+        """Reading a paper's references costs a model run per paper: only an admin can ask for it.
+
+        Anyone else gets the server's setting; their own paper is still added.
+        """
+        asked = body_override if query_override is None else query_override
+        if asked is None:
+            return enable_auto_crawl
+        return asked and (enable_auto_crawl or admins_svc.is_admin(user))
 
     def _assert_job_owner(job: BatchIngestionJob, user: AuthenticatedUser) -> None:
         if not enforce_auth:
@@ -2142,8 +2142,8 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> BatchIngestionJob:
-        """Start a recursive background reference crawl from an existing library paper."""
-        user = _authenticate(authorization, x_origin_verify)
+        """Start a recursive background reference crawl from an existing library paper (admins only)."""
+        user = _require_admin(authorization, x_origin_verify)
         doc = (
             await store.aget(paper_id)
             if isinstance(store, DynamoDBPaperStore)
@@ -2193,7 +2193,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=detail)
         _invalidate_feed_cache()
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
-        if _resolve_auto_crawl(auto_crawl, payload.auto_crawl):
+        if _crawl_after_ingest(user, auto_crawl, payload.auto_crawl):
             seeds = _extract_crawlable_papers(resp)
             if seeds:
                 with contextlib.suppress(Exception):
@@ -2256,7 +2256,7 @@ def create_app(
             },
             session_id=f"ingest-{uuid.uuid4()}",
             user_id=user.user_id,
-            auto_crawl=_resolve_auto_crawl(auto_crawl, payload.auto_crawl),
+            auto_crawl=_crawl_after_ingest(user, auto_crawl, payload.auto_crawl),
         )
 
     @app.post("/api/papers/upload", response_model=PaperMetadata)
@@ -2296,7 +2296,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=detail)
         _invalidate_feed_cache()
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
-        if _resolve_auto_crawl(auto_crawl, form_auto_crawl):
+        if _crawl_after_ingest(user, auto_crawl, form_auto_crawl):
             seeds = _extract_crawlable_papers(resp)
             if seeds:
                 with contextlib.suppress(Exception):
@@ -2353,7 +2353,7 @@ def create_app(
             },
             session_id=f"upload-{uuid.uuid4()}",
             user_id=user.user_id,
-            auto_crawl=_resolve_auto_crawl(auto_crawl, form_auto_crawl),
+            auto_crawl=_crawl_after_ingest(user, auto_crawl, form_auto_crawl),
         )
 
     @app.post("/api/papers/link", response_model=PaperMetadata)
@@ -2381,7 +2381,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=detail)
         _invalidate_feed_cache()
         saved_meta = sanitize_paper_for_user(PaperMetadata.model_validate(resp["paper"]), user.user_id)
-        if _resolve_auto_crawl(auto_crawl, payload.auto_crawl):
+        if _crawl_after_ingest(user, auto_crawl, payload.auto_crawl):
             seeds = _extract_crawlable_papers(resp)
             if seeds:
                 with contextlib.suppress(Exception):
@@ -2413,7 +2413,7 @@ def create_app(
             },
             session_id=f"link-{uuid.uuid4()}",
             user_id=user.user_id,
-            auto_crawl=_resolve_auto_crawl(auto_crawl, payload.auto_crawl),
+            auto_crawl=_crawl_after_ingest(user, auto_crawl, payload.auto_crawl),
         )
 
     @app.post("/api/images/generate", response_model=ImageGenerationResponse)

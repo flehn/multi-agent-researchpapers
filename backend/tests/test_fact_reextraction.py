@@ -237,3 +237,29 @@ async def test_facts_hidden_by_a_removed_combined_fact_come_back(
     assert back is not None and back.fact_status == "active"
     assert back.superseded_by_fact_id is None
     assert still_hidden is not None and still_hidden.fact_status == "superseded"
+
+
+def test_only_an_admin_can_add_the_references_of_a_paper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.example/queue")
+    sqs = _Sqs()
+    client, _ = _bff(tmp_path, sqs)
+    url = "/api/papers/p-1/crawl-references"
+    assert client.post(url, headers=ALICE).status_code == 404
+    assert sqs.sent == []
+    assert client.post(url, headers=ADMIN).status_code == 200
+    assert [message["task_type"] for message in sqs.sent] == ["crawl_references"]
+
+
+def test_an_upload_adds_references_only_when_an_admin_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INGESTION_QUEUE_URL", "https://sqs.example/queue")
+    sqs = _Sqs()
+    client, _ = _bff(tmp_path, sqs)
+    url = "/api/papers/ingest-async?auto_crawl=true"
+    for user in (ALICE, ADMIN):
+        paper = {"url": "https://arxiv.org/abs/2401.10001"}
+        assert client.post(url, json=paper, headers=user).status_code == 202
+    assert [message["auto_crawl"] for message in sqs.sent] == [False, True]
