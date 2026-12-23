@@ -30,7 +30,32 @@ _POST_REF_HEADING_RE = re.compile(
 )
 
 # Numbered citation start: "[1] ..." or "1. ..." or "(1) ..."
-_NUMBERED_REF_START_RE = re.compile(r"^\s*(?:\[(\d{1,4})\]|(\d{1,4})\.\s+|\((\d{1,4})\)\s+)")
+_NUMBERED_REF_START_RE = re.compile(r"^\s*(?:\[(\d{1,4})\]|(\d{1,4})\.(?:\s+|$)|\((\d{1,4})\)\s+)")
+
+# Numbers a list may skip when an entry's own line start was lost in the PDF text.
+_MAX_NUMBER_GAP = 3
+# A numbered list starts right below the heading; later numbers belong to page text or an appendix.
+_MAX_LINES_BEFORE_FIRST_NUMBER = 12
+# Label citation start: "[ACB17] ..." or "[BDHM+17] ..."
+_LABELLED_REF_START_RE = re.compile(r"^\s*\[[A-Za-z][A-Za-z+]{0,9}\d{2}[a-z]?\]")
+# End of a finished citation: a year, page range, DOI or URL closing the line, optionally followed by
+# the pages that cite it ("2022. 1, 4").
+_ENTRY_END_RE = re.compile(
+    r"(?:(?:19|20)\d{2}[a-z]?|\d+\s*[\-\u2013]\s*\d+)\)?\.(?:\s*\d{1,3}(?:,\s*\d{1,3})*)?$"
+    r"|(?:https?://|doi)\S+$",
+    re.IGNORECASE,
+)
+# "Firstname [M.] Surname," or "Firstname Surname and ..."
+_FULL_NAME_START_RE = re.compile(
+    r"^[A-Z][\w'\u2019-]+(?:\s+[A-Z][\w'\u2019.-]*){1,3}(?:,|\.|\s+and\s)"
+)
+
+# Text up to the end of the first sentence after "(2018)" or "(2018, May)".
+_TITLE_AFTER_YEAR_RE = re.compile(
+    r"\((?:19|20)\d{2}[a-z]?(?:,[^)]{0,30})?\)[.,:]?\s+(.+?)(?:[.?!](?:\s|$)|$)"
+)
+# "Surname AB, ..." or "Surname AB (2006) ..."
+_SURNAME_INITIALS_START_RE = re.compile(r"^[A-Z][\w'\u2019-]+\s+[A-Z]{1,3}(?:,|\s*\(|\.)")
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+")
 _DOI_RE = re.compile(
@@ -206,6 +231,13 @@ def _extract_title_from_citation(entry: str) -> str:
     body_no_urls = _DOI_RE.sub("", body_no_urls)
     body_no_urls = _ARXIV_RE.sub("", body_no_urls)
 
+    # "Authors (Year). Title. Venue." names the title's place exactly, whatever the author style.
+    after_year = _TITLE_AFTER_YEAR_RE.search(body_no_urls)
+    if after_year:
+        dated_title = after_year.group(1).strip(" .\"'\u201c\u201d")
+        if len(dated_title) >= 16 and not _looks_like_author_only_fragment(dated_title):
+            return dated_title[:240]
+
     # Split on ". " segments; in standard academic styles (APA/IEEE/ACM/NeurIPS):
     #   Authors. (Year). Title. Venue.
     #   Authors. Title. In Proceedings..., Year.
@@ -295,6 +327,27 @@ def extract_references_section(full_text: str) -> str:
     return full_text[-tail_len:].strip()
 
 
+def _numbered_entry_starts(lines: list[str]) -> set[int]:
+    """Line numbers that start entry 1, 2, 3, ... of a numbered list.
+
+    Following the count keeps wrapped lines such as "2004. Convex optimization" or "128. https://..."
+    from being taken for entries, which would merge a whole author-year list into a few of them.
+    """
+    starts: set[int] = set()
+    last = 0
+    for line_no, line in enumerate(lines):
+        match = _NUMBERED_REF_START_RE.match(line)
+        if match is None:
+            continue
+        if not starts and line_no > _MAX_LINES_BEFORE_FIRST_NUMBER:
+            break
+        number = int(next(group for group in match.groups() if group))
+        if last < number <= last + _MAX_NUMBER_GAP:
+            starts.add(line_no)
+            last = number
+    return starts
+
+
 def _split_reference_entries(section_text: str) -> list[str]:
     """Split a references section into individual citation entries."""
     lines = [line.rstrip() for line in section_text.splitlines()]
@@ -312,10 +365,10 @@ def _split_reference_entries(section_text: str) -> list[str]:
                 entries.append(joined)
             current.clear()
 
-    numbered_count = sum(1 for ln in lines if _NUMBERED_REF_START_RE.match(ln))
-    use_numbered = numbered_count >= 2
+    numbered_starts = _numbered_entry_starts(lines)
+    use_numbered = len(numbered_starts) >= 2
 
-    for line in lines:
+    for line_no, line in enumerate(lines):
         stripped = line.strip()
         if not stripped:
             if not use_numbered:
@@ -325,12 +378,27 @@ def _split_reference_entries(section_text: str) -> list[str]:
         if re.match(r"^(?:##\s*Page\s+\d+|---\s*Page\s+\d+\s*---|Page\s+\d+)$", stripped, re.IGNORECASE):
             continue
         if _BULLET_PREFIX_RE.match(stripped) or (
-            use_numbered and _NUMBERED_REF_START_RE.match(stripped)
+            line_no in numbered_starts if use_numbered else _LABELLED_REF_START_RE.match(stripped)
         ):
             _flush()
             current.append(stripped)
         elif not use_numbered and current and re.match(r"^[A-Z][a-zA-Z'-]+,\s+[A-Z]", stripped):
             # New author-year entry starting with "Surname, F."
+            _flush()
+            current.append(stripped)
+        elif (
+            not use_numbered
+            and current
+            and (
+                (_ENTRY_END_RE.search(current[-1]) and _FULL_NAME_START_RE.match(stripped))
+                or (
+                    _SURNAME_INITIALS_START_RE.match(stripped)
+                    and not current[-1].endswith((",", "-"))
+                    and _YEAR_RE.search(" ".join(current))
+                )
+            )
+        ):
+            # New entry starting with "Firstname Surname," or "Surname AB," after a finished one.
             _flush()
             current.append(stripped)
         else:
