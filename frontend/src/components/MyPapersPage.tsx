@@ -34,6 +34,7 @@ interface MyPapersPageProps {
   uploadProjectRef: RefObject<string | null>;
   /** Number of papers in the whole library. */
   libraryCount: number;
+  isAdmin: boolean;
   onAskProject: (projectId: string) => void;
   onOpenChat: (sessionId: string) => void;
   ingestionJob: IngestionJobState | null;
@@ -491,6 +492,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
             projects={projects}
             accessToken={accessToken}
             factsExpectedSinceMs={expectedSince(addedAt[paper.paper_id] ?? paper.created_at_ms)}
+            isAdmin={props.isAdmin}
             referenceJob={referenceJobFor(batchJobs, paper.paper_id)}
             onAsk={() => props.onAskPaper(paper.paper_id)}
             onOpenPaper={props.onOpenPaper}

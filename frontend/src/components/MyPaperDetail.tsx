@@ -15,6 +15,7 @@ import {
 } from "../lib/myPapers";
 import type { Projects } from "../lib/useProjects";
 import { AddToMyPapers } from "./AddToMyPapers";
+import { ExtractFactsAgain } from "./ExtractFactsAgain";
 import { MyPaperFacts } from "./MyPaperFacts";
 import { PaperProjects } from "./PaperProjects";
 
@@ -26,6 +27,7 @@ interface MyPaperDetailProps {
   inMyPapers: boolean;
   projects: Projects;
   accessToken: string | null;
+  isAdmin: boolean;
   factsExpectedSinceMs: number | null;
   referenceJob?: BatchIngestionJob;
   onAsk: () => void;
@@ -43,6 +45,7 @@ export function MyPaperDetail({
   inMyPapers,
   projects,
   accessToken,
+  isAdmin,
   factsExpectedSinceMs,
   referenceJob,
   onAsk,
@@ -55,6 +58,8 @@ export function MyPaperDetail({
   onRemove,
 }: MyPaperDetailProps) {
   const [panel, setPanel] = useState<"related" | "references" | "projects" | null>(null);
+  const [extracting, setExtracting] = useState(false);
+  const [factsReplaced, setFactsReplaced] = useState(0);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const year = paper.analysis?.publication_year;
   const authors = paper.analysis?.authors ?? [];
@@ -125,15 +130,37 @@ export function MyPaperDetail({
         >
           Find related papers
         </button>
-        <button
-          type="button"
-          className="btn secondary"
-          aria-expanded={panel === "references"}
-          onClick={() => toggle("references")}
-        >
-          Add its references
-        </button>
+        {isAdmin && (
+          <>
+            <button
+              type="button"
+              className="btn secondary"
+              aria-expanded={panel === "references"}
+              onClick={() => toggle("references")}
+            >
+              Add its references
+            </button>
+            <button
+              type="button"
+              className="btn secondary"
+              disabled={extracting}
+              onClick={() => setExtracting(true)}
+              title="Admin: replace this paper's facts with a new extraction"
+            >
+              Extract facts again
+            </button>
+          </>
+        )}
       </div>
+
+      {isAdmin && extracting && (
+        <ExtractFactsAgain
+          paperId={paper.paper_id}
+          accessToken={accessToken}
+          onClose={() => setExtracting(false)}
+          onReplaced={() => setFactsReplaced((n) => n + 1)}
+        />
+      )}
 
       {panel === "projects" && (
         <PaperProjects
@@ -150,7 +177,7 @@ export function MyPaperDetail({
           onAdded={onWorkspaceChanged}
         />
       )}
-      {panel === "references" && !(referenceJob && isActiveJob(referenceJob)) && (
+      {isAdmin && panel === "references" && !(referenceJob && isActiveJob(referenceJob)) && (
         <AddReferences
           paper={paper}
           accessToken={accessToken}
@@ -180,6 +207,7 @@ export function MyPaperDetail({
 
       <h3>Facts</h3>
       <MyPaperFacts
+        key={factsReplaced}
         paperId={paper.paper_id}
         accessToken={accessToken}
         expectedSinceMs={factsExpectedSinceMs}

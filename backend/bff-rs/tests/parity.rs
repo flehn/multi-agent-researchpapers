@@ -607,6 +607,14 @@ async fn router_ping_auth_stealth_admin_and_rate_limit_401_feedback() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // Adding a paper's references is hidden from non-admins, too.
+    let resp = post("/api/papers/p-1/crawl-references", user_tok.clone(), "{}")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["detail"], "Not found.");
     let resp = post(reextract, admin_tok.clone(), "").await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
 
