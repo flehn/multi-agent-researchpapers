@@ -587,6 +587,29 @@ async fn router_ping_auth_stealth_admin_and_rate_limit_401_feedback() {
         serde_json::from_slice(&me_admin.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(me_admin_body["capabilities"], json!(["admin_console"]));
 
+    // Overwriting a paper's facts: hidden from non-admins, open to admins (who then learn that
+    // this test environment has no queue).
+    let post = |path: &'static str, token: String, body: &'static str| {
+        app_na.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", token)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let reextract = "/api/admin/papers/p-1/reextract-facts";
+    let resp = post(reextract, user_tok.clone(), "").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = post("/api/feed/backfill", user_tok.clone(), r#"{"force":true}"#)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = post(reextract, admin_tok.clone(), "").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+
     let cfg_resp = app_na
         .clone()
         .oneshot(

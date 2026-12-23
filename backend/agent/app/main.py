@@ -704,6 +704,7 @@ def create_app(
                 paper_id=payload.paper_id,
                 user_id=user_id,
                 force=bool(payload.metadata.get("force", False)),
+                requested_at_ms=int(payload.metadata.get("requested_at_ms") or 0),
                 job_id=job_id,
                 http_client=http_client,
             )

@@ -3513,6 +3513,7 @@ def create_app(
     try:
         from .account_routes import register_account_routes
         from .admin_routes import register_admin_routes
+        from .fact_reextraction import register_fact_reextraction_route
         from .project_routes import register_project_routes
         from .workspace_routes import register_workspace_routes
     except ImportError:
@@ -3523,6 +3524,9 @@ def create_app(
             _sys.path.insert(0, _bff_dir)
         from account_routes import register_account_routes  # type: ignore[no-redef]
         from admin_routes import register_admin_routes  # type: ignore[no-redef]
+        from fact_reextraction import (  # type: ignore[no-redef]
+            register_fact_reextraction_route,
+        )
         from project_routes import register_project_routes  # type: ignore[no-redef]
         from workspace_routes import register_workspace_routes  # type: ignore[no-redef]
 
@@ -3565,6 +3569,13 @@ def create_app(
         reference_crawl_queue_url=reference_crawl_queue_url,
         max_concurrency=batch_max_concurrency,
         crawl_max_concurrency=crawl_worker_max_concurrency,
+    )
+    register_fact_reextraction_route(
+        app,
+        require_admin=_require_admin,
+        store=store,
+        sqs_client=sqs,
+        queue_url=ingestion_queue_url,
     )
 
     return app
