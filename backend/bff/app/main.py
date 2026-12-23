@@ -2832,6 +2832,7 @@ def create_app(
             saved_only=saved_only if user is not None else False,
             include_unverified=effective_include_unverified,
             include_superseded=include_superseded,
+            one_per_paper=not (saved_only and user is not None),
             limit=offset + page_size + 1,
             now_ms=fetched_at_ms,
         )

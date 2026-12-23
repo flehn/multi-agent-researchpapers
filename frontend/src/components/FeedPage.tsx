@@ -21,6 +21,7 @@ import {
   deleteInterest,
   formatFactDomains,
   getFeed,
+  getPaperFacts,
   sendFactFeedback,
 } from "../lib/api";
 
@@ -330,6 +331,8 @@ export function FeedPage({
   const [feed, setFeed] = useState<FeedResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  /** Opened "related facts", by paper. Null while they load. */
+  const [relatedFacts, setRelatedFacts] = useState<Record<string, FeedFactCard[] | null>>({});
   const [error, setError] = useState<string | null>(null);
 
   const [domain, setDomain] = useState<FeedDomain | null>(null);
@@ -391,6 +394,7 @@ export function FeedPage({
       const data = await getFeed(accessTokenRef.current, filtersRef.current);
       if (seq !== loadSeqRef.current) return;
       setFeed(data);
+      setRelatedFacts({});
       if (Array.isArray(data.available_domains)) {
         setAvailableDomains(data.available_domains);
       }
@@ -414,7 +418,13 @@ export function FeedPage({
       setFeed((prev) => {
         if (!prev) return page;
         const existingIds = new Set(prev.items.map((item) => item.fact_id));
-        const appended = page.items.filter((item) => !existingIds.has(item.fact_id));
+        // The saved list may hold several facts of a paper; the feed shows one.
+        const shownPapers = new Set(
+          filters.savedOnly ? [] : prev.items.map((item) => item.paper_id)
+        );
+        const appended = page.items.filter(
+          (item) => !existingIds.has(item.fact_id) && !shownPapers.has(item.paper_id)
+        );
         // An offset can point into newer results after the server refreshes its snapshot.
         const items = [...prev.items, ...appended].sort((a, b) =>
           (b.published_year ?? 0) - (a.published_year ?? 0) ||
@@ -509,22 +519,45 @@ export function FeedPage({
     setBusyFactIds((prev) => ({ ...prev, [fact.fact_id]: true }));
     try {
       const updatedProfile = await sendFactFeedback(fact.fact_id, action, accessToken);
-      setFeed((prev) => {
-        if (!prev) return prev;
-        const nextItems =
-          action === "dismiss"
-            ? prev.items.filter((item) => item.fact_id !== fact.fact_id)
-            : prev.items.map((item) =>
-                item.fact_id === fact.fact_id
-                  ? { ...item, saved: action === "save" }
-                  : item
-              );
-        return { ...prev, items: nextItems, profile: updatedProfile };
-      });
+      const update = (list: FeedFactCard[]) =>
+        action === "dismiss"
+          ? list.filter((item) => item.fact_id !== fact.fact_id)
+          : list.map((item) =>
+              item.fact_id === fact.fact_id ? { ...item, saved: action === "save" } : item
+            );
+      setFeed((prev) => prev && { ...prev, items: update(prev.items), profile: updatedProfile });
+      setRelatedFacts((prev) =>
+        prev[fact.paper_id]
+          ? { ...prev, [fact.paper_id]: update(prev[fact.paper_id] ?? []) }
+          : prev
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save change.");
     } finally {
       setBusyFactIds((prev) => ({ ...prev, [fact.fact_id]: false }));
+    }
+  };
+
+  const toggleRelatedFacts = async (main: FeedFactCard) => {
+    const paperId = main.paper_id;
+    const close = () =>
+      setRelatedFacts(({ [paperId]: _closed, ...others }) => others);
+    if (paperId in relatedFacts) {
+      close();
+      return;
+    }
+    const seq = loadSeqRef.current;
+    setRelatedFacts((prev) => ({ ...prev, [paperId]: null }));
+    try {
+      const { items: found } = await getPaperFacts(paperId, accessToken);
+      if (seq !== loadSeqRef.current) return;
+      const hidden = new Set([main.fact_id, ...(feed?.profile.dismissed_fact_ids ?? [])]);
+      const others = found.filter((f) => f.paper_id === paperId && !hidden.has(f.fact_id));
+      setRelatedFacts((prev) => (paperId in prev ? { ...prev, [paperId]: others } : prev));
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      close();
+      setError(err instanceof Error ? err.message : "Could not load the related facts.");
     }
   };
 
@@ -604,6 +637,15 @@ export function FeedPage({
     if (!trimmedFactQuery) return raw;
     return raw.filter((fact) => matchesFactLocally(fact, trimmedFactQuery));
   }, [feed, trimmedFactQuery]);
+
+  // Opened related facts follow the card they belong to.
+  const cards = items.flatMap((main) => [
+    { fact: main, related: false },
+    ...(savedOnly ? [] : (relatedFacts[main.paper_id] ?? [])).map((fact) => ({
+      fact,
+      related: true,
+    })),
+  ]);
 
   return (
     <main className="simple-feed-page" aria-label="Research Feed">
@@ -856,7 +898,7 @@ export function FeedPage({
         ) : (
           <>
             <div className="simple-feed-list" role="feed" aria-label="Verified research findings">
-              {items.map((fact) => {
+              {cards.map(({ fact, related }) => {
                 const badge = evidenceBadgeMeta(fact.evidence_rating);
                 const causation = causationBadgeMeta(fact);
                 const synthesis = synthesisBadgeMeta(fact);
@@ -886,7 +928,10 @@ export function FeedPage({
                   </section>
                 );
                 return (
-                  <article key={fact.fact_id} className="simple-feed-card">
+                  <article
+                    key={fact.fact_id}
+                    className={`simple-feed-card${related ? " related" : ""}`}
+                  >
                     <FactByline category={formatFactDomains(fact, 1)} fact={fact} />
 
                     <div className="simple-feed-headline-block">
@@ -1134,6 +1179,22 @@ export function FeedPage({
                     </div>
 
                     <FactPapers fact={fact} isGuest={isGuest} onOpenPaper={onOpenPaper} />
+
+                    {!related && !savedOnly && (fact.related_count ?? 0) > 0 && (
+                      <button
+                        type="button"
+                        className="text-toggle-btn simple-feed-related-toggle"
+                        aria-expanded={Boolean(relatedFacts[fact.paper_id])}
+                        disabled={relatedFacts[fact.paper_id] === null}
+                        onClick={() => void toggleRelatedFacts(fact)}
+                      >
+                        {relatedFacts[fact.paper_id] === null
+                          ? "Loading related facts…"
+                          : relatedFacts[fact.paper_id]
+                            ? "Hide related facts"
+                            : `Show more related facts (${fact.related_count})`}
+                      </button>
+                    )}
                   </article>
                 );
               })}

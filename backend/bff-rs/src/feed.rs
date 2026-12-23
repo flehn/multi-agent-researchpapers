@@ -800,6 +800,8 @@ pub struct RankFeedOptions<'a> {
     pub saved_only: bool,
     pub include_unverified: bool,
     pub include_superseded: bool,
+    /// Keep only the most relevant matching fact of each paper.
+    pub one_per_paper: bool,
     pub limit: usize,
     pub now_ms: i64,
 }
@@ -1093,6 +1095,31 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
         scored.push((order, idx, total_score, matched_labels));
     }
 
+    let paper_of = |idx: usize| facts[idx].get("paper_id").and_then(|v| v.as_str()).unwrap_or("");
+    let mut shown_of_paper: HashMap<&str, usize> = HashMap::new();
+    if opts.one_per_paper {
+        // Best fact first, then the first one of each paper stays.
+        scored.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.0.1.cmp(&a.0.1))
+                .then_with(|| facts[b.1]["fact_id"].as_str().cmp(&facts[a.1]["fact_id"].as_str()))
+        });
+        let mut seen = HashSet::new();
+        scored.retain(|item| seen.insert(paper_of(item.1)));
+        for fact in facts {
+            let field = |key: &str| fact.get(key).and_then(|v| v.as_str()).unwrap_or("");
+            if field("verification_status") == "verified"
+                && field("fact_status") != "superseded"
+                && !dismissed_set.contains(field("fact_id"))
+            {
+                *shown_of_paper.entry(field("paper_id")).or_default() += 1;
+            }
+        }
+    }
+    let related_count = |idx: usize| {
+        shown_of_paper.get(paper_of(idx)).map_or(0, |count| count.saturating_sub(1))
+    };
+
     // The fact ID keeps the order stable when a batch shares one timestamp.
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
@@ -1140,6 +1167,7 @@ pub fn rank_feed_facts(facts: &[Value], profile: &Value, opts: &RankFeedOptions<
             obj.insert("category".into(), json!(category));
             obj.insert("relevance_score".into(), json!(total_score));
             obj.insert("published_year".into(), json!(year));
+            obj.insert("related_count".into(), json!(related_count(idx)));
             obj.insert("matched_interests".into(), json!(dedup_matched));
             obj.insert("saved".into(), json!(is_saved));
             obj.insert("liked".into(), json!(liked_set.contains(&fid)));

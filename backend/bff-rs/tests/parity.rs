@@ -251,6 +251,7 @@ fn feed_cursor_chronology_categories_and_feedback() {
         saved_only: false,
         include_unverified: false,
         include_superseded: false,
+        one_per_paper: false,
         limit: 10,
         now_ms: now,
     };
@@ -279,6 +280,17 @@ fn feed_cursor_chronology_categories_and_feedback() {
     let capped = rank_feed_facts(&dated, &prof, &opts);
     assert_eq!(capped[0]["fact_id"], "f2");
     assert_eq!(capped[0]["published_year"], capped[1]["published_year"]);
+
+    // The feed shows the best fact of each paper and says how many more there are.
+    opts.one_per_paper = true;
+    let mut rated = facts.clone();
+    rated[0]["evidence_rating"] = json!(1);
+    let grouped: Vec<_> = rank_feed_facts(&rated, &prof, &opts)
+        .iter()
+        .map(|f| (f["fact_id"].clone(), f["related_count"].clone()))
+        .collect();
+    assert_eq!(grouped, [(json!("f2"), json!(1)), (json!("f3"), json!(0))]);
+    opts.one_per_paper = false;
 
     opts.limit = 1;
     opts.category = Some(FeedCategory::Ai);

@@ -1447,6 +1447,7 @@ def create_app(
             saved_only=saved_only,
             include_unverified=effective_include_unverified,
             include_superseded=include_superseded,
+            one_per_paper=not saved_only,
             limit=offset + page_size + 1,
         )
         page_items = ranked[offset : offset + page_size]

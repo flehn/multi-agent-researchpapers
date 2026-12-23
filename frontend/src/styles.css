@@ -7812,6 +7812,26 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   transition: border-color 0.18s ease;
 }
 
+/* Other facts of the paper above, opened by the reader. */
+.simple-feed-card.related {
+  margin-left: 1.4rem;
+}
+
+.simple-feed-related-toggle {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+@media (max-width: 560px) {
+  .simple-feed-card.related {
+    margin-left: 0.7rem;
+  }
+}
+
 .simple-feed-card:hover {
   border-color: var(--border-strong);
 }

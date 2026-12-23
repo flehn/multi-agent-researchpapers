@@ -26,7 +26,7 @@ from paper_core.batch_jobs import (
 )
 from paper_core.chats import ChatMessageRecord, LocalChatStore
 from paper_core.dynamodb_store import DynamoDBPaperStore, create_local_dynamodb_paper_store
-from paper_core.feed import LocalFactStore, LocalInterestStore, PaperFact
+from paper_core.feed import LocalFactStore, LocalInterestStore, PaperFact, UserInterestProfile
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
 from paper_core.traces import ExecutionTraceRecord, LocalTraceStore
@@ -734,7 +734,14 @@ def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_p
 
         fact_store.list_facts = _counting_list  # type: ignore[method-assign]
 
+    class _Verifier:
+        verifies_cryptographically = False
+
+        def authenticate(self, _header: str | None) -> AuthenticatedUser:
+            return AuthenticatedUser(user_id="anonymous", email="u@example.com")
+
     app = create_bff_app(
+        jwt_verifier=_Verifier(),  # type: ignore[arg-type]
         agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
         require_auth=False,
         agentcore_client=FakeAgentCoreClient(store),
@@ -745,12 +752,21 @@ def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_p
     )
     client = TestClient(app)
 
+    # The feed shows one fact per paper, the saved list every saved fact.
+    grouped = client.get("/api/feed?limit=100").json()["items"]
+    assert sorted(card["paper_id"] for card in grouped) == [f"paper-{i}" for i in range(4)]
+    assert sum(card["related_count"] for card in grouped) == 446
+
+    all_ids = [f.fact_id for f in orig_list(limit=None) if f.fact_status != "superseded"]
+    interest_store.save_profile("anonymous", UserInterestProfile(saved_fact_ids=all_ids))
+    client.headers["Authorization"] = "Bearer local"
+
     # Page through ALL 450 verified active facts in pages of 100
     seen_ids: list[str] = []
     cursor: str | None = None
     pages_fetched = 0
     while True:
-        params: dict[str, Any] = {"limit": 100}
+        params: dict[str, Any] = {"limit": 100, "saved_only": True}
         if cursor:
             params["cursor"] = cursor
         res = client.get("/api/feed", params=params)
@@ -774,11 +790,11 @@ def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_p
     assert seen_ids == sorted(seen_ids)  # Fixture timestamps descend across paper boundaries.
 
     # Filter the complete snapshot before pagination. Newest five belong to Health.
-    first = client.get("/api/feed?category=ai&limit=2").json()
+    first = client.get("/api/feed?category=ai&limit=2&saved_only=true").json()
     assert [card["fact_id"] for card in first["items"]] == seen_ids[5:7]
     assert all(card["category"] == "ai" for card in first["items"])
     second = client.get(
-        "/api/feed", params={"category": "ai", "limit": 2, "cursor": first["next_cursor"]}
+        "/api/feed", params={"category": "ai", "limit": 2, "saved_only": True, "cursor": first["next_cursor"]}
     ).json()
     assert [card["fact_id"] for card in second["items"]] == seen_ids[7:9]
     assert client.get("/api/feed?category=health&topic=AI").json()["items"] == []
@@ -788,7 +804,7 @@ def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_p
     assert fetch_calls == 1
 
     # Theme filter works while preserving full corpus counts
-    nut_res = client.get("/api/feed", params={"theme": "nutrition", "limit": 20})
+    nut_res = client.get("/api/feed", params={"theme": "nutrition", "limit": 20, "saved_only": True})
     assert nut_res.status_code == 200
     nut_body = nut_res.json()
     assert len(nut_body["items"]) == 5
@@ -796,8 +812,12 @@ def test_bff_feed_full_counts_cursor_pagination_theme_superseded_and_cache(tmp_p
     assert nut_body["total_verified_facts"] == 450
 
     # include_superseded=true surfaces superseded fact
+    interest_store.save_profile(
+        "anonymous", UserInterestProfile(saved_fact_ids=["fact-superseded-1"])
+    )
     sup_res = client.get(
-        "/api/feed", params={"theme": "nutrition", "include_superseded": "true", "limit": 20}
+        "/api/feed",
+        params={"theme": "nutrition", "include_superseded": "true", "saved_only": True},
     )
     assert sup_res.status_code == 200
     assert "fact-superseded-1" in [item["fact_id"] for item in sup_res.json()["items"]]

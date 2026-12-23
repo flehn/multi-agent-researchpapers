@@ -188,6 +188,8 @@ pub async fn get_feed(
             saved_only: if user.is_some() { query.saved_only } else { false },
             include_unverified: effective_include_unverified,
             include_superseded: query.include_superseded,
+            // Someone who saved two facts of a paper expects to find both.
+            one_per_paper: !(query.saved_only && user.is_some()),
             limit: offset + page_size + 1,
             now_ms: snap.fetched_at_ms,
         },

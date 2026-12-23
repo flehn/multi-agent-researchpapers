@@ -39,6 +39,7 @@ from app.config import Settings
 from app.loop.working_memory import WORKING_MEMORY_STATE_KEY, SharedWorkingMemory
 from app.main import create_app
 from app.stash import prepare_staging_workspace, write_paper_to_staging
+from botocore.exceptions import ClientError
 from conftest import StubModelFactory, load_worker_module
 from fastapi.testclient import TestClient
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
@@ -476,6 +477,8 @@ def test_feed_visual_theme_citations_glossary_and_paginated_get_fact() -> None:
 
     class _PagedTable:
         def query(self, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("IndexName") == "FactIdIndex":  # Not deployed yet: read all facts.
+                raise ClientError({"Error": {"Code": "ValidationException"}}, "Query")
             start = int(kwargs.get("ExclusiveStartKey", {}).get("offset", 0))
             lim = int(kwargs.get("Limit", 200))
             chunk = all_items[start : start + lim]
@@ -899,52 +902,50 @@ def test_retrieval_telemetry_summary_and_agent_feed_pagination(tmp_path: Path) -
     cfg = Settings(data_dir=str(tmp_path))
     store = create_local_dynamodb_paper_store(tmp_path)
     fact_store = LocalFactStore(tmp_path)
-    fact_store.save_facts_for_paper(
-        "p-feed-1",
-        [
-            PaperFact(
-                fact_id="f-ai-1",
-                paper_id="p-feed-1",
-                paper_title="AI Paper 1",
-                claim_text="Transformer attention improves machine learning benchmarks significantly.",
-                topics=["AI"],
-                visual_theme="ai",
-                verification_status="verified",
-                created_at_ms=3000,
-            ),
-            PaperFact(
-                fact_id="f-ai-2",
-                paper_id="p-feed-1",
-                paper_title="AI Paper 1",
-                claim_text="Sparse mixture of experts lowers language model inference latency.",
-                topics=["AI"],
-                visual_theme="ai",
-                verification_status="verified",
-                created_at_ms=2000,
-            ),
-            PaperFact(
-                fact_id="f-ai-sup",
-                paper_id="p-feed-1",
-                paper_title="AI Paper 1",
-                claim_text="Older superseded transformer benchmark finding replaced by newer run.",
-                topics=["AI"],
-                visual_theme="ai",
-                verification_status="verified",
-                fact_status="superseded",
-                created_at_ms=1000,
-            ),
-            PaperFact(
-                fact_id="f-neuro-1",
-                paper_id="p-feed-1",
-                paper_title="Neuro Paper",
-                claim_text="Sleep consolidates hippocampal episodic memory in human brain cortex.",
-                topics=["Neuroscience"],
-                visual_theme="neuroscience",
-                verification_status="verified",
-                created_at_ms=4000,
-            ),
-        ],
-    )
+    for fact in [
+        PaperFact(
+            fact_id="f-ai-1",
+            paper_id="p-feed-1",
+            paper_title="AI Paper 1",
+            claim_text="Transformer attention improves machine learning benchmarks significantly.",
+            topics=["AI"],
+            visual_theme="ai",
+            verification_status="verified",
+            created_at_ms=3000,
+        ),
+        PaperFact(
+            fact_id="f-ai-2",
+            paper_id="p-feed-2",
+            paper_title="AI Paper 1",
+            claim_text="Sparse mixture of experts lowers language model inference latency.",
+            topics=["AI"],
+            visual_theme="ai",
+            verification_status="verified",
+            created_at_ms=2000,
+        ),
+        PaperFact(
+            fact_id="f-ai-sup",
+            paper_id="p-feed-3",
+            paper_title="AI Paper 1",
+            claim_text="Older superseded transformer benchmark finding replaced by newer run.",
+            topics=["AI"],
+            visual_theme="ai",
+            verification_status="verified",
+            fact_status="superseded",
+            created_at_ms=1000,
+        ),
+        PaperFact(
+            fact_id="f-neuro-1",
+            paper_id="p-feed-4",
+            paper_title="Neuro Paper",
+            claim_text="Sleep consolidates hippocampal episodic memory in human brain cortex.",
+            topics=["Neuroscience"],
+            visual_theme="neuroscience",
+            verification_status="verified",
+            created_at_ms=4000,
+        ),
+    ]:
+        fact_store.save_facts_for_paper(fact.paper_id, [fact])
     system = AgentSystemFactory(
         cfg,
         paper_store=store,

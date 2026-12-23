@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
@@ -1339,6 +1340,7 @@ class FeedFactCard(PaperFact):
 
     relevance_score: float = 0.0
     published_year: int = 0
+    related_count: int = 0
     matched_interests: list[str] = Field(default_factory=list)
     saved: bool = False
     liked: bool = False
@@ -1508,10 +1510,14 @@ def rank_feed_facts(
     saved_only: bool = False,
     include_unverified: bool = False,
     include_superseded: bool = False,
+    one_per_paper: bool = False,
     limit: int = 40,
     now_ms: int | None = None,
 ) -> list[FeedFactCard]:
-    """Filter the timeline and annotate relevance, newest publication year first, then newest added."""
+    """Filter the timeline and annotate relevance, newest publication year first, then newest added.
+
+    With ``one_per_paper``, only the most relevant matching fact of each paper stays.
+    """
     now = now_ms or int(time.time() * 1000)
     saved_set = set(profile.saved_fact_ids)
     liked_set = set(profile.liked_fact_ids)
@@ -1623,6 +1629,22 @@ def rank_feed_facts(
 
         scored.append((total_score, fact_published_year(fact, now_ms=now), fact, matched_labels))
 
+    shown_of_paper: Counter[str] = Counter()
+    if one_per_paper:
+        # Best fact first, then the first one of each paper stays.
+        scored.sort(key=lambda item: (item[0], item[2].created_at_ms, item[2].fact_id), reverse=True)
+        best: dict[str, tuple[float, int, PaperFact, list[str]]] = {}
+        for item in scored:
+            best.setdefault(item[2].paper_id, item)
+        scored = list(best.values())
+        shown_of_paper.update(
+            f.paper_id
+            for f in facts
+            if f.verification_status == "verified"
+            and f.fact_status != "superseded"
+            and f.fact_id not in dismissed_set
+        )
+
     # The fact ID keeps the order stable for facts created in the same millisecond.
     scored.sort(key=lambda item: (item[1], item[2].created_at_ms, item[2].fact_id), reverse=True)
 
@@ -1648,6 +1670,7 @@ def rank_feed_facts(
             **fact.model_dump(),
             relevance_score=total_score,
             published_year=year,
+            related_count=max(0, shown_of_paper[fact.paper_id] - 1),
             matched_interests=list(dict.fromkeys(matched_labels))[:3],
             saved=is_saved,
             liked=is_liked,

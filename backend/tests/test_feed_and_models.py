@@ -32,6 +32,7 @@ from paper_core.feed import (
     LocalFactStore,
     LocalInterestStore,
     PaperFact,
+    UserInterestProfile,
     extract_topics_from_chat_turn,
     extract_topics_from_paper,
     format_short_citation,
@@ -516,7 +517,9 @@ def test_agent_and_bff_feed_interests_and_model_switch_api(
         json={"prompt": "Summarize", "model_id": "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free"},
     )
     assert inv.status_code == 200 and captured_payloads[-1]["model_id"] == NEMOTRON_ULTRA_MODEL_ID
-    assert len(bff_client.get("/api/feed").json()["items"]) >= 2
+    # One paper gives one card, which says how many more facts it has.
+    [card] = bff_client.get("/api/feed").json()["items"]
+    assert card["related_count"] >= 1
     assert bff_client.post("/api/feed/backfill", json={"limit": 5}).json()["facts_verified"] == 3
 
 
@@ -1938,3 +1941,32 @@ def test_feed_orders_by_publication_year_then_date_added(tmp_path: Path) -> None
         ("old-new", 2019),
         ("undated", 0),
     ]
+
+
+def test_feed_shows_the_best_fact_of_each_paper(tmp_path: Path) -> None:
+    def fact(fid: str, paper: str, rating: int, **extra: object) -> PaperFact:
+        return PaperFact(
+            fact_id=fid,
+            paper_id=paper,
+            paper_title="Title",
+            framing="In a trial",
+            claim_text=f"Finding {fid}.",
+            evidence_rating=rating,
+            created_at_ms=1_000,
+            **{"verification_status": "verified", **extra},
+        )
+
+    facts = [
+        fact("a-weak", "a", 2),
+        fact("a-best", "a", 5),
+        fact("a-hidden", "a", 3),
+        fact("a-old", "a", 5, fact_status="superseded"),
+        fact("a-bad", "a", 5, verification_status="rejected"),
+        fact("b-only", "b", 3),
+    ]
+    profile = UserInterestProfile(dismissed_fact_ids=["a-hidden"])
+    cards = rank_feed_facts(facts, profile, one_per_paper=True)
+    assert {(c.fact_id, c.related_count) for c in cards} == {("a-best", 1), ("b-only", 0)}
+    # A search shows the matching fact, even when the paper has a better one.
+    hits = rank_feed_facts(facts, profile, one_per_paper=True, query="weak")
+    assert [(c.fact_id, c.related_count) for c in hits] == [("a-weak", 1)]
