@@ -100,7 +100,7 @@ What to check:
    - *Skipped.* That's only expected if your change touched no deployable paths (e.g. docs, evals only). Say so in your report.
    - *Queued.* Only one deploy runs at a time (the concurrency group never cancels an in-progress deploy on `main`), and GitHub keeps only the newest pending run. If a newer push superseded your run, follow the newer run; it contains your commit.
 3. **Production is healthy after the deploy.**
-   - The CloudFront URL loads and `GET <cloudfront-url>/api/config` returns 200.
+   - The CloudFront URL loads and `GET <cloudfront-url>/api/feed` returns 200 without signing in. (`/api/config` is admin-only, so it returns 401 without an admin token.)
    - **Log in as the test user and exercise the change end to end** (§4.1) while **tailing the CloudWatch logs** (§4.2). This is required for every change that reaches users, not optional.
    - Confirm new traces in **Lab → Observability** show `status=ok`.
    - If the change could affect AWS spend, do the cost check (§4.3).
