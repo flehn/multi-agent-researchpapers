@@ -106,8 +106,8 @@ export interface PaperMetadata {
   visual_asset_count?: number;
   fact_count?: number;
   added_by_me?: boolean;
-  /** Set when this paper came in through another paper's references. */
-  reference_parent_id?: string;
+  /** In the signed-in user's "My papers" workspace. */
+  in_my_papers?: boolean;
   /** References found in the text; null for papers stored before this was counted. */
   reference_count?: number | null;
   status: "parsed" | "processed" | "failed";
@@ -2065,6 +2065,41 @@ export async function searchPapers(
       headers: authHeaders(token),
     }
   );
+}
+
+export interface WorkspacePaper extends PaperMetadata {
+  /** Main topic of the paper's facts; null while it has none. */
+  topic: string | null;
+}
+
+export interface WorkspaceFact {
+  fact_id: string;
+  /** The user's paper that the fact comes from or draws on. */
+  paper_id: string;
+  title: string;
+  topic: string;
+}
+
+export interface Workspace {
+  papers: WorkspacePaper[];
+  facts: WorkspaceFact[];
+}
+
+/** The user's own papers and the titles of their facts. */
+export async function getWorkspace(token: string | null): Promise<Workspace> {
+  return tracedFetch<Workspace>("/workspace", { headers: authHeaders(token) });
+}
+
+/** Adds a library paper to "My papers", or takes a paper out without deleting it. */
+export async function setInMyPapers(
+  paperId: string,
+  included: boolean,
+  token: string | null
+): Promise<void> {
+  await tracedFetch(`/workspace/papers/${encodeURIComponent(paperId)}`, {
+    method: included ? "POST" : "DELETE",
+    headers: authHeaders(token),
+  });
 }
 
 /** Library papers on a similar topic, best match first, without the paper itself. */

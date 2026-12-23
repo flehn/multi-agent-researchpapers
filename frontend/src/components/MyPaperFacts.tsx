@@ -1,10 +1,7 @@
 import { useEffect, useState } from "react";
-import { FeedFactCard, formatFactDomains, getPaperFacts, PaperRelatedFactCard } from "../lib/api";
-import { factPapers } from "../lib/factCard";
+import { getPaperFacts, PaperRelatedFactCard, WorkspaceFact } from "../lib/api";
 import { factIntro } from "../lib/factIntro";
 import { factsState, FACTS_EXPECTED_WITHIN_MS } from "../lib/myPapers";
-import { FactByline, FactCaveat, FactPapers } from "./FactCardParts";
-import { FactIntroBody } from "./FactIntro";
 
 const WAITING_POLL_MS = 6000;
 /** Facts that combine several papers are written after the paper's own facts. */
@@ -17,7 +14,7 @@ interface MyPaperFactsProps {
   /** When the paper was added, if its facts may still be on their way; otherwise null. */
   expectedSinceMs: number | null;
   onOpenFact: (factId: string) => void;
-  onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
+  onLoaded: (facts: WorkspaceFact[]) => void;
 }
 
 export function MyPaperFacts({
@@ -25,7 +22,7 @@ export function MyPaperFacts({
   accessToken,
   expectedSinceMs,
   onOpenFact,
-  onOpenPaper,
+  onLoaded,
 }: MyPaperFactsProps) {
   const [facts, setFacts] = useState<PaperRelatedFactCard[] | null>(null);
   const [storedCount, setStoredCount] = useState<number | null>(null);
@@ -43,6 +40,14 @@ export function MyPaperFacts({
         const res = await getPaperFacts(paperId, accessToken, { live: true });
         if (cancelled) return;
         setFacts(res.items);
+        onLoaded(
+          res.items.map((fact) => ({
+            fact_id: fact.fact_id,
+            paper_id: paperId,
+            title: factTitle(fact),
+            topic: fact.domains?.[0] ?? "other",
+          }))
+        );
         setStoredCount(res.stored_fact_count ?? null);
         setError(null);
         const stillExpected =
@@ -65,7 +70,7 @@ export function MyPaperFacts({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [paperId, accessToken, expectedSinceMs, attempt]);
+  }, [paperId, accessToken, expectedSinceMs, attempt, onLoaded]);
 
   if (error) {
     return (
@@ -107,54 +112,18 @@ export function MyPaperFacts({
     );
   }
   return (
-    <div className="my-papers-facts">
+    <ul className="my-paper-facts">
       {facts.map((fact) => (
-        <MyFactCard
-          key={fact.fact_id}
-          fact={fact}
-          onOpenFact={onOpenFact}
-          onOpenPaper={onOpenPaper}
-        />
+        <li key={fact.fact_id}>
+          <button type="button" onClick={() => onOpenFact(fact.fact_id)}>
+            {factTitle(fact)}
+          </button>
+        </li>
       ))}
-    </div>
+    </ul>
   );
 }
 
-function MyFactCard({
-  fact,
-  onOpenFact,
-  onOpenPaper,
-}: {
-  fact: FeedFactCard;
-  onOpenFact: (factId: string) => void;
-  onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
-}) {
-  const intro = factIntro(fact);
-  return (
-    <article className="simple-feed-card">
-      <FactByline category={formatFactDomains(fact, 1)} fact={fact} />
-      <h4 className={`simple-feed-claim${intro ? " question" : ""}`}>
-        <a
-          href={`/facts/${encodeURIComponent(fact.fact_id)}`}
-          className="simple-feed-claim-link"
-          onClick={(e) => {
-            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-            e.preventDefault();
-            onOpenFact(fact.fact_id);
-          }}
-        >
-          {intro ? intro.question : fact.claim_text}
-        </a>
-      </h4>
-      {intro && <FactIntroBody intro={intro} />}
-      <FactCaveat fact={fact}>
-        {fact.study_design_label && (
-          <span className="simple-feed-design">{fact.study_design_label}</span>
-        )}
-      </FactCaveat>
-      {factPapers(fact).length > 1 && (
-        <FactPapers fact={fact} isGuest={false} onOpenPaper={onOpenPaper} />
-      )}
-    </article>
-  );
+function factTitle(fact: PaperRelatedFactCard): string {
+  return factIntro(fact)?.question ?? fact.claim_text;
 }

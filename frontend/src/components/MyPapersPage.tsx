@@ -1,304 +1,329 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BatchIngestionJob, listPapers, PaperMetadata } from "../lib/api";
+import { FormEvent, RefObject, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  BatchIngestionJob,
+  FeedFactCard,
+  getWorkspace,
+  setInMyPapers,
+  Workspace,
+  WorkspaceFact,
+} from "../lib/api";
 import {
   FACTS_EXPECTED_WITHIN_MS,
-  justAddedFirst,
+  groupByTopic,
+  matchesSearch,
   referenceJobFor,
-  splitByOrigin,
+  withLiveFacts,
 } from "../lib/myPapers";
-import { IngestionJobState } from "./IngestionPanel";
-import { MyPaperCard } from "./MyPaperCard";
-
-const PAGE_SIZE = 10;
+import { FactDetailPage } from "./FactDetailPage";
+import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
+import { MyPaperDetail } from "./MyPaperDetail";
 
 interface MyPapersPageProps {
   accessToken: string | null;
   ingestionJob: IngestionJobState | null;
   batchJobs: BatchIngestionJob[];
-  onAddLink: (url: string) => void;
-  onAddFile: (file: File) => void;
+  onDismissBatchJob: (jobId: string) => void;
+  onCancelBatchJob: (jobId: string) => void;
+  linkUrl: string;
+  fileInputRef: RefObject<HTMLInputElement | null>;
+  onLinkUrlChange: (url: string) => void;
+  onFileSelected: (file: File) => void;
+  onLinkSubmit: (event: FormEvent) => void;
   onCancelIngestion: () => void;
   onRetryIngestion: () => void;
   onDismissIngestion: () => void;
   onReferencesStarted: (job: BatchIngestionJob) => void;
-  onStopReferences: (jobId: string) => void;
   onAskPaper: (paperId: string) => void;
   onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
-  onOpenFact: (factId: string) => void;
-  onOpenLibrary: () => void;
+  onAskAgentAboutFact: (fact: FeedFactCard) => void;
+  onChallengeFactInChat: (fact: FeedFactCard) => void;
+  onRequireAuth: () => void;
 }
+
+/** What the centre shows. Null is the starting view: the form, or on phones the list. */
+type Selection = { kind: "add" } | { kind: "paper" | "fact"; id: string } | null;
 
 export function MyPapersPage(props: MyPapersPageProps) {
   const { accessToken, ingestionJob, batchJobs } = props;
-  const [papers, setPapers] = useState<PaperMetadata[] | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  /** Papers added during this visit, newest first, with the time they were saved. */
-  const [justAdded, setJustAdded] = useState<{ id: string; atMs: number }[]>([]);
-  const [filter, setFilter] = useState("");
+  const [loaded, setLoaded] = useState<Workspace | null>(null);
+  const [liveFacts, setLiveFacts] = useState<WorkspaceFact[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [mode, setMode] = useState<"papers" | "facts">("papers");
+  const [search, setSearch] = useState("");
+  const [selection, setSelection] = useState<Selection>(null);
+  /** When papers were added during this visit, by paper id. */
+  const [addedAt, setAddedAt] = useState<Record<string, number>>({});
 
   const refresh = useCallback(async () => {
     try {
-      setPapers(await listPapers(accessToken, "mine"));
-      setLoadError(null);
+      setLoaded(await getWorkspace(accessToken));
+      setError(null);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : "Your papers could not be loaded.");
+      setError(err instanceof Error ? err.message : "Your papers could not be loaded.");
     }
   }, [accessToken]);
 
-  // Reload when a paper was saved here or a background run added more of them.
-  const savedIds = (ingestionJob?.savedPapers ?? []).map((p) => p.paper_id).join(" ");
+  // Reload when a background run has added more papers.
   const backgroundSaved = batchJobs.reduce((sum, j) => sum + j.saved_count + j.duplicate_count, 0);
   useEffect(() => {
     void refresh();
-  }, [refresh, savedIds, backgroundSaved, ingestionJob?.status]);
+  }, [refresh, backgroundSaved]);
+
+  // A paper that was just added opens in the centre, unless the user is reading something else.
+  const savedIds = (ingestionJob?.savedPapers ?? []).map((p) => p.paper_id).join(" ");
   useEffect(() => {
     const ids = savedIds.split(" ").filter(Boolean);
     if (ids.length === 0) return;
-    setJustAdded((prev) => {
-      const fresh = ids.filter((id) => !prev.some((p) => p.id === id));
-      return fresh.length ? [...fresh.map((id) => ({ id, atMs: Date.now() })), ...prev] : prev;
+    setAddedAt((prev) => ({ ...Object.fromEntries(ids.map((id) => [id, Date.now()])), ...prev }));
+    // Needed when the user had taken this paper out of the workspace before.
+    void Promise.all(ids.map((id) => setInMyPapers(id, true, accessToken)))
+      .catch(() => undefined)
+      .then(refresh)
+      .then(() =>
+        setSelection((now) =>
+          now === null || now.kind === "add" ? { kind: "paper", id: ids[0] } : now
+        )
+      );
+  }, [savedIds, accessToken, refresh]);
+
+  const workspace = useMemo(() => loaded && withLiveFacts(loaded, liveFacts), [loaded, liveFacts]);
+  const titles = useMemo(
+    () => new Map((workspace?.papers ?? []).map((p) => [p.paper_id, p.title])),
+    [workspace]
+  );
+  const groups = useMemo(() => {
+    const rows =
+      mode === "papers"
+        ? (workspace?.papers ?? []).map((p) => ({
+            id: p.paper_id,
+            title: p.title,
+            topic: p.topic,
+            text: p.title,
+          }))
+        : (workspace?.facts ?? []).map((f) => ({
+            id: f.fact_id,
+            title: f.title,
+            topic: f.topic as string | null,
+            text: `${f.title} ${titles.get(f.paper_id) ?? ""}`,
+          }));
+    return groupByTopic(rows.filter((row) => matchesSearch(row.text, search)));
+  }, [workspace, titles, mode, search]);
+
+  const addLiveFacts = useCallback((found: WorkspaceFact[]) => {
+    setLiveFacts((prev) => {
+      const known = new Set(prev.map((f) => f.fact_id));
+      const fresh = found.filter((f) => !known.has(f.fact_id));
+      return fresh.length ? [...fresh, ...prev] : prev;
     });
-  }, [savedIds]);
+  }, []);
 
-  const { own, fromReferences } = useMemo(() => {
-    const words = filter.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const matching = (papers ?? []).filter((p) =>
-      words.every((w) => p.title.toLowerCase().includes(w))
-    );
-    const split = splitByOrigin(matching);
-    return { ...split, own: justAddedFirst(split.own, justAdded.map((p) => p.id)) };
-  }, [papers, filter, justAdded]);
-
-  const titles = useMemo(() => new Map((papers ?? []).map((p) => [p.paper_id, p.title])), [papers]);
-
-  const renderCard = (paper: PaperMetadata) => {
-    const added = justAdded.find((p) => p.id === paper.paper_id);
-    const expectedSince = added?.atMs ?? paper.created_at_ms;
-    return (
-      <MyPaperCard
-        key={paper.paper_id}
-        paper={paper}
-        parentTitle={
-          paper.reference_parent_id
-            ? (titles.get(paper.reference_parent_id) ?? "another paper")
-            : undefined
-        }
-        accessToken={accessToken}
-        initiallyOpen={Boolean(added)}
-        factsExpectedSinceMs={
-          Date.now() - expectedSince < FACTS_EXPECTED_WITHIN_MS ? expectedSince : null
-        }
-        referenceJob={referenceJobFor(batchJobs, paper.paper_id)}
-        onAsk={() => props.onAskPaper(paper.paper_id)}
-        onOpenPaper={props.onOpenPaper}
-        onOpenFact={props.onOpenFact}
-        onReferencesStarted={props.onReferencesStarted}
-        onStopReferences={props.onStopReferences}
-      />
-    );
-  };
+  const paper =
+    selection?.kind === "paper"
+      ? workspace?.papers.find((p) => p.paper_id === selection.id)
+      : undefined;
+  const factPaperId =
+    selection?.kind === "fact"
+      ? workspace?.facts.find((f) => f.fact_id === selection.id)?.paper_id
+      : undefined;
 
   return (
-    <main className="my-papers-page" aria-label="My papers">
-      <div className="my-papers-shell">
-        <header>
-          <h2 className="simple-feed-title">My papers</h2>
-          <span className="simple-feed-subtitle">
-            Add a paper and see what it found, in plain words.
-          </span>
-        </header>
+    <div className={`workspace my-workspace${selection ? " show-detail" : ""}`}>
+      <aside className="sidebar" aria-label="My papers">
+        <div className="sidebar-head">
+          <h2>My papers</h2>
+          <button
+            type="button"
+            className="btn secondary btn-sm"
+            onClick={() => setSelection({ kind: "add" })}
+          >
+            + Add
+          </button>
+        </div>
+        <SearchBox mode={mode} value={search} onChange={setSearch} />
+        <div className="seg-group" role="group" aria-label="Show papers or facts">
+          {(["papers", "facts"] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              aria-pressed={mode === option}
+              className={mode === option ? "seg-btn active" : "seg-btn"}
+              onClick={() => setMode(option)}
+            >
+              {option === "papers" ? "Papers" : "Facts"}
+            </button>
+          ))}
+        </div>
 
-        <AddPaper {...props} />
-
-        {papers !== null && papers.length > PAGE_SIZE && (
-          <input
-            type="search"
-            className="my-papers-filter"
-            placeholder="Filter by title"
-            aria-label="Filter my papers by title"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-          />
-        )}
-
-        {loadError && (
+        {error && (
           <p className="my-papers-error" role="alert">
-            {loadError}{" "}
+            {error}{" "}
             <button type="button" className="text-toggle-btn" onClick={() => void refresh()}>
               Try again
             </button>
           </p>
         )}
-        {papers === null && !loadError && <p className="my-papers-note">Loading your papers…</p>}
-        {papers !== null && own.length === 0 && (
+        {!workspace && !error && <p className="my-papers-note">Loading your papers…</p>}
+        {workspace && groups.length === 0 && (
           <p className="my-papers-note">
-            {filter.trim()
-              ? "None of your papers match this title."
-              : "You have not added a paper yet. Paste a link or drop a PDF above."}
+            {search.trim()
+              ? `Nothing matches "${search.trim()}".`
+              : mode === "papers"
+                ? "You have not added a paper yet."
+                : "There are no facts for your papers yet."}
           </p>
         )}
-        <PaperList papers={own} render={renderCard} />
+        <nav className="my-topics" aria-label={mode === "papers" ? "Papers" : "Facts"}>
+          {groups.map((group) => (
+            <section key={group.label}>
+              <h3>{group.label}</h3>
+              <ul>
+                {group.items.map((item) => {
+                  const kind = mode === "papers" ? "paper" : "fact";
+                  const active = selection?.kind === kind && selection.id === item.id;
+                  return (
+                    <li key={item.id}>
+                      <button
+                        type="button"
+                        aria-current={active || undefined}
+                        onClick={() => setSelection({ kind, id: item.id })}
+                      >
+                        <span title={item.title}>{item.title}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ))}
+        </nav>
+      </aside>
 
-        {fromReferences.length > 0 && (
-          <details className="my-papers-references">
-            <summary>Added through references ({fromReferences.length})</summary>
-            <PaperList papers={fromReferences} render={renderCard} />
-          </details>
-        )}
-      </div>
-    </main>
-  );
-}
-
-function PaperList({
-  papers,
-  render,
-}: {
-  papers: PaperMetadata[];
-  render: (paper: PaperMetadata) => React.ReactNode;
-}) {
-  const [shown, setShown] = useState(PAGE_SIZE);
-  if (papers.length === 0) return null;
-  return (
-    <div className="my-papers-list">
-      {papers.slice(0, shown).map(render)}
-      {papers.length > shown && (
+      <div className="my-workspace-center">
         <button
           type="button"
-          className="btn secondary"
-          onClick={() => setShown((n) => n + PAGE_SIZE)}
+          className="text-toggle-btn my-workspace-back"
+          onClick={() => setSelection(null)}
         >
-          Show more ({papers.length - shown} left)
+          ← My papers
         </button>
-      )}
+        {selection?.kind === "fact" ? (
+          <FactDetailPage
+            key={selection.id}
+            factId={selection.id}
+            accessToken={accessToken}
+            cognitoReady
+            backLabel={factPaperId ? "To the paper" : "My papers"}
+            onBack={() =>
+              setSelection(factPaperId ? { kind: "paper", id: factPaperId } : null)
+            }
+            onRequireAuth={props.onRequireAuth}
+            onOpenPaper={props.onOpenPaper}
+            onAskAgentAboutFact={props.onAskAgentAboutFact}
+            onChallengeFactInChat={props.onChallengeFactInChat}
+          />
+        ) : paper ? (
+          <MyPaperDetail
+            key={paper.paper_id}
+            paper={paper}
+            accessToken={accessToken}
+            factsExpectedSinceMs={expectedSince(addedAt[paper.paper_id] ?? paper.created_at_ms)}
+            referenceJob={referenceJobFor(batchJobs, paper.paper_id)}
+            onAsk={() => props.onAskPaper(paper.paper_id)}
+            onOpenPaper={props.onOpenPaper}
+            onOpenFact={(id) => setSelection({ kind: "fact", id })}
+            onFactsLoaded={addLiveFacts}
+            onReferencesStarted={props.onReferencesStarted}
+            onStopReferences={props.onCancelBatchJob}
+            onWorkspaceChanged={refresh}
+            onRemoved={() => {
+              setSelection(null);
+              void refresh();
+            }}
+          />
+        ) : (
+          <main className="my-workspace-add" aria-label="Add a paper">
+            <div className="papers-ingest-card">
+              <h3>Add a Paper</h3>
+              <p className="muted-sm">
+                Upload a PDF or paste a link. Papers you add, and their facts, are visible to
+                everyone who uses this app. Your name is not shown.
+              </p>
+              <IngestionPanel
+                job={ingestionJob}
+                batchJobs={batchJobs}
+                onDismissBatchJob={props.onDismissBatchJob}
+                onCancelBatchJob={props.onCancelBatchJob}
+                linkUrl={props.linkUrl}
+                onLinkUrlChange={props.onLinkUrlChange}
+                fileInputRef={props.fileInputRef}
+                onFileSelected={props.onFileSelected}
+                onLinkSubmit={props.onLinkSubmit}
+                onCancel={props.onCancelIngestion}
+                onRetry={props.onRetryIngestion}
+                onDismiss={props.onDismissIngestion}
+                onOpenPaper={(id) =>
+                  titles.has(id) ? setSelection({ kind: "paper", id }) : props.onOpenPaper(id)
+                }
+                onAskPaper={props.onAskPaper}
+              />
+            </div>
+          </main>
+        )}
+      </div>
     </div>
   );
 }
 
-function AddPaper({
-  ingestionJob,
-  onAddLink,
-  onAddFile,
-  onCancelIngestion,
-  onRetryIngestion,
-  onDismissIngestion,
-  onOpenLibrary,
-}: MyPapersPageProps) {
-  const [url, setUrl] = useState("");
-  const [dragging, setDragging] = useState(false);
-  const [fileError, setFileError] = useState<string | null>(null);
-  const fileRef = useRef<HTMLInputElement | null>(null);
-  const running = ingestionJob?.status === "running";
-  const failed =
-    ingestionJob !== null && !["running", "ingested", "queued"].includes(ingestionJob.status);
+/** Facts of a paper added long ago are not on their way any more. */
+function expectedSince(addedMs: number): number | null {
+  return Date.now() - addedMs < FACTS_EXPECTED_WITHIN_MS ? addedMs : null;
+}
 
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    const link = url.trim();
-    if (!link || running) return;
-    setFileError(null);
-    onAddLink(link);
-    setUrl("");
-  }
-
-  function addFile(file: File | undefined) {
-    if (!file || running) return;
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      setFileError("Please choose a PDF. Lists and screenshots of links can be added in the Library.");
-      return;
-    }
-    setFileError(null);
-    onAddFile(file);
-  }
-
+function SearchBox({
+  mode,
+  value,
+  onChange,
+}: {
+  mode: "papers" | "facts";
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const label = mode === "papers" ? "Search my papers" : "Search my facts";
   return (
-    <section
-      className={dragging ? "my-papers-add dragging" : "my-papers-add"}
-      aria-label="Add a paper"
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragging(true);
-      }}
-      onDragLeave={() => setDragging(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDragging(false);
-        addFile(e.dataTransfer.files[0]);
-      }}
-    >
-      {running && ingestionJob ? (
-        <div className="my-papers-progress" aria-live="polite">
-          <strong>{ingestionJob.kind === "file" ? ingestionJob.label : ingestionJob.url}</strong>
-          <ol className="my-papers-steps">
-            <li className="active">Reading the paper</li>
-            <li>Finding and checking the facts</li>
-          </ol>
-          <progress max={100} value={ingestionJob.progress} aria-label="Reading the paper" />
-          <button type="button" className="text-toggle-btn" onClick={onCancelIngestion}>
-            Cancel
-          </button>
-        </div>
-      ) : (
-        <>
-          <form onSubmit={submit}>
-            <input
-              id="my-papers-link"
-              type="text"
-              inputMode="url"
-              placeholder="Paste a link to a paper"
-              aria-label="Link to a paper"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-            />
-            <button type="submit" className="btn primary" disabled={!url.trim()}>
-              Add paper
-            </button>
-          </form>
-          <p>
-            or drop a PDF here, or{" "}
-            <button
-              type="button"
-              className="my-paper-link"
-              onClick={() => fileRef.current?.click()}
-            >
-              choose a file
-            </button>
-          </p>
-        </>
-      )}
+    <div className="paper-search-box">
+      <svg
+        className="paper-search-icon"
+        viewBox="0 0 18 18"
+        width="14"
+        height="14"
+        fill="none"
+        aria-hidden="true"
+      >
+        <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+        <path
+          d="M12.2 12.2L15.5 15.5"
+          stroke="currentColor"
+          strokeWidth="1.25"
+          strokeLinecap="round"
+        />
+      </svg>
       <input
-        ref={fileRef}
-        type="file"
-        accept=".pdf,application/pdf"
-        hidden
-        onChange={(e) => {
-          addFile(e.target.files?.[0]);
-          e.target.value = "";
-        }}
+        type="text"
+        placeholder={`${label}...`}
+        aria-label={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
       />
-      {failed && ingestionJob && (
-        <p className="my-papers-error" role="alert">
-          {ingestionJob.message || ingestionJob.headline}{" "}
-          <button type="button" className="text-toggle-btn" onClick={onRetryIngestion}>
-            Try again
-          </button>{" "}
-          <button type="button" className="text-toggle-btn" onClick={onDismissIngestion}>
-            Dismiss
-          </button>
-        </p>
+      {value && (
+        <button
+          type="button"
+          className="search-clear-btn"
+          onClick={() => onChange("")}
+          aria-label="Clear search"
+        >
+          ×
+        </button>
       )}
-      {fileError && (
-        <p className="my-papers-error" role="alert">
-          {fileError}{" "}
-          <button type="button" className="text-toggle-btn" onClick={onOpenLibrary}>
-            Open the Library
-          </button>
-        </p>
-      )}
-      <p className="my-papers-note">
-        Papers you add, and their facts, are visible to everyone who uses this app. Your name is not
-        shown.
-      </p>
-    </section>
+    </div>
   );
 }

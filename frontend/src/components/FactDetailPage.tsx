@@ -19,7 +19,9 @@ interface FactDetailPageProps {
   factId: string;
   accessToken: string | null;
   cognitoReady: boolean;
-  onBackToFeed: () => void;
+  /** Where the back button leads. */
+  backLabel?: string;
+  onBack: () => void;
   onOpenPaper: (paperId: string, initialPage?: number, initialQuote?: string) => void;
   onAskAgentAboutFact: (fact: FeedFactCard) => void;
   onChallengeFactInChat: (fact: FeedFactCard) => void;
@@ -177,7 +179,8 @@ export function FactDetailPage({
   factId,
   accessToken,
   cognitoReady,
-  onBackToFeed,
+  backLabel = "Back to Feed",
+  onBack,
   onOpenPaper,
   onAskAgentAboutFact,
   onChallengeFactInChat,
@@ -286,8 +289,8 @@ export function FactDetailPage({
       <main className="fact-detail-page" aria-label="Shared research finding">
         <div className="fact-detail-shell">
           <div className="fact-detail-nav">
-            <button type="button" className="btn secondary btn-sm" onClick={onBackToFeed}>
-              ← Back to Feed
+            <button type="button" className="btn secondary btn-sm" onClick={onBack}>
+              ← {backLabel}
             </button>
           </div>
           <div className="simple-feed-card skeleton" aria-busy="true">
@@ -306,14 +309,14 @@ export function FactDetailPage({
       <main className="fact-detail-page" aria-label="Finding not found">
         <div className="fact-detail-shell">
           <div className="fact-detail-nav">
-            <button type="button" className="btn secondary btn-sm" onClick={onBackToFeed}>
-              ← Back to Feed
+            <button type="button" className="btn secondary btn-sm" onClick={onBack}>
+              ← {backLabel}
             </button>
           </div>
           <div className="simple-feed-empty">
             <p>{error || "This shared research finding could not be found."}</p>
-            <button type="button" className="btn primary" onClick={onBackToFeed}>
-              Explore Feed
+            <button type="button" className="btn primary" onClick={onBack}>
+              {backLabel}
             </button>
           </div>
         </div>
@@ -347,9 +350,9 @@ export function FactDetailPage({
             id="btn-fact-back-feed"
             type="button"
             className="btn secondary btn-sm"
-            onClick={onBackToFeed}
+            onClick={onBack}
           >
-            ← Back to Feed
+            ← {backLabel}
           </button>
 
           <div className="fact-detail-share-controls">

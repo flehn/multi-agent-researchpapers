@@ -1,17 +1,15 @@
 import { describe, expect, it } from "vitest";
-import type { BatchIngestionJob, PaperMetadata } from "../api";
+import type { BatchIngestionJob, WorkspacePaper } from "../api";
 import {
   factsState,
   FACTS_EXPECTED_WITHIN_MS,
-  justAddedFirst,
+  groupByTopic,
+  matchesSearch,
   referenceChoices,
   referenceJobFor,
   referenceJobText,
-  splitByOrigin,
+  withLiveFacts,
 } from "../myPapers";
-
-const paper = (id: string, createdAt: number, parent = "") =>
-  ({ paper_id: id, created_at_ms: createdAt, reference_parent_id: parent }) as PaperMetadata;
 
 const job = (overrides: Partial<BatchIngestionJob>) =>
   ({
@@ -38,15 +36,30 @@ describe("my papers", () => {
     expect(referenceChoices(null)).toEqual([10, 25, 50]);
   });
 
-  it("keeps papers from references apart from the user's own", () => {
-    const split = splitByOrigin([paper("a", 1), paper("b", 2, "a")]);
-    expect(split.own.map((p) => p.paper_id)).toEqual(["a"]);
-    expect(split.fromReferences.map((p) => p.paper_id)).toEqual(["b"]);
+  it("groups by topic with the largest first and unknown topics last", () => {
+    const rows = [null, "other", "other", "other", "ai", "neuroscience", "ai"].map((topic) => ({
+      topic,
+    }));
+    expect(groupByTopic(rows).map((g) => [g.label, g.items.length])).toEqual([
+      ["AI & Robotics", 2],
+      ["Neuroscience", 1],
+      ["Other", 3],
+      ["No topic yet", 1],
+    ]);
   });
 
-  it("puts a paper the library already had on top once it is added again", () => {
-    const order = justAddedFirst([paper("new", 9), paper("old", 1), paper("mid", 5)], ["old"]);
-    expect(order.map((p) => p.paper_id)).toEqual(["old", "new", "mid"]);
+  it("finds titles by any words in any order", () => {
+    expect(matchesSearch("Neural dynamics of composition", " composition NEURAL ")).toBe(true);
+    expect(matchesSearch("Neural dynamics", "neural sleep")).toBe(false);
+    expect(matchesSearch("Anything", "")).toBe(true);
+  });
+
+  it("shows new facts and their topic before the server list contains them", () => {
+    const fact = { fact_id: "f", paper_id: "p", title: "Why?", topic: "ai" };
+    const papers = [{ paper_id: "p", topic: null }] as WorkspacePaper[];
+    const merged = withLiveFacts({ papers, facts: [] }, [fact]);
+    expect(merged.papers[0].topic).toBe("ai");
+    expect(withLiveFacts(merged, [fact]).facts).toEqual([fact]);
   });
 
   it("tells waiting apart from finished without a usable fact", () => {

@@ -1,5 +1,6 @@
 import { FormEvent, RefObject, useEffect, useMemo, useState } from "react";
 import { BatchIngestionJob, PaperMetadata, PaperScope, PaperSearchHit, searchPapers } from "../lib/api";
+import { AddToMyPapers } from "./AddToMyPapers";
 import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
 
 interface PapersPageProps {
@@ -610,6 +611,11 @@ export function PapersPage({
                             )}
                           </div>
                           <div className="paper-card-actions">
+                            <AddToMyPapers
+                              paper={paper}
+                              accessToken={accessToken}
+                              className="paper-open-btn"
+                            />
                             <button
                               type="button"
                               className="paper-open-btn"

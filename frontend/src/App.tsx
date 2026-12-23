@@ -1905,7 +1905,7 @@ export function App() {
           factId={activeFactId}
           accessToken={accessToken}
           cognitoReady={cognitoReady}
-          onBackToFeed={() => setView("feed")}
+          onBack={() => setView("feed")}
           onRequireAuth={() => {
             returnFactIdRef.current = activeFactId;
             setView("login");
@@ -1950,19 +1950,26 @@ export function App() {
             accessToken={accessToken}
             ingestionJob={ingestionJob}
             batchJobs={batchJobs}
-            onAddLink={(url) => void submitLinkIngestion(url)}
-            onAddFile={(file) => void handleFileUpload(file)}
+            onDismissBatchJob={(jobId) =>
+              setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
+            }
+            onCancelBatchJob={handleCancelBatchJob}
+            linkUrl={linkUrl}
+            fileInputRef={fileInputRef}
+            onLinkUrlChange={setLinkUrl}
+            onFileSelected={(file) => void handleFileUpload(file)}
+            onLinkSubmit={handleLinkSubmit}
             onCancelIngestion={handleCancelIngestion}
             onRetryIngestion={handleRetryIngestion}
             onDismissIngestion={handleDismissIngestion}
             onReferencesStarted={(job) =>
               setBatchJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)])
             }
-            onStopReferences={handleCancelBatchJob}
             onAskPaper={(pid) => handleLoadPapersIntoChat([pid])}
             onOpenPaper={openPaperAtPage}
-            onOpenFact={openFactDetail}
-            onOpenLibrary={() => setView("papers")}
+            onAskAgentAboutFact={handleLoadFactIntoChat}
+            onChallengeFactInChat={handleChallengeFactInChat}
+            onRequireAuth={() => setView("login")}
           />
         )
       ) : view === "papers" ? (

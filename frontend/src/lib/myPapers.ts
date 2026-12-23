@@ -1,4 +1,10 @@
-import type { BatchIngestionJob, PaperMetadata } from "./api";
+import {
+  BatchIngestionJob,
+  FEED_DOMAIN_LABELS,
+  FeedDomain,
+  Workspace,
+  WorkspaceFact,
+} from "./api";
 
 /** Server limit for one reference crawl (CRAWL_MAX_PAPERS). */
 export const MAX_REFERENCES_PER_RUN = 200;
@@ -26,25 +32,48 @@ export function referenceCostText(papers: number): string {
   return `$${(papers * FACT_COST_PER_PAPER_USD).toFixed(2)}`;
 }
 
-/** Splits a user's papers into the ones they added and the ones a reference run brought in. */
-export function splitByOrigin(papers: PaperMetadata[]): {
-  own: PaperMetadata[];
-  fromReferences: PaperMetadata[];
-} {
-  return {
-    own: papers.filter((p) => !p.reference_parent_id),
-    fromReferences: papers.filter((p) => Boolean(p.reference_parent_id)),
-  };
+export interface TopicGroup<T> {
+  label: string;
+  items: T[];
 }
 
-/** Papers added in this visit first, even if the library has had them for a long time. */
-export function justAddedFirst(papers: PaperMetadata[], justAdded: string[]): PaperMetadata[] {
-  const rank = new Map(justAdded.map((id, idx) => [id, idx]));
-  return [...papers].sort(
-    (a, b) =>
-      (rank.get(a.paper_id) ?? justAdded.length) - (rank.get(b.paper_id) ?? justAdded.length) ||
-      (b.created_at_ms || 0) - (a.created_at_ms || 0)
-  );
+/** Groups by topic: largest topic first, then "Other", then papers whose topic is not known yet. */
+export function groupByTopic<T extends { topic: string | null }>(items: T[]): TopicGroup<T>[] {
+  const groups = new Map<string | null, T[]>();
+  for (const item of items) {
+    const group = groups.get(item.topic);
+    if (group) group.push(item);
+    else groups.set(item.topic, [item]);
+  }
+  const rank = (topic: string | null) => (topic === null ? 2 : topic === "other" ? 1 : 0);
+  return [...groups.entries()]
+    .sort(([a, x], [b, y]) => rank(a) - rank(b) || y.length - x.length)
+    .map(([topic, grouped]) => ({
+      label:
+        topic === null ? "No topic yet" : (FEED_DOMAIN_LABELS[topic as FeedDomain] ?? topic),
+      items: grouped,
+    }));
+}
+
+/** True when every word of the search text appears in the given text. */
+export function matchesSearch(text: string, search: string): boolean {
+  const haystack = text.toLowerCase();
+  return search
+    .toLowerCase()
+    .split(/\s+/)
+    .every((word) => haystack.includes(word));
+}
+
+/** Adds facts read directly from a paper, which the cached workspace may not contain yet. */
+export function withLiveFacts(workspace: Workspace, live: WorkspaceFact[]): Workspace {
+  const known = new Set(workspace.facts.map((f) => f.fact_id));
+  return {
+    facts: [...live.filter((f) => !known.has(f.fact_id)), ...workspace.facts],
+    papers: workspace.papers.map((p) => ({
+      ...p,
+      topic: p.topic ?? live.find((f) => f.paper_id === p.paper_id)?.topic ?? null,
+    })),
+  };
 }
 
 export type FactsState = "waiting" | "ready" | "none_passed" | "none" | "late";

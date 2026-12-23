@@ -4,6 +4,8 @@ import {
   BatchIngestionJob,
   findRelatedPapers,
   PaperMetadata,
+  setInMyPapers,
+  WorkspaceFact,
 } from "../lib/api";
 import {
   isActiveJob,
@@ -12,39 +14,42 @@ import {
   referenceCostText,
   referenceJobText,
 } from "../lib/myPapers";
+import { AddToMyPapers } from "./AddToMyPapers";
 import { MyPaperFacts } from "./MyPaperFacts";
 
 const RELATED_PAPERS_SHOWN = 5;
 
-interface MyPaperCardProps {
+interface MyPaperDetailProps {
   paper: PaperMetadata;
-  parentTitle?: string;
   accessToken: string | null;
-  initiallyOpen: boolean;
   factsExpectedSinceMs: number | null;
   referenceJob?: BatchIngestionJob;
   onAsk: () => void;
   onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
   onOpenFact: (factId: string) => void;
+  onFactsLoaded: (facts: WorkspaceFact[]) => void;
   onReferencesStarted: (job: BatchIngestionJob) => void;
   onStopReferences: (jobId: string) => void;
+  onWorkspaceChanged: () => Promise<void>;
+  onRemoved: () => void;
 }
 
-export function MyPaperCard({
+export function MyPaperDetail({
   paper,
-  parentTitle,
   accessToken,
-  initiallyOpen,
   factsExpectedSinceMs,
   referenceJob,
   onAsk,
   onOpenPaper,
   onOpenFact,
+  onFactsLoaded,
   onReferencesStarted,
   onStopReferences,
-}: MyPaperCardProps) {
-  const [factsOpen, setFactsOpen] = useState(initiallyOpen);
+  onWorkspaceChanged,
+  onRemoved,
+}: MyPaperDetailProps) {
   const [panel, setPanel] = useState<"related" | "references" | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   const year = paper.analysis?.publication_year;
   const authors = paper.analysis?.authors ?? [];
   const byline = [
@@ -56,17 +61,35 @@ export function MyPaperCard({
   const toggle = (next: "related" | "references") =>
     setPanel((current) => (current === next ? null : next));
 
+  async function remove() {
+    try {
+      await setInMyPapers(paper.paper_id, false, accessToken);
+      onRemoved();
+    } catch (err) {
+      setRemoveError(err instanceof Error ? err.message : "The paper could not be removed.");
+    }
+  }
+
   return (
-    <article className="my-paper">
+    <main className="my-paper" aria-label={paper.title}>
       <header>
-        <h3>
-          <button type="button" className="my-paper-title" onClick={() => onOpenPaper(paper.paper_id)}>
-            {paper.title}
-          </button>
-        </h3>
+        <h2>{paper.title}</h2>
         {byline && <p className="my-paper-byline">{byline}</p>}
-        {parentTitle && <p className="my-paper-byline">From the references of: {parentTitle}</p>}
       </header>
+      {paper.analysis?.summary && <p className="my-paper-summary">{paper.analysis.summary}</p>}
+      <p className="my-paper-links">
+        <button type="button" className="my-paper-link" onClick={() => onOpenPaper(paper.paper_id)}>
+          Read the paper
+        </button>
+        <button type="button" className="my-paper-link" onClick={() => void remove()}>
+          Remove from my papers
+        </button>
+      </p>
+      {removeError && (
+        <p className="my-papers-error" role="alert">
+          {removeError}
+        </p>
+      )}
 
       <div className="my-paper-actions">
         <button type="button" className="btn secondary" onClick={onAsk}>
@@ -91,7 +114,12 @@ export function MyPaperCard({
       </div>
 
       {panel === "related" && (
-        <RelatedPapers paper={paper} accessToken={accessToken} onOpenPaper={onOpenPaper} />
+        <RelatedPapers
+          paper={paper}
+          accessToken={accessToken}
+          onOpenPaper={onOpenPaper}
+          onAdded={onWorkspaceChanged}
+        />
       )}
       {panel === "references" && !(referenceJob && isActiveJob(referenceJob)) && (
         <AddReferences
@@ -121,24 +149,15 @@ export function MyPaperCard({
         </p>
       )}
 
-      <button
-        type="button"
-        className="text-toggle-btn my-paper-facts-toggle"
-        aria-expanded={factsOpen}
-        onClick={() => setFactsOpen((open) => !open)}
-      >
-        {factsOpen ? "Hide facts" : "Show facts"}
-      </button>
-      {factsOpen && (
-        <MyPaperFacts
-          paperId={paper.paper_id}
-          accessToken={accessToken}
-          expectedSinceMs={factsExpectedSinceMs}
-          onOpenFact={onOpenFact}
-          onOpenPaper={onOpenPaper}
-        />
-      )}
-    </article>
+      <h3>Facts</h3>
+      <MyPaperFacts
+        paperId={paper.paper_id}
+        accessToken={accessToken}
+        expectedSinceMs={factsExpectedSinceMs}
+        onOpenFact={onOpenFact}
+        onLoaded={onFactsLoaded}
+      />
+    </main>
   );
 }
 
@@ -227,10 +246,12 @@ function RelatedPapers({
   paper,
   accessToken,
   onOpenPaper,
+  onAdded,
 }: {
   paper: PaperMetadata;
   accessToken: string | null;
   onOpenPaper: (paperId: string) => void;
+  onAdded: () => Promise<void>;
 }) {
   const [related, setRelated] = useState<PaperMetadata[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -271,6 +292,7 @@ function RelatedPapers({
                 >
                   {p.title}
                 </button>
+                <AddToMyPapers paper={p} accessToken={accessToken} onAdded={onAdded} />
               </li>
             ))}
           </ul>
