@@ -28,18 +28,67 @@
 
 .my-topics section {
   flex: none;
+}
+
+/* Long open lists only; a closed topic is just its title. */
+.my-topics section:has(ul) {
   content-visibility: auto;
   contain-intrinsic-size: auto 400px;
 }
 
 .my-topics h3 {
   margin: 0;
-  padding-bottom: 0.4rem;
+  /* Stays in view, so a long topic can be closed from anywhere in its list. */
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
   border-bottom: 1px solid #111110;
   font-family: var(--font-sans);
   font-size: 0.9rem;
   font-weight: 600;
   color: var(--obsidian);
+}
+
+.my-topics h3 button {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 0.25rem 0.4rem 0.4rem 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.my-topics h3 button:disabled {
+  cursor: default;
+}
+
+.my-topic-count {
+  font-size: 0.78rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.my-topic-chevron {
+  margin-left: auto;
+  font-size: 0.85rem;
+  line-height: 1;
+  color: var(--muted);
+  transform: rotate(-90deg);
+  transition: transform 0.15s ease;
+}
+
+.my-topics h3 button[aria-expanded="true"] .my-topic-chevron {
+  transform: none;
+}
+
+.my-topics h3 button:disabled .my-topic-chevron {
+  visibility: hidden;
 }
 
 .my-topics ul,

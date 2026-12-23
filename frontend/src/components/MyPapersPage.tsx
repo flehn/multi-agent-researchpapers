@@ -40,6 +40,17 @@ interface MyPapersPageProps {
   onRequireAuth: () => void;
 }
 
+const CLOSED_TOPICS_KEY = "paper_qa_closed_topics";
+
+function readClosedTopics(): Set<string> {
+  try {
+    const saved: unknown = JSON.parse(window.localStorage.getItem(CLOSED_TOPICS_KEY) ?? "[]");
+    return new Set(Array.isArray(saved) ? saved.filter((x) => typeof x === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
 /** What the centre shows. Null is the starting view: the form, or on phones the list. */
 type Selection = { kind: "add" } | { kind: "paper" | "fact"; id: string } | null;
 
@@ -50,6 +61,8 @@ export function MyPapersPage(props: MyPapersPageProps) {
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<"papers" | "facts">("papers");
   const [search, setSearch] = useState("");
+  /** Topics the user closed, by label. Both lists share them. */
+  const [closedTopics, setClosedTopics] = useState<Set<string>>(readClosedTopics);
   const [selection, setSelection] = useState<Selection>(null);
   /** When papers were added during this visit, by paper id. */
   const [addedAt, setAddedAt] = useState<Record<string, number>>({});
@@ -117,6 +130,17 @@ export function MyPapersPage(props: MyPapersPageProps) {
     });
   }, []);
 
+  const toggleTopic = (label: string) => {
+    const next = new Set(closedTopics);
+    if (!next.delete(label)) next.add(label);
+    setClosedTopics(next);
+    try {
+      window.localStorage.setItem(CLOSED_TOPICS_KEY, JSON.stringify([...next]));
+    } catch {
+      // Without storage the choice lasts for this visit only.
+    }
+  };
+
   const paper =
     selection?.kind === "paper"
       ? workspace?.papers.find((p) => p.paper_id === selection.id)
@@ -173,28 +197,45 @@ export function MyPapersPage(props: MyPapersPageProps) {
           </p>
         )}
         <nav className="my-topics" aria-label={mode === "papers" ? "Papers" : "Facts"}>
-          {groups.map((group) => (
-            <section key={group.label}>
-              <h3>{group.label}</h3>
-              <ul>
-                {group.items.map((item) => {
-                  const kind = mode === "papers" ? "paper" : "fact";
-                  const active = selection?.kind === kind && selection.id === item.id;
-                  return (
-                    <li key={item.id}>
-                      <button
-                        type="button"
-                        aria-current={active || undefined}
-                        onClick={() => setSelection({ kind, id: item.id })}
-                      >
-                        <span title={item.title}>{item.title}</span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          ))}
+          {groups.map((group) => {
+            // A search shows its hits in every topic.
+            const open = search.trim() !== "" || !closedTopics.has(group.label);
+            return (
+              <section key={group.label}>
+                <h3>
+                  <button
+                    type="button"
+                    aria-expanded={open}
+                    disabled={search.trim() !== ""}
+                    onClick={() => toggleTopic(group.label)}
+                  >
+                    {group.label}
+                    <span className="my-topic-count">{group.items.length}</span>
+                    <span className="my-topic-chevron" aria-hidden="true">▾</span>
+                  </button>
+                </h3>
+                {open && (
+                  <ul>
+                    {group.items.map((item) => {
+                      const kind = mode === "papers" ? "paper" : "fact";
+                      const active = selection?.kind === kind && selection.id === item.id;
+                      return (
+                        <li key={item.id}>
+                          <button
+                            type="button"
+                            aria-current={active || undefined}
+                            onClick={() => setSelection({ kind, id: item.id })}
+                          >
+                            <span title={item.title}>{item.title}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            );
+          })}
         </nav>
       </aside>
 
