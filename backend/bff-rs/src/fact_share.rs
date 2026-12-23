@@ -544,6 +544,27 @@ fn challenge_label(status: &str) -> Option<&'static str> {
     }
 }
 
+/// Headline of a shared fact: its plain question, or the finding for facts without one.
+fn share_headline(fact: &Value) -> &str {
+    trimmed_field(fact, "intro_question")
+        .or_else(|| trimmed_field(fact, "claim_text"))
+        .unwrap_or("Research finding")
+}
+
+/// The answer below the headline, in the simplest wording the fact has.
+fn share_summary(fact: &Value) -> &str {
+    let answer = trimmed_field(fact, "intro_question")
+        .and_then(|_| trimmed_field(fact, "simple_finding").or_else(|| trimmed_field(fact, "claim_text")));
+    answer
+        .or_else(|| trimmed_field(fact, "plain_description"))
+        .or_else(|| trimmed_field(fact, "key_caveat"))
+        .unwrap_or("")
+}
+
+fn trimmed_field<'a>(fact: &'a Value, key: &str) -> Option<&'a str> {
+    fact.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn build_meta_description(fact: &Value, study_count: usize) -> String {
     let rating = fact
         .get("evidence_rating")
@@ -559,21 +580,6 @@ fn build_meta_description(fact: &Value, study_count: usize) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let plain = fact
-        .get("plain_description")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let caveat = fact
-        .get("key_caveat")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let paper_title = fact
-        .get("paper_title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
 
     let mut prefix_parts = vec![evidence_label(rating).to_string()];
     if !design.is_empty() {
@@ -586,20 +592,16 @@ fn build_meta_description(fact: &Value, study_count: usize) -> String {
         prefix_parts.push(format!("{study_count} studies"));
     }
 
-    let summary_text = if !plain.is_empty() {
-        plain
-    } else if !caveat.is_empty() {
-        caveat
-    } else {
-        paper_title
+    let labels = prefix_parts.join(" · ");
+    let summary = match share_summary(fact) {
+        "" => trimmed_field(fact, "paper_title").unwrap_or(""),
+        text => text,
     };
-
-    let combined = if summary_text.is_empty() {
-        prefix_parts.join(" · ")
-    } else {
-        format!("{} — {}", prefix_parts.join(" · "), summary_text)
-    };
-    truncate_chars(&combined, 220)
+    if summary.is_empty() {
+        return truncate_chars(&labels, 220);
+    }
+    // Apps cut long descriptions, so the plain sentence comes before the labels.
+    truncate_chars(&format!("{} ({labels})", truncate_chars(summary, 160)), 220)
 }
 
 pub fn render_fact_share_html(
@@ -622,12 +624,7 @@ pub fn render_fact_share_html(
     };
 
     let (page_title, og_title, meta_desc, og_block) = if let Some(f) = fact {
-        let claim = f
-            .get("claim_text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Research Finding")
-            .trim();
-        let short_claim = truncate_chars(claim, 96);
+        let short_claim = truncate_chars(share_headline(f), 96);
         let study_count = studies.len().max(count_fact_studies(f));
         let desc = build_meta_description(f, study_count);
         let title_full = format!("{short_claim} — Paper Q&A");
@@ -903,12 +900,14 @@ impl Canvas {
 
     fn encode_png(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
+        // Messaging apps skip large pictures: the card is opaque, so the alpha channel is dropped.
+        let rgb: Vec<u8> = self.pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
-        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
+        encoder.set_compression(png::Compression::Default);
         if let Ok(mut writer) = encoder.write_header() {
-            let _ = writer.write_image_data(&self.pixels);
+            let _ = writer.write_image_data(&rgb);
         }
         out
     }
@@ -1091,11 +1090,7 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
     canvas.fill_rect(pad_l, card_y + 136, card_w - 96, 1, divider_soft);
 
     // Main claim headline
-    let claim = fact
-        .get("claim_text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Verified research finding")
-        .trim();
+    let claim = share_headline(fact);
     let headline_size = if claim.chars().count() > 140 {
         38.0
     } else if claim.chars().count() > 95 {
@@ -1112,26 +1107,12 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
         cur_y += line_step;
     }
 
-    // Plain description or caveat subtitle
-    let plain = fact
-        .get("plain_description")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let caveat = fact
-        .get("key_caveat")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let subtitle = if !plain.is_empty() && !plain.eq_ignore_ascii_case(claim) {
-        plain
-    } else {
-        caveat
-    };
+    let subtitle = share_summary(fact);
     let footer_div_y = card_y + card_h - 102;
     if !subtitle.is_empty() && (cur_y as i32) + 28 < footer_div_y {
         cur_y += 8.0;
-        let max_sub_lines = if (cur_y as i32) + 64 < footer_div_y { 2 } else { 1 };
+        // One line per 30 px that fits above the footer.
+        let max_sub_lines = ((footer_div_y - cur_y as i32 - 4) / 30).clamp(1, 3) as usize;
         let sub_lines = wrap_text(sans_reg, 22.0, subtitle, content_w, max_sub_lines);
         for line in &sub_lines {
             canvas.draw_text(sans_reg, 22.0, pad_l as f32, cur_y, line, text_secondary);

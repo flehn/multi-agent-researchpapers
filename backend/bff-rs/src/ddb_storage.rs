@@ -915,10 +915,47 @@ impl SessionsClient {
         Ok(facts)
     }
 
+    async fn get_fact_by_index(&self, fact_id: &str) -> ApiResult<Option<Value>> {
+        let fail = |e: String| ApiError::internal(format!("DynamoDB fact index failed: {e}"));
+        let out = self
+            .ddb
+            .query()
+            .table_name(&self.table_name)
+            .index_name("FactIdIndex")
+            .key_condition_expression("fact_id = :fid AND PK = :pk")
+            .expression_attribute_values(":fid", AttributeValue::S(fact_id.to_string()))
+            .expression_attribute_values(":pk", AttributeValue::S("FACT#GLOBAL".to_string()))
+            .limit(1)
+            .send()
+            .await
+            .map_err(|e| fail(format!("{e:?}")))?;
+        let items = out.items.unwrap_or_default();
+        let Some((pk, sk)) = items.first().and_then(|row| Some((row.get("PK")?, row.get("SK")?)))
+        else {
+            return Ok(None);
+        };
+        let row = self
+            .ddb
+            .get_item()
+            .table_name(&self.table_name)
+            .key("PK", pk.clone())
+            .key("SK", sk.clone())
+            .send()
+            .await
+            .map_err(|e| fail(format!("{e:?}")))?;
+        let payload = row.item.as_ref().and_then(|item| item.get("payload")?.as_s().ok());
+        Ok(payload.and_then(|raw| serde_json::from_str(raw).ok()))
+    }
+
     pub async fn get_fact(&self, fact_id: &str) -> ApiResult<Option<Value>> {
         let target = fact_id.trim();
         if target.is_empty() || self.table_name.is_empty() {
             return Ok(None);
+        }
+        // The index is missing until its first deployment has filled it; then read the whole list.
+        match self.get_fact_by_index(target).await {
+            Ok(found) => return Ok(found),
+            Err(e) => tracing::warn!("fact index lookup failed, scanning instead: {e:?}"),
         }
         let mut eks = None;
         let mut scanned = 0usize;

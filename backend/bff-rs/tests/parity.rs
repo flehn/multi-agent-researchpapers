@@ -703,9 +703,18 @@ async fn fact_share_sanitizes_studies_injects_og_html_and_renders_png() {
     assert!(!html.contains("<script>alert(1)</script>"));
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
+    // Facts with a plain question are shared with that question and its simple answer.
+    let mut simple = fact.clone();
+    simple["intro_question"] = json!("Does protein at breakfast steady blood sugar?");
+    simple["simple_finding"] = json!("Yes, sugar peaks at midday were 22% lower.");
+    let html = render_fact_share_html(None, Some(&simple), &[], "fact-abc", "https://x.test");
+    assert!(html.contains("og:title\" content=\"Does protein at breakfast steady blood sugar?\""));
+    assert!(html.contains("og:description\" content=\"Yes, sugar peaks at midday were 22% lower. (Strong"));
+
     // 5. Dynamic OG PNG card renders a valid 1200x630 PNG
     let png_bytes = render_fact_og_png(&fact, 4);
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(png_bytes.len() < 150_000, "messaging apps skip large pictures: {}", png_bytes.len());
     let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
     let reader = decoder.read_info().expect("valid PNG header");
     assert_eq!(reader.info().width, 1200);

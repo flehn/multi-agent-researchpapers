@@ -2989,6 +2989,20 @@ export function buildFactShareUrl(factId: string): string {
   return `${window.location.origin}${path}`;
 }
 
+/** Headline of a shared fact, as its preview shows it. */
+export function factShareTitle(fact: Pick<FeedFactCard, "intro_question" | "claim_text">): string {
+  return fact.intro_question?.trim() || fact.claim_text;
+}
+
+/** Loads a link's preview page and picture, so messaging apps find both ready at the edge. */
+export function warmSharePreview(factId: string): void {
+  const id = encodeURIComponent(factId);
+  for (const url of [`/facts/${id}`, `${API_BASE}/feed/${id}/og-image.png`]) {
+    // Sharing works without this; the preview is only slower.
+    void fetch(url, { credentials: "omit", cache: "no-store" }).catch(() => undefined);
+  }
+}
+
 export async function getFactDetail(
   factId: string,
   token: string | null

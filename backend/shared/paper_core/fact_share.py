@@ -204,6 +204,19 @@ def resolve_public_origin(headers: dict[str, str], configured_base_url: str = ""
     return ""
 
 
+def share_headline(fact: PaperFact) -> str:
+    """Headline of a shared fact: its plain question, or the finding for facts without one."""
+    return (fact.intro_question or "").strip() or (fact.claim_text or "").strip() or "Research finding"
+
+
+def share_summary(fact: PaperFact) -> str:
+    """The answer below the headline, in the simplest wording the fact has."""
+    options = [fact.plain_description, fact.key_caveat]
+    if (fact.intro_question or "").strip():
+        options = [fact.simple_finding, fact.claim_text, *options]
+    return next((text.strip() for text in options if (text or "").strip()), "")
+
+
 def build_meta_description(fact: PaperFact, study_count: int) -> str:
     parts = [evidence_label(int(fact.evidence_rating or 3))]
     if (fact.study_design_label or "").strip():
@@ -212,13 +225,12 @@ def build_meta_description(fact: PaperFact, study_count: int) -> str:
         parts.append(fact.sample_size.strip())
     if study_count > 1:
         parts.append(f"{study_count} studies")
-    summary = (
-        (fact.plain_description or "").strip()
-        or (fact.key_caveat or "").strip()
-        or (fact.paper_title or "").strip()
-    )
-    combined = f"{' · '.join(parts)} — {summary}" if summary else " · ".join(parts)
-    return truncate_chars(combined, 220)
+    labels = " · ".join(parts)
+    summary = share_summary(fact) or (fact.paper_title or "").strip()
+    if not summary:
+        return truncate_chars(labels, 220)
+    # Apps cut long descriptions, so the plain sentence comes before the labels.
+    return truncate_chars(f"{truncate_chars(summary, 160)} ({labels})", 220)
 
 
 def render_fact_share_html(
@@ -239,7 +251,7 @@ def render_fact_share_html(
 
     if fact is not None:
         normalized = fact.ensure_defaults()
-        short_claim = truncate_chars(normalized.claim_text or "Research Finding", 96)
+        short_claim = truncate_chars(share_headline(normalized), 96)
         study_count = max(len(studies), len(collect_study_refs(normalized)), 1)
         meta_desc = build_meta_description(normalized, study_count)
         page_title = f"{short_claim} — Paper Q&A"
@@ -370,7 +382,7 @@ def render_fact_og_png(fact: PaperFact, study_count: int) -> bytes:
         width=1,
     )
 
-    claim = truncate_chars(normalized.claim_text or "Verified research finding", 210)
+    claim = truncate_chars(share_headline(normalized), 210)
     page.insert_textbox(
         pymupdf.Rect(92, 174, OG_WIDTH - 92, 390),
         claim,
@@ -379,7 +391,7 @@ def render_fact_og_png(fact: PaperFact, study_count: int) -> bytes:
         color=(0.078, 0.078, 0.075),
     )
 
-    subtitle = (normalized.plain_description or "").strip() or (normalized.key_caveat or "").strip()
+    subtitle = share_summary(normalized)
     if subtitle:
         page.insert_textbox(
             pymupdf.Rect(92, 396, OG_WIDTH - 92, 476),

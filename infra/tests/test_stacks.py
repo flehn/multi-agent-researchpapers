@@ -934,3 +934,16 @@ def test_cloudfront_facts_share_behavior_and_frontend_bucket_wiring(
     )
     assert facts_behavior["OriginRequestPolicyId"] == "b689b0a8-53d0-40ab-baf2-68738e2966ac"
     assert facts_behavior["FunctionAssociations"][0]["EventType"] == "viewer-request"
+    # Page and picture are cached at the edge; the picture's pattern must come before /api/*.
+    paths = [b["PathPattern"] for b in dist_cfg["CacheBehaviors"]]
+    assert paths.index("/api/feed/*/og-image.png") < paths.index("/api/*")
+    image_behavior = dist_cfg["CacheBehaviors"][paths.index("/api/feed/*/og-image.png")]
+    assert image_behavior["CachePolicyId"] == facts_behavior["CachePolicyId"]
+    edge_tpl.resource_count_is("AWS::CloudFront::CachePolicy", 1)
+
+    table = next(
+        t["Properties"]
+        for t in prod_templates["paper-qa-prod-data"].find_resources("AWS::DynamoDB::Table").values()
+        if t["Properties"].get("TableName") == "paper-qa-prod-sessions"
+    )
+    assert "FactIdIndex" in [i["IndexName"] for i in table["GlobalSecondaryIndexes"]]

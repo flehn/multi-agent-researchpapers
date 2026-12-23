@@ -45,6 +45,13 @@ class DataStack(Stack):
             sort_key=dynamodb.Attribute(name="GSI1SK", type=dynamodb.AttributeType.STRING),
             projection_type=dynamodb.ProjectionType.ALL,
         )
+        # Finds one fact by its ID, so a shared link does not read every stored fact.
+        self.table.add_global_secondary_index(
+            index_name="FactIdIndex",
+            partition_key=dynamodb.Attribute(name="fact_id", type=dynamodb.AttributeType.STRING),
+            sort_key=dynamodb.Attribute(name="PK", type=dynamodb.AttributeType.STRING),
+            projection_type=dynamodb.ProjectionType.KEYS_ONLY,
+        )
 
         # Dedicated strands-dynamodb-storage table (lowercase pk/sk + DynamoDB native vector index)
         # backing paper catalog/raw docs (with S3 offload), DynamoDBMemoryStore vector search,

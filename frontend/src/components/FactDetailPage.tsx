@@ -10,6 +10,8 @@ import {
   PublicStudySummary,
   addPaperLink,
   buildFactShareUrl,
+  factShareTitle,
+  warmSharePreview,
   formatFactDomains,
   getFactDetail,
   sendFactFeedback,
@@ -239,6 +241,7 @@ export function FactDetailPage({
   const shareUrl = buildFactShareUrl(factId);
 
   const handleCopyShareLink = async () => {
+    warmSharePreview(factId);
     const ok = await copyTextToClipboard(shareUrl);
     if (ok) {
       setCopied(true);
@@ -336,10 +339,10 @@ export function FactDetailPage({
   const glossary = (fact.glossary ?? []).filter((g) => g.term?.trim() && g.plain_meaning?.trim());
   const firstPage = fact.citation_pages?.[0];
 
-  const shareText = encodeURIComponent(`${fact.claim_text} — ${shareUrl}`);
+  const shareText = encodeURIComponent(`${factShareTitle(fact)} ${shareUrl}`);
   const whatsappHref = `https://wa.me/?text=${shareText}`;
   const xHref = `https://x.com/intent/tweet?text=${encodeURIComponent(
-    fact.claim_text.slice(0, 200)
+    factShareTitle(fact).slice(0, 200)
   )}&url=${encodeURIComponent(shareUrl)}`;
 
   return (
@@ -367,6 +370,7 @@ export function FactDetailPage({
             <a
               className="simple-feed-action-btn"
               href={whatsappHref}
+              onClick={() => warmSharePreview(factId)}
               target="_blank"
               rel="noreferrer"
               aria-label="Share on WhatsApp"
@@ -376,6 +380,7 @@ export function FactDetailPage({
             <a
               className="simple-feed-action-btn"
               href={xHref}
+              onClick={() => warmSharePreview(factId)}
               target="_blank"
               rel="noreferrer"
               aria-label="Share on X"

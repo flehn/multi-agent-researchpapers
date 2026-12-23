@@ -17,6 +17,7 @@ import {
   addPaperLink,
   backfillFeedFacts,
   buildFactShareUrl,
+  warmSharePreview,
   deleteInterest,
   formatFactDomains,
   getFeed,
@@ -529,6 +530,7 @@ export function FeedPage({
 
   const handleShareFact = async (fact: FeedFactCard) => {
     const url = buildFactShareUrl(fact.fact_id);
+    warmSharePreview(fact.fact_id);
     let copied = false;
     try {
       if (navigator.clipboard && window.isSecureContext) {

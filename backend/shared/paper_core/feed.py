@@ -25,6 +25,7 @@ from typing import Literal
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
 from pydantic import BaseModel, Field, PrivateAttr, computed_field, field_validator
 
 from paper_core.card_text import CardText
@@ -2052,10 +2053,25 @@ class DynamoDBFactStore(FactStore):
         return facts
 
     def get_fact(self, fact_id: str) -> PaperFact | None:
-        """Paginate through FACT#GLOBAL until ``fact_id`` is found (never capped at 500)."""
+        """Find a fact through the index, or by reading FACT#GLOBAL while the index is missing."""
         target = (fact_id or "").strip()
         if not target:
             return None
+        try:
+            keys = self._table.query(
+                IndexName="FactIdIndex",
+                KeyConditionExpression=Key("fact_id").eq(target) & Key("PK").eq("FACT#GLOBAL"),
+                Limit=1,
+            ).get("Items")
+        except ClientError:
+            # Not deployed or still filling.
+            pass
+        else:
+            if not keys:
+                return None
+            row = self._table.get_item(Key={"PK": keys[0]["PK"], "SK": keys[0]["SK"]}).get("Item")
+            payload = (row or {}).get("payload")
+            return PaperFact.model_validate_json(payload).ensure_defaults() if payload else None
         last_key = None
         scanned = 0
         max_scan = 20_000

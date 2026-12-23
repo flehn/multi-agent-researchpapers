@@ -913,6 +913,17 @@ class EdgeStack(Stack):
 
         additional_behaviors: dict[str, cloudfront.BehaviorOptions] = {}
         if self.bff_function_url is not None:
+            # Shared fact pages and pictures are the same for everyone. The app loads both when a link
+            # is shared, so messaging apps get their preview from the edge. The BFF sets how long.
+            share_cache_policy = cloudfront.CachePolicy(
+                self,
+                "SharedFactCachePolicy",
+                cache_policy_name=f"{config.prefix}-shared-facts",
+                comment="Shared fact pages and preview pictures",
+                min_ttl=Duration.seconds(0),
+                default_ttl=Duration.seconds(0),
+                max_ttl=Duration.hours(1),
+            )
             fn_origin_kwargs: dict = {
                 "read_timeout": Duration.seconds(60),
             }
@@ -927,6 +938,14 @@ class EdgeStack(Stack):
                 self.bff_function_url,
                 **fn_origin_kwargs,
             )
+            # Must precede /api/*: CloudFront uses the first matching pattern.
+            additional_behaviors["/api/feed/*/og-image.png"] = cloudfront.BehaviorOptions(
+                origin=bff_origin,
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+                cache_policy=share_cache_policy,
+                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+            )
             additional_behaviors["/api/*"] = cloudfront.BehaviorOptions(
                 origin=bff_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
@@ -939,7 +958,7 @@ class EdgeStack(Stack):
                 origin=bff_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
                 allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
-                cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
+                cache_policy=share_cache_policy,
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
                 function_associations=[
                     cloudfront.FunctionAssociation(
