@@ -1,9 +1,7 @@
-"""Papers pulled in through references stay distinguishable from papers a user added directly."""
+"""Papers the automatic crawl brought in stay distinguishable from papers a user asked for."""
 
 from __future__ import annotations
 
-import io
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,12 +10,8 @@ import httpx
 import pytest
 from app.agents.orchestrator import AgentSystemFactory
 from app.config import Settings
-from conftest import StubModelFactory, latest_turn_prompt_and_results, load_worker_module
-from paper_core.dynamodb_store import (
-    REFERENCE_PARENT_ID,
-    create_local_dynamodb_paper_store,
-    with_owner,
-)
+from conftest import StubModelFactory, latest_turn_prompt_and_results
+from paper_core.dynamodb_store import create_local_dynamodb_paper_store, with_owner
 from paper_core.models import PaperMetadata, sanitize_paper_for_user
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,33 +43,23 @@ def _meta(paper_id: str = "p1", **overrides: Any) -> PaperMetadata:
     )
 
 
-def test_direct_addition_wins_over_the_reference_mark() -> None:
-    token = REFERENCE_PARENT_ID.set("seed")
-    try:
-        crawled = with_owner(_meta(), "u1")
-        assert crawled.reference_parent_by_user == {"u1": "seed"}
-        # Someone who already added the paper themselves keeps it as their own.
-        own = _meta(added_by_user_ids=["u1"])
-        assert with_owner(own, "u1") is own
-        assert with_owner(_meta("seed"), "u1").reference_parent_by_user == {}
-    finally:
-        REFERENCE_PARENT_ID.reset(token)
-
-    assert with_owner(crawled, "u2").reference_parent_by_user == {"u1": "seed"}
-    direct = with_owner(crawled, "u1")
-    assert direct.added_by_user_ids == ["u1"] and direct.reference_parent_by_user == {}
+def test_asking_for_a_paper_removes_only_the_own_automatic_mark() -> None:
+    marked = _meta(added_by_user_ids=["u1", "u2"], reference_parent_by_user={"u1": "s", "u2": "s"})
+    asked = with_owner(marked, "u1")
+    assert asked.added_by_user_ids == ["u1", "u2"]
+    assert asked.reference_parent_by_user == {"u2": "s"}
+    assert with_owner(asked, "u1") is asked
+    assert with_owner(asked, "u3").added_by_user_ids == ["u1", "u2", "u3"]
 
 
-def test_other_users_never_see_who_pulled_a_paper_in() -> None:
-    meta = _meta(added_by_user_ids=["u1", "u2"], reference_parent_by_user={"u1": "seed"})
-    mine = sanitize_paper_for_user(meta, "u1")
-    assert mine.reference_parent_id == "seed" and mine.reference_parent_by_user == {}
-    assert sanitize_paper_for_user(meta, "u2").reference_parent_id == ""
-    assert "u1" not in sanitize_paper_for_user(meta, None).model_dump_json()
+def test_clients_never_see_who_pulled_a_paper_in() -> None:
+    meta = _meta(added_by_user_ids=["u1"], reference_parent_by_user={"u1": "seed"})
+    for viewer in ("u1", "u2", None):
+        assert "u1" not in sanitize_paper_for_user(meta, viewer).model_dump_json()
 
 
 @pytest.mark.asyncio
-async def test_acquired_reference_is_marked_and_its_references_are_counted(tmp_path: Path) -> None:
+async def test_references_of_a_saved_paper_are_counted(tmp_path: Path) -> None:
     def responder(messages: Any, _specs: list[Any], _sys: str) -> dict[str, Any]:
         _, results = latest_turn_prompt_and_results(messages)
         url = "https://venue.example/attention.md"
@@ -101,62 +85,11 @@ async def test_acquired_reference_is_marked_and_its_references_are_counted(tmp_p
         )
     )
     url = "https://venue.example/attention.md"
-    outcome = await system.acquire_paper(
-        url=url, user_id="u1", reference_parent_id="seed", http_client=client
-    )
+    outcome = await system.acquire_paper(url=url, user_id="u1", http_client=client)
     assert outcome.status == "ingested" and outcome.paper is not None
     meta = await store.aget_meta(outcome.paper.paper_id)
-    assert meta is not None
-    assert meta.reference_parent_by_user == {"u1": "seed"}
+    assert meta is not None and meta.added_by_user_ids == ["u1"]
     assert meta.reference_count == 2
-    assert REFERENCE_PARENT_ID.get() == ""
-
-    # The same user adds it by hand later: it becomes their own paper.
-    await system.acquire_paper(url=url, user_id="u1", http_client=client)
-    again = await store.aget_meta(outcome.paper.paper_id)
-    assert again is not None and again.reference_parent_by_user == {}
-
-
-def test_worker_passes_the_parent_only_for_reference_crawls() -> None:
-    worker = load_worker_module()
-
-    sent: list[dict[str, Any]] = []
-
-    class FakeAgentCore:
-        def invoke_agent_runtime(self, **kwargs: Any) -> dict[str, Any]:
-            sent.append(json.loads(kwargs["payload"]))
-            body = {"ingestion": {"status": "ingested", "message": "Saved"}, "paper": None}
-            return {"response": io.BytesIO(json.dumps(body).encode())}
-
-    class FakeTable:
-        def get_item(self, **_kwargs: Any) -> dict[str, Any]:
-            return {}
-
-        def update_item(self, **_kwargs: Any) -> dict[str, Any]:
-            return {}
-
-        def query(self, **_kwargs: Any) -> dict[str, Any]:
-            return {"Items": []}
-
-    for job_type in ("reference_crawl", "reading_list"):
-        record = {
-            "task_type": "acquire_paper",
-            "job_type": job_type,
-            "job_id": "j1",
-            "item_id": "i1",
-            "url": "https://ex/1",
-            "parent_paper_id": "seed",
-            "depth": 1,
-            "max_depth": 1,
-        }
-        worker.process_record(
-            {"body": json.dumps(record)},
-            table=FakeTable(),
-            agentcore_client=FakeAgentCore(),
-            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123:runtime/r",
-        )
-    assert sent[0]["metadata"] == {"job_id": "j1", "reference_parent_id": "seed"}
-    assert sent[1]["metadata"] == {"job_id": "j1"}
 
 
 def test_existing_papers_are_marked_only_when_a_crawl_clearly_brought_them_in() -> None:

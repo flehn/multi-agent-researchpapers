@@ -30,6 +30,7 @@ from paper_core.feed import LocalFactStore, LocalInterestStore, PaperFact
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
 from paper_core.traces import ExecutionTraceRecord, LocalTraceStore
+from paper_core.workspace import LocalWorkspaceStore
 
 create_bff_app = load_bff_create_app()
 
@@ -1268,6 +1269,10 @@ def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None
                 return AuthenticatedUser(user_id="user-bob")
             raise HTTPException(status_code=401, detail="Unauthorized")
 
+    workspace_store = LocalWorkspaceStore(tmp_path)
+    for uid in ("user-alice", "user-bob"):
+        workspace_store.set_choice(uid, "p1", True)
+
     app = create_bff_app(
         agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
         require_auth=True,
@@ -1276,6 +1281,7 @@ def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None
         paper_store=store,
         chat_store=chat_store,
         interest_store=interest_store,
+        workspace_store=workspace_store,
     )
     client = TestClient(app)
 
@@ -1293,6 +1299,8 @@ def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None
     # Alice's chats & interests are gone; Bob's remain completely untouched
     assert chat_store.list_chats("user-alice") == []
     assert interest_store.get_profile("user-alice").interests == []
+    assert workspace_store.list_choices("user-alice") == {}
+    assert workspace_store.list_choices("user-bob") == {"p1": True}
     assert len(chat_store.list_chats("user-bob")) == 2
     assert len(interest_store.get_profile("user-bob").interests) == 1
 
@@ -1530,3 +1538,67 @@ def test_live_paper_facts_skip_the_feed_cache_and_count_rejected_ones(tmp_path: 
     add("good", "verified")
     live = client.get(f"{url}?live=true").json()
     assert [f["fact_id"] for f in live["items"]] == ["good"] and live["stored_fact_count"] == 2
+
+
+def test_workspace_lists_only_the_users_papers_and_never_grants_ownership(tmp_path: Path) -> None:
+    class ByToken(CognitoJwtVerifier):
+        def authenticate(self, authorization: str | None) -> AuthenticatedUser:
+            if not authorization:
+                raise HTTPException(status_code=401, detail="Unauthorized")
+            return AuthenticatedUser(user_id=authorization.removeprefix("Bearer "))
+
+    store = create_local_dynamodb_paper_store(tmp_path)
+    doc = parse_paper_bytes(b"# Sleep\n\nPaper body about sleep.", filename="sleep.md")
+    doc.metadata.title = "Sleep"
+    doc.metadata.added_by_user_ids = ["bob"]
+    store.save(doc)
+    paper = doc.metadata.paper_id
+    fact_store = LocalFactStore(tmp_path)
+    for fact_id, status in (("good", "verified"), ("bad", "rejected")):
+        fact_store.upsert_fact(
+            PaperFact(
+                fact_id=fact_id,
+                paper_id=paper,
+                paper_title="Sleep",
+                claim_text="Claim",
+                domains=["neuroscience"],
+                verification_status=status,
+            )
+        )
+    client = TestClient(
+        create_bff_app(
+            agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/paper-qa",
+            require_auth=True,
+            jwt_verifier=ByToken(region="eu-north-1"),
+            agentcore_client=FakeAgentCoreClient(store),
+            paper_store=store,
+            fact_store=fact_store,
+            interest_store=LocalInterestStore(tmp_path),
+            workspace_store=LocalWorkspaceStore(tmp_path),
+        )
+    )
+    alice, bob = ({"Authorization": f"Bearer {name}"} for name in ("alice", "bob"))
+    url = f"/api/workspace/papers/{paper}"
+
+    def shown(headers: dict[str, str]) -> tuple[list[Any], list[str]]:
+        data = client.get("/api/workspace", headers=headers).json()
+        return (
+            [(p["title"], p["topic"], p["added_by_me"]) for p in data["papers"]],
+            [f["fact_id"] for f in data["facts"]],
+        )
+
+    assert client.get("/api/workspace").status_code == 401
+    assert client.post(url).status_code == 401
+    assert client.post("/api/workspace/papers/unknown", headers=alice).status_code == 404
+    assert shown(bob) == ([("Sleep", "neuroscience", True)], ["good"])
+    assert shown(alice) == ([], [])
+
+    assert client.post(url, headers=alice).json() == {"paper_id": paper, "in_my_papers": True}
+    assert shown(alice) == ([("Sleep", "neuroscience", False)], ["good"])
+    assert client.get("/api/papers", headers=alice).json()[0]["in_my_papers"] is True
+    assert client.delete(f"/api/papers/{paper}", headers=alice).status_code == 403
+
+    client.delete(url, headers=alice)
+    client.delete(url, headers=bob)
+    assert shown(alice) == shown(bob) == ([], [])
+    assert store.get(paper) is not None

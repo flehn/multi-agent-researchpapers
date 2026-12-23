@@ -5,6 +5,7 @@ pub mod follow_ups;
 pub mod invocations;
 pub mod jobs;
 pub mod papers;
+pub mod workspace;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -130,6 +131,11 @@ fn api_routes() -> Router<AppState> {
         .route("/images/generate", post(invocations::generate_image))
         .route("/images/{image_id}", get(invocations::get_generated_image))
         // Papers CRUD, search, document/file/visuals, upload/link/staged ingestion
+        .route("/workspace", get(workspace::get_workspace))
+        .route(
+            "/workspace/papers/{paper_id}",
+            post(workspace::add_workspace_paper).delete(workspace::remove_workspace_paper),
+        )
         .route("/papers", get(papers::list_papers))
         .route("/papers/search", get(papers::search_papers))
         .route("/papers/upload-url", post(papers::create_upload_url))

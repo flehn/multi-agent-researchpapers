@@ -623,6 +623,8 @@ impl AgentStorageClient {
 }
 
 /// Sanitize a PaperMetadata JSON object for a user: compute `added_by_me` and strip `added_by_user_ids`.
+const WORKSPACE_PREFIX: &str = "WORKSPACE#PAPER#";
+
 pub fn sanitize_paper_for_user(mut paper: Value, user_id: &str) -> Value {
     if let Some(obj) = paper.as_object_mut() {
         let added_by_me = obj
@@ -636,10 +638,7 @@ pub fn sanitize_paper_for_user(mut paper: Value, user_id: &str) -> Value {
                 .unwrap_or(false);
         obj.insert("added_by_me".to_string(), Value::Bool(added_by_me));
         obj.insert("added_by_user_ids".to_string(), Value::Array(Vec::new()));
-        let parents = obj.remove("reference_parent_by_user");
-        if let Some(parent) = parents.as_ref().and_then(|v| v.get(user_id)) {
-            obj.insert("reference_parent_id".to_string(), parent.clone());
-        }
+        obj.remove("reference_parent_by_user");
     }
     paper
 }
@@ -1069,6 +1068,78 @@ impl SessionsClient {
             .await
             .map_err(|e| ApiError::internal(format!("DynamoDB delete_interest_profile failed: {e}")))?;
         Ok(out.attributes.is_some())
+    }
+
+    // ---------- "My papers" workspace ----------
+
+    /// Papers the user added to (true) or removed from (false) their workspace by hand.
+    pub async fn list_workspace_choices(&self, user_id: &str) -> ApiResult<HashMap<String, bool>> {
+        let mut choices = HashMap::new();
+        if self.table_name.is_empty() {
+            return Ok(choices);
+        }
+        let mut eks = None;
+        loop {
+            let out = self
+                .ddb
+                .query()
+                .table_name(&self.table_name)
+                .key_condition_expression("PK = :pk AND begins_with(SK, :skp)")
+                .expression_attribute_values(":pk", AttributeValue::S(format!("USER#{user_id}")))
+                .expression_attribute_values(":skp", AttributeValue::S(WORKSPACE_PREFIX.into()))
+                .set_exclusive_start_key(eks)
+                .send()
+                .await
+                .map_err(|e| ApiError::internal(format!("DynamoDB list workspace failed: {e}")))?;
+            for row in out.items.unwrap_or_default() {
+                if let (Some(Ok(sk)), Some(Ok(included))) = (
+                    row.get("SK").map(AttributeValue::as_s),
+                    row.get("included").map(AttributeValue::as_bool),
+                ) {
+                    choices.insert(sk[WORKSPACE_PREFIX.len()..].to_string(), *included);
+                }
+            }
+            eks = out.last_evaluated_key;
+            if eks.is_none() {
+                return Ok(choices);
+            }
+        }
+    }
+
+    pub async fn set_workspace_choice(
+        &self,
+        user_id: &str,
+        paper_id: &str,
+        included: bool,
+    ) -> ApiResult<()> {
+        if self.table_name.is_empty() {
+            return Err(ApiError::not_implemented("Sessions table not configured"));
+        }
+        self.ddb
+            .put_item()
+            .table_name(&self.table_name)
+            .item("PK", AttributeValue::S(format!("USER#{user_id}")))
+            .item("SK", AttributeValue::S(format!("{WORKSPACE_PREFIX}{paper_id}")))
+            .item("included", AttributeValue::Bool(included))
+            .send()
+            .await
+            .map_err(|e| ApiError::internal(format!("DynamoDB save workspace failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn delete_workspace_choices(&self, user_id: &str) -> ApiResult<usize> {
+        let choices = self.list_workspace_choices(user_id).await?;
+        for paper_id in choices.keys() {
+            self.ddb
+                .delete_item()
+                .table_name(&self.table_name)
+                .key("PK", AttributeValue::S(format!("USER#{user_id}")))
+                .key("SK", AttributeValue::S(format!("{WORKSPACE_PREFIX}{paper_id}")))
+                .send()
+                .await
+                .map_err(|e| ApiError::internal(format!("DynamoDB delete workspace failed: {e}")))?;
+        }
+        Ok(choices.len())
     }
 
     // ---------- Batch Ingestion / Reference Crawl Jobs ----------

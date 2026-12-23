@@ -20,6 +20,7 @@ use crate::ddb_storage::{now_ms, sanitize_paper_for_user};
 use crate::error::{ApiError, ApiResult};
 use crate::reading_list::{is_reading_list_document, is_text_reading_list_file};
 use crate::routes::AppState;
+use crate::routes::workspace::present_paper;
 use crate::routes::jobs::{create_and_enqueue_batch_job, start_reference_crawl_job};
 
 fn safe_filename_re() -> &'static Regex {
@@ -828,7 +829,10 @@ pub async fn list_papers(
     Query(query): Query<ListPapersQuery>,
 ) -> ApiResult<Response> {
     let user = state.authenticate(&headers).await?;
-    let mut all_papers = state.agent_storage.list_all_papers_meta().await?;
+    let (mut all_papers, choices) = tokio::try_join!(
+        state.agent_storage.list_all_papers_meta(),
+        state.sessions.list_workspace_choices(&user.user_id),
+    )?;
     let total_all = all_papers.len();
 
     if query.scope == "mine" {
@@ -847,7 +851,7 @@ pub async fn list_papers(
         .into_iter()
         .skip(offset)
         .take(limit)
-        .map(|p| sanitize_paper_for_user(p, &user.user_id))
+        .map(|p| present_paper(p, &user.user_id, &choices))
         .collect();
 
     let mut resp_headers = HeaderMap::new();
@@ -873,6 +877,10 @@ pub async fn search_papers(
     let user = state.authenticate(&headers).await?;
     let max_results = query.limit.clamp(1, 50);
     let cleaned = query.q.trim();
+    let choices = state
+        .sessions
+        .list_workspace_choices(&user.user_id)
+        .await?;
 
     if cleaned.is_empty() {
         let mut all = state.agent_storage.list_all_papers_meta().await?;
@@ -889,7 +897,7 @@ pub async fn search_papers(
             .take(max_results)
             .map(|p| {
                 json!({
-                    "paper": sanitize_paper_for_user(p, &user.user_id),
+                    "paper": present_paper(p, &user.user_id, &choices),
                     "match_field": "",
                     "snippet": "",
                 })
@@ -999,7 +1007,7 @@ pub async fn search_papers(
             .unwrap_or(0.0);
 
         sanitized.push(json!({
-            "paper": sanitize_paper_for_user(paper.clone(), &user.user_id),
+            "paper": present_paper(paper.clone(), &user.user_id, &choices),
             "match_field": chunk_type,
             "retrieval_sources": sources,
             "snippet": snippet,

@@ -21,7 +21,6 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
-from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -140,21 +139,13 @@ def _strip_internal_query_injections(query: str) -> str:
     return cleaned.strip() or query
 
 
-# Paper whose references are being added while a crawl task runs; empty for direct additions.
-REFERENCE_PARENT_ID: ContextVar[str] = ContextVar("reference_parent_id", default="")
-
-
 def with_owner(meta: PaperMetadata, user_id: str) -> PaperMetadata:
-    """Return ``meta`` owned by ``user_id``, or ``meta`` itself when nothing changes."""
-    parent_id = REFERENCE_PARENT_ID.get()
-    parents = dict(meta.reference_parent_by_user)
-    owners = list(meta.added_by_user_ids)
-    if user_id not in owners:
-        owners.append(user_id)
-        if parent_id and parent_id != meta.paper_id:
-            parents[user_id] = parent_id
-    elif not parent_id:
-        parents.pop(user_id, None)
+    """Return ``meta`` owned by ``user_id``, or ``meta`` itself when nothing changes.
+
+    Asking for a paper also removes the user's mark from the former automatic reference crawl.
+    """
+    owners = list(dict.fromkeys([*meta.added_by_user_ids, user_id]))
+    parents = {u: p for u, p in meta.reference_parent_by_user.items() if u != user_id}
     if owners == meta.added_by_user_ids and parents == meta.reference_parent_by_user:
         return meta
     return meta.model_copy(
@@ -2336,11 +2327,7 @@ class DynamoDBPaperStore(PaperStore):
         paper_id: str,
         user_id: str | None,
     ) -> PaperMetadata | None:
-        """Record an additional uploader on an existing paper without re-uploading or re-embedding.
-
-        During a reference crawl (``REFERENCE_PARENT_ID`` set) a new owner is marked as coming from
-        that paper's references. Adding the paper directly later removes the mark.
-        """
+        """Record an additional uploader on an existing paper without re-uploading or re-embedding."""
         meta = await self.aget_meta(paper_id)
         if meta is None:
             return None

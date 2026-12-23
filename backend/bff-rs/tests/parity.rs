@@ -318,16 +318,11 @@ fn sanitize_paper_and_batch_job_summary_and_agent_loop() {
         "title": "Demo",
         "added_by_user_ids": ["u1", "u2"],
         "reference_parent_by_user": {"u2": "seed"},
-        "reference_parent_id": "",
     });
     let other = sanitize_paper_for_user(paper.clone(), "u1");
-    assert_eq!(other["reference_parent_id"], json!(""));
     assert!(other.get("reference_parent_by_user").is_none());
     let san = sanitize_paper_for_user(paper, "u2");
-    assert_eq!(san["reference_parent_id"], json!("seed"));
-    // Sanitizing an already sanitized paper keeps the mark.
-    let san = sanitize_paper_for_user(san, "u2");
-    assert_eq!(san["reference_parent_id"], json!("seed"));
+    assert!(san.get("reference_parent_by_user").is_none());
     assert_eq!(san["added_by_me"], json!(true));
     assert_eq!(san["added_by_user_ids"], json!([]));
 
@@ -931,4 +926,45 @@ fn freshly_read_paper_facts_replace_cached_ones() {
         merged,
         vec![json!({"fact_id": "a", "v": 2}), json!({"fact_id": "b", "v": 1})]
     );
+}
+
+#[test]
+fn workspace_groups_papers_by_topic_and_respects_the_users_choice() {
+    use paper_qa_bff::routes::workspace::build_workspace;
+    let paper = |id: &str, owner: &str, marks: serde_json::Value| {
+        json!({"paper_id": id, "title": id, "added_by_user_ids": [owner],
+               "reference_parent_by_user": marks})
+    };
+    let papers = vec![
+        paper("own", "u1", json!({})),
+        paper("automatic", "u1", json!({"u1": "own"})),
+        paper("removed", "u1", json!({})),
+        paper("picked", "u2", json!({})),
+        paper("foreign", "u2", json!({})),
+    ];
+    let fact = |id: &str, paper: &str, topic: &str, status: &str, support: &str| {
+        json!({"fact_id": id, "paper_id": paper, "claim_text": "Claim", "intro_question": "Why?",
+               "domains": [topic], "verification_status": status, "fact_status": "active",
+               "supporting_paper_ids": [support]})
+    };
+    let facts = vec![
+        fact("f1", "own", "neuroscience", "verified", ""),
+        fact("f2", "own", "neuroscience", "verified", ""),
+        fact("f3", "own", "ai", "verified", ""),
+        fact("f4", "own", "ai", "rejected", ""),
+        fact("f5", "foreign", "ai", "verified", "own"),
+        fact("f6", "foreign", "ai", "verified", ""),
+    ];
+    let choices = std::collections::HashMap::from([("removed".to_string(), false), ("picked".to_string(), true)]);
+    let out = build_workspace(papers, &facts, "u1", &choices);
+    let shown: Vec<_> = out["papers"].as_array().unwrap().iter()
+        .map(|p| (p["paper_id"].as_str().unwrap(), p["topic"].as_str())).collect();
+    assert_eq!(shown, [("own", Some("neuroscience")), ("picked", None)]);
+    // A picked library paper is not owned: its owner stays the only one who can delete it.
+    assert_eq!(out["papers"][1]["added_by_me"], json!(false));
+    assert_eq!(out["papers"][1]["in_my_papers"], json!(true));
+    let ids: Vec<_> = out["facts"].as_array().unwrap().iter()
+        .map(|f| f["fact_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["f1", "f2", "f3", "f5"]);
+    assert_eq!(out["facts"][0]["title"], json!("Why?"));
 }

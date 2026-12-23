@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""One-time: mark stored papers that a reference crawl brought in, and count each paper's references.
+"""One-time: mark papers that the automatic reference crawl brought in, and count each paper's references.
 
-Crawl jobs expire after 14 days, so run this soon after automatic crawling is switched off. New
-papers get both values while they are saved. Without ``--apply`` nothing is written.
+Marked papers stay out of "My papers" until the user asks for them. Crawl jobs expire after 14 days,
+so run this soon after automatic crawling is switched off, and pass the time of that deploy so that
+crawls started by hand later are left alone. Without ``--apply`` nothing is written.
 
-    uv run python scripts/mark_reference_papers.py --region eu-north-1 --bucket BUCKET
-    uv run python scripts/mark_reference_papers.py --region eu-north-1 --bucket BUCKET --apply
+    uv run python scripts/mark_reference_papers.py --region eu-north-1 --bucket BUCKET \\
+        --crawled-before 2026-12-31T12:00:00+00:00 [--apply]
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import argparse
 import asyncio
 import json
 from collections import Counter, defaultdict
+from datetime import datetime
 from typing import Any
 
 from boto3 import resource
@@ -88,10 +90,13 @@ def load_jobs(table: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     return crawls, lists
 
 
-async def run(store: DynamoDBPaperStore, table: Any, *, apply: bool) -> dict[str, Any]:
+async def run(
+    store: DynamoDBPaperStore, table: Any, *, crawled_before_ms: int, apply: bool
+) -> dict[str, Any]:
     papers = {p.paper_id: p for p in await store.alist_papers()}
     crawls, lists = await asyncio.to_thread(load_jobs, table)
-    marks = plan_marks(papers, crawls, lists)
+    automatic = [j for j in crawls if int(j.get("created_at_ms") or 0) < crawled_before_ms]
+    marks = plan_marks(papers, automatic, lists)
     gate = asyncio.Semaphore(READ_CONCURRENCY)
     totals: Counter[str] = Counter()
 
@@ -133,6 +138,9 @@ def main() -> None:
     parser.add_argument("--bucket", required=True, help="S3 bucket that holds the papers")
     parser.add_argument("--storage-table", default="paper-qa-prod-agent-storage")
     parser.add_argument("--sessions-table", default="paper-qa-prod-sessions")
+    parser.add_argument(
+        "--crawled-before", required=True, type=datetime.fromisoformat, help="with UTC offset"
+    )
     parser.add_argument("--apply", action="store_true", help="write the changes")
     args = parser.parse_args()
     store = create_aws_dynamodb_paper_store(
@@ -142,7 +150,9 @@ def main() -> None:
         embedder=LocalHashEmbedder(dimensions=64),  # Never used: nothing is embedded here.
     )
     table = resource("dynamodb", region_name=args.region).Table(args.sessions_table)
-    print(json.dumps(asyncio.run(run(store, table, apply=args.apply)), indent=2))
+    before_ms = int(args.crawled_before.timestamp() * 1000)
+    result = asyncio.run(run(store, table, crawled_before_ms=before_ms, apply=args.apply))
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

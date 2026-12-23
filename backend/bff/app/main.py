@@ -120,6 +120,12 @@ from paper_core.traces import (
     LocalTraceStore,
     TraceStore,
 )
+from paper_core.workspace import (
+    DynamoDBWorkspaceStore,
+    LocalWorkspaceStore,
+    WorkspaceStore,
+    present_paper,
+)
 from pydantic import BaseModel, Field
 
 
@@ -422,6 +428,7 @@ def create_app(
     batch_job_store: BatchJobStore | None = None,
     fact_store: FactStore | None = None,
     interest_store: InterestStore | None = None,
+    workspace_store: WorkspaceStore | None = None,
     image_store: GeneratedImageStore | None = None,
     admin_store: AdminStore | None = None,
     admin_service: AdminService | None = None,
@@ -644,6 +651,13 @@ def create_app(
         )
     else:
         interests = LocalInterestStore(os.getenv("DATA_DIR", "./data"))
+
+    if workspace_store is not None:
+        workspace = workspace_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        workspace = DynamoDBWorkspaceStore(os.environ["DYNAMODB_TABLE_NAME"], region_name=region)
+    else:
+        workspace = LocalWorkspaceStore(os.getenv("DATA_DIR", "./data"))
 
     if admin_store is not None:
         admins_store: AdminStore = admin_store
@@ -2479,7 +2493,8 @@ def create_app(
             if scope == "mine":
                 items = [p for p in items if user.user_id in p.added_by_user_ids]
             response.headers["X-Total-Count"] = str(len(items))
-        return [sanitize_paper_for_user(p, user.user_id) for p in items]
+        choices = workspace.list_choices(user.user_id)
+        return [present_paper(p, user.user_id, choices) for p in items]
 
     @app.get("/api/papers/search")
     @app.get("/papers/search")
@@ -2501,6 +2516,7 @@ def create_app(
             )
         else:
             hits = store.search_papers(q)
+        choices = workspace.list_choices(user.user_id)
         sanitized: list[dict[str, Any]] = []
         for hit in hits:
             raw_paper = hit.get("paper")
@@ -2518,7 +2534,7 @@ def create_app(
             sanitized.append(
                 {
                     **hit,
-                    "paper": sanitize_paper_for_user(paper_obj, user.user_id).model_dump(),
+                    "paper": present_paper(paper_obj, user.user_id, choices).model_dump(),
                 }
             )
         return sanitized
@@ -3485,6 +3501,7 @@ def create_app(
     try:
         from .account_routes import register_account_routes
         from .admin_routes import register_admin_routes
+        from .workspace_routes import register_workspace_routes
     except ImportError:
         import sys as _sys
 
@@ -3493,12 +3510,21 @@ def create_app(
             _sys.path.insert(0, _bff_dir)
         from account_routes import register_account_routes  # type: ignore[no-redef]
         from admin_routes import register_admin_routes  # type: ignore[no-redef]
+        from workspace_routes import register_workspace_routes  # type: ignore[no-redef]
 
     register_account_routes(
         app,
         authenticate=_authenticate,
         chats=chats,
         interests=interests,
+        workspace=workspace,
+    )
+    register_workspace_routes(
+        app,
+        authenticate=_authenticate,
+        store=store,
+        workspace=workspace,
+        feed_snapshot=_aget_feed_snapshot,
     )
     register_admin_routes(
         app,

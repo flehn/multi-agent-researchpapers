@@ -440,10 +440,11 @@ class PaperMetadata(BaseModel):
     tenant_id: str = "default"
     added_by_user_ids: list[str] = Field(default_factory=list)
     added_by_me: bool = False
-    # user id -> paper whose references brought this paper in (never sent to clients).
+    # user id -> paper whose references the former automatic crawl followed to get here. Set once by
+    # scripts/mark_reference_papers.py and never sent to clients.
     reference_parent_by_user: dict[str, str] = Field(default_factory=dict)
-    # Computed per user from the map above; empty when the user added the paper directly.
-    reference_parent_id: str = ""
+    # Computed per user (see paper_core.workspace), never stored.
+    in_my_papers: bool = False
     # References found in the text; None for papers stored before this was counted.
     reference_count: int | None = None
     status: Literal["parsed", "processed", "failed"] = "parsed"
@@ -462,7 +463,6 @@ def sanitize_paper_for_user(paper: PaperMetadata, user_id: str | None) -> PaperM
         update={
             "added_by_me": is_mine,
             "added_by_user_ids": [],
-            "reference_parent_id": paper.reference_parent_by_user.get(uid, "") if uid else "",
             "reference_parent_by_user": {},
         }
     )
