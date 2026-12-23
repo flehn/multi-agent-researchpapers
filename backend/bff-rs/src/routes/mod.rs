@@ -5,6 +5,7 @@ pub mod follow_ups;
 pub mod invocations;
 pub mod jobs;
 pub mod papers;
+pub mod projects;
 pub mod workspace;
 
 use std::sync::Arc;
@@ -135,6 +136,23 @@ fn api_routes() -> Router<AppState> {
         .route(
             "/workspace/papers/{paper_id}",
             post(workspace::add_workspace_paper).delete(workspace::remove_workspace_paper),
+        )
+        .route(
+            "/projects",
+            get(projects::list_projects).post(projects::create_project),
+        )
+        .route(
+            "/projects/{project_id}",
+            patch(projects::rename_project).delete(projects::delete_project),
+        )
+        .route(
+            "/projects/{project_id}/papers/{paper_id}",
+            post(projects::add_project_paper).delete(projects::remove_project_paper),
+        )
+        .route("/projects/{project_id}/chats", get(projects::list_project_chats))
+        .route(
+            "/projects/{project_id}/chats/{session_id}",
+            post(projects::add_project_chat),
         )
         .route("/papers", get(papers::list_papers))
         .route("/papers/search", get(papers::search_papers))

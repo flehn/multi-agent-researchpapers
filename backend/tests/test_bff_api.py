@@ -29,6 +29,7 @@ from paper_core.dynamodb_store import DynamoDBPaperStore, create_local_dynamodb_
 from paper_core.feed import LocalFactStore, LocalInterestStore, PaperFact, UserInterestProfile
 from paper_core.models import PaperAnalysis
 from paper_core.parser import parse_paper_bytes
+from paper_core.projects import LocalProjectStore
 from paper_core.traces import ExecutionTraceRecord, LocalTraceStore
 from paper_core.workspace import LocalWorkspaceStore
 
@@ -1290,8 +1291,10 @@ def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None
             raise HTTPException(status_code=401, detail="Unauthorized")
 
     workspace_store = LocalWorkspaceStore(tmp_path)
+    project_store = LocalProjectStore(tmp_path)
     for uid in ("user-alice", "user-bob"):
         workspace_store.set_choice(uid, "p1", True)
+        project_store.create(uid, "Sauna")
 
     app = create_bff_app(
         agent_runtime_arn="arn:aws:bedrock-agentcore:eu-north-1:123456789012:runtime/test",
@@ -1302,6 +1305,7 @@ def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None
         chat_store=chat_store,
         interest_store=interest_store,
         workspace_store=workspace_store,
+        project_store=project_store,
     )
     client = TestClient(app)
 
@@ -1321,6 +1325,8 @@ def test_bff_delete_account_data_is_strictly_user_scoped(tmp_path: Path) -> None
     assert interest_store.get_profile("user-alice").interests == []
     assert workspace_store.list_choices("user-alice") == {}
     assert workspace_store.list_choices("user-bob") == {"p1": True}
+    assert project_store.list_projects("user-alice") == []
+    assert len(project_store.list_projects("user-bob")) == 1
     assert len(chat_store.list_chats("user-bob")) == 2
     assert len(interest_store.get_profile("user-bob").interests) == 1
 

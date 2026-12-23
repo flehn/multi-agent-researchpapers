@@ -1007,3 +1007,26 @@ fn workspace_groups_papers_by_topic_and_respects_the_users_choice() {
     assert_eq!(out["facts"][0]["title"], json!("Why?"));
     assert_eq!(out["facts"][3]["paper_id"], json!("own"));
 }
+
+#[test]
+fn projects_are_read_from_their_item_and_names_are_checked() {
+    use aws_sdk_dynamodb::types::AttributeValue as Av;
+    use paper_qa_bff::routes::projects::{clean_name, project_from_item};
+    assert_eq!(clean_name("  Agent \n harness "), Some("Agent harness".to_string()));
+    assert_eq!(clean_name("   "), None);
+    assert_eq!(clean_name(&"ä".repeat(80)), Some("ä".repeat(80)));
+    assert_eq!(clean_name(&"ä".repeat(81)), None);
+
+    let mut item = std::collections::HashMap::from([
+        ("PK".to_string(), Av::S("USER#u1".into())),
+        ("SK".to_string(), Av::S("PROJECT#abc".into())),
+        ("name".to_string(), Av::S("Sauna".into())),
+        ("created_at_ms".to_string(), Av::N("7".into())),
+    ]);
+    // DynamoDB drops a set when its last value is removed.
+    let empty = json!({"project_id": "abc", "name": "Sauna", "created_at_ms": 7,
+                       "paper_ids": [], "session_ids": []});
+    assert_eq!(project_from_item(&item), Some(empty));
+    item.insert("paper_ids".into(), Av::Ss(vec!["p2".into(), "p1".into()]));
+    assert_eq!(project_from_item(&item).unwrap()["paper_ids"], json!(["p1", "p2"]));
+}

@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException
 from paper_core.auth import AuthenticatedUser
 from paper_core.dynamodb_store import DynamoDBPaperStore
+from paper_core.projects import ProjectStore, remove_paper_from_projects
 from paper_core.workspace import WorkspaceStore, build_workspace
 
 
@@ -17,6 +18,7 @@ def register_workspace_routes(
     authenticate: Callable[[str | None, str | None], AuthenticatedUser],
     store: DynamoDBPaperStore,
     workspace: WorkspaceStore,
+    projects: ProjectStore,
     feed_snapshot: Callable[[], Awaitable[tuple[list[str], list[Any], int]]],
 ) -> None:
     @app.get("/api/workspace")
@@ -35,6 +37,8 @@ def register_workspace_routes(
         if await store.aget_meta(paper_id) is None:
             raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         workspace.set_choice(user.user_id, paper_id, included)
+        if not included:
+            remove_paper_from_projects(projects, user.user_id, paper_id)
         return {"paper_id": paper_id, "in_my_papers": included}
 
     @app.post("/api/workspace/papers/{paper_id}")

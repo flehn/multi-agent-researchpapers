@@ -99,6 +99,7 @@ from paper_core.models import (
     normalize_selectable_model_id,
     sanitize_paper_for_user,
 )
+from paper_core.projects import DynamoDBProjectStore, LocalProjectStore, ProjectStore
 from paper_core.rag_evals import RagSearchTrace
 from paper_core.rate_limit import install_unauthenticated_rate_limit_middleware
 from paper_core.reading_list import (
@@ -429,6 +430,7 @@ def create_app(
     fact_store: FactStore | None = None,
     interest_store: InterestStore | None = None,
     workspace_store: WorkspaceStore | None = None,
+    project_store: ProjectStore | None = None,
     image_store: GeneratedImageStore | None = None,
     admin_store: AdminStore | None = None,
     admin_service: AdminService | None = None,
@@ -658,6 +660,13 @@ def create_app(
         workspace = DynamoDBWorkspaceStore(os.environ["DYNAMODB_TABLE_NAME"], region_name=region)
     else:
         workspace = LocalWorkspaceStore(os.getenv("DATA_DIR", "./data"))
+
+    if project_store is not None:
+        projects = project_store
+    elif os.getenv("DYNAMODB_TABLE_NAME"):
+        projects = DynamoDBProjectStore(os.environ["DYNAMODB_TABLE_NAME"], region_name=region)
+    else:
+        projects = LocalProjectStore(os.getenv("DATA_DIR", "./data"))
 
     if admin_store is not None:
         admins_store: AdminStore = admin_store
@@ -3502,6 +3511,7 @@ def create_app(
     try:
         from .account_routes import register_account_routes
         from .admin_routes import register_admin_routes
+        from .project_routes import register_project_routes
         from .workspace_routes import register_workspace_routes
     except ImportError:
         import sys as _sys
@@ -3511,6 +3521,7 @@ def create_app(
             _sys.path.insert(0, _bff_dir)
         from account_routes import register_account_routes  # type: ignore[no-redef]
         from admin_routes import register_admin_routes  # type: ignore[no-redef]
+        from project_routes import register_project_routes  # type: ignore[no-redef]
         from workspace_routes import register_workspace_routes  # type: ignore[no-redef]
 
     register_account_routes(
@@ -3519,13 +3530,23 @@ def create_app(
         chats=chats,
         interests=interests,
         workspace=workspace,
+        projects=projects,
     )
     register_workspace_routes(
         app,
         authenticate=_authenticate,
         store=store,
         workspace=workspace,
+        projects=projects,
         feed_snapshot=_aget_feed_snapshot,
+    )
+    register_project_routes(
+        app,
+        authenticate=_authenticate,
+        store=store,
+        workspace=workspace,
+        projects=projects,
+        chats=chats,
     )
     register_admin_routes(
         app,

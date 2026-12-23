@@ -160,5 +160,11 @@ async fn set_choice(
         .sessions
         .set_workspace_choice(&user.user_id, paper_id, included)
         .await?;
+    if !included {
+        state
+            .sessions
+            .remove_paper_from_projects(&user.user_id, paper_id)
+            .await?;
+    }
     Ok(Json(json!({ "paper_id": paper_id, "in_my_papers": included })))
 }

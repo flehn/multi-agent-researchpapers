@@ -79,7 +79,7 @@ pub async fn get_account_me(
     Ok(Json(Value::Object(payload)))
 }
 
-/// Delete the signed-in user's private chat history, interest profile and workspace choices.
+/// Delete the signed-in user's private chat history, interest profile, workspace choices and projects.
 pub async fn delete_account_data(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -94,6 +94,7 @@ pub async fn delete_account_data(
         .sessions
         .delete_workspace_choices(&user.user_id)
         .await?;
+    state.sessions.delete_all_projects(&user.user_id).await?;
     Ok(Json(json!({
         "deleted": true,
         "deleted_chats": deleted_chats,
