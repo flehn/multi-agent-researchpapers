@@ -293,12 +293,17 @@ pub async fn backfill_feed_facts(
     headers: HeaderMap,
     body: Option<Json<BackfillFactsRequest>>,
 ) -> ApiResult<Json<Value>> {
-    let user = state.authenticate(&headers).await?;
     let req = body.map(|b| b.0).unwrap_or(BackfillFactsRequest {
         paper_ids: None,
         limit: 25,
         force: false,
     });
+    // Overwriting facts that everyone sees is for admins only.
+    let user = if req.force {
+        state.require_admin(&headers).await?
+    } else {
+        state.authenticate(&headers).await?
+    };
     let session_id = normalize_runtime_session_id(Some(&format!(
         "backfill-{}",
         &Uuid::new_v4().simple().to_string()[..12]
