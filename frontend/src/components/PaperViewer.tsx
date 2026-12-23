@@ -13,11 +13,13 @@ import {
   getPaperFacts,
 } from "../lib/api";
 import { loadRawTextFallback } from "../lib/paperRawText";
+import { ExtractFactsAgain } from "./ExtractFactsAgain";
 
 interface PaperViewerProps {
   paperId: string;
   initialPaper?: PaperMetadata | null;
   accessToken: string | null;
+  isAdmin?: boolean;
   initialSearchQuery?: string;
   initialPage?: number;
   initialQuote?: string;
@@ -323,6 +325,7 @@ export function PaperViewer({
   paperId,
   initialPaper,
   accessToken,
+  isAdmin = false,
   initialSearchQuery = "",
   initialPage,
   initialQuote = "",
@@ -344,6 +347,8 @@ export function PaperViewer({
   const [relatedFacts, setRelatedFacts] = useState<PaperRelatedFactCard[]>([]);
   const [factsLoading, setFactsLoading] = useState(true);
   const [factsError, setFactsError] = useState<string | null>(null);
+  const [extractingFor, setExtractingFor] = useState<string | null>(null);
+  const [factsReplaced, setFactsReplaced] = useState(0);
   const [findQuery, setFindQuery] = useState(initialSearchQuery);
   const [activeQuote, setActiveQuote] = useState(initialQuote);
   const [activeTargetPage, setActiveTargetPage] = useState<number | undefined>(
@@ -371,7 +376,8 @@ export function PaperViewer({
     setFactsLoading(true);
     setFactsError(null);
     setRelatedFacts([]);
-    getPaperFacts(paperId, accessToken)
+    // The feed's cached facts can still be the old ones right after a new extraction.
+    getPaperFacts(paperId, accessToken, { live: factsReplaced > 0 })
       .then((res) => {
         if (!active) return;
         setRelatedFacts(res.items ?? []);
@@ -386,7 +392,7 @@ export function PaperViewer({
     return () => {
       active = false;
     };
-  }, [paperId, accessToken]);
+  }, [paperId, accessToken, factsReplaced]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -652,6 +658,17 @@ export function PaperViewer({
             >
               Study Info
             </button>
+            {isAdmin && (
+              <button
+                type="button"
+                className="btn secondary"
+                disabled={extractingFor === paperId}
+                onClick={() => setExtractingFor(paperId)}
+                title="Admin: replace this paper's facts with a new extraction"
+              >
+                Extract facts again
+              </button>
+            )}
             {pdfFrameSrc && (
               <a
                 href={pdfFrameSrc}
@@ -676,6 +693,18 @@ export function PaperViewer({
             </button>
           </div>
         </header>
+
+        {isAdmin && extractingFor === paperId && (
+          <div className="viewer-facts-again">
+            <ExtractFactsAgain
+              key={paperId}
+              paperId={paperId}
+              accessToken={accessToken}
+              onClose={() => setExtractingFor(null)}
+              onReplaced={() => setFactsReplaced((n) => n + 1)}
+            />
+          </div>
+        )}
 
         {!showInfo && !factsLoading && relatedFacts.length > 0 && (
           <div className="viewer-mobile-facts-bar" role="region" aria-label="Related findings summary">

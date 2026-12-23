@@ -2007,6 +2007,7 @@ export function App() {
           />
         ) : (
           <MyPapersPage
+            isAdmin={isAdmin}
             accessToken={accessToken}
             projects={projects}
             projectId={openProjectId}
@@ -3253,6 +3254,7 @@ export function App() {
 
       {viewingPaperId && (
         <PaperViewer
+          isAdmin={isAdmin}
           paperId={viewingPaperId}
           initialPaper={viewingPaper}
           accessToken={accessToken}

@@ -24,3 +24,14 @@
 .paper-card-actions {
   flex-wrap: wrap;
 }
+
+.viewer-facts-again {
+  padding: 0.55rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.viewer-facts-again .facts-again {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
