@@ -117,14 +117,6 @@ OPENING_QUESTIONS: dict[str, CheckQuestion] = {
         0.05,
         "The background gives away the result.",
     ),
-    "jargon": CheckQuestion(
-        "Would a curious adult from outside the field lose the thread of the QUESTION, BACKGROUND or PLAIN ANSWER because of a technical term that is not explained there?",
-        "A term, abbreviation or name that is needed to follow the text is used without saying what it is.",
-        "Technical terms are explained where they are used or in the BACKGROUND, or the text can be followed without knowing them.",
-        # Not tuned: "more likely than not".
-        0.5,
-        "Too technical: a term is used without saying what it is. Keep its name and explain it in a few words.",
-    ),
 }
 
 # Asked without the paper. Tuned on 336 openings: a stronger model called 101 questions unclear by
@@ -144,16 +136,24 @@ WORDING_QUESTIONS: dict[str, CheckQuestion] = {
         0.14,
         'Too vague: a phrase such as "some text" or "certain tests" says nothing. Say what kind it is.',
     ),
+    "jargon": CheckQuestion(
+        "Do the QUESTION, BACKGROUND or PLAIN ANSWER contain a code, abbreviation or name that only specialists know and that is not explained there?",
+        'For example a model size ("ViT-B/16"), a test setting ("B0 Inc20"), or the bare name of a method, metric or benchmark without saying what it is.',
+        "Every special term says what it is where it is used or in the BACKGROUND. Terms a university graduate knows, such as neural network, cortex or placebo, need no explanation.",
+        # Flags none of 17 openings written for school leavers; fires on unexplained codes and names.
+        0.5,
+        "Too technical: a code or name is used without saying what it is. Keep the usual terms and explain them, but describe model sizes, test settings, metrics and rival methods in words.",
+    ),
     "oversimplified": CheckQuestion(
         "Would someone who works in the field be unable to tell from the QUESTION, BACKGROUND and PLAIN ANSWER which kind of model, method, body part, treatment or measure the EXACT CLAIM is about?",
         'The usual name was swapped for a loose everyday phrase, for example "AI program" for a vision model or "shared learning part" for an adapter.',
         "The main things studied carry the name the field uses, even if model sizes, test names or settings are left out.",
-        # Not tuned: "more likely than not".
+        # Flags 16 of 17 openings written for school leavers and 1 of 24 written for graduates.
         0.5,
         "Oversimplified: people from the field cannot tell what is meant. Use the usual name from the exact claim and explain it in a few words.",
     ),
 }
-_WORDING = {"jargon", *WORDING_QUESTIONS}
+_WORDING = set(WORDING_QUESTIONS)
 
 _WORST_PROBLEM: dict[str, Any] = {
     "type": "choice",
