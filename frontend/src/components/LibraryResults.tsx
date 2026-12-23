@@ -2,8 +2,7 @@ import { useEffect, useState } from "react";
 import { PaperMetadata, searchPapers } from "../lib/api";
 
 const TYPING_PAUSE_MS = 350;
-/** The server's limit. Several hits can come from one paper, so fewer papers are shown. */
-const HITS_WANTED = 50;
+const PAPERS_WANTED = 30;
 
 /** Papers of the whole library that match the search, each with a button to add or remove it. */
 export function LibraryResults({
@@ -34,7 +33,7 @@ export function LibraryResults({
     if (!wanted) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      searchPapers(wanted, accessToken, "all", HITS_WANTED)
+      searchPapers(wanted, accessToken, "all", PAPERS_WANTED)
         .then((hits) => {
           if (!cancelled) setFound({ query: wanted, papers: hits.map((hit) => hit.paper) });
         })
