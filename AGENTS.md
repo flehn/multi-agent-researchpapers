@@ -317,6 +317,7 @@ uv run python scripts/agent_changelog.py add \
 
 ## 10. Frontend
 
+- **New UI must look like the current product.** Read `frontend/DESIGN.md` first: it lists the tokens, shared classes, breakpoints and screens to copy. Update it when the look changes on purpose.
 - All API calls go through `src/lib/api.ts`. Handle 401 (auto-logout) and cursor pagination (`X-Next-Cursor`) like the existing calls.
 - New routes must work as deep links (the CloudFront function rewrites extensionless paths to `index.html`).
 - Layouts must work on mobile; check narrow widths.
