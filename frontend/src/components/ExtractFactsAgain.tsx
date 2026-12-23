@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FeedFactCard, factShareTitle, getPaperFacts, reextractPaperFacts } from "../lib/api";
 import { newFacts } from "../lib/factReextraction";
 
@@ -19,12 +19,17 @@ export function ExtractFactsAgain({
   paperId,
   accessToken,
   onClose,
+  onReplaced,
 }: {
   paperId: string;
   accessToken: string | null;
   onClose: () => void;
+  /** The new facts are stored; reload any list that still shows the old ones. */
+  onReplaced?: () => void;
 }) {
   const [step, setStep] = useState<Step>({ name: "confirm" });
+  const onReplacedRef = useRef(onReplaced);
+  onReplacedRef.current = onReplaced;
   const requestedAtMs = step.name === "waiting" ? step.requestedAtMs : null;
 
   useEffect(() => {
@@ -39,6 +44,7 @@ export function ExtractFactsAgain({
         if (stopped) return;
         if (facts.length > 0) {
           setStep({ name: "done", facts });
+          onReplacedRef.current?.();
           return;
         }
       } catch {
