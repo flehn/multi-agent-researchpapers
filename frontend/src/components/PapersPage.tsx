@@ -1,6 +1,7 @@
 import { FormEvent, RefObject, useEffect, useMemo, useState } from "react";
 import { BatchIngestionJob, PaperMetadata, PaperScope, PaperSearchHit, searchPapers } from "../lib/api";
 import { AddToMyPapers } from "./AddToMyPapers";
+import { ExtractFactsAgain } from "./ExtractFactsAgain";
 import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
 
 interface PapersPageProps {
@@ -8,6 +9,7 @@ interface PapersPageProps {
   selectedPaperIds: string[];
   accessToken: string | null;
   cognitoReady: boolean;
+  isAdmin: boolean;
   ingestionJob: IngestionJobState | null;
   batchJobs: BatchIngestionJob[];
   onDismissBatchJob: (jobId: string) => void;
@@ -56,6 +58,7 @@ export function PapersPage({
   selectedPaperIds,
   accessToken,
   cognitoReady,
+  isAdmin,
   ingestionJob,
   batchJobs,
   onDismissBatchJob,
@@ -83,6 +86,7 @@ export function PapersPage({
   const [serverHits, setServerHits] = useState<PaperSearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
+  const [reextractPaperIds, setReextractPaperIds] = useState<string[]>([]);
   const [confirmDeletePaperId, setConfirmDeletePaperId] = useState<string | null>(null);
   const [deletingPaperId, setDeletingPaperId] = useState<string | null>(null);
 
@@ -632,8 +636,32 @@ export function PapersPage({
                             >
                               Open Paper
                             </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className="paper-open-btn"
+                                disabled={reextractPaperIds.includes(paper.paper_id)}
+                                onClick={() =>
+                                  setReextractPaperIds((ids) => [...ids, paper.paper_id])
+                                }
+                                title="Admin: replace this paper's facts with a new extraction"
+                              >
+                                Extract facts again
+                              </button>
+                            )}
                           </div>
                         </div>
+                        {isAdmin && reextractPaperIds.includes(paper.paper_id) && (
+                          <ExtractFactsAgain
+                            paperId={paper.paper_id}
+                            accessToken={accessToken}
+                            onClose={() =>
+                              setReextractPaperIds((ids) =>
+                                ids.filter((id) => id !== paper.paper_id)
+                              )
+                            }
+                          />
+                        )}
 
                         {snippet && (
                           <div className="search-snippet">
