@@ -162,6 +162,7 @@ INGESTION_QUEUE_EVENT_TYPES: list[QueueEventTypeSpec] = [
         producers=[
             "AgentCore Runtime (enqueued after save_paper / ingest_upload / ingest_link)",
             "Edge BFF (async ingestion pipeline)",
+            'Admin button "Extract facts again" in the Library (force=true)',
         ],
         consumer="Batch Ingestion Worker Lambda (paper-qa-{env}-batch-ingestion-worker)",
         target_agent="fact_extractor",
@@ -180,6 +181,7 @@ INGESTION_QUEUE_EVENT_TYPES: list[QueueEventTypeSpec] = [
             "paper_id": "string (newly saved paper ID)",
             "user_id": "string (Cognito sub)",
             "force": "bool (default false)",
+            "requested_at_ms": "int (with force: skip if newer facts exist)",
             "job_id": "string (optional parent batch job ID)",
         },
     ),

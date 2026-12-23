@@ -780,6 +780,9 @@ def _process_extract_facts_record(
         "user_id": user_id,
         "metadata": {"force": force, "job_id": job_id} if job_id else {"force": force},
     }
+    if requested_at_ms := int(body.get("requested_at_ms") or 0):
+        # Lets the agent skip a request that the queue delivers a second time.
+        payload["metadata"]["requested_at_ms"] = requested_at_ms
     if job_id:
         payload["job_id"] = job_id
     session_id = _safe_session_id("facts", job_id or "async", paper_id)

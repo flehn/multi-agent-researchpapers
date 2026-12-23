@@ -266,6 +266,7 @@ pub async fn build_message_queues_overview(
             producers: vec![
                 "AgentCore Runtime (enqueued after save_paper / ingest_upload / ingest_link)".into(),
                 "Edge BFF (async ingestion pipeline)".into(),
+                "Admin button \"Extract facts again\" in the Library (force=true)".into(),
             ],
             consumer: worker_name.clone(),
             target_agent: "fact_extractor".into(),
@@ -278,6 +279,7 @@ pub async fn build_message_queues_overview(
                 ("paper_id", "string (newly saved paper ID)"),
                 ("user_id", "string (Cognito sub)"),
                 ("force", "bool (default false)"),
+                ("requested_at_ms", "int (with force: skip if newer facts exist)"),
                 ("job_id", "string (optional parent batch job ID)"),
             ]),
         },
