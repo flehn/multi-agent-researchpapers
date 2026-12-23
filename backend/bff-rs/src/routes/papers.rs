@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::agentcore::{batch_job_sse_response, sse_response_from_receiver};
+use crate::auth::AuthenticatedUser;
 use crate::ddb_storage::{now_ms, sanitize_paper_for_user};
 use crate::error::{ApiError, ApiResult};
 use crate::reading_list::{is_reading_list_document, is_text_reading_list_file};
@@ -117,12 +118,19 @@ fn parse_optional_bool(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-fn resolve_auto_crawl(
+/// Reading a paper's references costs a model run per paper, so only an admin can ask for it.
+/// Anyone else gets the server's setting; their own paper is still added.
+async fn crawl_after_ingest(
+    state: &AppState,
+    user: &AuthenticatedUser,
     query_override: Option<bool>,
     body_override: Option<bool>,
-    default_enabled: bool,
 ) -> bool {
-    query_override.or(body_override).unwrap_or(default_enabled)
+    match query_override.or(body_override) {
+        Some(true) => state.cfg.auto_crawl_references || state.admins.is_admin(user).await,
+        Some(false) => false,
+        None => state.cfg.auto_crawl_references,
+    }
 }
 
 fn safe_download_filename(meta: &Value) -> String {
@@ -420,7 +428,7 @@ pub async fn enqueue_async_ingestion(
     }
     let job_id = Uuid::new_v4().simple().to_string();
     let effective_auto_crawl =
-        resolve_auto_crawl(query.auto_crawl, payload.auto_crawl, state.cfg.auto_crawl_references);
+        crawl_after_ingest(&state, &user, query.auto_crawl, payload.auto_crawl).await;
     let body = json!({
         "job_id": job_id,
         "user_id": user.user_id,
@@ -497,7 +505,7 @@ pub async fn ingest_staged_paper(
 
     state.feed_cache.invalidate().await;
     let saved_meta = sanitize_paper_for_user(paper.clone(), &user.user_id);
-    if resolve_auto_crawl(query.auto_crawl, payload.auto_crawl, state.cfg.auto_crawl_references) {
+    if crawl_after_ingest(&state, &user, query.auto_crawl, payload.auto_crawl).await {
         let seeds = extract_crawlable_papers(&resp);
         if let Some((pid, title)) = seeds.first() {
             let _ = start_reference_crawl_job(
@@ -547,7 +555,7 @@ pub async fn ingest_staged_paper_stream(
     }
 
     let should_crawl =
-        resolve_auto_crawl(query.auto_crawl, payload.auto_crawl, state.cfg.auto_crawl_references);
+        crawl_after_ingest(&state, &user, query.auto_crawl, payload.auto_crawl).await;
     Ok(invoke_upload_stream_with_auto_crawl(
         state,
         json!({
@@ -666,7 +674,7 @@ pub async fn upload_paper(
 
     state.feed_cache.invalidate().await;
     let saved_meta = sanitize_paper_for_user(paper.clone(), &user.user_id);
-    if resolve_auto_crawl(query.auto_crawl, form_auto_crawl, state.cfg.auto_crawl_references) {
+    if crawl_after_ingest(&state, &user, query.auto_crawl, form_auto_crawl).await {
         let seeds = extract_crawlable_papers(&resp);
         if let Some((pid, stitle)) = seeds.first() {
             let _ = start_reference_crawl_job(
@@ -707,7 +715,7 @@ pub async fn upload_paper_stream(
     }
 
     let should_crawl =
-        resolve_auto_crawl(query.auto_crawl, form_auto_crawl, state.cfg.auto_crawl_references);
+        crawl_after_ingest(&state, &user, query.auto_crawl, form_auto_crawl).await;
     Ok(invoke_upload_stream_with_auto_crawl(
         state,
         json!({
@@ -775,7 +783,7 @@ pub async fn add_paper_link(
 
     state.feed_cache.invalidate().await;
     let saved_meta = sanitize_paper_for_user(paper.clone(), &user.user_id);
-    if resolve_auto_crawl(query.auto_crawl, payload.auto_crawl, state.cfg.auto_crawl_references) {
+    if crawl_after_ingest(&state, &user, query.auto_crawl, payload.auto_crawl).await {
         let seeds = extract_crawlable_papers(&resp);
         if let Some((pid, stitle)) = seeds.first() {
             let _ = start_reference_crawl_job(
@@ -808,7 +816,7 @@ pub async fn add_paper_link_stream(
         ));
     }
     let should_crawl =
-        resolve_auto_crawl(query.auto_crawl, payload.auto_crawl, state.cfg.auto_crawl_references);
+        crawl_after_ingest(&state, &user, query.auto_crawl, payload.auto_crawl).await;
     Ok(invoke_upload_stream_with_auto_crawl(
         state,
         json!({

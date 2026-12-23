@@ -677,7 +677,7 @@ pub async fn trigger_paper_reference_crawl(
     Path(paper_id): Path<String>,
     body: Option<Json<ReferenceCrawlRequest>>,
 ) -> ApiResult<Json<Value>> {
-    let user = state.authenticate(&headers).await?;
+    let user = state.require_admin(&headers).await?;
     let Some(doc) = state.agent_storage.get_paper_doc(&paper_id).await? else {
         return Err(ApiError::not_found(format!(
             "Paper '{paper_id}' not found."

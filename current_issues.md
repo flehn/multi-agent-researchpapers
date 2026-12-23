@@ -230,13 +230,13 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** `GET /api/v1/key` showed 9.92 USD of the 150 USD workspace budget left until 2027-01-01. When it runs out, chat fails closed for everyone, as on 2026-12-22 (CHG-20261222-204525-2320db). Rough use: 0.005 USD per longer chat answer with the default model (from trace tokens and list prices, decision models not included) and 0.03 USD per paper for facts (`frontend/src/lib/myPapers.ts`).
 - **Next steps / hypotheses:** Owner raises the budget and gives development its own workspace. Add a warning before the budget is empty.
 
-### ISS-20261223-no-user-limits — Signed-in users have no limit on chats, uploads or reference crawls
+### ISS-20261223-no-user-limits — Signed-in users have no limit on chats or uploads
 - **Severity:** P2
 - **Status:** open
 - **Area:** bff
 - **Found:** 2026-12-23 (commit `39f70a8`, capacity analysis)
-- **Symptoms & evidence:** `unauthenticated_rate_limit_middleware` (`backend/bff-rs/src/routes/mod.rs`) only counts requests without a valid token, and per Lambda instance. `WAF_AUTHENTICATED_RATE_LIMIT` is only displayed: `enable_waf` is false and the web ACL exists only in the ECS setup. `CRAWL_MAX_ACTIVE_JOBS=0` allows unlimited crawls of up to 200 papers each. One account can use up the AI budget and the worker slots.
-- **Next steps / hypotheses:** Add per-user counters in DynamoDB (atomic update with TTL) for asks, uploads and active crawls, with limits in config.
+- **Symptoms & evidence:** `unauthenticated_rate_limit_middleware` (`backend/bff-rs/src/routes/mod.rs`) only counts requests without a valid token, and per Lambda instance. `WAF_AUTHENTICATED_RATE_LIMIT` is only displayed: `enable_waf` is false and the web ACL exists only in the ECS setup. Reference crawls are admin-only since 2026-12-23, but reading-list uploads (up to 500 papers) are open to everyone. One account can use up the AI budget and the worker slots.
+- **Next steps / hypotheses:** Add per-user counters in DynamoDB (atomic update with TTL) for asks and uploads, with limits in config.
 
 ### ISS-20261223-feed-full-read — Feed and library read whole DynamoDB partitions, which limits concurrent users
 - **Severity:** P2
