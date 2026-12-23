@@ -25,6 +25,7 @@ export type ClaimStance = "supports" | "partially_supports" | "contradicts" | "c
 export interface PaperAnalysis {
   title?: string | null;
   authors: string[];
+  publication_year?: number | null;
   summary: string;
   key_findings: string[];
   topics: string[];
@@ -105,6 +106,10 @@ export interface PaperMetadata {
   visual_asset_count?: number;
   fact_count?: number;
   added_by_me?: boolean;
+  /** Set when this paper came in through another paper's references. */
+  reference_parent_id?: string;
+  /** References found in the text; null for papers stored before this was counted. */
+  reference_count?: number | null;
   status: "parsed" | "processed" | "failed";
   analysis?: PaperAnalysis | null;
   created_at_ms: number;
@@ -401,6 +406,8 @@ export interface PaperFactsResponse {
   paper_id: string;
   total: number;
   items: PaperRelatedFactCard[];
+  /** Only with `live`: all stored facts of the paper, including rejected ones. */
+  stored_fact_count?: number | null;
 }
 
 export interface BackfillFactsResult {
@@ -1877,6 +1884,28 @@ export async function cancelIngestionJob(
   );
 }
 
+/** Adds up to `maxPapers` papers from the paper's own reference list, in the background. */
+export async function addPaperReferences(
+  paperId: string,
+  maxPapers: number,
+  token: string | null
+): Promise<BatchIngestionJob> {
+  const body = JSON.stringify({
+    max_depth: 1,
+    max_papers: maxPapers,
+    max_refs_per_paper: maxPapers,
+  });
+  return tracedFetch<BatchIngestionJob>(
+    `/papers/${encodeURIComponent(paperId)}/crawl-references`,
+    {
+      method: "POST",
+      headers: authHeaders(token, { "Content-Type": "application/json" }),
+      body,
+    },
+    body
+  );
+}
+
 export async function addPaperLink(
   url: string,
   token: string | null,
@@ -2038,6 +2067,24 @@ export async function searchPapers(
   );
 }
 
+/** Library papers on a similar topic, best match first, without the paper itself. */
+export async function findRelatedPapers(
+  paper: PaperMetadata,
+  count: number,
+  token: string | null
+): Promise<PaperMetadata[]> {
+  const params = new URLSearchParams({
+    q: [paper.title, ...(paper.analysis?.topics ?? [])].join(", ").slice(0, 400),
+    // Several hits can come from one paper, so ask for more hits than papers.
+    limit: "30",
+    exclude_paper_id: paper.paper_id,
+  });
+  const hits = await tracedFetch<PaperSearchHit[]>(`/papers/search?${params.toString()}`, {
+    headers: authHeaders(token),
+  });
+  return hits.map((hit) => hit.paper).slice(0, count);
+}
+
 export async function listChats(
   token: string | null,
   limit = 50
@@ -2087,11 +2134,14 @@ export async function getPaperDocument(
   });
 }
 
+/** `live` reads the paper's stored facts directly instead of waiting for the feed cache. */
 export async function getPaperFacts(
   paperId: string,
-  token: string | null
+  token: string | null,
+  options: { live?: boolean } = {}
 ): Promise<PaperFactsResponse> {
-  return tracedFetch<PaperFactsResponse>(`/papers/${encodeURIComponent(paperId)}/facts`, {
+  const query = options.live ? "?live=true" : "";
+  return tracedFetch<PaperFactsResponse>(`/papers/${encodeURIComponent(paperId)}/facts${query}`, {
     headers: authHeaders(token),
   });
 }

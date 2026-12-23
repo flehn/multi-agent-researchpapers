@@ -3819,7 +3819,8 @@ button.interest-chip {
   /* Compact Mobile Bottom Navigation Bar */
   .mobile-bottom-nav {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     flex-shrink: 0;
     background: rgba(251, 250, 248, 0.96);
     backdrop-filter: blur(18px);

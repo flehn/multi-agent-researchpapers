@@ -27,6 +27,7 @@ import {
   extractModelContextAndGoals,
 } from "./components/ModelContextGoals";
 import { PaperViewer } from "./components/PaperViewer";
+import { MyPapersPage } from "./components/MyPapersPage";
 import { PapersPage } from "./components/PapersPage";
 import { ProfilePage } from "./components/ProfilePage";
 import { QueuedFollowUps } from "./components/QueuedFollowUps";
@@ -298,6 +299,7 @@ type AppView =
   | "workspace"
   | "feed"
   | "fact"
+  | "my_papers"
   | "papers"
   | "admin"
   | "profile"
@@ -403,6 +405,9 @@ function resolveViewFromLocation(): AppView {
   if (path === "/feed" || path === "/timeline" || hash === "feed" || hash === "timeline" || queryPage === "feed") {
     return "feed";
   }
+  if (path === "/my-papers" || hash === "my-papers" || queryPage === "my-papers") {
+    return "my_papers";
+  }
   if (path === "/papers" || hash === "papers" || queryPage === "papers") {
     return "papers";
   }
@@ -449,8 +454,10 @@ function formatChatTime(ms: number): string {
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
+type AuthGateSection = "workspace" | "my_papers" | "papers" | "profile";
+
 const AUTH_GATE_COPY: Record<
-  "workspace" | "papers" | "profile",
+  AuthGateSection,
   { kicker: string; title: string; description: string; bullets: string[] }
 > = {
   workspace: {
@@ -462,6 +469,17 @@ const AUTH_GATE_COPY: Record<
       "Stream live answers grounded in source PDFs and figures",
       "Switch models and scope conversations to specific papers",
       "Inspect agent notebooks and verification scores per turn",
+    ],
+  },
+  my_papers: {
+    kicker: "My Papers",
+    title: "Sign in to add your own papers",
+    description:
+      "Paste a link or upload a PDF, and the app shows you what the paper found in plain words.",
+    bullets: [
+      "See the facts of your papers in one place",
+      "Ask questions about a single paper",
+      "Find related papers and add the references you want",
     ],
   },
   papers: {
@@ -494,7 +512,7 @@ function AuthGateCard({
   onRegister,
   onExploreFeed,
 }: {
-  section: "workspace" | "papers" | "profile";
+  section: AuthGateSection;
   onSignIn: () => void;
   onRegister: () => void;
   onExploreFeed: () => void;
@@ -587,7 +605,7 @@ export function App() {
     if (next !== "fact") {
       setActiveFactId(null);
       const hashSegment =
-        next === "forgot_password" ? "forgot-password" : next === "workspace" ? "chat" : next;
+        next === "workspace" ? "chat" : next.replaceAll("_", "-");
       const targetHash = next === "feed" ? "" : `#/${hashSegment}`;
       const basePath = window.location.pathname.startsWith("/facts/")
         ? "/"
@@ -966,8 +984,8 @@ export function App() {
       workspaceHydratedRef.current = null;
       return;
     }
-    // Defer 400+ paper pagination and chat history fetches while on the Feed view so Feed loads immediately.
-    if (view === "feed" && !viewingPaperId) return;
+    // Defer 400+ paper pagination and chat history fetches while a view does not need them.
+    if ((view === "feed" || view === "my_papers") && !viewingPaperId) return;
     const tokenKey = accessToken
       ? `user:${getTokenSubject(accessToken) ?? "authenticated"}`
       : "__public__";
@@ -1238,6 +1256,16 @@ export function App() {
   async function handleLinkSubmit(event: FormEvent) {
     event.preventDefault();
     await submitLinkIngestion(linkUrl);
+  }
+
+  function handleCancelBatchJob(jobId: string) {
+    void cancelIngestionJob(jobId, accessToken)
+      .then((updated) => {
+        setBatchJobs((prev) => prev.map((j) => (j.job_id === updated.job_id ? updated : j)));
+      })
+      .catch(() => {
+        /* ignore transient cancel failure; next poll reconciles */
+      });
   }
 
   function handleCancelIngestion() {
@@ -1729,6 +1757,14 @@ export function App() {
               Feed
             </button>
             <button
+              id="tab-my-papers"
+              type="button"
+              className={view === "my_papers" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setView("my_papers")}
+            >
+              My papers
+            </button>
+            <button
               id="tab-workspace"
               type="button"
               className={view === "workspace" ? "seg-btn active" : "seg-btn"}
@@ -1742,7 +1778,7 @@ export function App() {
               className={view === "papers" ? "seg-btn active" : "seg-btn"}
               onClick={() => setView("papers")}
             >
-              Papers
+              Library
               {papers.length > 0 && <span className="tab-count-badge">{papers.length}</span>}
             </button>
           </div>
@@ -1901,6 +1937,34 @@ export function App() {
           onAskAgentAboutFact={handleLoadFactIntoChat}
           onChallengeFactInChat={handleChallengeFactInChat}
         />
+      ) : view === "my_papers" ? (
+        isGuest ? (
+          <AuthGateCard
+            section="my_papers"
+            onSignIn={() => setView("login")}
+            onRegister={() => setView("register")}
+            onExploreFeed={() => setView("feed")}
+          />
+        ) : (
+          <MyPapersPage
+            accessToken={accessToken}
+            ingestionJob={ingestionJob}
+            batchJobs={batchJobs}
+            onAddLink={(url) => void submitLinkIngestion(url)}
+            onAddFile={(file) => void handleFileUpload(file)}
+            onCancelIngestion={handleCancelIngestion}
+            onRetryIngestion={handleRetryIngestion}
+            onDismissIngestion={handleDismissIngestion}
+            onReferencesStarted={(job) =>
+              setBatchJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)])
+            }
+            onStopReferences={handleCancelBatchJob}
+            onAskPaper={(pid) => handleLoadPapersIntoChat([pid])}
+            onOpenPaper={openPaperAtPage}
+            onOpenFact={openFactDetail}
+            onOpenLibrary={() => setView("papers")}
+          />
+        )
       ) : view === "papers" ? (
         isGuest ? (
           <AuthGateCard
@@ -1920,17 +1984,7 @@ export function App() {
             onDismissBatchJob={(jobId) =>
               setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
             }
-            onCancelBatchJob={(jobId) => {
-              void cancelIngestionJob(jobId, accessToken)
-                .then((updated) => {
-                  setBatchJobs((prev) =>
-                    prev.map((j) => (j.job_id === updated.job_id ? updated : j))
-                  );
-                })
-                .catch(() => {
-                  /* ignore transient cancel failure; next poll reconciles */
-                });
-            }}
+            onCancelBatchJob={handleCancelBatchJob}
             linkUrl={linkUrl}
             fileInputRef={fileInputRef}
             onLinkUrlChange={setLinkUrl}
@@ -2739,8 +2793,9 @@ export function App() {
           {(
             [
               { id: "feed", label: "Feed" },
+              { id: "my_papers", label: "My papers" },
               { id: "workspace", label: "Chat" },
-              { id: "papers", label: "Papers", count: papers.length },
+              { id: "papers", label: "Library", count: papers.length },
             ] as const
           ).map((item) => (
             <button
@@ -2995,6 +3050,22 @@ export function App() {
         </button>
         <button
           type="button"
+          className={view === "my_papers" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
+          onClick={() => setView("my_papers")}
+        >
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
+            <path
+              d="M5 3.5H12L15.5 7V16.5H5V3.5ZM10.2 8.5V13.5M7.7 11H12.7"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span>My papers</span>
+        </button>
+        <button
+          type="button"
           className={view === "workspace" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
           onClick={() => setView("workspace")}
         >
@@ -3027,9 +3098,7 @@ export function App() {
               strokeLinejoin="round"
             />
           </svg>
-          <span>
-            Papers{papers.length > 0 ? ` (${papers.length})` : ""}
-          </span>
+          <span>Library</span>
         </button>
         {isAdmin && (
           <button
