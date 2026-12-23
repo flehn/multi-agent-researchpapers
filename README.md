@@ -96,6 +96,12 @@ flowchart TB
 
 ---
 
+## My papers and projects
+
+"My papers" is each user's private selection from the shared library. Its search covers the user's own papers or the whole library, and adding or removing a paper there never changes the library itself.
+
+A project groups papers of My papers on one subject, such as an agent harness or sauna, with their facts and the chats about them. A question in a project's chat searches only its papers unless the user switches to the whole library. Each project is one item in the sessions table (`PK=USER#<id>`, `SK=PROJECT#<id>`) with its paper and chat ids as string sets. The API is `/api/projects` (`backend/bff-rs/src/routes/projects.rs`). Limits: 100 projects per user, 200 papers and 500 chats per project. A paper added to a project also joins My papers, and a paper removed from My papers leaves every project.
+
 ## Feed topics and ordering
 
 `GET /api/feed` returns facts by publication year, newest first, then by when they were added, with descending fact ID breaking ties. The year is the newest one in the fact's citations, capped at the current year; facts without a year come last. This applies to search, saved items, and every topic. Each paper appears once, with its best matching fact and a link that opens its other facts; the saved list shows every saved fact. Interest matches still annotate cards. Cards show both the study's year and the date the finding was added.

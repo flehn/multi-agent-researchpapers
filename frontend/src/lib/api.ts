@@ -2060,11 +2060,13 @@ export async function sendFollowUp(params: {
 export async function searchPapers(
   query: string,
   token: string | null,
-  scope: PaperScope = "all"
+  scope: PaperScope = "all",
+  limit?: number
 ): Promise<PaperSearchHit[]> {
   const scopeParam = scope === "mine" ? "&scope=mine" : "";
+  const limitParam = limit ? `&limit=${limit}` : "";
   return tracedFetch<PaperSearchHit[]>(
-    `/papers/search?q=${encodeURIComponent(query)}${scopeParam}`,
+    `/papers/search?q=${encodeURIComponent(query)}${scopeParam}${limitParam}`,
     {
       headers: authHeaders(token),
     }
@@ -2104,6 +2106,69 @@ export async function setInMyPapers(
     method: included ? "POST" : "DELETE",
     headers: authHeaders(token),
   });
+}
+
+/** A named set of the user's papers, with the chats held about them. */
+export interface Project {
+  project_id: string;
+  name: string;
+  created_at_ms: number;
+  paper_ids: string[];
+  session_ids: string[];
+}
+
+function projectRequest<T>(
+  path: string,
+  method: string,
+  token: string | null,
+  body?: unknown
+): Promise<T> {
+  return tracedFetch<T>(`/projects${path}`, {
+    method,
+    headers: authHeaders(token, body ? { "Content-Type": "application/json" } : undefined),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+export function listProjects(token: string | null): Promise<Project[]> {
+  return projectRequest("", "GET", token);
+}
+
+export function createProject(name: string, token: string | null): Promise<Project> {
+  return projectRequest("", "POST", token, { name });
+}
+
+export function renameProject(id: string, name: string, token: string | null): Promise<Project> {
+  return projectRequest(`/${encodeURIComponent(id)}`, "PATCH", token, { name });
+}
+
+/** Keeps the project's papers in "My papers" and its chats in the chat list. */
+export async function deleteProject(id: string, token: string | null): Promise<void> {
+  await projectRequest(`/${encodeURIComponent(id)}`, "DELETE", token);
+}
+
+/** Adding a paper to a project also adds it to "My papers". */
+export function setInProject(
+  id: string,
+  paperId: string,
+  included: boolean,
+  token: string | null
+): Promise<Project> {
+  const path = `/${encodeURIComponent(id)}/papers/${encodeURIComponent(paperId)}`;
+  return projectRequest(path, included ? "POST" : "DELETE", token);
+}
+
+export function listProjectChats(id: string, token: string | null): Promise<ChatSummary[]> {
+  return projectRequest(`/${encodeURIComponent(id)}/chats`, "GET", token);
+}
+
+export function addProjectChat(
+  id: string,
+  sessionId: string,
+  token: string | null
+): Promise<Project> {
+  const path = `/${encodeURIComponent(id)}/chats/${encodeURIComponent(sessionId)}`;
+  return projectRequest(path, "POST", token);
 }
 
 /** Library papers on a similar topic, best match first, without the paper itself. */

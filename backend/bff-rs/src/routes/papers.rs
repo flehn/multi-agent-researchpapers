@@ -869,6 +869,18 @@ pub async fn list_papers(
     Ok((StatusCode::OK, resp_headers, Json(page)).into_response())
 }
 
+/// The best matching papers in order. Several passages of one paper count once, so a long paper
+/// cannot crowd out the others.
+pub fn distinct_paper_ids(hits: &[Value], limit: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    hits.iter()
+        .filter_map(|hit| hit.get("paper_id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .take(limit)
+        .map(str::to_string)
+        .collect()
+}
+
 pub async fn search_papers(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -918,22 +930,14 @@ pub async fn search_papers(
         )
         .await?;
     let hits: Vec<Value> = trace
-        .get("reranked_results")
-        .or_else(|| trace.get("rrf_results"))
+        .get("rrf_results")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
 
-    let mut ordered_ids: Vec<String> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    for h in &hits {
-        if let Some(pid) = h.get("paper_id").and_then(|v| v.as_str())
-            && !pid.is_empty()
-            && seen_ids.insert(pid.to_string())
-        {
-            ordered_ids.push(pid.to_string());
-        }
-    }
+    // Other users' papers are dropped further down, so "mine" must not be cut short here.
+    let wanted = if query.scope == "mine" { usize::MAX } else { max_results };
+    let ordered_ids = distinct_paper_ids(&hits, wanted);
     if ordered_ids.is_empty() {
         return Ok(Json(Vec::new()));
     }

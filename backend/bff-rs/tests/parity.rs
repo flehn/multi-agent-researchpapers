@@ -1053,3 +1053,11 @@ fn projects_are_read_from_their_item_and_names_are_checked() {
     item.insert("paper_ids".into(), Av::Ss(vec!["p2".into(), "p1".into()]));
     assert_eq!(project_from_item(&item).unwrap()["paper_ids"], json!(["p1", "p2"]));
 }
+
+#[test]
+fn paper_search_counts_papers_instead_of_passages() {
+    let hits: Vec<_> = ["a", "a", "a", "", "b", "a", "c"].iter().map(|id| json!({"paper_id": id})).collect();
+    let ids = |n| paper_qa_bff::routes::papers::distinct_paper_ids(&hits, n);
+    assert_eq!(ids(2), ["a", "b"]);
+    assert_eq!(ids(usize::MAX), ["a", "b", "c"]);
+}

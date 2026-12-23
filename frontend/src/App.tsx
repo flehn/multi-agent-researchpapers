@@ -27,6 +27,7 @@ import {
   extractModelContextAndGoals,
 } from "./components/ModelContextGoals";
 import { PaperViewer } from "./components/PaperViewer";
+import { useProjects } from "./lib/useProjects";
 import { MyPapersPage } from "./components/MyPapersPage";
 import { PapersPage } from "./components/PapersPage";
 import { ProfilePage } from "./components/ProfilePage";
@@ -681,6 +682,21 @@ export function App() {
   const [pendingImages, setPendingImages] = useState<PendingChatImage[]>([]);
   const [sessionId, setSessionId] = useState<string>(() => crypto.randomUUID());
   const [accessToken, setAccessToken] = useState<string | null>(() => getStoredAccessToken());
+  const projects = useProjects(accessToken);
+  /** The project shown in "My papers", and the one the open chat belongs to. */
+  const [openProjectId, setOpenProjectId] = useState<string | null>(null);
+  const [chatProjectId, setChatProjectId] = useState<string | null>(null);
+  const [searchWholeLibrary, setSearchWholeLibrary] = useState(false);
+  const uploadProjectRef = useRef<string | null>(null);
+  const chatProject =
+    projects.list?.find((p) => p.project_id === chatProjectId) ??
+    projects.list?.find((p) => p.session_ids.includes(sessionId)) ??
+    null;
+  /** Papers picked by hand win; otherwise a project's chat searches the project. */
+  const scopePaperIds =
+    chatProject && selectedPaperIds.length === 0 && !searchWholeLibrary
+      ? chatProject.paper_ids
+      : selectedPaperIds;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -830,6 +846,12 @@ export function App() {
     }
   }, []);
 
+  /** Shown under a chat's title when the chat belongs to a project. */
+  const chatProjectName = (id: string) => {
+    const owner = projects.list?.find((p) => p.session_ids.includes(id));
+    return owner && <span>{owner.name}</span>;
+  };
+
   const handleNewChat = useCallback(() => {
     abandonAnswer();
     setMessages([]);
@@ -842,10 +864,28 @@ export function App() {
     setLiveContextBudget(null);
     setLiveGoalCompletion(null);
     setSessionId(crypto.randomUUID());
+    setChatProjectId(null);
+    setSearchWholeLibrary(false);
     setError(null);
     setView("workspace");
     setTimeout(() => questionInputRef.current?.focus(), 40);
   }, [setView]);
+
+  const startProjectChat = useCallback(
+    (projectId: string) => {
+      handleNewChat();
+      setSelectedPaperIds([]);
+      setChatProjectId(projectId);
+    },
+    [handleNewChat]
+  );
+
+  /** A chat belongs to one project at most, so asking from elsewhere starts a new one. */
+  const enterChatOf = (projectId: string | null) => {
+    if (projectId === (chatProject?.project_id ?? null)) return;
+    handleNewChat();
+    setChatProjectId(projectId);
+  };
 
   const handleSelectChat = useCallback(
     async (targetSessionId: string) => {
@@ -859,6 +899,10 @@ export function App() {
       try {
         const detail = await getChat(targetSessionId, accessToken);
         setSessionId(detail.session_id);
+        const owner = projects.list?.find((p) => p.session_ids.includes(detail.session_id));
+        setChatProjectId(owner?.project_id ?? null);
+        setSearchWholeLibrary(false);
+        if (owner) setSelectedPaperIds([]);
         const mappedMessages = detail.messages.map((m) => ({
           id: m.id,
           role: m.role,
@@ -886,7 +930,7 @@ export function App() {
         setLoadingChatId(null);
       }
     },
-    [accessToken, loadingChatId, setView]
+    [accessToken, loadingChatId, setView, projects.list]
   );
 
   const handleDeleteChat = useCallback(
@@ -925,6 +969,8 @@ export function App() {
       setSessionState({});
       setSessionStash({});
       setSelectedPaperIds([]);
+      setOpenProjectId(null);
+      setChatProjectId(null);
       setViewingPaperId(null);
       setViewingPaperPage(undefined);
       setLoading(false);
@@ -1368,7 +1414,10 @@ export function App() {
     const trimmed = questionText.trim();
     if ((!trimmed && attachedImages.length === 0) || (loading && !options?.resetMessages)) return;
 
-    const effectivePaperIds = paperIdsOverride ?? selectedPaperIds;
+    const effectivePaperIds = paperIdsOverride ?? scopePaperIds;
+    // Challenging a fact always happens in a chat of its own.
+    const linkedProjectId = metadata?.challenge_mode ? null : (chatProject?.project_id ?? null);
+    const linkedSessions = [...(chatProject?.session_ids ?? [])];
     const effectiveSessionId = options?.sessionIdOverride ?? sessionId;
     const effectiveMetadata: Record<string, unknown> | undefined =
       loadedFact && !metadata?.challenge_mode
@@ -1451,6 +1500,12 @@ export function App() {
           if (ev.type === "status" && ev.session_id) {
             setSessionId(ev.session_id);
             followUpQueue.runStarted(ev.session_id);
+            if (linkedProjectId && !linkedSessions.includes(ev.session_id)) {
+              linkedSessions.push(ev.session_id);
+              projects
+                .addChat(linkedProjectId, ev.session_id)
+                .catch(() => setError("This chat could not be added to the project."));
+            }
           }
           if (ev.type === "follow_up") {
             followUpQueue.settle(ev.id);
@@ -1556,7 +1611,8 @@ export function App() {
     sendComposerMessage();
   }
 
-  function handleLoadPapersIntoChat(paperIds: string[]) {
+  function handleLoadPapersIntoChat(paperIds: string[], projectId: string | null = null) {
+    enterChatOf(projectId);
     const uniqueIds = Array.from(
       new Set(paperIds.map((id) => id.trim()).filter(Boolean))
     );
@@ -1567,7 +1623,7 @@ export function App() {
     setTimeout(() => questionInputRef.current?.focus(), 60);
   }
 
-  function handleLoadFactIntoChat(fact: FeedFactCard) {
+  function handleLoadFactIntoChat(fact: FeedFactCard, projectId: string | null = null) {
     const authConfigured = cognitoReady || isDirectCognitoConfigured();
     if (authConfigured && !accessToken) {
       returnFactIdRef.current = fact.fact_id;
@@ -1577,6 +1633,7 @@ export function App() {
     const factPaperIds = Array.from(
       new Set([fact.paper_id, ...(fact.supporting_paper_ids ?? [])].map((id) => id.trim()).filter(Boolean))
     );
+    enterChatOf(projectId);
     setChallengedFact(null);
     setLoadedFact(fact);
     setSelectedPaperIds(factPaperIds);
@@ -1599,6 +1656,7 @@ export function App() {
     setLiveContextBudget(null);
     setLiveGoalCompletion(null);
     setSelectedPaperIds([]);
+    setChatProjectId(null);
     setLoadedFact(null);
     setChallengedFact(fact);
     setView("workspace");
@@ -1658,6 +1716,8 @@ export function App() {
     setSessionState({});
     setSessionStash({});
     setSelectedPaperIds([]);
+    setOpenProjectId(null);
+    setChatProjectId(null);
     setViewingPaperId(null);
     setError(null);
   }
@@ -1948,6 +2008,13 @@ export function App() {
         ) : (
           <MyPapersPage
             accessToken={accessToken}
+            projects={projects}
+            projectId={openProjectId}
+            onProjectChange={setOpenProjectId}
+            uploadProjectRef={uploadProjectRef}
+            libraryCount={papers.length}
+            onAskProject={startProjectChat}
+            onOpenChat={(id) => void handleSelectChat(id)}
             ingestionJob={ingestionJob}
             batchJobs={batchJobs}
             onDismissBatchJob={(jobId) =>
@@ -1957,17 +2024,23 @@ export function App() {
             linkUrl={linkUrl}
             fileInputRef={fileInputRef}
             onLinkUrlChange={setLinkUrl}
-            onFileSelected={(file) => void handleFileUpload(file)}
-            onLinkSubmit={handleLinkSubmit}
+            onFileSelected={(file) => {
+              uploadProjectRef.current = openProjectId;
+              void handleFileUpload(file);
+            }}
+            onLinkSubmit={(event) => {
+              uploadProjectRef.current = openProjectId;
+              return handleLinkSubmit(event);
+            }}
             onCancelIngestion={handleCancelIngestion}
             onRetryIngestion={handleRetryIngestion}
             onDismissIngestion={handleDismissIngestion}
             onReferencesStarted={(job) =>
               setBatchJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)])
             }
-            onAskPaper={(pid) => handleLoadPapersIntoChat([pid])}
+            onAskPaper={(pid) => handleLoadPapersIntoChat([pid], openProjectId)}
             onOpenPaper={openPaperAtPage}
-            onAskAgentAboutFact={handleLoadFactIntoChat}
+            onAskAgentAboutFact={(fact) => handleLoadFactIntoChat(fact, openProjectId)}
             onChallengeFactInChat={handleChallengeFactInChat}
             onRequireAuth={() => setView("login")}
           />
@@ -1996,8 +2069,14 @@ export function App() {
             linkUrl={linkUrl}
             fileInputRef={fileInputRef}
             onLinkUrlChange={setLinkUrl}
-            onFileSelected={(file) => void handleFileUpload(file)}
-            onLinkSubmit={handleLinkSubmit}
+            onFileSelected={(file) => {
+              uploadProjectRef.current = null;
+              void handleFileUpload(file);
+            }}
+            onLinkSubmit={(event) => {
+              uploadProjectRef.current = null;
+              return handleLinkSubmit(event);
+            }}
             onCancelIngestion={handleCancelIngestion}
             onRetryIngestion={handleRetryIngestion}
             onDismissIngestion={handleDismissIngestion}
@@ -2114,6 +2193,7 @@ export function App() {
                           </span>
                           <span className="chat-item-meta">
                             <span>{formatChatTime(chat.updated_at_ms)}</span>
+                            {chatProjectName(chat.session_id)}
                             <span>
                               {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
                               {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
@@ -2175,17 +2255,58 @@ export function App() {
           </aside>
 
           <section className="chat-pane" aria-label="Knowledge Q&A">
+            {chatProject && (
+              <div className="chat-project-bar">
+                <span>
+                  Project: <strong>{chatProject.name}</strong>
+                </span>
+                <div className="chat-project-actions">
+                  {chatProject.paper_ids.length > 0 && selectedPaperIds.length === 0 && (
+                    <div className="seg-group" role="group" aria-label="Papers to search">
+                      {[false, true].map((whole) => (
+                        <button
+                          key={String(whole)}
+                          type="button"
+                          aria-pressed={searchWholeLibrary === whole}
+                          className={searchWholeLibrary === whole ? "seg-btn active" : "seg-btn"}
+                          onClick={() => setSearchWholeLibrary(whole)}
+                        >
+                          {whole ? "Whole library" : "This project"}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="btn secondary btn-sm"
+                    onClick={() => {
+                      setOpenProjectId(chatProject.project_id);
+                      setView("my_papers");
+                    }}
+                  >
+                    Open project
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary btn-sm chat-project-new"
+                    onClick={() => startProjectChat(chatProject.project_id)}
+                  >
+                    New project chat
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="chat-scope">
               <div className="scope-left">
                 <span className="scope-dot" aria-hidden="true" />
                 <span>
                   Searching:{" "}
                   <strong>
-                    {selectedPaperIds.length === 0
+                    {scopePaperIds.length === 0
                       ? `All papers (${papers.length})`
-                      : `${selectedPaperIds.length} selected ${
-                          selectedPaperIds.length === 1 ? "paper" : "papers"
-                        }`}
+                      : `${scopePaperIds.length} ${
+                          selectedPaperIds.length > 0 ? "selected" : "project"
+                        } ${scopePaperIds.length === 1 ? "paper" : "papers"}`}
                   </strong>
                 </span>
               </div>
@@ -2401,7 +2522,9 @@ export function App() {
                       <div className="editorial-hero-copy">
                         <span className="editorial-kicker">Research Assistant</span>
                         <h2 className="editorial-hero-title">
-                          Ask a question about your papers.
+                          {chatProject
+                            ? `Ask a question about ${chatProject.name}.`
+                            : "Ask a question about your papers."}
                         </h2>
                       </div>
 
@@ -2697,7 +2820,9 @@ export function App() {
                           })()
                         : selectedPaperIds.length > 1
                           ? `Ask anything about the ${selectedPaperIds.length} loaded papers...`
-                          : "Ask a question about your papers..."
+                          : chatProject
+                            ? `Ask about ${chatProject.name}...`
+                            : "Ask a question about your papers..."
                   }
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
@@ -2949,6 +3074,7 @@ export function App() {
                           </span>
                           <span className="chat-item-meta">
                             <span>{formatChatTime(chat.updated_at_ms)}</span>
+                            {chatProjectName(chat.session_id)}
                             <span>
                               {Math.max(1, Math.floor(chat.message_count / 2))}{" "}
                               {Math.floor(chat.message_count / 2) === 1 ? "turn" : "turns"}
