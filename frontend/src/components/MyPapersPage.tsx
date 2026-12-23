@@ -1,8 +1,9 @@
-import { FormEvent, RefObject, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BatchIngestionJob,
   FeedFactCard,
   getWorkspace,
+  PaperMetadata,
   setInMyPapers,
   Workspace,
   WorkspaceFact,
@@ -10,16 +11,31 @@ import {
 import {
   FACTS_EXPECTED_WITHIN_MS,
   groupByTopic,
+  inProject,
   matchesSearch,
   referenceJobFor,
   withLiveFacts,
 } from "../lib/myPapers";
+import type { Projects } from "../lib/useProjects";
 import { FactDetailPage } from "./FactDetailPage";
 import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
+import { LibraryResults } from "./LibraryResults";
 import { MyPaperDetail } from "./MyPaperDetail";
+import { ProjectList } from "./ProjectList";
+import { ProjectOverview } from "./ProjectOverview";
 
 interface MyPapersPageProps {
   accessToken: string | null;
+  projects: Projects;
+  /** The open project; null shows all of the user's papers. */
+  projectId: string | null;
+  onProjectChange: (projectId: string | null) => void;
+  /** The project that was open when the running upload started. */
+  uploadProjectRef: RefObject<string | null>;
+  /** Number of papers in the whole library. */
+  libraryCount: number;
+  onAskProject: (projectId: string) => void;
+  onOpenChat: (sessionId: string) => void;
   ingestionJob: IngestionJobState | null;
   batchJobs: BatchIngestionJob[];
   onDismissBatchJob: (jobId: string) => void;
@@ -51,11 +67,20 @@ function readClosedTopics(): Set<string> {
   }
 }
 
+/** Uploads already put into the lists, so that a paper removed later does not come back. */
+const placedUploads = new Set<string>();
+
+interface Removal {
+  title: string;
+  undo: () => Promise<void>;
+}
+
 /** What the centre shows. Null is the starting view: the form, or on phones the list. */
-type Selection = { kind: "add" } | { kind: "paper" | "fact"; id: string } | null;
+type Selection = { kind: "add" } | { kind: "project" } | { kind: "paper" | "fact"; id: string } | null;
 
 export function MyPapersPage(props: MyPapersPageProps) {
-  const { accessToken, ingestionJob, batchJobs } = props;
+  const { accessToken, ingestionJob, batchJobs, projects, uploadProjectRef } = props;
+  const project = projects.list?.find((p) => p.project_id === props.projectId) ?? null;
   const [loaded, setLoaded] = useState<Workspace | null>(null);
   const [liveFacts, setLiveFacts] = useState<WorkspaceFact[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -63,7 +88,12 @@ export function MyPapersPage(props: MyPapersPageProps) {
   const [search, setSearch] = useState("");
   /** Topics the user closed, by label. Both lists share them. */
   const [closedTopics, setClosedTopics] = useState<Set<string>>(readClosedTopics);
-  const [selection, setSelection] = useState<Selection>(null);
+  const [selection, setSelection] = useState<Selection>(project ? { kind: "project" } : null);
+  const [scope, setScope] = useState<"mine" | "library">("mine");
+  /** A library paper opened from the search, which may not be in the user's papers. */
+  const [libraryPaper, setLibraryPaper] = useState<PaperMetadata | null>(null);
+  const [removal, setRemoval] = useState<Removal | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
   /** When papers were added during this visit, by paper id. */
   const [addedAt, setAddedAt] = useState<Record<string, number>>({});
 
@@ -84,43 +114,60 @@ export function MyPapersPage(props: MyPapersPageProps) {
 
   // A paper that was just added opens in the centre, unless the user is reading something else.
   const savedIds = (ingestionJob?.savedPapers ?? []).map((p) => p.paper_id).join(" ");
+  const uploadId = ingestionJob?.id ?? "";
   useEffect(() => {
-    const ids = savedIds.split(" ").filter(Boolean);
+    const ids = savedIds
+      .split(" ")
+      .filter((id) => id && !placedUploads.has(`${uploadId} ${id}`));
     if (ids.length === 0) return;
+    for (const id of ids) placedUploads.add(`${uploadId} ${id}`);
+    const target = uploadProjectRef.current;
     setAddedAt((prev) => ({ ...Object.fromEntries(ids.map((id) => [id, Date.now()])), ...prev }));
     // Needed when the user had taken this paper out of the workspace before.
-    void Promise.all(ids.map((id) => setInMyPapers(id, true, accessToken)))
-      .catch(() => undefined)
+    void Promise.all(
+      ids.map((id) =>
+        target ? projects.setPaper(target, id, true) : setInMyPapers(id, true, accessToken)
+      )
+    )
+      .catch((err) =>
+        setError(err instanceof Error ? err.message : "The paper was not added to your list.")
+      )
       .then(refresh)
       .then(() =>
         setSelection((now) =>
           now === null || now.kind === "add" ? { kind: "paper", id: ids[0] } : now
         )
       );
-  }, [savedIds, accessToken, refresh]);
+  }, [savedIds, uploadId, accessToken, refresh]);
 
   const workspace = useMemo(() => loaded && withLiveFacts(loaded, liveFacts), [loaded, liveFacts]);
   const titles = useMemo(
     () => new Map((workspace?.papers ?? []).map((p) => [p.paper_id, p.title])),
     [workspace]
   );
+  const shown = useMemo(
+    () => workspace && inProject(workspace, project?.paper_ids ?? null),
+    [workspace, project]
+  );
   const groups = useMemo(() => {
     const rows =
       mode === "papers"
-        ? (workspace?.papers ?? []).map((p) => ({
+        ? (shown?.papers ?? []).map((p) => ({
             id: p.paper_id,
             title: p.title,
             topic: p.topic,
             text: p.title,
+            paper: p as PaperMetadata | null,
           }))
-        : (workspace?.facts ?? []).map((f) => ({
+        : (shown?.facts ?? []).map((f) => ({
             id: f.fact_id,
             title: f.title,
             topic: f.topic as string | null,
             text: `${f.title} ${titles.get(f.paper_id) ?? ""}`,
+            paper: null,
           }));
     return groupByTopic(rows.filter((row) => matchesSearch(row.text, search)));
-  }, [workspace, titles, mode, search]);
+  }, [shown, titles, mode, search]);
 
   const addLiveFacts = useCallback((found: WorkspaceFact[]) => {
     setLiveFacts((prev) => {
@@ -141,10 +188,74 @@ export function MyPapersPage(props: MyPapersPageProps) {
     }
   };
 
-  const paper =
+  const ownPaper =
     selection?.kind === "paper"
       ? workspace?.papers.find((p) => p.paper_id === selection.id)
       : undefined;
+  const paper =
+    ownPaper ??
+    (selection?.kind === "paper" && libraryPaper?.paper_id === selection.id
+      ? libraryPaper
+      : undefined);
+
+  const openProject = (id: string | null) => {
+    props.onProjectChange(id);
+    setScope("mine");
+    setSearch("");
+    setRemoval(null);
+    setSelection(id ? { kind: "project" } : null);
+  };
+
+  const findInLibrary = () => {
+    setScope("library");
+    setSearch("");
+    // On phones this shows the list with the search field.
+    setSelection((now) => (now?.kind === "project" ? null : now));
+    window.setTimeout(() => searchRef.current?.focus(), 40);
+  };
+
+  const add = async (id: string) => {
+    if (project) await projects.setPaper(project.project_id, id, true);
+    else await setInMyPapers(id, true, accessToken);
+    setRemoval(null);
+    await refresh();
+  };
+
+  /** Takes a paper out of one project, or out of My papers and with that out of every project. */
+  const remove = async (target: PaperMetadata, fromProject: string | null) => {
+    const id = target.paper_id;
+    const lost = fromProject
+      ? [fromProject]
+      : (projects.list ?? []).filter((p) => p.paper_ids.includes(id)).map((p) => p.project_id);
+    if (fromProject) await projects.setPaper(fromProject, id, false);
+    else {
+      await setInMyPapers(id, false, accessToken);
+      setLoaded((now) =>
+        now && {
+          papers: now.papers.filter((p) => p.paper_id !== id),
+          facts: now.facts.filter((f) => f.paper_id !== id),
+        }
+      );
+      await projects.refresh();
+    }
+    setSelection((now) => (now?.kind === "paper" && now.id === id ? null : now));
+    setRemoval({
+      title: target.title,
+      undo: async () => {
+        await setInMyPapers(id, true, accessToken);
+        for (const lostId of lost) await projects.setPaper(lostId, id, true);
+        await refresh();
+      },
+    });
+  };
+
+  const attempt = async (action: () => Promise<void>) => {
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The change could not be saved.");
+    }
+  };
   const factPaperId =
     selection?.kind === "fact"
       ? workspace?.facts.find((f) => f.fact_id === selection.id)?.paper_id
@@ -163,20 +274,87 @@ export function MyPapersPage(props: MyPapersPageProps) {
             + Add
           </button>
         </div>
-        <SearchBox mode={mode} value={search} onChange={setSearch} />
-        <div className="seg-group" role="group" aria-label="Show papers or facts">
-          {(["papers", "facts"] as const).map((option) => (
+        <ProjectList
+          projects={projects}
+          activeId={project?.project_id ?? null}
+          allCount={workspace?.papers.length ?? null}
+          onSelect={openProject}
+        />
+        <div className="seg-group" role="group" aria-label="Where to search">
+          {(["mine", "library"] as const).map((option) => (
             <button
               key={option}
               type="button"
-              aria-pressed={mode === option}
-              className={mode === option ? "seg-btn active" : "seg-btn"}
-              onClick={() => setMode(option)}
+              aria-pressed={scope === option}
+              className={scope === option ? "seg-btn active" : "seg-btn"}
+              onClick={() => setScope(option)}
             >
-              {option === "papers" ? "Papers" : "Facts"}
+              {option === "library" ? "Whole library" : project ? "This project" : "My papers"}
             </button>
           ))}
         </div>
+        <SearchBox
+          label={
+            scope === "library"
+              ? `Search ${props.libraryCount || "all"} papers`
+              : `Search ${project ? "this project's" : "my"} ${mode}`
+          }
+          inputRef={searchRef}
+          value={search}
+          onChange={setSearch}
+        />
+        {removal && (
+          <p className="my-papers-note" role="status">
+            Removed &quot;{removal.title}&quot;.{" "}
+            <button
+              type="button"
+              className="text-toggle-btn"
+              onClick={() => {
+                setRemoval(null);
+                void attempt(removal.undo);
+              }}
+            >
+              Undo
+            </button>
+          </p>
+        )}
+        {scope === "library" && (
+          <LibraryResults
+            query={search}
+            accessToken={accessToken}
+            activeId={selection?.kind === "paper" ? selection.id : null}
+            targetName={project ? project.name : "my papers"}
+            isIncluded={(p) =>
+              project
+                ? project.paper_ids.includes(p.paper_id)
+                : workspace
+                  ? titles.has(p.paper_id)
+                  : Boolean(p.in_my_papers)
+            }
+            onOpen={(p) => {
+              setLibraryPaper(p);
+              setSelection({ kind: "paper", id: p.paper_id });
+            }}
+            onChange={(p, included) =>
+              included ? add(p.paper_id) : remove(p, project?.project_id ?? null)
+            }
+          />
+        )}
+        {scope === "mine" && (
+          <div className="seg-group" role="group" aria-label="Show papers or facts">
+            {(["papers", "facts"] as const).map((option) => (
+              <button
+                key={option}
+                type="button"
+                aria-pressed={mode === option}
+                className={mode === option ? "seg-btn active" : "seg-btn"}
+                onClick={() => setMode(option)}
+              >
+                {option === "papers" ? "Papers" : "Facts"}
+              </button>
+            ))}
+          </div>
+        )}
 
         {error && (
           <p className="my-papers-error" role="alert">
@@ -186,57 +364,87 @@ export function MyPapersPage(props: MyPapersPageProps) {
             </button>
           </p>
         )}
-        {!workspace && !error && <p className="my-papers-note">Loading your papers…</p>}
-        {workspace && groups.length === 0 && (
+        {scope === "mine" && !workspace && !error && <p className="my-papers-note">Loading your papers…</p>}
+        {scope === "mine" && workspace && groups.length === 0 && (
           <p className="my-papers-note">
             {search.trim()
               ? `Nothing matches "${search.trim()}".`
               : mode === "papers"
-                ? "You have not added a paper yet."
-                : "There are no facts for your papers yet."}
+                ? project
+                  ? "This project has no papers yet."
+                  : "You have not added a paper yet."
+                : "There are no facts for these papers yet."}
+            {!search.trim() && mode === "papers" && (
+              <>
+                {" "}
+                <button type="button" className="text-toggle-btn" onClick={findInLibrary}>
+                  Find papers in the library
+                </button>
+              </>
+            )}
           </p>
         )}
-        <nav className="my-topics" aria-label={mode === "papers" ? "Papers" : "Facts"}>
-          {groups.map((group) => {
-            // A search shows its hits in every topic.
-            const open = search.trim() !== "" || !closedTopics.has(group.label);
-            return (
-              <section key={group.label}>
-                <h3>
-                  <button
-                    type="button"
-                    aria-expanded={open}
-                    disabled={search.trim() !== ""}
-                    onClick={() => toggleTopic(group.label)}
-                  >
-                    {group.label}
-                    <span className="my-topic-count">{group.items.length}</span>
-                    <span className="my-topic-chevron" aria-hidden="true">▾</span>
-                  </button>
-                </h3>
-                {open && (
-                  <ul>
-                    {group.items.map((item) => {
-                      const kind = mode === "papers" ? "paper" : "fact";
-                      const active = selection?.kind === kind && selection.id === item.id;
-                      return (
-                        <li key={item.id}>
-                          <button
-                            type="button"
-                            aria-current={active || undefined}
-                            onClick={() => setSelection({ kind, id: item.id })}
-                          >
-                            <span title={item.title}>{item.title}</span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </section>
-            );
-          })}
-        </nav>
+        {scope === "mine" && (
+          <nav className="my-topics" aria-label={mode === "papers" ? "Papers" : "Facts"}>
+            {groups.map((group) => {
+              // A search shows its hits in every topic.
+              const open = search.trim() !== "" || !closedTopics.has(group.label);
+              return (
+                <section key={group.label}>
+                  <h3>
+                    <button
+                      type="button"
+                      aria-expanded={open}
+                      disabled={search.trim() !== ""}
+                      onClick={() => toggleTopic(group.label)}
+                    >
+                      {group.label}
+                      <span className="my-topic-count">{group.items.length}</span>
+                      <span className="my-topic-chevron" aria-hidden="true">▾</span>
+                    </button>
+                  </h3>
+                  {open && (
+                    <ul>
+                      {group.items.map((item) => {
+                        const kind = mode === "papers" ? "paper" : "fact";
+                        const active = selection?.kind === kind && selection.id === item.id;
+                        return (
+                          <li key={item.id} className="my-paper-row">
+                            <button
+                              type="button"
+                              aria-current={active || undefined}
+                              onClick={() => setSelection({ kind, id: item.id })}
+                            >
+                              <span title={item.title}>{item.title}</span>
+                            </button>
+                            {item.paper && (
+                              <button
+                                type="button"
+                                className="my-paper-remove"
+                                title={`Remove from ${project ? project.name : "my papers"}`}
+                                aria-label={`Remove ${item.title} from ${
+                                  project ? project.name : "my papers"
+                                }`}
+                                onClick={() =>
+                                  void attempt(async () => {
+                                    if (item.paper)
+                                      await remove(item.paper, project?.project_id ?? null);
+                                  })
+                                }
+                              >
+                                ×
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+              );
+            })}
+          </nav>
+        )}
       </aside>
 
       <div className="my-workspace-center">
@@ -245,7 +453,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
           className="text-toggle-btn my-workspace-back"
           onClick={() => setSelection(null)}
         >
-          ← My papers
+          ← {project ? `Papers in ${project.name}` : "My papers"}
         </button>
         {selection?.kind === "fact" ? (
           <FactDetailPage
@@ -262,10 +470,25 @@ export function MyPapersPage(props: MyPapersPageProps) {
             onAskAgentAboutFact={props.onAskAgentAboutFact}
             onChallengeFactInChat={props.onChallengeFactInChat}
           />
+        ) : project && (selection === null || selection.kind === "project") ? (
+          <ProjectOverview
+            key={project.project_id}
+            project={project}
+            projects={projects}
+            accessToken={accessToken}
+            facts={shown?.facts ?? null}
+            onAsk={() => props.onAskProject(project.project_id)}
+            onFindPapers={findInLibrary}
+            onOpenChat={props.onOpenChat}
+            onOpenFact={(id) => setSelection({ kind: "fact", id })}
+            onDeleted={() => openProject(null)}
+          />
         ) : paper ? (
           <MyPaperDetail
             key={paper.paper_id}
             paper={paper}
+            inMyPapers={ownPaper !== undefined}
+            projects={projects}
             accessToken={accessToken}
             factsExpectedSinceMs={expectedSince(addedAt[paper.paper_id] ?? paper.created_at_ms)}
             referenceJob={referenceJobFor(batchJobs, paper.paper_id)}
@@ -276,15 +499,12 @@ export function MyPapersPage(props: MyPapersPageProps) {
             onReferencesStarted={props.onReferencesStarted}
             onStopReferences={props.onCancelBatchJob}
             onWorkspaceChanged={refresh}
-            onRemoved={() => {
-              setSelection(null);
-              void refresh();
-            }}
+            onRemove={() => remove(paper, null)}
           />
         ) : (
           <main className="my-workspace-add" aria-label="Add a paper">
             <div className="papers-ingest-card">
-              <h3>Add a Paper</h3>
+              <h3>{project ? `Add a paper to ${project.name}` : "Add a Paper"}</h3>
               <p className="muted-sm">
                 Upload a PDF or paste a link. Papers you add, and their facts, are visible to
                 everyone who uses this app. Your name is not shown.
@@ -321,15 +541,16 @@ function expectedSince(addedMs: number): number | null {
 }
 
 function SearchBox({
-  mode,
+  label,
+  inputRef,
   value,
   onChange,
 }: {
-  mode: "papers" | "facts";
+  label: string;
+  inputRef: RefObject<HTMLInputElement | null>;
   value: string;
   onChange: (value: string) => void;
 }) {
-  const label = mode === "papers" ? "Search my papers" : "Search my facts";
   return (
     <div className="paper-search-box">
       <svg
@@ -349,6 +570,7 @@ function SearchBox({
         />
       </svg>
       <input
+        ref={inputRef}
         type="text"
         placeholder={`${label}...`}
         aria-label={label}

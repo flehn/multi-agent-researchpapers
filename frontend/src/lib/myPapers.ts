@@ -64,6 +64,16 @@ export function matchesSearch(text: string, search: string): boolean {
     .every((word) => haystack.includes(word));
 }
 
+/** The part of the workspace that belongs to one project; everything without a project. */
+export function inProject(workspace: Workspace, paperIds: string[] | null): Workspace {
+  if (paperIds === null) return workspace;
+  const ids = new Set(paperIds);
+  return {
+    papers: workspace.papers.filter((p) => ids.has(p.paper_id)),
+    facts: workspace.facts.filter((f) => ids.has(f.paper_id)),
+  };
+}
+
 /** Adds facts read directly from a paper, which the cached workspace may not contain yet. */
 export function withLiveFacts(workspace: Workspace, live: WorkspaceFact[]): Workspace {
   const known = new Set(workspace.facts.map((f) => f.fact_id));

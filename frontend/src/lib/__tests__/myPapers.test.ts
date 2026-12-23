@@ -4,6 +4,7 @@ import {
   factsState,
   FACTS_EXPECTED_WITHIN_MS,
   groupByTopic,
+  inProject,
   matchesSearch,
   referenceChoices,
   referenceJobFor,
@@ -28,6 +29,21 @@ const job = (overrides: Partial<BatchIngestionJob>) =>
   }) as BatchIngestionJob;
 
 describe("my papers", () => {
+  it("shows only a project's papers and their facts, and everything without a project", () => {
+    const workspace = {
+      papers: [{ paper_id: "a" }, { paper_id: "b" }] as WorkspacePaper[],
+      facts: [
+        { fact_id: "1", paper_id: "a", title: "", topic: "ai" },
+        { fact_id: "2", paper_id: "b", title: "", topic: "ai" },
+      ],
+    };
+    const part = inProject(workspace, ["b", "gone"]);
+    expect(part.papers.map((p) => p.paper_id)).toEqual(["b"]);
+    expect(part.facts.map((f) => f.fact_id)).toEqual(["2"]);
+    expect(inProject(workspace, []).papers).toEqual([]);
+    expect(inProject(workspace, null)).toBe(workspace);
+  });
+
   it("offers amounts up to what the paper lists and the server allows", () => {
     expect(referenceChoices(7)).toEqual([7]);
     expect(referenceChoices(42)).toEqual([10, 25, 42]);

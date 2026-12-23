@@ -4,7 +4,6 @@ import {
   BatchIngestionJob,
   findRelatedPapers,
   PaperMetadata,
-  setInMyPapers,
   WorkspaceFact,
 } from "../lib/api";
 import {
@@ -14,13 +13,18 @@ import {
   referenceCostText,
   referenceJobText,
 } from "../lib/myPapers";
+import type { Projects } from "../lib/useProjects";
 import { AddToMyPapers } from "./AddToMyPapers";
 import { MyPaperFacts } from "./MyPaperFacts";
+import { PaperProjects } from "./PaperProjects";
 
 const RELATED_PAPERS_SHOWN = 5;
 
 interface MyPaperDetailProps {
   paper: PaperMetadata;
+  /** False for a paper opened from the search in the whole library. */
+  inMyPapers: boolean;
+  projects: Projects;
   accessToken: string | null;
   factsExpectedSinceMs: number | null;
   referenceJob?: BatchIngestionJob;
@@ -31,11 +35,13 @@ interface MyPaperDetailProps {
   onReferencesStarted: (job: BatchIngestionJob) => void;
   onStopReferences: (jobId: string) => void;
   onWorkspaceChanged: () => Promise<void>;
-  onRemoved: () => void;
+  onRemove: () => Promise<void>;
 }
 
 export function MyPaperDetail({
   paper,
+  inMyPapers,
+  projects,
   accessToken,
   factsExpectedSinceMs,
   referenceJob,
@@ -46,9 +52,9 @@ export function MyPaperDetail({
   onReferencesStarted,
   onStopReferences,
   onWorkspaceChanged,
-  onRemoved,
+  onRemove,
 }: MyPaperDetailProps) {
-  const [panel, setPanel] = useState<"related" | "references" | null>(null);
+  const [panel, setPanel] = useState<"related" | "references" | "projects" | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const year = paper.analysis?.publication_year;
   const authors = paper.analysis?.authors ?? [];
@@ -58,13 +64,12 @@ export function MyPaperDetail({
   ]
     .filter(Boolean)
     .join(", ");
-  const toggle = (next: "related" | "references") =>
+  const toggle = (next: "related" | "references" | "projects") =>
     setPanel((current) => (current === next ? null : next));
 
   async function remove() {
     try {
-      await setInMyPapers(paper.paper_id, false, accessToken);
-      onRemoved();
+      await onRemove();
     } catch (err) {
       setRemoveError(err instanceof Error ? err.message : "The paper could not be removed.");
     }
@@ -81,9 +86,18 @@ export function MyPaperDetail({
         <button type="button" className="my-paper-link" onClick={() => onOpenPaper(paper.paper_id)}>
           Read the paper
         </button>
-        <button type="button" className="my-paper-link" onClick={() => void remove()}>
-          Remove from my papers
-        </button>
+        {inMyPapers ? (
+          <button type="button" className="my-paper-link" onClick={() => void remove()}>
+            Remove from my papers
+          </button>
+        ) : (
+          <AddToMyPapers
+            paper={paper}
+            accessToken={accessToken}
+            onAdded={onWorkspaceChanged}
+            className="my-paper-link"
+          />
+        )}
       </p>
       {removeError && (
         <p className="my-papers-error" role="alert">
@@ -94,6 +108,14 @@ export function MyPaperDetail({
       <div className="my-paper-actions">
         <button type="button" className="btn secondary" onClick={onAsk}>
           Ask about this paper
+        </button>
+        <button
+          type="button"
+          className="btn secondary"
+          aria-expanded={panel === "projects"}
+          onClick={() => toggle("projects")}
+        >
+          Projects
         </button>
         <button
           type="button"
@@ -113,6 +135,13 @@ export function MyPaperDetail({
         </button>
       </div>
 
+      {panel === "projects" && (
+        <PaperProjects
+          paperId={paper.paper_id}
+          projects={projects}
+          onChanged={onWorkspaceChanged}
+        />
+      )}
       {panel === "related" && (
         <RelatedPapers
           paper={paper}

@@ -14,6 +14,7 @@ serif titles, plenty of space. Colour carries meaning; it is not decoration.
    |---|---|
    | Reading column of cards | `components/FeedPage.tsx` |
    | List on the side, item in the centre | `components/MyPapersPage.tsx`, `my-papers.css` |
+   | Overview page of a group (project) | `components/ProjectOverview.tsx`, `projects.css` |
    | Filter list that closes on phones | `components/FeedTopics.tsx`, `feed-topics.css` |
    | Account or settings form | `components/ProfilePage.tsx`, `profile-page.css` |
    | Admin page | `components/AdminPanel.tsx`, `admin-panel.css` |
