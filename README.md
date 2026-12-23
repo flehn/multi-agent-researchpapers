@@ -98,7 +98,7 @@ flowchart TB
 
 ## Feed topics and ordering
 
-`GET /api/feed` returns facts by publication year, newest first, then by when they were added, with descending fact ID breaking ties. The year is the newest one in the fact's citations, capped at the current year; facts without a year come last. This applies to search, saved items, and every topic. Interest matches still annotate cards. Cards show both the study's year and the date the finding was added.
+`GET /api/feed` returns facts by publication year, newest first, then by when they were added, with descending fact ID breaking ties. The year is the newest one in the fact's citations, capped at the current year; facts without a year come last. This applies to search, saved items, and every topic. Each paper appears once, with its best matching fact and a link that opens its other facts; the saved list shows every saved fact. Interest matches still annotate cards. Cards show both the study's year and the date the finding was added.
 
 Omit `category` for All, or use `health` (medicine, nutrition, psychology), `ai`, `neuroscience`, or `others` (remaining themes). Each card gets one category from its existing visual theme, inferred from topics, title and claim when needed. No backfill is required. Category filtering happens before pagination and combines with the existing `topic`, `theme`, `q` and `saved_only` filters. Start a new cursor when changing filters.
 
