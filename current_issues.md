@@ -88,11 +88,11 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 ### ISS-20261223-fact-openings-oversimplified — Fact card openings hide what was studied
 
 - **Severity:** P2
-- **Status:** in progress (fix on branch `claude/dazzling-hamilton-bvc6j7`, not deployed)
+- **Status:** in progress (new cards fixed on `main`; stored openings still need rewriting)
 - **Area:** facts
 - **Found:** 2026-12-23, owner feedback plus all 17 openings among 100 feed cards
 - **Symptoms & evidence:** Openings call vision models, language models and agents "AI program" and rename terms: "shared learning part" for adapter (`7fbc9da67e4d43`), "seeking, offering and content signals" for query, key and value (`bdcec55972dc4c`), "sampled photo changes" for perturbation steps (`848933b831ba41`). The prompt asked for this ("left school at 16", no method names) and the check only flagged technical words, never the opposite.
-- **Next steps:** The branch keeps field terms and explains them for a reader with a bachelor's degree in another subject. Real run on 5 papers (3 AI, neuroscience, medicine; 24 facts, 0.25 USD): all 24 got an opening, none says "AI program". The new `oversimplified` check flags 16 of the 17 live openings and 1 of 24 new ones; the reworded `jargon` check flags none of the 17. Some AI openings still show a model size such as ViT-B/16. After the deploy, read the first new cards and `flag_counts` in the `FactIntros` trace. Stored openings are unchanged and need rewriting to benefit.
+- **Next steps:** New cards keep field terms and explains them for a reader with a bachelor's degree in another subject. Real run on 5 papers (3 AI, neuroscience, medicine; 24 facts, 0.25 USD): all 24 got an opening, none says "AI program". The new `oversimplified` check flags 16 of the 17 live openings and 1 of 24 new ones; the reworded `jargon` check flags none of the 17. Some AI openings still show a model size such as ViT-B/16. After the deploy, read the first new cards and `flag_counts` in the `FactIntros` trace. Stored openings are unchanged and need rewriting to benefit.
 
 ### ISS-20261222-wrong-source-doi — Some facts link to a different paper
 
