@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import io
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -532,7 +534,16 @@ async def test_timeout_during_refinement_preserves_completed_image(tmp_path: Pat
     assert "timed out" in res.critique.lower()
 
 
+@pytest.fixture
+def no_garbage_collection_pause() -> Iterator[None]:
+    """Late in a full run, one collection takes 0.5 s: longer than the deadlines tested here."""
+    gc.disable()
+    yield
+    gc.enable()
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("no_garbage_collection_pause")
 async def test_orchestrator_invoke_and_stream_extend_deadline_for_image_iterations(
     tmp_path: Path,
 ) -> None:
