@@ -11,9 +11,9 @@ import {
   useState,
 } from "react";
 import type { AdminSection } from "./components/AdminPanel";
-import { AgentActivityFeed, AgentActivityState } from "./components/AgentActivityFeed";
-import { AnswerView } from "./components/AnswerView";
+import type { AgentActivityState } from "./components/AgentActivityFeed";
 import { AuthMode, AuthView } from "./components/AuthView";
+import { ChatMessage, ChatThread } from "./components/ChatThread";
 import { FactDetailPage } from "./components/FactDetailPage";
 import { FeedPage } from "./components/FeedPage";
 import {
@@ -21,7 +21,6 @@ import {
   applyIngestionStreamEvent,
   createInitialIngestionJob,
 } from "./components/IngestionPanel";
-import { MarkdownText } from "./components/MarkdownText";
 import {
   ModelContextGoalsStrip,
   extractModelContextAndGoals,
@@ -33,8 +32,6 @@ import { PapersPage } from "./components/PapersPage";
 import { ProfilePage } from "./components/ProfilePage";
 import { QueuedFollowUps } from "./components/QueuedFollowUps";
 import { SessionStateDrawer } from "./components/SessionStateDrawer";
-import { SuggestedActionsBar } from "./components/SuggestedActionsBar";
-import { VisualGallery } from "./components/VisualGallery";
 import {
   AVAILABLE_MAIN_MODELS,
   AgentStreamEvent,
@@ -45,11 +42,8 @@ import {
   DEFAULT_MAIN_MODEL_ID,
   GoalCompletionSummary,
   FeedFactCard,
-  InvocationDecisions,
   PaperMetadata,
-  StructuredAnswer,
   SuggestedAction,
-  VisualEvidence,
   addPaperLinkStream,
   askPapersStream,
   cancelIngestionJob,
@@ -101,19 +95,6 @@ const MAX_CHAT_IMAGE_BYTES = 6 * 1024 * 1024;
 interface PendingChatImage extends ChatImageAttachment {
   id: string;
   previewUrl: string;
-}
-
-interface ChatMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  images?: { filename: string; previewUrl: string }[];
-  structuredAnswer?: StructuredAnswer | null;
-  visuals?: VisualEvidence[];
-  traceCount?: number;
-  modelId?: string;
-  decisions?: InvocationDecisions;
-  activity?: AgentActivityState;
 }
 
 function readImageAsAttachment(file: File): Promise<PendingChatImage> {
@@ -1606,6 +1587,10 @@ export function App() {
     }
   });
 
+  function handleSuggestedAction(action: SuggestedAction) {
+    void submitQuestion(action.prompt, [], undefined, { search_mode: action.search_mode });
+  }
+
   function handleAsk(event: FormEvent) {
     event.preventDefault();
     sendComposerMessage();
@@ -1749,6 +1734,150 @@ export function App() {
 
   const authAvailable = cognitoReady || isDirectCognitoConfigured();
   const isGuest = authAvailable && !accessToken && (authReady || !hasValidRefreshSession());
+
+  const composer = (
+    <div className="composer-wrap">
+      <div className="composer-model-bar" aria-label="Main model and mode selection">
+        <div className="composer-model-group">
+          <label htmlFor="select-main-model" className="composer-model-label">
+            Model
+          </label>
+          <select
+            id="select-main-model"
+            className="composer-model-select"
+            value={selectedModelId}
+            disabled={loading}
+            aria-label="Choose model"
+            onChange={(e) => setSelectedModelId(e.target.value)}
+          >
+            {AVAILABLE_MAIN_MODELS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label} ({opt.provider === "openrouter" ? "OpenRouter" : "Gemini"})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <button
+          id="btn-deep-mode-toggle"
+          type="button"
+          role="switch"
+          aria-checked={deepMode}
+          disabled={loading}
+          className={
+            deepMode ? "composer-deep-toggle active" : "composer-deep-toggle"
+          }
+          title="Deep / Long-Running Mode: up to 80 turns, live context budget + compaction, and post-turn Decision Model verification of open goal tasks"
+          onClick={toggleDeepMode}
+        >
+          <span className="composer-deep-dot" aria-hidden="true" />
+          <span>Deep Mode</span>
+          <span className="composer-deep-meta">
+            {deepMode ? "ON · 80 turns" : "OFF"}
+          </span>
+        </button>
+      </div>
+
+      {pendingImages.length > 0 && (
+        <div className="composer-attachments">
+          {pendingImages.map((img) => (
+            <div key={img.id} className="attachment-chip">
+              <img src={img.previewUrl} alt={img.filename} />
+              <span className="attachment-name">{img.filename}</span>
+              <button
+                type="button"
+                className="icon-btn"
+                title="Remove image"
+                onClick={() =>
+                  setPendingImages((prev) => prev.filter((item) => item.id !== img.id))
+                }
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {queuedFollowUps.length > 0 && <QueuedFollowUps items={queuedFollowUps} />}
+
+      <form className="composer" onSubmit={handleAsk}>
+        <label
+          className={`btn secondary attach-btn${
+            loading || pendingImages.length >= MAX_CHAT_IMAGES ? " disabled" : ""
+          }`}
+          title="Attach PNG/JPEG image (up to 4)"
+        >
+          <span>Image</span>
+          <input
+            ref={chatImageInputRef}
+            type="file"
+            accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+            multiple
+            disabled={loading || pendingImages.length >= MAX_CHAT_IMAGES}
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []);
+              void addChatImageFiles(files);
+              if (chatImageInputRef.current) chatImageInputRef.current.value = "";
+            }}
+          />
+        </label>
+
+        <textarea
+          id="input-question"
+          ref={questionInputRef}
+          rows={1}
+          className="composer-textarea"
+          placeholder={
+            loading
+              ? "Add a message while the agent works..."
+              : loadedFact
+              ? "Ask anything about this loaded finding..."
+              : selectedPaperIds.length === 1
+                ? (() => {
+                    const title = papers.find(
+                      (p) => p.paper_id === selectedPaperIds[0]
+                    )?.title;
+                    return title
+                      ? `Ask anything about "${title.length > 48 ? `${title.slice(0, 47).trimEnd()}…` : title}"...`
+                      : "Ask anything about this loaded paper...";
+                  })()
+                : selectedPaperIds.length > 1
+                  ? `Ask anything about the ${selectedPaperIds.length} loaded papers...`
+                  : chatProject
+                    ? `Ask about ${chatProject.name}...`
+                    : "Ask a question about your papers..."
+          }
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+          onKeyDown={handleComposerKeyDown}
+          onPaste={handleComposerPaste}
+          aria-label="Ask a question about your papers"
+        />
+
+        {loading && (
+          <button
+            id="btn-stop"
+            type="button"
+            className="btn secondary"
+            onClick={handleStopStreaming}
+          >
+            Stop
+          </button>
+        )}
+        {(!loading || prompt.trim()) && (
+          <button
+            id="btn-ask"
+            type="submit"
+            className="btn primary ask-btn"
+            disabled={!prompt.trim() && pendingImages.length === 0}
+          >
+            {loading ? "Send" : "Ask"}
+          </button>
+        )}
+      </form>
+    </div>
+  );
 
   return (
     <div className="shell">
@@ -2580,129 +2709,13 @@ export function App() {
                   </div>
                 </div>
               ) : (
-                messages.map((msg) => {
-                  if (msg.role === "user") {
-                    return (
-                      <div key={msg.id} className="msg-row user">
-                        <div className="user-bubble">
-                          {msg.images && msg.images.length > 0 && (
-                            <div className="bubble-images">
-                              {msg.images.map((img, iIdx) => (
-                                <img
-                                  key={iIdx}
-                                  src={img.previewUrl}
-                                  alt={img.filename}
-                                  title={img.filename}
-                                  className="bubble-thumb"
-                                />
-                              ))}
-                            </div>
-                          )}
-                          <div>{msg.content}</div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  const verify = msg.decisions?.claim_verification;
-                  const verifyTone =
-                    verify && verify.unsupported_count > 0
-                      ? "bad"
-                      : verify && verify.uncertain_count > 0
-                        ? "warn"
-                        : "ok";
-                  const generatedFallbackVisuals = (msg.visuals ?? []).filter(
-                    (v) => v.kind === "generated_plot" || v.kind === "generated_image"
-                  );
-
-                  return (
-                    <div key={msg.id} className="msg-row assistant">
-                      <div className="assistant-stack">
-                        {msg.activity && <AgentActivityFeed activity={msg.activity} />}
-
-                        {verify && verify.total_claims > 0 && (
-                          <div className="decision-strip">
-                            <span
-                              className={`verify-pill ${verifyTone}`}
-                              title={`Verified against ${verify.paper_ids.length} raw paper(s) by ${verify.model_id} in ${verify.latency_ms} ms`}
-                            >
-                              {verify.supported_count}/{verify.total_claims} claims verified (
-                              {Math.round(verify.avg_support_probability * 100)}%)
-                            </span>
-                          </div>
-                        )}
-
-                        {msg.structuredAnswer ? (
-                          <AnswerView
-                            answer={msg.structuredAnswer}
-                            visuals={msg.visuals}
-                            accessToken={accessToken}
-                            traceCount={msg.traceCount}
-                            modelId={msg.modelId}
-                            onOpenPaper={openPaperByIdOrTitle}
-                          />
-                        ) : msg.content ? (
-                          <div className="fallback-card">
-                            <div className="bubble-header">
-                              <span className="role">Answer</span>
-                              {msg.activity?.streaming && (
-                                <span className="live-tag">Streaming</span>
-                              )}
-                              {typeof msg.traceCount === "number" && (
-                                <span className="muted-sm">{msg.traceCount} steps</span>
-                              )}
-                            </div>
-                            <MarkdownText
-                              content={msg.content}
-                              className="bubble-text"
-                              visuals={msg.visuals}
-                              accessToken={accessToken}
-                              onOpenPaper={openPaperByIdOrTitle}
-                            />
-                            {generatedFallbackVisuals.length > 0 && (
-                              <VisualGallery
-                                visuals={generatedFallbackVisuals}
-                                accessToken={accessToken}
-                                onOpenPaper={openPaperByIdOrTitle}
-                              />
-                            )}
-                          </div>
-                        ) : null}
-
-                        {!msg.activity?.streaming && (
-                          <SuggestedActionsBar
-                            decision={msg.decisions?.answer_sufficiency}
-                            disabled={loading}
-                            onSelectAction={(action: SuggestedAction) => {
-                              void submitQuestion(action.prompt, [], undefined, {
-                                search_mode: action.search_mode,
-                              });
-                            }}
-                          />
-                        )}
-
-                        {verify && verify.claims.length > 0 && (
-                          <details className="verification-panel">
-                            <summary>
-                              Claim verification ({verify.supported_count}/
-                              {verify.total_claims} supported)
-                            </summary>
-                            <ul className="verification-list">
-                              {verify.claims.map((item, cIdx) => (
-                                <li key={cIdx} className="verification-item">
-                                  <span className={`claim-score ${item.verdict}`}>
-                                    {Math.round(item.supported_probability * 100)}% {item.verdict}
-                                  </span>
-                                  <span>{item.claim}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </details>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })
+                <ChatThread
+                  messages={messages}
+                  accessToken={accessToken}
+                  loading={loading}
+                  onOpenPaper={openPaperByIdOrTitle}
+                  onSuggestedAction={handleSuggestedAction}
+                />
               )}
               <div ref={messagesEndRef} />
             </div>
@@ -2713,147 +2726,7 @@ export function App() {
               onInspectDetails={() => setSideWindowOpen(true)}
             />
 
-            <div className="composer-wrap">
-              <div className="composer-model-bar" aria-label="Main model and mode selection">
-                <div className="composer-model-group">
-                  <label htmlFor="select-main-model" className="composer-model-label">
-                    Model
-                  </label>
-                  <select
-                    id="select-main-model"
-                    className="composer-model-select"
-                    value={selectedModelId}
-                    disabled={loading}
-                    aria-label="Choose model"
-                    onChange={(e) => setSelectedModelId(e.target.value)}
-                  >
-                    {AVAILABLE_MAIN_MODELS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {opt.label} ({opt.provider === "openrouter" ? "OpenRouter" : "Gemini"})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <button
-                  id="btn-deep-mode-toggle"
-                  type="button"
-                  role="switch"
-                  aria-checked={deepMode}
-                  disabled={loading}
-                  className={
-                    deepMode ? "composer-deep-toggle active" : "composer-deep-toggle"
-                  }
-                  title="Deep / Long-Running Mode: up to 80 turns, live context budget + compaction, and post-turn Decision Model verification of open goal tasks"
-                  onClick={toggleDeepMode}
-                >
-                  <span className="composer-deep-dot" aria-hidden="true" />
-                  <span>Deep Mode</span>
-                  <span className="composer-deep-meta">
-                    {deepMode ? "ON · 80 turns" : "OFF"}
-                  </span>
-                </button>
-              </div>
-
-              {pendingImages.length > 0 && (
-                <div className="composer-attachments">
-                  {pendingImages.map((img) => (
-                    <div key={img.id} className="attachment-chip">
-                      <img src={img.previewUrl} alt={img.filename} />
-                      <span className="attachment-name">{img.filename}</span>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="Remove image"
-                        onClick={() =>
-                          setPendingImages((prev) => prev.filter((item) => item.id !== img.id))
-                        }
-                      >
-                        ×
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {queuedFollowUps.length > 0 && <QueuedFollowUps items={queuedFollowUps} />}
-
-              <form className="composer" onSubmit={handleAsk}>
-                <label
-                  className={`btn secondary attach-btn${
-                    loading || pendingImages.length >= MAX_CHAT_IMAGES ? " disabled" : ""
-                  }`}
-                  title="Attach PNG/JPEG image (up to 4)"
-                >
-                  <span>Image</span>
-                  <input
-                    ref={chatImageInputRef}
-                    type="file"
-                    accept="image/png,image/jpeg,.png,.jpg,.jpeg"
-                    multiple
-                    disabled={loading || pendingImages.length >= MAX_CHAT_IMAGES}
-                    onChange={(e) => {
-                      const files = Array.from(e.target.files ?? []);
-                      void addChatImageFiles(files);
-                      if (chatImageInputRef.current) chatImageInputRef.current.value = "";
-                    }}
-                  />
-                </label>
-
-                <textarea
-                  id="input-question"
-                  ref={questionInputRef}
-                  rows={1}
-                  className="composer-textarea"
-                  placeholder={
-                    loading
-                      ? "Add a message while the agent works..."
-                      : loadedFact
-                      ? "Ask anything about this loaded finding..."
-                      : selectedPaperIds.length === 1
-                        ? (() => {
-                            const title = papers.find(
-                              (p) => p.paper_id === selectedPaperIds[0]
-                            )?.title;
-                            return title
-                              ? `Ask anything about "${title.length > 48 ? `${title.slice(0, 47).trimEnd()}…` : title}"...`
-                              : "Ask anything about this loaded paper...";
-                          })()
-                        : selectedPaperIds.length > 1
-                          ? `Ask anything about the ${selectedPaperIds.length} loaded papers...`
-                          : chatProject
-                            ? `Ask about ${chatProject.name}...`
-                            : "Ask a question about your papers..."
-                  }
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  onKeyDown={handleComposerKeyDown}
-                  onPaste={handleComposerPaste}
-                  aria-label="Ask a question about your papers"
-                />
-
-                {loading && (
-                  <button
-                    id="btn-stop"
-                    type="button"
-                    className="btn secondary"
-                    onClick={handleStopStreaming}
-                  >
-                    Stop
-                  </button>
-                )}
-                {(!loading || prompt.trim()) && (
-                  <button
-                    id="btn-ask"
-                    type="submit"
-                    className="btn primary ask-btn"
-                    disabled={!prompt.trim() && pendingImages.length === 0}
-                  >
-                    {loading ? "Send" : "Ask"}
-                  </button>
-                )}
-              </form>
-            </div>
+            {composer}
           </section>
 
           {sideWindowOpen && (
