@@ -2059,6 +2059,7 @@ export function App() {
             selectedPaperIds={selectedPaperIds}
             accessToken={accessToken}
             cognitoReady={cognitoReady}
+            isAdmin={isAdmin}
             ingestionJob={ingestionJob}
             batchJobs={batchJobs}
             onDismissBatchJob={(jobId) =>

@@ -10,6 +10,7 @@ import "./admin-panel.css";
 import "./my-papers.css";
 import "./feed-topics.css";
 import "./projects.css";
+import "./extract-facts-again.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

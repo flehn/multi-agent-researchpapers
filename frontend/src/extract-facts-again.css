@@ -1,0 +1,26 @@
+.facts-again {
+  margin-top: 0.55rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.facts-again p {
+  margin: 0;
+}
+
+.facts-again ul {
+  margin: 0.3rem 0 0.4rem;
+  padding-left: 1.1rem;
+}
+
+.facts-again a {
+  color: var(--text);
+}
+
+/* The admin button makes this row too long for a phone. */
+.paper-card-actions {
+  flex-wrap: wrap;
+}
