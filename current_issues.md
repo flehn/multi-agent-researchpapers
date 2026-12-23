@@ -206,6 +206,14 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** 85 groups of papers have more than one current combined fact, some nearly word for word ("Anchoring and availability bias are repeatedly among the most reported biases..." appears three times). New facts are checked (`backend/agent/app/agents/fact_matching.py`), stored ones are not. Two papers processed at the same moment can also still write the same combined fact, because neither sees the other's.
 - **Next steps / hypotheses:** Run `find_repeats` and `find_loose_lists` over the stored combined facts and mark hits as superseded, after a backup and the owner's approval.
 
+### ISS-20261223-superseded-deploy-lost — A replaced deploy run never ships its changes
+- **Severity:** P2
+- **Status:** open
+- **Area:** infra
+- **Found:** 2026-12-23 (run 51352817979 for `c845fcb` cancelled while waiting, replaced by run 51353283749 for `ed64161`)
+- **Symptoms & evidence:** The newer run diffs only its own push (`github.event.before`), so it planned `agent=false` although `c845fcb` changed the agent and the worker. All runs looked fine, but both kept the old code. AGENTS.md §4 says the newer run contains the change; for the deploy plan that is not true.
+- **Next steps / hypotheses:** In "Detect changed paths", diff against the commit of the last successful deploy on `main` instead of `github.event.before`. Until then, after a cancelled run check that the newer run's `Plan ->` line covers your paths.
+
 ### ISS-20261223-duplicate-papers — The same paper can be in the library twice
 - **Severity:** P3
 - **Status:** open
