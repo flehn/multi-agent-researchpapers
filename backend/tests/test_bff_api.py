@@ -1471,7 +1471,12 @@ def test_bff_shareable_fact_detail_og_html_and_png(tmp_path: Path) -> None:
 
     empty_facts_res = client.get("/api/papers/paper-without-facts/facts", headers=edge_headers)
     assert empty_facts_res.status_code == 200
-    assert empty_facts_res.json() == {"paper_id": "paper-without-facts", "total": 0, "items": []}
+    assert empty_facts_res.json() == {
+        "paper_id": "paper-without-facts",
+        "total": 0,
+        "items": [],
+        "stored_fact_count": None,
+    }
 
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from paper_core.dynamodb_store import DynamoDBPaperStore
+from paper_core.dynamodb_store import DynamoDBPaperStore, with_owner
 from paper_core.feed import normalize_topic_list
 from paper_core.models import (
     ExplanationStep,
@@ -26,6 +26,7 @@ from paper_core.parser import (
     parse_paper_bytes,
     search_open_access_pdf,
 )
+from paper_core.references import extract_reference_candidates
 from strands import ToolContext, tool
 
 from app.agents.tool_names import SEARCH_PAPERS_TOOL
@@ -1117,10 +1118,11 @@ def build_ingestion_tools(
                 }
             )
 
-        existing_owners: list[str] = list(doc.metadata.added_by_user_ids)
-        if owner_id and owner_id not in existing_owners:
-            existing_owners.append(owner_id)
-        doc.metadata.added_by_user_ids = existing_owners
+        if owner_id:
+            doc.metadata = with_owner(doc.metadata, owner_id)
+        doc.metadata.reference_count = extract_reference_candidates(
+            doc.full_text or "\n\n".join(p.text for p in doc.pages)
+        ).total_detected
 
         analysis = PaperAnalysis(
             title=title.strip() or doc.metadata.title,

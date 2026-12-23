@@ -31,7 +31,7 @@ from paper_core.batch_jobs import (
     build_cross_paper_synthesis_payload_for_sqs,
 )
 from paper_core.chats import ChatMessageRecord, ChatStore
-from paper_core.dynamodb_store import DynamoDBPaperStore
+from paper_core.dynamodb_store import REFERENCE_PARENT_ID, DynamoDBPaperStore
 from paper_core.feed import (
     BackfillFactsResult,
     ChallengeTrigger,
@@ -2477,9 +2477,40 @@ class AgentSystemFactory:
         notes: str = "",
         user_id: str = "anonymous",
         job_id: str = "",
+        reference_parent_id: str = "",
         http_client: httpx.AsyncClient | None = None,
     ) -> IngestionResult:
-        """Directly invoke the dedicated ``paper_download_agent`` (OpenRouter primary + fallback)."""
+        """Directly invoke the dedicated ``paper_download_agent`` (OpenRouter primary + fallback).
+
+        ``reference_parent_id`` is the paper whose references are being added, if any.
+        """
+        parent_token = REFERENCE_PARENT_ID.set(reference_parent_id.strip())
+        try:
+            return await self._acquire_paper(
+                url=url,
+                title=title,
+                authors=authors,
+                doi=doi,
+                notes=notes,
+                user_id=user_id,
+                job_id=job_id,
+                http_client=http_client,
+            )
+        finally:
+            REFERENCE_PARENT_ID.reset(parent_token)
+
+    async def _acquire_paper(
+        self,
+        *,
+        url: str,
+        title: str,
+        authors: str,
+        doi: str,
+        notes: str,
+        user_id: str,
+        job_id: str,
+        http_client: httpx.AsyncClient | None,
+    ) -> IngestionResult:
         started_ms = int(time.time() * 1000)
         trace_id = uuid.uuid4().hex[:12]
         wm = SharedWorkingMemory()
@@ -3620,9 +3651,9 @@ class AgentSystemFactory:
                                 emitted_saved_ids.add(sid_str)
                                 yield {
                                     "type": "paper_saved",
-                                    "paper": loaded.metadata.model_copy(
-                                        update={"added_by_me": True, "added_by_user_ids": []}
-                                    ).model_dump(),
+                                    "paper": sanitize_paper_for_user(loaded.metadata, None)
+                                    .model_copy(update={"added_by_me": True})
+                                    .model_dump(),
                                     "count": len(emitted_saved_ids),
                                     "timestamp_ms": int(time.time() * 1000),
                                 }

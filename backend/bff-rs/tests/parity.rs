@@ -317,8 +317,17 @@ fn sanitize_paper_and_batch_job_summary_and_agent_loop() {
         "paper_id": "p1",
         "title": "Demo",
         "added_by_user_ids": ["u1", "u2"],
+        "reference_parent_by_user": {"u2": "seed"},
+        "reference_parent_id": "",
     });
+    let other = sanitize_paper_for_user(paper.clone(), "u1");
+    assert_eq!(other["reference_parent_id"], json!(""));
+    assert!(other.get("reference_parent_by_user").is_none());
     let san = sanitize_paper_for_user(paper, "u2");
+    assert_eq!(san["reference_parent_id"], json!("seed"));
+    // Sanitizing an already sanitized paper keeps the mark.
+    let san = sanitize_paper_for_user(san, "u2");
+    assert_eq!(san["reference_parent_id"], json!("seed"));
     assert_eq!(san["added_by_me"], json!(true));
     assert_eq!(san["added_by_user_ids"], json!([]));
 
@@ -910,3 +919,16 @@ async fn queues_overview_includes_dedicated_reference_crawl_queue() {
     );
 }
 
+
+#[test]
+fn freshly_read_paper_facts_replace_cached_ones() {
+    let cached = [
+        json!({"fact_id": "a", "v": 1}),
+        json!({"fact_id": "b", "v": 1}),
+    ];
+    let merged = paper_qa_bff::fact_share::merge_facts(vec![json!({"fact_id": "a", "v": 2})], &cached);
+    assert_eq!(
+        merged,
+        vec![json!({"fact_id": "a", "v": 2}), json!({"fact_id": "b", "v": 1})]
+    );
+}

@@ -1152,6 +1152,9 @@ def process_record(
     if job_id:
         payload["job_id"] = job_id
         payload["metadata"] = {"job_id": job_id}
+        parent_paper_id = str(body.get("parent_paper_id") or "").strip()
+        if job_type == "reference_crawl" and parent_paper_id:
+            payload["metadata"]["reference_parent_id"] = parent_paper_id
     session_id = _safe_session_id("batch", job_id or "single", item_id or str(index))
 
     try:

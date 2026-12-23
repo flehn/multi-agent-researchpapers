@@ -21,6 +21,7 @@ import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +138,28 @@ def _strip_internal_query_injections(query: str) -> str:
                 if end_bracket != -1 and after[end_bracket + 1 :].strip():
                     cleaned = after[end_bracket + 1 :].strip()
     return cleaned.strip() or query
+
+
+# Paper whose references are being added while a crawl task runs; empty for direct additions.
+REFERENCE_PARENT_ID: ContextVar[str] = ContextVar("reference_parent_id", default="")
+
+
+def with_owner(meta: PaperMetadata, user_id: str) -> PaperMetadata:
+    """Return ``meta`` owned by ``user_id``, or ``meta`` itself when nothing changes."""
+    parent_id = REFERENCE_PARENT_ID.get()
+    parents = dict(meta.reference_parent_by_user)
+    owners = list(meta.added_by_user_ids)
+    if user_id not in owners:
+        owners.append(user_id)
+        if parent_id and parent_id != meta.paper_id:
+            parents[user_id] = parent_id
+    elif not parent_id:
+        parents.pop(user_id, None)
+    if owners == meta.added_by_user_ids and parents == meta.reference_parent_by_user:
+        return meta
+    return meta.model_copy(
+        update={"added_by_user_ids": owners, "reference_parent_by_user": parents}
+    )
 
 
 def normalize_doi(raw: str | None) -> str:
@@ -2313,14 +2336,20 @@ class DynamoDBPaperStore(PaperStore):
         paper_id: str,
         user_id: str | None,
     ) -> PaperMetadata | None:
-        """Record an additional uploader on an existing paper without re-uploading or re-embedding."""
+        """Record an additional uploader on an existing paper without re-uploading or re-embedding.
+
+        During a reference crawl (``REFERENCE_PARENT_ID`` set) a new owner is marked as coming from
+        that paper's references. Adding the paper directly later removes the mark.
+        """
         meta = await self.aget_meta(paper_id)
         if meta is None:
             return None
         uid = (user_id or "").strip()
-        if uid and uid not in meta.added_by_user_ids:
-            updated_owners = [*meta.added_by_user_ids, uid]
-            meta = meta.model_copy(update={"added_by_user_ids": updated_owners})
+        if not uid:
+            return meta
+        updated = with_owner(meta, uid)
+        if updated is not meta:
+            meta = updated
             await self.catalog_storage.write(
                 self._meta_key(paper_id),
                 meta.model_dump_json().encode("utf-8"),

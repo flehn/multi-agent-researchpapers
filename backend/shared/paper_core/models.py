@@ -440,6 +440,12 @@ class PaperMetadata(BaseModel):
     tenant_id: str = "default"
     added_by_user_ids: list[str] = Field(default_factory=list)
     added_by_me: bool = False
+    # user id -> paper whose references brought this paper in (never sent to clients).
+    reference_parent_by_user: dict[str, str] = Field(default_factory=dict)
+    # Computed per user from the map above; empty when the user added the paper directly.
+    reference_parent_id: str = ""
+    # References found in the text; None for papers stored before this was counted.
+    reference_count: int | None = None
     status: Literal["parsed", "processed", "failed"] = "parsed"
     analysis: PaperAnalysis | None = None
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
@@ -456,6 +462,8 @@ def sanitize_paper_for_user(paper: PaperMetadata, user_id: str | None) -> PaperM
         update={
             "added_by_me": is_mine,
             "added_by_user_ids": [],
+            "reference_parent_id": paper.reference_parent_by_user.get(uid, "") if uid else "",
+            "reference_parent_by_user": {},
         }
     )
 

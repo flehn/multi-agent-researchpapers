@@ -729,6 +729,7 @@ def create_app(
                 notes=payload.prompt or "",
                 user_id=user_id,
                 job_id=job_id,
+                reference_parent_id=str(payload.metadata.get("reference_parent_id") or ""),
                 http_client=http_client,
             )
             return InvocationResponse(

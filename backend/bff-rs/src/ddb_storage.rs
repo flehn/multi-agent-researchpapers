@@ -636,6 +636,10 @@ pub fn sanitize_paper_for_user(mut paper: Value, user_id: &str) -> Value {
                 .unwrap_or(false);
         obj.insert("added_by_me".to_string(), Value::Bool(added_by_me));
         obj.insert("added_by_user_ids".to_string(), Value::Array(Vec::new()));
+        let parents = obj.remove("reference_parent_by_user");
+        if let Some(parent) = parents.as_ref().and_then(|v| v.get(user_id)) {
+            obj.insert("reference_parent_id".to_string(), parent.clone());
+        }
     }
     paper
 }
@@ -841,6 +845,40 @@ impl SessionsClient {
     }
 
     // ---------- Facts ----------
+
+    /// Every stored fact of one paper, including rejected ones, read directly from the table index.
+    pub async fn list_facts_for_paper(&self, paper_id: &str) -> ApiResult<Vec<Value>> {
+        if self.table_name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut facts = Vec::new();
+        let mut eks = None;
+        loop {
+            let out = self
+                .ddb
+                .query()
+                .table_name(&self.table_name)
+                .index_name("GSI1")
+                .key_condition_expression("GSI1PK = :pk")
+                .expression_attribute_values(":pk", AttributeValue::S(format!("PAPER_FACT#{paper_id}")))
+                .set_exclusive_start_key(eks)
+                .send()
+                .await
+                .map_err(|e| ApiError::internal(format!("DynamoDB list paper facts failed: {e}")))?;
+            facts.extend(
+                out.items
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|row| row.get("payload")?.as_s().ok())
+                    .filter_map(|raw| serde_json::from_str::<Value>(raw).ok()),
+            );
+            eks = out.last_evaluated_key;
+            if eks.is_none() {
+                break;
+            }
+        }
+        Ok(facts)
+    }
 
     pub async fn list_all_facts(&self) -> ApiResult<Vec<Value>> {
         if self.table_name.is_empty() {
