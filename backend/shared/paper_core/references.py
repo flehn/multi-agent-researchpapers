@@ -45,9 +45,11 @@ _ENTRY_END_RE = re.compile(
     r"|(?:https?://|doi)\S+$",
     re.IGNORECASE,
 )
-# "Firstname [M.] Surname," or "Firstname Surname and ..."
+# "Firstname [M.] Surname," or "Firstname Surname and ..." or "F. M. van Surname,"
 _FULL_NAME_START_RE = re.compile(
-    r"^[A-Z][\w'\u2019-]+(?:\s+[A-Z][\w'\u2019.-]*){1,3}(?:,|\.|\s+and\s)"
+    r"^(?:[A-Z][\w'\u2019-]+(?:\s+[A-Z][\w'\u2019.-]*){1,3}"
+    r"|(?:[A-Z]\.[\s-]*){1,4}(?:[a-z]{2,3}\s+){0,2}[^\W\d_][\w'\u2019\u00b4-]+(?:\s+[A-Z][\w'\u2019-]+)?)"
+    r"(?:,|\.|\s+and\s)"
 )
 
 # Text up to the end of the first sentence after "(2018)" or "(2018, May)".
@@ -152,6 +154,10 @@ def _looks_like_author_only_fragment(text: str) -> bool:
 
     # Trailing dangling connector like "... and" or truncated name after "and"
     if words[-1].lower().rstrip(".,;:") in _DANGLING_TAIL_WORDS:
+        return True
+
+    # Cut inside a name list: "Zagoruyko and N" or "Van Den Driessche, J"
+    if re.search(r"(?:,|\band)\s+(?:[A-Z]\.\s*)*[A-Z]$", cleaned):
         return True
 
     # Count commas and check capitalization ratio: author lists have commas + "and" + almost all

@@ -60,3 +60,23 @@ Pierre Baldi and Kurt Hornik. Neural networks and principal component analysis, 
 )
 def test_each_reference_is_one_candidate(entries: str) -> None:
     assert extract_reference_candidates(f"Body text.\n\nReferences\n{entries}").total_detected == 3
+
+
+def test_initials_before_surnames_start_new_entries() -> None:
+    section = """# Paper
+
+## References
+
+D. Amodei, S. Ananthanarayanan, R. Anubhai, J. Bai, E. Battenberg, C. Case, J. Casper, Q. Cheng,
+G. Chen, et al. Deep speech 2: End-to-end speech recognition in English. In ICML, 2016.
+P. Bartlett, D. J. Foster, and M. Telgarsky. Spectrally-normalized margin bounds for networks. NIPS,
+2017.
+A. van den Oord, Y. Li, and O. Vinyals. Representation learning with predictive coding. 2018.
+S. Zagoruyko and N. Komodakis. Wide residual networks for image tasks. BMVC, 2016.
+"""
+    assert [c.title for c in extract_reference_candidates(section).candidates] == [
+        "Deep speech 2: End-to-end speech recognition in English",
+        "Spectrally-normalized margin bounds for networks",
+        "Representation learning with predictive coding",
+        "Wide residual networks for image tasks",
+    ]
