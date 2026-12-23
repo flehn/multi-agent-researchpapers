@@ -967,4 +967,5 @@ fn workspace_groups_papers_by_topic_and_respects_the_users_choice() {
         .map(|f| f["fact_id"].as_str().unwrap()).collect();
     assert_eq!(ids, ["f1", "f2", "f3", "f5"]);
     assert_eq!(out["facts"][0]["title"], json!("Why?"));
+    assert_eq!(out["facts"][3]["paper_id"], json!("own"));
 }

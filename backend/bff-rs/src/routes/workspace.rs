@@ -74,15 +74,16 @@ pub fn build_workspace(
         if ids.contains(paper_id) {
             *topics.entry(paper_id).or_default().entry(topic).or_default() += 1;
         }
-        let supports_mine = fact
-            .get("supporting_paper_ids")
-            .and_then(Value::as_array)
-            .is_some_and(|s| s.iter().filter_map(Value::as_str).any(|id| ids.contains(id)));
-        if ids.contains(paper_id) || supports_mine {
+        // A combined fact may be led by a foreign paper; list it under the user's supporting one.
+        let supporting = fact.get("supporting_paper_ids").and_then(Value::as_array);
+        let own_paper = std::iter::once(paper_id)
+            .chain(supporting.into_iter().flatten().filter_map(Value::as_str))
+            .find(|id| ids.contains(*id));
+        if let Some(own_paper) = own_paper {
             let question = text(fact, "intro_question");
             rows.push(json!({
                 "fact_id": text(fact, "fact_id"),
-                "paper_id": paper_id,
+                "paper_id": own_paper,
                 "title": if question.is_empty() { text(fact, "claim_text") } else { question },
                 "topic": topic,
             }));

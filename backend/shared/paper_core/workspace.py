@@ -132,11 +132,13 @@ def build_workspace(
         topic = fact.domains[0] if fact.domains else "other"
         if fact.paper_id in ids:
             topics[fact.paper_id][topic] += 1
-        if fact.paper_id in ids or ids.intersection(fact.supporting_paper_ids):
+        # A combined fact may be led by a foreign paper; list it under the user's supporting one.
+        own_paper = next((i for i in (fact.paper_id, *fact.supporting_paper_ids) if i in ids), None)
+        if own_paper:
             rows.append(
                 {
                     "fact_id": fact.fact_id,
-                    "paper_id": fact.paper_id,
+                    "paper_id": own_paper,
                     "title": fact.intro_question.strip() or fact.claim_text,
                     "topic": topic,
                 }
