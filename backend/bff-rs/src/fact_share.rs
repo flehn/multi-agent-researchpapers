@@ -230,6 +230,26 @@ fn paper_role_rank(role: &str) -> u8 {
     }
 }
 
+/// Freshly read facts of one paper followed by the cached facts they do not replace.
+pub fn merge_facts(fresh: Vec<Value>, cached: &[Value]) -> Vec<Value> {
+    let fresh_ids: HashSet<String> = fresh
+        .iter()
+        .filter_map(|f| f.get("fact_id")?.as_str().map(str::to_string))
+        .collect();
+    let mut merged = fresh;
+    merged.extend(
+        cached
+            .iter()
+            .filter(|f| {
+                f.get("fact_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| !fresh_ids.contains(id))
+            })
+            .cloned(),
+    );
+    merged
+}
+
 pub fn list_related_facts_for_paper(
     paper_id: &str,
     all_facts: &[Value],

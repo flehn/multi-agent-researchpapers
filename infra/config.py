@@ -42,7 +42,7 @@ class PlatformConfig:
     enable_agentcore_gateway: bool = False
     enable_async_ingestion: bool = False
     async_ingestion_max_concurrency: int = 3
-    auto_crawl_references: bool = True
+    auto_crawl_references: bool = False
     crawl_max_depth: int = 1
     crawl_max_papers: int = 200
     crawl_max_refs_per_paper: int = 200
@@ -175,7 +175,7 @@ class PlatformConfig:
                 2, min(50, int(scope.node.try_get_context("async_ingestion_max_concurrency") or 3))
             ),
             auto_crawl_references=_as_bool(
-                scope.node.try_get_context("auto_crawl_references"), True
+                scope.node.try_get_context("auto_crawl_references"), False
             ),
             crawl_max_depth=max(
                 1, min(6, int(scope.node.try_get_context("crawl_max_depth") or 1))

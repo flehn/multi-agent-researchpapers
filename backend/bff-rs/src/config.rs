@@ -192,7 +192,7 @@ impl BffConfig {
             reference_crawl_queue_url: env_str("REFERENCE_CRAWL_QUEUE_URL", ""),
             async_ingestion_max_concurrency: env_usize("ASYNC_INGESTION_MAX_CONCURRENCY", 3),
             crawl_worker_max_concurrency: env_usize("CRAWL_WORKER_MAX_CONCURRENCY", 2).clamp(2, 50),
-            auto_crawl_references: env_bool("AUTO_CRAWL_REFERENCES", true),
+            auto_crawl_references: env_bool("AUTO_CRAWL_REFERENCES", false),
             crawl_max_depth: env_i64("CRAWL_MAX_DEPTH", 1).clamp(1, 6),
             crawl_max_papers: env_i64("CRAWL_MAX_PAPERS", 200).clamp(1, 500),
             crawl_max_refs_per_paper: env_i64("CRAWL_MAX_REFS_PER_PAPER", 200).clamp(1, 500),

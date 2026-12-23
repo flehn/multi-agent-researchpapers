@@ -467,7 +467,7 @@ def create_app(
     enable_auto_crawl = (
         auto_crawl_references
         if auto_crawl_references is not None
-        else os.getenv("AUTO_CRAWL_REFERENCES", "true").lower() == "true"
+        else os.getenv("AUTO_CRAWL_REFERENCES", "false").lower() == "true"
     )
     default_crawl_max_depth = max(1, min(int(os.getenv("CRAWL_MAX_DEPTH", "1")), 6))
     default_crawl_max_papers = max(1, min(int(os.getenv("CRAWL_MAX_PAPERS", "200")), 500))
@@ -2913,15 +2913,26 @@ def create_app(
         response: Response,
         limit: int = 50,
         refresh: bool = False,
+        live: bool = False,
         authorization: str | None = Header(default=None),
         x_origin_verify: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        """Return verified facts associated with a paper (primary, supporting, or contradicting)."""
+        """Return verified facts associated with a paper (primary, supporting, or contradicting).
+
+        ``live`` (signed-in users) also reads the paper's own stored facts, bypassing the feed cache.
+        ``stored_fact_count`` then includes rejected facts: above zero means extraction has finished.
+        """
         cleaned = (paper_id or "").strip()
         if not cleaned or len(cleaned) > 128:
             raise HTTPException(status_code=400, detail="Invalid paper_id.")
         user = _authenticate_optional(authorization, x_origin_verify)
         _, all_facts, _ = await _aget_feed_snapshot(force_refresh=refresh)
+        stored_fact_count: int | None = None
+        if live and user is not None:
+            stored = await asyncio.to_thread(facts.list_facts_for_paper, cleaned)
+            stored_fact_count = len(stored)
+            stored_ids = {fact.fact_id for fact in stored}
+            all_facts = [*stored, *(f for f in all_facts if f.fact_id not in stored_ids)]
         profile = interests.get_profile(user.user_id) if user is not None else None
         response.headers["Cache-Control"] = (
             "private, no-store"
@@ -2933,6 +2944,7 @@ def create_app(
             "paper_id": cleaned,
             "total": len(items),
             "items": items,
+            "stored_fact_count": stored_fact_count,
         }
 
     @app.get("/api/feed/{fact_id}/og-image.png")

@@ -342,7 +342,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
     assert "SEARCH_ENGINE_URL" in bff_env
     assert bff_env["SEARCH_ENGINE_API_KEY_SECRET_ARN"] == "prod_qdrant_api_key_research_papers"
     assert bff_env["BATCH_WORKER_LOG_GROUP_NAME"] == "/aws/lambda/paper-qa-prod-batch-ingestion-worker"
-    assert bff_env["AUTO_CRAWL_REFERENCES"] == "true"
+    assert bff_env["AUTO_CRAWL_REFERENCES"] == "false"
     assert bff_env["CRAWL_MAX_DEPTH"] == "1"
     assert bff_env["CRAWL_MAX_PAPERS"] == "200"
     assert bff_env["CRAWL_MAX_REFS_PER_PAPER"] == "200"

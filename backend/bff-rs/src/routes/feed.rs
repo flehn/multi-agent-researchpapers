@@ -227,6 +227,9 @@ pub struct PaperFactsQuery {
     pub limit: usize,
     #[serde(default)]
     pub refresh: bool,
+    /// Signed-in users only: also read the paper's own stored facts, bypassing the feed cache.
+    #[serde(default)]
+    pub live: bool,
 }
 
 fn default_paper_facts_limit() -> usize {
@@ -254,9 +257,18 @@ pub async fn get_paper_facts(
     } else {
         ("public, max-age=15, stale-while-revalidate=60", None)
     };
+    // Includes rejected facts, so a count above zero means that extraction has finished.
+    let mut stored_fact_count = None;
+    let live_facts = if query.live && user.is_some() {
+        let stored = state.sessions.list_facts_for_paper(cleaned).await?;
+        stored_fact_count = Some(stored.len());
+        Some(crate::fact_share::merge_facts(stored, &snap.facts))
+    } else {
+        None
+    };
     let items = crate::fact_share::list_related_facts_for_paper(
         cleaned,
-        &snap.facts,
+        live_facts.as_deref().unwrap_or(&snap.facts),
         profile.as_ref(),
         query.limit,
     );
@@ -264,6 +276,7 @@ pub async fn get_paper_facts(
         "paper_id": cleaned,
         "total": items.len(),
         "items": items,
+        "stored_fact_count": stored_fact_count,
     });
     Ok((
         StatusCode::OK,

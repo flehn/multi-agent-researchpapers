@@ -333,7 +333,7 @@ pub async fn build_message_queues_overview(
             display_name: "Crawl Paper References".into(),
             description: "Extracts cited papers from a newly ingested seed paper using reference_crawler_agent, filters out papers already in the shared library, atomically deduplicates against BATCHJOB_DEDUP#<job_id>, reserves active_count budget slots, persists ITEM# rows, and fans out staggered acquire_paper messages onto this dedicated crawl queue. Unlimited crawl jobs can be queued without skipping.".into(),
             producers: vec![
-                "Edge BFF (auto-crawl after paper upload/link, or manual /papers/{id}/crawl-references)".into(),
+                "Edge BFF (/papers/{id}/crawl-references, started by the user)".into(),
                 "Batch Ingestion Worker Lambda (next hop after acquire_paper saves a paper at depth < max_depth)".into(),
             ],
             consumer: worker_name.clone(),
@@ -442,7 +442,7 @@ pub async fn build_message_queues_overview(
             configured_max_receive_count: Some(3),
             dlq_id: Some("ingestion_dlq".into()),
             producers: vec![
-                "Edge BFF (auto-crawl & manual /papers/{id}/crawl-references)".into(),
+                "Edge BFF (/papers/{id}/crawl-references, started by the user)".into(),
                 worker_name.clone(),
             ],
             consumers: vec![worker_name],
