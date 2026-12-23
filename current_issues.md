@@ -168,7 +168,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Status:** open
 - **Area:** agent
 - **Found:** 2026-12-22 (commit `f206743`)
-- **Symptoms & evidence:** `test_image_agent.py::test_orchestrator_invoke_and_stream_extend_deadline_for_image_iterations` failed once with "Timed out after 0.2s" while three pytest processes ran in parallel. It passed 5 of 5 times alone, and in CI.
+- **Symptoms & evidence:** `test_image_agent.py::test_orchestrator_invoke_and_stream_extend_deadline_for_image_iterations` failed once with "Timed out after 0.2s" while three pytest processes ran in parallel. It passed 5 of 5 times alone, and in CI. One cause is fixed: a 0.5 s garbage collection inside the test (measured 2026-12-23), so it now runs without collection. A busy machine can still break the 0.25 s and 0.35 s deadlines.
 - **Next steps / hypotheses:** Make the test use a controlled clock or a less tight deadline.
 
 ### ISS-20261222-claim-check-truncated — Claim check rejects correct facts from later pages
