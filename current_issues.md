@@ -85,6 +85,15 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Next steps:** Add an everyday question, a short background and a plain finding above the exact claim, check the plain finding against the paper too, and limit cards per paper in a row.
 - **Update 2026-12-22:** Deployed (`ea7ced5`): `fact_intro.py` writes a question, background and plain finding, and the decision model checks them against the paper (`fact_intro_check.py`). Final test on 29 unused papers with `google/gemini-4-neon` as judge: 119 of 135 published facts got an opening and 5 of the 119 were judged wrong. The limit on cards per paper in a row is not built.
 
+### ISS-20261223-fact-openings-oversimplified — Fact card openings hide what was studied
+
+- **Severity:** P2
+- **Status:** in progress (fix on branch `claude/dazzling-hamilton-bvc6j7`, not deployed)
+- **Area:** facts
+- **Found:** 2026-12-23, owner feedback plus all 17 openings among 100 feed cards
+- **Symptoms & evidence:** Openings call vision models, language models and agents "AI program" and rename terms: "shared learning part" for adapter (`7fbc9da67e4d43`), "seeking, offering and content signals" for query, key and value (`bdcec55972dc4c`), "sampled photo changes" for perturbation steps (`848933b831ba41`). The prompt asked for this ("left school at 16", no method names) and the check only flagged technical words, never the opposite.
+- **Next steps:** The branch keeps field terms and explains them, and adds an `oversimplified` check. No model was run, at the owner's request: the cutoffs of `jargon` and `oversimplified` (0.5) are untuned and the output of the new prompt is unseen. After the deploy, read the first new cards and `flag_counts` in the `FactIntros` trace. Stored openings are unchanged and need rewriting to benefit.
+
 ### ISS-20261222-wrong-source-doi — Some facts link to a different paper
 
 - **Severity:** P2

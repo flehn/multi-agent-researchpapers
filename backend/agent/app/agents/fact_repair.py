@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from paper_core.card_text import NO_DASHES_RULE
+from paper_core.card_text import NO_DASHES_RULE, TERMS_RULE
 from paper_core.feed import STUDY_DESIGN_DEFINITIONS, STUDY_DESIGN_LABELS, PaperFact
 
 from app.agents.fact_intro_check import (
@@ -58,7 +58,7 @@ Look up the passage behind each fact and check every objection against the paper
 - If the objection is right, correct the fact. Change only what the objection is about and keep everything else word for word.
 - If the paper shows that the objection is mistaken, return the fact unchanged.
 - If a fact combines several papers, keep a result from every one of them. Never solve an objection by dropping a paper.
-- Write full, plain sentences for readers without a background in the field, never notes. Explain unusual terms in a few words.
+- Write full, plain sentences, never notes. {TERMS_RULE}
 - Never make a fact vaguer to avoid an objection. State exactly what was tested, on whom or what, and compared with what.
 
 Fields:

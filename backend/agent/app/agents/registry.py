@@ -808,7 +808,7 @@ def build_agents_overview(
                     if settings.enable_fact_intros and settings.enable_decision_model
                     else "ENABLE_FACT_INTROS=false or ENABLE_DECISION_MODEL=false"
                 ),
-                description=f"Writes the plain opening of each card and checks it against the paper with {settings.gemini_decision_model_id}.",
+                description=f"Writes the opening of each card, which names the topic with the terms of its field and explains them, and checks it against the paper with {settings.gemini_decision_model_id}.",
                 source="app.agents.fact_intro.add_checked_intros",
             ),
             AgentToolSpec(

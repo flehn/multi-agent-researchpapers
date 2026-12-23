@@ -4,7 +4,7 @@ The decision model returns probabilities, not explanations. It therefore gets ma
 per card, and the answers that stand out are turned into concrete feedback for the writer.
 
 The cutoffs were tuned for ``gemini-decision-2`` on 167 unchecked openings from 40 papers that a
-stronger model had judged. They do not transfer to another decision model, so no fallback model is
+stronger model had judged, except where noted. They do not transfer to another decision model, so no fallback model is
 used here. Asking about several cards in one request was clearly less accurate than one per card.
 """
 
@@ -118,11 +118,12 @@ OPENING_QUESTIONS: dict[str, CheckQuestion] = {
         "The background gives away the result.",
     ),
     "jargon": CheckQuestion(
-        "Do the QUESTION, BACKGROUND or PLAIN ANSWER contain a word or name that an adult who left school at 16 would not understand and that is not explained there?",
-        "There is at least one unexplained technical word, abbreviation, model name or test name.",
-        "Every word is everyday language or is explained in the text.",
-        0.03,
-        "Too technical: at least one word is not everyday language. Replace or explain it.",
+        "Would a curious adult from outside the field lose the thread of the QUESTION, BACKGROUND or PLAIN ANSWER because of a technical term that is not explained there?",
+        "A term, abbreviation or name that is needed to follow the text is used without saying what it is.",
+        "Technical terms are explained where they are used or in the BACKGROUND, or the text can be followed without knowing them.",
+        # Not tuned: "more likely than not".
+        0.5,
+        "Too technical: a term is used without saying what it is. Keep its name and explain it in a few words.",
     ),
 }
 
@@ -132,9 +133,9 @@ WORDING_QUESTIONS: dict[str, CheckQuestion] = {
     "unclear_question": CheckQuestion(
         'Would a reader who sees nothing but the QUESTION have to ask "which one?" or "what is this about?"',
         "The subject is missing or only pointed to.",
-        "The subject is named in everyday words.",
+        "The subject is named.",
         0.75,
-        "The question does not make sense by itself. Name its subject in everyday words.",
+        "The question does not make sense by itself. Name its subject.",
     ),
     "vague": CheckQuestion(
         "Does the BACKGROUND or PLAIN ANSWER use an empty phrase where the reader needs to know what is meant?",
@@ -142,6 +143,14 @@ WORDING_QUESTIONS: dict[str, CheckQuestion] = {
         "Everything is described concretely enough to picture it.",
         0.14,
         'Too vague: a phrase such as "some text" or "certain tests" says nothing. Say what kind it is.',
+    ),
+    "oversimplified": CheckQuestion(
+        "Would someone who works in the field be unable to tell from the QUESTION, BACKGROUND and PLAIN ANSWER which kind of model, method, body part, treatment or measure the EXACT CLAIM is about?",
+        'The usual name was swapped for a loose everyday phrase, for example "AI program" for a vision model or "shared learning part" for an adapter.',
+        "The main things studied carry the name the field uses, even if model sizes, test names or settings are left out.",
+        # Not tuned: "more likely than not".
+        0.5,
+        "Oversimplified: people from the field cannot tell what is meant. Use the usual name from the exact claim and explain it in a few words.",
     ),
 }
 _WORDING = {"jargon", *WORDING_QUESTIONS}

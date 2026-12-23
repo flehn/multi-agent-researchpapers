@@ -28,7 +28,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
-from paper_core.card_text import NO_DASHES_RULE
+from paper_core.card_text import NO_DASHES_RULE, TERMS_RULE
 from paper_core.feed import (
     STUDY_DESIGN_DEFINITIONS,
     STUDY_DESIGN_LABELS,
@@ -544,7 +544,8 @@ def _validate_and_ground_evidence_quote(
 
 FACT_EXTRACTION_SYSTEM_PROMPT = (
     "You are a gifted, accurate science communicator turning research papers into crystal-clear, "
-    "engaging, standalone knowledge cards for curious readers who have ZERO background in the paper's field.\n\n"
+    "engaging, standalone knowledge cards for curious readers without a background in the paper's field. People who work in the field read "
+    "the same cards and must recognise what was studied.\n\n"
     "Writing Style Rules:\n"
     "- Extract 2 to 5 distinct, high-value MAIN empirical findings from across the entire paper "
     "(Results, Tables, Discussion, and Limitations)—do NOT repeat the same abstract sentence "
@@ -556,6 +557,7 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "AND briefly clarify unfamiliar acronyms or benchmarks in everyday words (e.g., 'LoRA, a lightweight "
     "fine-tuning method, cut GPU memory by 3x...' or 'post-meal blood sugar spikes' instead of bare "
     "'postprandial glycemic excursion').\n"
+    f"- **Exact names, explained** (all texts of the card): {TERMS_RULE}\n"
     "- **NEVER use dangling references or study-centric filler**: Ban openers or phrasing like "
     "'The same approach...', 'This method...', 'This paper...', 'The authors evaluated...', 'They found...', "
     "'It also...', 'X also beat...', or vague 'on the test questions' without naming the test.\n"
@@ -669,7 +671,8 @@ CROSS_PAPER_SYNTHESIS_SYSTEM_PROMPT = (
     "- Combine only independent evidence. A paper that merely cites the other paper's result is not a "
     "second study.\n"
     "- Return at most 3 combined facts.\n\n"
-    "Style & Structure for each combined fact (written for readers with ZERO prior background):\n"
+    "Style & Structure for each combined fact (written for newcomers and for people who work in the field):\n"
+    f"- {TERMS_RULE}\n"
     "- Write `claim_text` as an insight-first, standalone plain-English takeaway (1–2 crisp sentences, "
     "<= 500 characters total so it never truncates) explicitly summarizing what the contributing papers found, "
     "clarifying unfamiliar acronyms inline, never starting with dangling pronouns/connectors ('This approach...', "

@@ -58,7 +58,7 @@ class _Models:
             self.worded += 1
         else:
             self.checked += 1
-        inaccurate = bool(failed - {"jargon", "vague", "unclear_question"})
+        inaccurate = bool(failed - {"jargon", "vague", "unclear_question", "oversimplified"})
         answers: dict[str, Any] = {
             key: {"noul": 0.95 if key in failed else 0.02} for key in questions
         }
@@ -142,6 +142,7 @@ async def test_failed_questions_become_feedback_and_a_bad_opening_is_never_saved
     [
         ("jargon", "Too technical"),
         ("vague", "Too vague"),
+        ("oversimplified", "Use the usual name from the exact claim"),
         ("unclear_question", "does not make sense by itself"),
     ],
 )
@@ -163,6 +164,36 @@ async def test_question_must_not_point_at_something_unnamed() -> None:
     fact, models = await _run([pointing, GOOD], [set()])
     assert fact.intro_question == GOOD["question"]
     assert "Name it." in models.writer_prompts[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        ("question", "How well does an AI program learn new picture types?"),
+        ("background", "AI programs often forget what they learned first."),
+        ("finding", "The AI coding program solved more tasks."),
+    ],
+)
+async def test_empty_name_for_a_model_is_sent_back(key: str, text: str) -> None:
+    fact, models = await _run([{**GOOD, key: text}, GOOD], [set()])
+    assert fact.simple_finding == GOOD["finding"]
+    assert f"The {key} says" in models.writer_prompts[1]
+    assert "Say what kind it is" in models.writer_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_field_terms_that_are_explained_pass() -> None:
+    """The wording of a card people from the field and newcomers can both follow."""
+    explained = {
+        "question": "Can a vision model keep learning new image categories by reusing one adapter?",
+        "background": "Vision models tend to forget old categories when they learn new ones. "
+        "An adapter is a small trainable module added to a model whose own weights stay frozen.",
+        "finding": "On six image benchmarks, the method with one shared adapter had higher average "
+        "and final accuracy than every method it was compared with.",
+    }
+    fact, models = await _run([explained], [set()])
+    assert fact.intro_question == explained["question"] and len(models.writer_prompts) == 1
 
 
 @pytest.mark.asyncio
