@@ -1,6 +1,7 @@
 import { factIntro } from "../lib/factIntro";
 import { FactByline, FactCaveat, FactMore, FactPapers } from "./FactCardParts";
 import { FactIntroBody } from "./FactIntro";
+import { FeedTopics } from "./FeedTopics";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BackfillFactsResult,
@@ -354,6 +355,7 @@ export function FeedPage({
   const [addedChallengerUrls, setAddedChallengerUrls] = useState<Record<string, string>>({});
 
   const loadSeqRef = useRef(0);
+  const pageRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (isGuest && savedOnly) setSavedOnly(false);
@@ -626,6 +628,8 @@ export function FeedPage({
     if (domain === next) return;
     setDomain(next);
     setFeed(null);
+    // The topics stay in view while scrolling; a new list starts at its top.
+    pageRef.current?.scrollTo({ top: 0 });
   };
 
   const trimmedFactQuery = factQuery.trim();
@@ -648,7 +652,7 @@ export function FeedPage({
   ]);
 
   return (
-    <main className="simple-feed-page" aria-label="Research Feed">
+    <main ref={pageRef} className="simple-feed-page" aria-label="Research Feed">
       <div className="simple-feed-shell">
         <header className="simple-feed-header">
           <div className="simple-feed-title-row">
@@ -717,26 +721,7 @@ export function FeedPage({
             </div>
           </div>
 
-          <div className="feed-categories" role="group" aria-label="Filter by domain">
-            <button
-              key="all"
-              type="button"
-              aria-pressed={domain === null}
-              onClick={() => selectDomain(null)}
-            >
-              All
-            </button>
-            {availableDomains.map((dom) => (
-              <button
-                key={dom.slug}
-                type="button"
-                aria-pressed={domain === dom.slug}
-                onClick={() => selectDomain(dom.slug)}
-              >
-                {dom.label} ({dom.count})
-              </button>
-            ))}
-          </div>
+          <FeedTopics topics={availableDomains} selected={domain} onSelect={selectDomain} />
 
           <div className="simple-feed-search-row">
             <div className="paper-search-box simple-feed-search-box">

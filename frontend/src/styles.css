@@ -7621,43 +7621,6 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   flex-wrap: wrap;
 }
 
-.feed-categories {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-}
-
-.feed-categories button {
-  min-height: 38px;
-  padding: 0.45rem 0.9rem;
-  font: inherit;
-  font-size: 0.84rem;
-  font-weight: 600;
-  color: var(--muted);
-  border: 1px solid var(--border);
-  background: var(--panel);
-  border-radius: 999px;
-  cursor: pointer;
-}
-
-.feed-categories button:hover {
-  border-color: var(--border-strong);
-  color: var(--text);
-  background: var(--surface-soft);
-}
-
-.feed-categories button[aria-pressed="true"] {
-  color: #faf9f7;
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.feed-categories button[aria-pressed="true"]:hover {
-  color: #faf9f7;
-  border-color: var(--accent-hover);
-  background: var(--accent-hover);
-}
-
 .feed-card-byline {
   display: flex;
   align-items: baseline;
@@ -7678,14 +7641,6 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="r
   display: inline-flex;
   flex-wrap: wrap;
   gap: 0.2rem 0.9rem;
-}
-
-@media (max-width: 520px) {
-  .feed-categories button {
-    flex-grow: 1;
-    padding-inline: 0.45rem;
-    font-size: 0.76rem;
-  }
 }
 
 .simple-feed-search-row {

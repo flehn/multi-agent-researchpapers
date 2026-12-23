@@ -8,6 +8,7 @@ import "./auth-pages.css";
 import "./profile-page.css";
 import "./admin-panel.css";
 import "./my-papers.css";
+import "./feed-topics.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
