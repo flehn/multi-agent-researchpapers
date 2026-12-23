@@ -2185,6 +2185,17 @@ export async function getPaperFacts(
   });
 }
 
+/** Admins only. Queues a new extraction that overwrites the paper's stored facts. */
+export async function reextractPaperFacts(
+  paperId: string,
+  token: string | null
+): Promise<{ requested_at_ms: number }> {
+  return tracedFetch<{ requested_at_ms: number }>(
+    `/admin/papers/${encodeURIComponent(paperId)}/reextract-facts`,
+    { method: "POST", headers: authHeaders(token) }
+  );
+}
+
 export async function fetchPaperFileBlob(
   paperId: string,
   token: string | null
