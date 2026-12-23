@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod chats;
+pub mod fact_reextraction;
 pub mod feed;
 pub mod follow_ups;
 pub mod invocations;
@@ -208,6 +209,10 @@ fn api_routes() -> Router<AppState> {
             post(admin::grant_admin_by_email),
         )
         .route("/admin/queues", get(admin::get_admin_queues))
+        .route(
+            "/admin/papers/{paper_id}/reextract-facts",
+            post(fact_reextraction::reextract_paper_facts),
+        )
         .route(
             "/admin/traces/{trace_id}/loop",
             get(admin::get_admin_trace_agent_loop),

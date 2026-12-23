@@ -112,6 +112,7 @@ from app.agents.fact_extractor import (
     extract_and_verify_paper_facts,
     synthesize_cross_paper_facts,
 )
+from app.agents.fact_reextraction import already_replaced, restore_replaced_facts
 from app.agents.goal_loop import build_decision_goal_loop, build_goal_completion_summary
 from app.agents.image_agent import (
     IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS,
@@ -1303,14 +1304,16 @@ class AgentSystemFactory:
         user_id: str = "anonymous",
         parent_trace_id: str = "",
         trigger: str = "post_ingest",
+        requested_at_ms: int = 0,
         wm: SharedWorkingMemory | None = None,
     ) -> list[PaperFact]:
         """Extract 2-5 verified PaperFact cards for a stored paper and dispatch cross-paper synthesis."""
         if self.fact_store is None:
             return []
-        if not force:
+        existing: list[PaperFact] = []
+        if not force or requested_at_ms:
             existing = await asyncio.to_thread(self.fact_store.list_facts_for_paper, paper_id)
-            if existing:
+            if existing and (not force or already_replaced(existing, requested_at_ms)):
                 if wm is not None:
                     wm.record_trace(
                         "fact_extractor",
@@ -1394,7 +1397,11 @@ class AgentSystemFactory:
                                 source="paper",
                             )
 
-        if not facts:
+        # A replacement that offers nothing to show must not remove facts that can be shown.
+        nothing_to_show = bool(existing) and all(
+            f.verification_status == "rejected" for f in facts
+        )
+        if not facts or nothing_to_show:
             if wm is not None:
                 wm.record_trace(
                     "fact_extractor",
@@ -1415,6 +1422,14 @@ class AgentSystemFactory:
         if callable(index_fn):
             with contextlib.suppress(Exception):
                 await index_fn(paper_id, saved)
+        if existing:
+            restored = await asyncio.to_thread(
+                restore_replaced_facts, self.fact_store, paper_id, existing
+            )
+            if callable(index_fn):
+                for other_id, other_facts in restored.items():
+                    with contextlib.suppress(Exception):
+                        await index_fn(other_id, other_facts)
 
         if wm is not None:
             current_analysis = doc.metadata.analysis
@@ -1522,6 +1537,7 @@ class AgentSystemFactory:
         user_id: str = "anonymous",
         force: bool = False,
         job_id: str = "",
+        requested_at_ms: int = 0,
         http_client: httpx.AsyncClient | None = None,
         use_llm: bool = True,
     ) -> dict[str, Any]:
@@ -1538,6 +1554,7 @@ class AgentSystemFactory:
                 user_id=user_id,
                 parent_trace_id=trace_id,
                 trigger="extract_facts",
+                requested_at_ms=requested_at_ms,
                 wm=wm,
             )
             verified_cnt = sum(1 for f in extracted if f.verification_status == "verified")
