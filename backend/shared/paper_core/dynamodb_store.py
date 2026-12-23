@@ -1302,6 +1302,10 @@ class DynamoDBPaperStore(PaperStore):
         return f"doc/{paper_id}.json"
 
     @staticmethod
+    def _alias_key(paper_id: str) -> str:
+        return f"alias/{paper_id}"
+
+    @staticmethod
     def _raw_key(paper_id: str) -> str:
         return f"raw/{paper_id}"
 
@@ -2373,9 +2377,26 @@ class DynamoDBPaperStore(PaperStore):
             )
         return meta
 
+    async def _read_paper(self, key_of: Callable[[str], str], paper_id: str) -> bytes | None:
+        """Read a paper's record, or the one of the paper it was merged into."""
+        raw = await self.catalog_storage.read(key_of(paper_id))
+        if raw is None and (target := await self.catalog_storage.read(self._alias_key(paper_id))):
+            raw = await self.catalog_storage.read(key_of(target.decode("utf-8")))
+        return raw
+
+    async def aredirect_paper(self, extra: PaperMetadata, keep: PaperMetadata) -> None:
+        """Save ``keep`` and lead everything that finds ``extra`` to it, also after its deletion."""
+        await self.catalog_storage.write(
+            self._meta_key(keep.paper_id), keep.model_dump_json().encode("utf-8")
+        )
+        target = keep.paper_id.encode("utf-8")
+        for key in {*self._identity_keys(extra), *self._identity_keys(keep)}:
+            await self.catalog_storage.write(key, target)
+        await self.catalog_storage.write(self._alias_key(extra.paper_id), target)
+
     async def aget_meta(self, paper_id: str) -> PaperMetadata | None:
         """Read ONLY lightweight metadata JSON (avoids loading full pages/text)."""
-        raw = await self.catalog_storage.read(self._meta_key(paper_id))
+        raw = await self._read_paper(self._meta_key, paper_id)
         if raw is None:
             return None
         return PaperMetadata.model_validate_json(raw.decode("utf-8"))
@@ -2488,7 +2509,7 @@ class DynamoDBPaperStore(PaperStore):
         return self._library_mutation_version
 
     async def aget(self, paper_id: str) -> PaperDocument | None:
-        raw = await self.catalog_storage.read(self._doc_key(paper_id))
+        raw = await self._read_paper(self._doc_key, paper_id)
         if raw is None:
             return None
         return PaperDocument.model_validate_json(raw.decode("utf-8"))

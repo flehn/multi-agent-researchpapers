@@ -925,6 +925,43 @@ def _process_crawl_references_record(
         _send_sqs_messages(sqs_client, queue_url, msg_bodies, stagger_seconds=12)
 
 
+def _process_merge_papers_record(
+    body: dict[str, Any],
+    *,
+    agentcore_client: Any,
+    agent_runtime_arn: str,
+) -> None:
+    """Merge two stored copies of one paper. A second delivery finds the extra copy gone."""
+    keep_id = str(body["paper_id"])
+    extra_id = str(body["extra_paper_id"])
+    session_id = _safe_session_id("merge", keep_id, extra_id)
+    try:
+        response = agentcore_client.invoke_agent_runtime(
+            agentRuntimeArn=agent_runtime_arn,
+            runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="application/json",
+            payload=json.dumps(
+                {
+                    "action": "merge_papers",
+                    "paper_id": keep_id,
+                    "user_id": str(body.get("user_id") or "background"),
+                    "metadata": {"extra_paper_id": extra_id},
+                }
+            ).encode("utf-8"),
+        )
+        answer = json.loads(response["response"].read().decode("utf-8"))
+        logger.info(
+            "merge_papers keep=%s extra=%s result=%s", keep_id, extra_id, answer.get("response")
+        )
+    except Exception as exc:
+        logger.exception("merge_papers failed keep=%s extra=%s", keep_id, extra_id)
+        if _is_transient_exception(exc):
+            raise
+    finally:
+        _stop_agentcore_session(agentcore_client, agent_runtime_arn, session_id)
+
+
 def _process_cross_paper_synthesis_record(
     body: dict[str, Any],
     *,
@@ -1058,6 +1095,14 @@ def process_record(
 
     if task_type == "extract_facts":
         _process_extract_facts_record(
+            body,
+            agentcore_client=agentcore_client,
+            agent_runtime_arn=agent_runtime_arn,
+        )
+        return
+
+    if task_type == "merge_papers":
+        _process_merge_papers_record(
             body,
             agentcore_client=agentcore_client,
             agent_runtime_arn=agent_runtime_arn,

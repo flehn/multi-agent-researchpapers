@@ -609,6 +609,11 @@ async fn router_ping_auth_stealth_admin_and_rate_limit_401_feedback() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     let resp = post(reextract, admin_tok.clone(), "").await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let merge = "/api/admin/papers/p-1/merge/p-2";
+    let resp = post(merge, user_tok.clone(), "").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = post(merge, admin_tok.clone(), "").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
 
     let cfg_resp = app_na
         .clone()

@@ -186,6 +186,31 @@ INGESTION_QUEUE_EVENT_TYPES: list[QueueEventTypeSpec] = [
         },
     ),
     QueueEventTypeSpec(
+        task_type="merge_papers",
+        display_name="Merge Two Copies of a Paper",
+        description=(
+            "Moves owners, projects, My papers entries and combined facts from an extra copy of a "
+            "paper to the copy that stays, then deletes the extra copy. Old links lead to the kept "
+            "paper."
+        ),
+        producers=["Admin route POST /api/admin/papers/{id}/merge/{extra_id}"],
+        consumer="Batch Ingestion Worker Lambda (paper-qa-{env}-batch-ingestion-worker)",
+        target_agent="none (no model call)",
+        target_action="merge_papers",
+        idempotency="Every step can run again; once the extra copy is gone nothing happens.",
+        retry_policy=(
+            "Transient throttling/timeouts return batchItemFailures for SQS redelivery (max 3 receives "
+            "before DLQ)."
+        ),
+        chains_to=[],
+        payload_schema={
+            "task_type": '"merge_papers"',
+            "paper_id": "string (copy that stays)",
+            "extra_paper_id": "string (copy that is merged and deleted)",
+            "user_id": "string (Cognito sub)",
+        },
+    ),
+    QueueEventTypeSpec(
         task_type="cross_paper_synthesis",
         display_name="Cross-Paper Fact Synthesis",
         description=(

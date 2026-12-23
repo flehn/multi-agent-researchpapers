@@ -72,6 +72,7 @@ from paper_core.traces import (
 from pydantic import BaseModel, Field
 
 from app.agents.orchestrator import AgentSystemFactory
+from app.agents.paper_merge import merge_papers_action
 from app.busy_tracker import BusyTracker, BusyTrackingMiddleware
 from app.config import Settings
 from app.loop.follow_ups import FollowUp
@@ -94,6 +95,7 @@ class InvocationRequest(BaseModel):
         "ingest_s3",
         "acquire_paper",
         "extract_facts",
+        "merge_papers",
         "backfill_facts",
         "backfill_visuals",
         "cross_paper_synthesis",
@@ -713,6 +715,20 @@ def create_app(
                 session_id=session_id,
                 model_id=cfg.active_model_id,
                 metrics=dict(extract_res.get("metrics") or {}),
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+        if payload.action == "merge_papers":
+            return InvocationResponse(
+                response=await merge_papers_action(
+                    cfg,
+                    store,
+                    facts,
+                    keep_id=payload.paper_id or "",
+                    extra_id=str(payload.metadata.get("extra_paper_id") or ""),
+                ),
+                session_id=session_id,
+                model_id="",
                 timestamp_ms=int(time.time() * 1000),
             )
 
