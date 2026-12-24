@@ -77,6 +77,7 @@ class PlatformConfig:
     nemotron_embed_model: str = "nvidia/nemotron-3.5-embed-1b"
     nemotron_secret_name: str = "prod_openrouter_api_key_research_papers"
     nemotron_sagemaker_endpoint: str = ""
+    elsevier_secret_name: str = ""
 
     retrieval_mode: str = "hybrid"
     bm25_candidates: int = 20
@@ -301,6 +302,9 @@ class PlatformConfig:
             nemotron_sagemaker_endpoint=str(
                 scope.node.try_get_context("nemotron_sagemaker_endpoint") or ""
             ),
+            elsevier_secret_name=str(
+                scope.node.try_get_context("elsevier_secret_name") or ""
+            ).strip(),
             retrieval_mode=str(
                 scope.node.try_get_context("retrieval_mode") or "hybrid"
             ).lower(),

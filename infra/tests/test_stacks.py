@@ -118,6 +118,7 @@ def test_prod_stacks_synthesis_and_storage_wiring(prod_templates: dict[str, Temp
                     "SEARCH_ENGINE_COLLECTION": "paper_chunks",
                     "SEARCH_ENGINE_URL": Match.any_value(),
                     "SEARCH_ENGINE_API_KEY_SECRET_ARN": "prod_qdrant_api_key_research_papers",
+                    "ELSEVIER_API_KEY_SECRET_ARN": "prod_elsevier_api_key_research_papers",
                     "INGESTION_QUEUE_URL": Match.any_value(),
                     "ASYNC_FACT_EXTRACTION": "true",
                     "SANDBOX_BACKEND": "agentcore",

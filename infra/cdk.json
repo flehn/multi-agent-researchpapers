@@ -44,6 +44,7 @@
     "nemotron_embed_url": "https://openrouter.ai/api/v1/embeddings",
     "nemotron_embed_model": "nvidia/nemotron-3.5-embed-1b",
     "nemotron_secret_name": "prod_openrouter_api_key_research_papers",
+    "elsevier_secret_name": "prod_elsevier_api_key_research_papers",
     "retrieval_mode": "hybrid"
   }
 }

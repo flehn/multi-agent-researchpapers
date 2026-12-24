@@ -195,6 +195,14 @@ class AgentCoreStack(Stack):
             )
             self.search_engine_api_key_secret.grant_read(self.execution_role)
 
+        if config.elsevier_secret_name:
+            self.elsevier_api_key_secret = secretsmanager.Secret.from_secret_name_v2(
+                self,
+                "ElsevierApiKeySecret",
+                config.elsevier_secret_name,
+            )
+            self.elsevier_api_key_secret.grant_read(self.execution_role)
+
         if config.nemotron_sagemaker_endpoint:
             self.execution_role.add_to_policy(
                 iam.PolicyStatement(
@@ -286,6 +294,8 @@ class AgentCoreStack(Stack):
             runtime_env["NEMOTRON_API_KEY_SECRET_ARN"] = config.nemotron_secret_name
         if config.nemotron_sagemaker_endpoint:
             runtime_env["NEMOTRON_SAGEMAKER_ENDPOINT"] = config.nemotron_sagemaker_endpoint
+        if config.elsevier_secret_name:
+            runtime_env["ELSEVIER_API_KEY_SECRET_ARN"] = config.elsevier_secret_name
         if ingestion_queue is not None:
             ingestion_queue.grant_send_messages(self.execution_role)
             runtime_env["INGESTION_QUEUE_URL"] = ingestion_queue.queue_url
@@ -322,6 +332,8 @@ class AgentCoreStack(Stack):
             CfnOutput(
                 self, "SearchEngineApiKeySecretName", value=config.search_engine_secret_name
             )
+        if config.elsevier_secret_name:
+            CfnOutput(self, "ElsevierApiKeySecretName", value=config.elsevier_secret_name)
 
         self.memory: bedrockagentcore.CfnMemory | None = None
         if config.enable_agentcore_memory:
