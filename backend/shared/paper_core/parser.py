@@ -13,6 +13,18 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from paper_core.elsevier import (
+    build_elsevier_article_url,
+    extract_elsevier_xml,
+    extract_sciencedirect_pii,
+    fetch_elsevier_article,
+    get_elsevier_rate_limit_state,
+    is_elsevier_api_url,
+    is_elsevier_configured,
+    is_elsevier_doi,
+    is_elsevier_host,
+    is_elsevier_xml,
+)
 from paper_core.models import (
     PaperDocument,
     PaperMetadata,
@@ -949,7 +961,7 @@ def _infer_content_type(filename: str, content_type: str | None, raw_bytes: byte
         return "image/png"
     if img_fmt == "jpeg":
         return "image/jpeg"
-    if _is_jats_xml(raw_bytes, content_type):
+    if _is_jats_xml(raw_bytes, content_type) or is_elsevier_xml(raw_bytes, content_type):
         return "application/xml"
     if ct in {"text/html", "application/xhtml+xml"} or lower_name.endswith((".html", ".htm")):
         return "text/html"
@@ -969,7 +981,7 @@ def parse_paper_bytes(
     paper_id: str | None = None,
     tenant_id: str = "default",
 ) -> PaperDocument:
-    """Prepare raw PDF, PNG/JPEG image, JATS XML, HTML, Markdown, or plain-text bytes as a PaperDocument.
+    """Prepare raw PDF, PNG/JPEG image, JATS/Elsevier XML, HTML, Markdown, or plain-text bytes as a PaperDocument.
 
     PDFs extract page-numbered text via PyMuPDF for full-body chunked RAG indexing AND preserve
     raw PDF bytes for Gemini 4 Neon's native multimodal encoder (figures, tables, equations).
@@ -997,6 +1009,15 @@ def parse_paper_bytes(
                 f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MB inline image limit."
             )
         page_count = 1
+    elif resolved_ct == "application/xml" and is_elsevier_xml(raw_bytes, content_type):
+        detected_title, pages = extract_elsevier_xml(
+            raw_bytes,
+            split_pages_fn=_split_into_logical_pages,
+            min_body_chars=MIN_JATS_BODY_CHARS,
+        )
+        page_count = len(pages)
+        if not pages:
+            raise ValueError("No readable text could be extracted from ScienceDirect XML document.")
     elif resolved_ct == "application/xml" and _is_jats_xml(raw_bytes, content_type):
         detected_title, pages = _extract_jats_xml(raw_bytes)
         page_count = len(pages)
@@ -1067,6 +1088,7 @@ async def inspect_url_metadata(
             "status_code": response.status_code,
             "content_type": content_type,
             "is_pdf": False,
+            "blocked_by_challenge": _is_waf_web_host(final_url),
             "paywall_detected": True,
             "reason": f"HTTP {response.status_code} access restricted / paywall.",
         }
@@ -1196,7 +1218,7 @@ def _rank_oa_candidates(candidates: list[dict[str, str]]) -> list[dict[str, str]
         seen.add(norm_url)
 
         fmt = cand.get("format") or "pdf"
-        if fmt == "jats_xml":
+        if fmt in {"jats_xml", "elsevier_xml"}:
             priority = 1
         elif _is_reliable_direct_pdf_host(url):
             priority = 0
@@ -1218,7 +1240,7 @@ async def search_open_access_pdf(
     timeout: float = 20.0,
     http_client: httpx.AsyncClient | None = None,
 ) -> list[dict[str, str]]:
-    """Search legitimate open-access repositories and official scholarly APIs for full-text PDF or JATS XML."""
+    """Search legitimate open-access repositories and official scholarly APIs for full-text PDF or XML."""
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(
         follow_redirects=True,
@@ -1229,6 +1251,8 @@ async def search_open_access_pdf(
     cleaned_doi = _normalize_doi(doi)
     discovered_pmcid: str | None = _normalize_pmcid(url) or _normalize_pmcid(query)
     discovered_pmid: str | None = _extract_pmid_from_url(url)
+    discovered_pii: str | None = extract_sciencedirect_pii(url)
+    elsevier_seen: bool = bool(discovered_pii) or is_elsevier_host(url) or is_elsevier_doi(cleaned_doi)
     discovered_title: str = (query or "").strip()
 
     try:
@@ -1257,6 +1281,8 @@ async def search_open_access_pdf(
                         ids = work.get("ids") or {}
                         if not cleaned_doi and ids.get("doi"):
                             cleaned_doi = _normalize_doi(str(ids["doi"]))
+                        if is_elsevier_doi(cleaned_doi):
+                            elsevier_seen = True
                         work_pmcid = _normalize_pmcid(ids.get("pmcid"))
                         if work_pmcid and not discovered_pmcid:
                             discovered_pmcid = work_pmcid
@@ -1273,6 +1299,15 @@ async def search_open_access_pdf(
                                 continue
                             loc_pdf = loc.get("pdf_url")
                             loc_land = str(loc.get("landing_page_url") or "")
+                            if not discovered_pii:
+                                loc_pii = extract_sciencedirect_pii(loc_land) or extract_sciencedirect_pii(
+                                    str(loc_pdf or "")
+                                )
+                                if loc_pii:
+                                    discovered_pii = loc_pii
+                                    elsevier_seen = True
+                            if is_elsevier_host(loc_land) or is_elsevier_host(str(loc_pdf or "")):
+                                elsevier_seen = True
                             if not work_pmcid and "pmc" in loc_land.lower():
                                 loc_pmc = _normalize_pmcid(loc_land)
                                 if loc_pmc:
@@ -1426,6 +1461,26 @@ async def search_open_access_pdf(
                             )
             except Exception:
                 pass
+        # 6. Elsevier ScienceDirect Article Retrieval API (official full-text XML when API key configured)
+        if (
+            (discovered_pii or (cleaned_doi and elsevier_seen))
+            and is_elsevier_configured()
+            and not get_elsevier_rate_limit_state().is_quota_exhausted()
+        ):
+            sd_api_url = build_elsevier_article_url(
+                pii=discovered_pii,
+                doi=cleaned_doi if elsevier_seen else None,
+            )
+            if sd_api_url:
+                sd_cand: dict[str, str] = {
+                    "source": "sciencedirect_api",
+                    "title": discovered_title,
+                    "pdf_url": sd_api_url,
+                    "format": "elsevier_xml",
+                }
+                if discovered_pii:
+                    sd_cand["pii"] = discovered_pii
+                candidates.append(sd_cand)
     finally:
         if owns_client:
             await client.aclose()
@@ -1443,6 +1498,20 @@ async def fetch_and_parse_url(
 ) -> tuple[PaperDocument, bytes, str]:
     """Download raw bytes from a resolved URL and parse into a PaperDocument."""
     target_url = validate_http_url(url)
+    # Route ScienceDirect article web URLs directly through the authenticated Elsevier API
+    # when configured (and quota is available) to avoid publisher WAF 403/JS challenges.
+    if (
+        not is_elsevier_api_url(target_url)
+        and is_elsevier_host(target_url)
+        and is_elsevier_configured()
+        and not get_elsevier_rate_limit_state().is_quota_exhausted()
+    ):
+        sd_pii = extract_sciencedirect_pii(target_url)
+        if sd_pii:
+            rewritten = build_elsevier_article_url(pii=sd_pii)
+            if rewritten:
+                target_url = rewritten
+
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(
         follow_redirects=True,
@@ -1450,15 +1519,18 @@ async def fetch_and_parse_url(
         headers={"User-Agent": "Mozilla/5.0 (compatible; paper-qa-agent/1.0)"},
     )
     try:
-        response = await client.get(target_url)
-        # Respect NCBI E-utilities 3 req/s rate limit cleanly under concurrent batch workers.
-        if (
-            response.status_code == 429
-            and (urlparse(target_url).hostname or "").lower() == "eutils.ncbi.nlm.nih.gov"
-        ):
-            await asyncio.sleep(0.6)
+        if is_elsevier_api_url(target_url):
+            response = await fetch_elsevier_article(target_url, http_client=client)
+        else:
             response = await client.get(target_url)
-        response.raise_for_status()
+            # Respect NCBI E-utilities 3 req/s rate limit cleanly under concurrent batch workers.
+            if (
+                response.status_code == 429
+                and (urlparse(target_url).hostname or "").lower() == "eutils.ncbi.nlm.nih.gov"
+            ):
+                await asyncio.sleep(0.6)
+                response = await client.get(target_url)
+            response.raise_for_status()
         raw_bytes = response.content
         if len(raw_bytes) > MAX_DOWNLOAD_BYTES:
             raise ValueError(f"Paper exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes).")
@@ -1468,10 +1540,11 @@ async def fetch_and_parse_url(
         if owns_client:
             await client.aclose()
 
+    is_xml_resp = _is_jats_xml(raw_bytes, content_type) or is_elsevier_xml(raw_bytes, content_type)
     ct_base = (content_type or "").split(";")[0].strip().lower()
     is_html_resp = ct_base in {"text/html", "application/xhtml+xml"} or (
         not raw_bytes[:1024].lstrip().startswith(b"%PDF")
-        and not _is_jats_xml(raw_bytes, content_type)
+        and not is_xml_resp
         and b"<html" in raw_bytes[:1024].lower()
     )
     if is_html_resp:
@@ -1493,7 +1566,7 @@ async def fetch_and_parse_url(
 
     parsed_url = urlparse(target_url)
     filename = parsed_url.path.rstrip("/").rsplit("/", 1)[-1] or "paper"
-    if _is_jats_xml(raw_bytes, content_type) and not filename.lower().endswith(".xml"):
+    if is_xml_resp and not filename.lower().endswith(".xml"):
         filename = f"{filename}.xml"
     doc = parse_paper_bytes(
         raw_bytes,

@@ -46,12 +46,18 @@ def _isolate_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "OPENROUTER_API_KEY",
         "GEMINI_API_KEY",
         "NEMOTRON_API_KEY",
+        "ELSEVIER_API_KEY",
+        "ELSEVIER_INSTTOKEN",
+        "ELSEVIER_API_KEY_SECRET_ARN",
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("ENABLE_PAPER_SEARCH_MCP", "false")
+    from paper_core.elsevier import reset_elsevier_state
+
+    reset_elsevier_state()
 
 
 def load_bff_create_app() -> Any:
