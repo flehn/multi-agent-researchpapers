@@ -717,7 +717,7 @@ def build_ingestion_tools(
         doi: str = "",
         url: str = "",
     ) -> str:
-        """Search legitimate open-access repositories and official scholarly APIs (OpenAlex, NCBI PMC, EuropePMC, medRxiv/bioRxiv, arXiv) for full-text PDF or JATS XML."""
+        """Search legitimate open-access repositories and official scholarly APIs (OpenAlex, NCBI PMC, EuropePMC, ScienceDirect, medRxiv/bioRxiv, arXiv) for full-text PDF or XML."""
         wm = get_or_create_working_memory(tool_context.invocation_state)
         effective_url = url.strip() or original_url.strip() or None
         search_kwargs: dict[str, Any] = {

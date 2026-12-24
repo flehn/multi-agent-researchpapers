@@ -119,6 +119,10 @@ class Settings(BaseSettings):
     nemotron_api_key: str = ""
     nemotron_api_key_secret_arn: str = ""
     nemotron_sagemaker_endpoint: str = ""
+    elsevier_api_key: str = ""
+    elsevier_insttoken: str = ""
+    elsevier_api_key_secret_arn: str = ""
+    elsevier_min_interval_seconds: float = Field(default=0.25, ge=0.0, le=10.0)
     memory_top_k: int = Field(default=5, ge=1, le=20)
 
     # Hybrid retrieval: Qdrant Cloud INT8 HNSW dense + IDF sparse search, merged by RRF
@@ -383,6 +387,15 @@ class Settings(BaseSettings):
                     else (
                         f"secretsmanager:{self.gemini_api_key_secret_arn}"
                         if self.gemini_api_key_secret_arn
+                        else "not_configured"
+                    )
+                ),
+                "elsevier_api_key_source": (
+                    "env:ELSEVIER_API_KEY"
+                    if self.elsevier_api_key
+                    else (
+                        f"secretsmanager:{self.elsevier_api_key_secret_arn}"
+                        if self.elsevier_api_key_secret_arn
                         else "not_configured"
                     )
                 ),
