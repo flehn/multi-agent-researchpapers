@@ -16,9 +16,10 @@ import type { AgentActivityState } from "./components/AgentActivityFeed";
 import { AuthMode, AuthView } from "./components/AuthView";
 import { ChatMessage, ChatThread } from "./components/ChatThread";
 import { FactDetailPage } from "./components/FactDetailPage";
-import { FeedPage } from "./components/FeedPage";
+import { HomePage } from "./components/HomePage";
 import {
   IngestionJobState,
+  IngestionPanel,
   applyIngestionStreamEvent,
   createInitialIngestionJob,
 } from "./components/IngestionPanel";
@@ -27,10 +28,12 @@ import {
   extractModelContextAndGoals,
 } from "./components/ModelContextGoals";
 import { PaperChat } from "./components/PaperChat";
+import { PaperPage } from "./components/PaperPage";
 import { PaperViewer } from "./components/PaperViewer";
 import { referenceJobFor } from "./lib/myPapers";
 import { useProjects } from "./lib/useProjects";
-import { MyPapersPage } from "./components/MyPapersPage";
+import { paperIdFromPath } from "./lib/study";
+import { ADD_PAPER_HINT, MyPapersPage } from "./components/MyPapersPage";
 import { PapersPage } from "./components/PapersPage";
 import { ProfilePage } from "./components/ProfilePage";
 import { QueuedFollowUps } from "./components/QueuedFollowUps";
@@ -284,6 +287,7 @@ type AppView =
   | "workspace"
   | "feed"
   | "fact"
+  | "paper"
   | "my_papers"
   | "papers"
   | "admin"
@@ -349,6 +353,9 @@ function resolveAdminSectionFromLocation(): AdminSection {
 function resolveViewFromLocation(): AppView {
   if (resolveFactIdFromLocation()) {
     return "fact";
+  }
+  if (paperIdFromPath(window.location.pathname)) {
+    return "paper";
   }
   const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
   const hash = window.location.hash.replace(/^#\/?/, "").toLowerCase();
@@ -542,7 +549,7 @@ function AuthGateCard({
             Create account
           </button>
           <button type="button" className="text-toggle-btn" onClick={onExploreFeed}>
-            Browse public Research Briefings →
+            Search papers without an account →
           </button>
         </div>
       </section>
@@ -555,6 +562,15 @@ export function App() {
   const [activeFactId, setActiveFactId] = useState<string | null>(() =>
     resolveFactIdFromLocation()
   );
+  const [activePaperId, setActivePaperId] = useState<string | null>(() =>
+    paperIdFromPath(window.location.pathname)
+  );
+  /** The paper page from which the open fact was reached. */
+  const [factPaperId, setFactPaperId] = useState<string | null>(null);
+  const [homeQuery, setHomeQuery] = useState("");
+  const [homeAdding, setHomeAdding] = useState(false);
+  /** What a visitor wanted to do when asked to sign in. */
+  const afterSignInRef = useRef<(() => void) | null>(null);
   const [challengedFact, setChallengedFact] = useState<FeedFactCard | null>(null);
   const [loadedFact, setLoadedFact] = useState<FeedFactCard | null>(null);
   const returnFactIdRef = useRef<string | null>(null);
@@ -587,12 +603,13 @@ export function App() {
   }, []);
   const setView = useCallback((next: AppView) => {
     setViewState(next);
-    if (next !== "fact") {
+    if (next !== "fact" && next !== "paper") {
       setActiveFactId(null);
+      setActivePaperId(null);
       const hashSegment =
         next === "workspace" ? "chat" : next.replaceAll("_", "-");
       const targetHash = next === "feed" ? "" : `#/${hashSegment}`;
-      const basePath = window.location.pathname.startsWith("/facts/")
+      const basePath = /^\/(facts|paper)\//.test(window.location.pathname)
         ? "/"
         : window.location.pathname;
       const targetUrl = `${basePath}${window.location.search}${targetHash}`;
@@ -602,9 +619,19 @@ export function App() {
     }
   }, []);
 
-  const openFactDetail = useCallback((factId: string) => {
+  const openPaperPage = useCallback((paperId: string) => {
+    setActivePaperId(paperId);
+    setViewState("paper");
+    const targetPath = `/paper/${encodeURIComponent(paperId)}`;
+    if (window.location.pathname !== targetPath || window.location.hash) {
+      window.history.pushState(null, "", targetPath);
+    }
+  }, []);
+
+  const openFactDetail = useCallback((factId: string, fromPaperId: string | null = null) => {
     const cleaned = factId.trim();
     if (!cleaned) return;
+    setFactPaperId(fromPaperId);
     setActiveFactId(cleaned);
     setViewState("fact");
     const targetPath = `/facts/${encodeURIComponent(cleaned)}`;
@@ -617,6 +644,8 @@ export function App() {
   useEffect(() => {
     const onRouteChange = () => {
       setActiveFactId(resolveFactIdFromLocation());
+      setActivePaperId(paperIdFromPath(window.location.pathname));
+      setFactPaperId(null);
       setViewState(resolveViewFromLocation());
     };
     window.addEventListener("hashchange", onRouteChange);
@@ -1018,7 +1047,7 @@ export function App() {
       return;
     }
     // Defer 400+ paper pagination and chat history fetches while a view does not need them.
-    if ((view === "feed" || view === "my_papers") && !viewingPaperId) return;
+    if ((view === "feed" || view === "paper" || view === "my_papers") && !viewingPaperId) return;
     const tokenKey = accessToken
       ? `user:${getTokenSubject(accessToken) ?? "authenticated"}`
       : "__public__";
@@ -1716,13 +1745,31 @@ export function App() {
     );
   }
 
+  function signInThen(next: () => void) {
+    returnFactIdRef.current = null;
+    afterSignInRef.current = next;
+    setView("login");
+  }
+
+  /** An upload from the start page continues in My papers, where its facts appear. */
+  function showUploadInMyPapers() {
+    uploadProjectRef.current = null;
+    setOpenProjectId(null);
+    setHomeAdding(false);
+    setView("my_papers");
+  }
+
   function handleAuthenticated(token: string) {
     setAccessToken(token);
     setError(null);
     const returnFactId = returnFactIdRef.current;
     returnFactIdRef.current = null;
+    const afterSignIn = afterSignInRef.current;
+    afterSignInRef.current = null;
     if (returnFactId) {
       openFactDetail(returnFactId);
+    } else if (afterSignIn) {
+      afterSignIn();
     } else {
       setView("feed");
     }
@@ -2013,7 +2060,7 @@ export function App() {
               className={view === "feed" ? "seg-btn active" : "seg-btn"}
               onClick={() => setView("feed")}
             >
-              Feed
+              Home
             </button>
             <button
               id="tab-my-papers"
@@ -2030,15 +2077,6 @@ export function App() {
               onClick={() => setView("workspace")}
             >
               Chat
-            </button>
-            <button
-              id="tab-papers"
-              type="button"
-              className={view === "papers" ? "seg-btn active" : "seg-btn"}
-              onClick={() => setView("papers")}
-            >
-              Library
-              {papers.length > 0 && <span className="tab-count-badge">{papers.length}</span>}
             </button>
           </div>
 
@@ -2164,7 +2202,8 @@ export function App() {
           factId={activeFactId}
           accessToken={accessToken}
           cognitoReady={cognitoReady}
-          onBack={() => setView("feed")}
+          backLabel={factPaperId ? "To the paper" : undefined}
+          onBack={() => (factPaperId ? openPaperPage(factPaperId) : setView("feed"))}
           onRequireAuth={() => {
             returnFactIdRef.current = activeFactId;
             setView("login");
@@ -2180,21 +2219,66 @@ export function App() {
           onAskAgentAboutFact={handleLoadFactIntoChat}
           onChallengeFactInChat={handleChallengeFactInChat}
         />
-      ) : view === "feed" || view === "admin" ? (
-        <FeedPage
+      ) : view === "paper" && activePaperId ? (
+        <PaperPage
+          key={activePaperId}
+          paperId={activePaperId}
           accessToken={accessToken}
-          cognitoReady={cognitoReady}
-          onRequireAuth={() => setView("login")}
-          onOpenFact={openFactDetail}
-          onOpenPaper={(pid, page, quote) => {
-            if (isGuest) {
-              setView("login");
-              return;
-            }
-            openPaperAtPage(pid, page, quote);
+          isGuest={isGuest}
+          onBack={() => setView("feed")}
+          onOpenFact={(id) => openFactDetail(id, activePaperId)}
+          onReadPaper={openPaperAtPage}
+          onAskPaper={(id) => handleLoadPapersIntoChat([id])}
+          onRequireAuth={() => signInThen(() => openPaperPage(activePaperId))}
+        />
+      ) : view === "feed" || view === "admin" ? (
+        <HomePage
+          accessToken={accessToken}
+          isGuest={isGuest}
+          query={homeQuery}
+          onQueryChange={setHomeQuery}
+          adding={homeAdding}
+          onAddingChange={(adding) => {
+            if (adding && isGuest) {
+              signInThen(() => {
+                setHomeAdding(true);
+                setView("feed");
+              });
+            } else setHomeAdding(adding);
           }}
-          onAskAgentAboutFact={handleLoadFactIntoChat}
-          onChallengeFactInChat={handleChallengeFactInChat}
+          addForm={
+            <>
+              <p className="muted-sm">{ADD_PAPER_HINT}</p>
+              <IngestionPanel
+                job={ingestionJob}
+                batchJobs={batchJobs}
+                onDismissBatchJob={(jobId) =>
+                  setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
+                }
+                onCancelBatchJob={handleCancelBatchJob}
+                linkUrl={linkUrl}
+                fileInputRef={fileInputRef}
+                onLinkUrlChange={setLinkUrl}
+                onFileSelected={(file) => {
+                  showUploadInMyPapers();
+                  void handleFileUpload(file);
+                }}
+                onLinkSubmit={(event) => {
+                  if (linkUrl.trim()) showUploadInMyPapers();
+                  return handleLinkSubmit(event);
+                }}
+                onCancel={handleCancelIngestion}
+                onRetry={handleRetryIngestion}
+                onDismiss={handleDismissIngestion}
+                onOpenPaper={openPaperPage}
+                onAskPaper={(pid) => handleLoadPapersIntoChat([pid])}
+              />
+            </>
+          }
+          onOpenPaper={openPaperPage}
+          onOpenFact={openFactDetail}
+          onOpenMyPapers={() => setView("my_papers")}
+          onBrowseLibrary={() => setView("papers")}
         />
       ) : view === "my_papers" ? (
         isGuest ? (
@@ -2869,10 +2953,9 @@ export function App() {
           <span className="mobile-drawer-kicker">Explore</span>
           {(
             [
-              { id: "feed", label: "Feed" },
+              { id: "feed", label: "Home" },
               { id: "my_papers", label: "My papers" },
               { id: "workspace", label: "Chat" },
-              { id: "papers", label: "Library", count: papers.length },
             ] as const
           ).map((item) => (
             <button
@@ -2885,9 +2968,6 @@ export function App() {
               }}
             >
               <span>{item.label}</span>
-              {"count" in item && item.count > 0 && (
-                <span className="tab-count-badge">{item.count}</span>
-              )}
             </button>
           ))}
 
@@ -3121,10 +3201,10 @@ export function App() {
           onClick={() => setView("feed")}
         >
           <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
-            <rect x="3.5" y="4" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
-            <path d="M6.5 8H13.5M6.5 11.5H11" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+            <circle cx="9" cy="9" r="5" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M12.8 12.8L16.5 16.5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
           </svg>
-          <span>Feed</span>
+          <span>Home</span>
         </button>
         <button
           type="button"
@@ -3156,27 +3236,6 @@ export function App() {
             />
           </svg>
           <span>Chat</span>
-        </button>
-        <button
-          type="button"
-          className={view === "papers" ? "mobile-bottom-btn active" : "mobile-bottom-btn"}
-          onClick={() => setView("papers")}
-        >
-          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" aria-hidden="true">
-            <path
-              d="M3.5 5C3.5 4.45 3.95 4 4.5 4H8.5C9.33 4 10 4.67 10 5.5V16C10 15.45 9.55 15 9 15H4.5C3.95 15 3.5 14.55 3.5 14V5Z"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinejoin="round"
-            />
-            <path
-              d="M16.5 5C16.5 4.45 16.05 4 15.5 4H11.5C10.67 4 10 4.67 10 5.5V16C10 15.45 10.45 15 11 15H15.5C16.05 15 16.5 14.55 16.5 14V5Z"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinejoin="round"
-            />
-          </svg>
-          <span>Library</span>
         </button>
         {isAdmin && (
           <button

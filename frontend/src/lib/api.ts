@@ -414,16 +414,6 @@ export interface PaperFactsResponse {
   stored_fact_count?: number | null;
 }
 
-export interface BackfillFactsResult {
-  papers_scanned: number;
-  papers_processed: number;
-  papers_skipped_existing: number;
-  facts_created: number;
-  facts_verified: number;
-  facts_rejected: number;
-  errors: string[];
-}
-
 export type PaperScope = "all" | "mine";
 
 export interface ChatMessageRecord {
@@ -3024,24 +3014,16 @@ export async function getFeed(
   });
 }
 
-export async function backfillFeedFacts(
-  token: string | null,
-  opts?: { paperIds?: string[]; limit?: number; force?: boolean }
-): Promise<BackfillFactsResult> {
-  const body = JSON.stringify({
-    paper_ids: opts?.paperIds && opts.paperIds.length > 0 ? opts.paperIds : undefined,
-    limit: opts?.limit ?? 25,
-    force: opts?.force ?? false,
-  });
-  return tracedFetch<BackfillFactsResult>(
-    "/feed/backfill",
-    {
-      method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
-  );
+/** Every fact the user saved. */
+export async function getSavedFacts(token: string | null): Promise<FeedFactCard[]> {
+  const facts: FeedFactCard[] = [];
+  let cursor: string | null | undefined;
+  do {
+    const page = await getFeed(token, { savedOnly: true, limit: 100, cursor });
+    facts.push(...page.items);
+    cursor = page.next_cursor;
+  } while (cursor);
+  return facts;
 }
 
 export async function sendFactFeedback(
@@ -3073,12 +3055,59 @@ export function factShareTitle(fact: Pick<FeedFactCard, "intro_question" | "clai
 }
 
 /** Loads a link's preview page and picture, so messaging apps find both ready at the edge. */
-export function warmSharePreview(factId: string): void {
-  const id = encodeURIComponent(factId);
-  for (const url of [`/facts/${id}`, `${API_BASE}/feed/${id}/og-image.png`]) {
+function warmPreview(urls: string[]): void {
+  for (const url of urls) {
     // Sharing works without this; the preview is only slower.
     void fetch(url, { credentials: "omit", cache: "no-store" }).catch(() => undefined);
   }
+}
+
+export function warmSharePreview(factId: string): void {
+  const id = encodeURIComponent(factId);
+  warmPreview([`/facts/${id}`, `${API_BASE}/feed/${id}/og-image.png`]);
+}
+
+export function buildPaperShareUrl(paperId: string): string {
+  return `${window.location.origin}/paper/${encodeURIComponent(paperId)}`;
+}
+
+export function warmPaperSharePreview(paperId: string): void {
+  const id = encodeURIComponent(paperId);
+  warmPreview([`/paper/${id}`, `${API_BASE}/public/papers/${id}/og-image.png`]);
+}
+
+/** A fact as one line in a paper's list. */
+export interface PaperFactRow {
+  fact_id: string;
+  headline: string;
+  /** Short answer to the headline; empty when the headline is the claim itself. */
+  answer: string;
+}
+
+export interface PublicPaper {
+  paper: PublicStudySummary;
+  facts: PaperFactRow[];
+}
+
+export interface RecentPaper extends PublicPaper {
+  added_at_ms: number;
+}
+
+/** The papers added last that have facts. These three calls need no sign-in. */
+export async function getRecentPapers(limit: number): Promise<RecentPaper[]> {
+  return (await tracedFetch<{ items: RecentPaper[] }>(`/public/papers/recent?limit=${limit}`, {})).items;
+}
+
+export async function getPublicPaper(paperId: string): Promise<PublicPaper> {
+  return tracedFetch<PublicPaper>(`/public/papers/${encodeURIComponent(paperId)}`, {});
+}
+
+export async function searchPublicPapers(query: string): Promise<PublicStudySummary[]> {
+  const found = await tracedFetch<{ papers: PublicStudySummary[] }>(
+    `/public/papers/search?q=${encodeURIComponent(query)}`,
+    {}
+  );
+  return found.papers;
 }
 
 export async function getFactDetail(
@@ -3086,33 +3115,6 @@ export async function getFactDetail(
   token: string | null
 ): Promise<FactDetailResponse> {
   return tracedFetch<FactDetailResponse>(`/feed/${encodeURIComponent(factId)}`, {
-    headers: authHeaders(token),
-  });
-}
-
-export async function addInterest(
-  label: string,
-  token: string | null,
-  pinned = false
-): Promise<UserInterestProfile> {
-  const body = JSON.stringify({ label: label.trim(), pinned });
-  return tracedFetch<UserInterestProfile>(
-    "/interests",
-    {
-      method: "POST",
-      headers: authHeaders(token, { "Content-Type": "application/json" }),
-      body,
-    },
-    body
-  );
-}
-
-export async function deleteInterest(
-  slug: string,
-  token: string | null
-): Promise<UserInterestProfile> {
-  return tracedFetch<UserInterestProfile>(`/interests/${encodeURIComponent(slug)}`, {
-    method: "DELETE",
     headers: authHeaders(token),
   });
 }

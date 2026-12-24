@@ -8,11 +8,11 @@ import "./auth-pages.css";
 import "./profile-page.css";
 import "./admin-panel.css";
 import "./my-papers.css";
-import "./feed-topics.css";
 import "./projects.css";
 import "./extract-facts-again.css";
 import "./add-paper-references.css";
 import "./chat-plain.css";
+import "./home-page.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -8,7 +8,7 @@ export function AddToMyPapers({
   onAdded,
   className = "text-toggle-btn",
 }: {
-  paper: PaperMetadata;
+  paper: Pick<PaperMetadata, "paper_id" | "in_my_papers">;
   accessToken: string | null;
   onAdded?: () => Promise<void>;
   className?: string;

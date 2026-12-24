@@ -1,17 +1,21 @@
 import { ReactNode, useEffect, useState } from "react";
 import {
   BatchIngestionJob,
+  buildPaperShareUrl,
   findRelatedPapers,
   PaperMetadata,
+  warmPaperSharePreview,
   WorkspaceFact,
 } from "../lib/api";
 import { isActiveJob } from "../lib/myPapers";
+import { paperByline } from "../lib/study";
 import type { Projects } from "../lib/useProjects";
 import { AddPaperReferences, ReferenceJobStatus } from "./AddPaperReferences";
 import { AddToMyPapers } from "./AddToMyPapers";
 import { ExtractFactsAgain } from "./ExtractFactsAgain";
 import { MyPaperFacts } from "./MyPaperFacts";
 import { PaperProjects } from "./PaperProjects";
+import { ShareLinks } from "./ShareLinks";
 
 const RELATED_PAPERS_SHOWN = 5;
 
@@ -65,14 +69,7 @@ export function MyPaperDetail({
   const [extracting, setExtracting] = useState(false);
   const [factsReplaced, setFactsReplaced] = useState(0);
   const [removeError, setRemoveError] = useState<string | null>(null);
-  const year = paper.analysis?.publication_year;
-  const authors = paper.analysis?.authors ?? [];
-  const byline = [
-    authors.length > 2 ? `${authors[0]} and others` : authors.join(" and "),
-    year ? String(year) : "",
-  ]
-    .filter(Boolean)
-    .join(", ");
+  const byline = paperByline(paper.analysis?.authors, paper.analysis?.publication_year);
   // While references are being added, their progress line replaces the form.
   const addingReferences = referenceJob !== undefined && isActiveJob(referenceJob);
   const openPanel = panel === "references" && addingReferences ? null : panel;
@@ -94,6 +91,11 @@ export function MyPaperDetail({
         {byline && <p className="my-paper-byline">{byline}</p>}
       </header>
       {paper.analysis?.summary && <p className="my-paper-summary">{paper.analysis.summary}</p>}
+      <ShareLinks
+        url={buildPaperShareUrl(paper.paper_id)}
+        title={paper.title}
+        onShare={() => warmPaperSharePreview(paper.paper_id)}
+      />
       <p className="my-paper-links">
         <button type="button" className="my-paper-link" onClick={() => onOpenPaper(paper.paper_id)}>
           Read the paper

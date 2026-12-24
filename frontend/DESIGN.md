@@ -12,11 +12,11 @@ serif titles, plenty of space. Colour carries meaning; it is not decoration.
 
    | You need | Start from |
    |---|---|
-   | Reading column of cards | `components/FeedPage.tsx` |
+   | Search page, or rows that open | `components/HomePage.tsx`, `home-page.css` |
+| Reading column for one item | `components/PaperPage.tsx`, `components/FactDetailPage.tsx` |
    | List on the side, item in the centre | `components/MyPapersPage.tsx`, `my-papers.css` |
    | Overview page of a group (project) | `components/ProjectOverview.tsx`, `projects.css` |
-   | Filter list that closes on phones | `components/FeedTopics.tsx`, `feed-topics.css` |
-   | Account or settings form | `components/ProfilePage.tsx`, `profile-page.css` |
+      | Account or settings form | `components/ProfilePage.tsx`, `profile-page.css` |
    | Admin page | `components/AdminPanel.tsx`, `admin-panel.css` |
 
 2. Reuse the shared classes below before you write new CSS.
@@ -52,7 +52,7 @@ All tokens are in `:root` at the top of `src/styles.css`. Use the variable, not 
 - **List and sidebar headings**: sans, 0.9rem, weight 600, with a 1px `#111110` line below.
 - **Small labels inside cards**: `.simple-feed-label` (uppercase, 0.69rem, muted).
 - `--font-mono` is for code and ids only.
-- Keep rows of reading text at about 14 words or fewer: the feed column is 580px wide.
+- Keep rows of reading text at about 14 words or fewer: the reading column is 580px wide.
 
 ## Shared parts
 
@@ -62,6 +62,8 @@ All tokens are in `:root` at the top of `src/styles.css`. Use the variable, not 
 | Other actions | `.btn.secondary`, with `.btn-sm` for small ones |
 | Two or three views of the same thing | `.seg-group` with `.seg-btn` and `.active` |
 | Search field | `.paper-search-box`: a bottom line only, no box |
+| Facts of a paper | `FactRows.tsx`: question, short answer, link to the fact |
+| Share a public page | `ShareLinks.tsx` |
 | Error message | `.banner-error` with `role="alert"` |
 | Section opened by a button | `.my-paper-panel` with a "Hide" link in its top right corner |
 | Chat messages and question field | `ChatThread.tsx`, `PaperChat.tsx`, `chat-plain.css`: written straight on `--bg`, never on a white card |
@@ -100,5 +102,5 @@ All tokens are in `:root` at the top of `src/styles.css`. Use the variable, not 
 
 ## Check before you push
 
-Compare screenshots of your screen and the feed at 1440px and 390px: same background, fonts, line
+Compare screenshots of your screen and the start page at 1440px and 390px: same background, fonts, line
 weights and button shapes. Also check 980px and 981px if your layout changes there.

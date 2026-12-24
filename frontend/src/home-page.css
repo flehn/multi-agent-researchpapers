@@ -1,0 +1,245 @@
+/* Start page: a search field in an almost empty screen, the newest papers below it. */
+.home-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 1.25rem 3.25rem;
+}
+
+.home-top,
+.home-list {
+  width: 100%;
+  /* Same reading width as the paper and fact pages. */
+  max-width: 580px;
+  margin: 0 auto;
+}
+
+.home-top {
+  min-height: 62vh;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1.1rem;
+}
+
+/* Results and the form start near the top instead of below an empty area. */
+.home-top.open {
+  min-height: 0;
+  padding: 3.5rem 0 2rem;
+}
+
+.home-search input {
+  width: 100%;
+  min-height: 52px;
+  padding-left: 2.4rem;
+  font-size: 1.15rem;
+}
+
+.home-actions {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.2rem 1.4rem;
+  font-size: 0.88rem;
+}
+
+.home-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.home-list h2 {
+  margin: 0;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid #111110;
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--obsidian);
+}
+
+.home-list > .my-papers-note,
+.home-list > .my-papers-error {
+  padding: 0.9rem 0;
+}
+
+.home-paper,
+.home-skeleton {
+  border-bottom: 1px solid var(--border);
+}
+
+.home-skeleton {
+  padding: 1.4rem 0.4rem;
+}
+
+.home-paper summary {
+  position: relative;
+  display: block;
+  padding: 0.85rem 2rem 0.85rem 0.4rem;
+  list-style: none;
+  cursor: pointer;
+}
+
+.home-paper summary::-webkit-details-marker {
+  display: none;
+}
+
+.home-paper summary::after {
+  content: "▾";
+  position: absolute;
+  top: 0.95rem;
+  right: 0.5rem;
+  color: var(--muted);
+  transform: rotate(-90deg);
+  transition: transform 0.15s ease;
+}
+
+.home-paper[open] summary::after {
+  transform: none;
+}
+
+.home-paper summary:hover {
+  background: var(--surface-tint);
+}
+
+.home-paper > .fact-rows {
+  margin-left: 0.4rem;
+  padding-left: 0.9rem;
+  border-left: 1px solid var(--border);
+  border-top: 0;
+}
+
+.home-paper > .my-paper-link {
+  display: inline-block;
+  padding: 0.9rem 0.4rem 1.1rem 1.7rem;
+  font-size: 0.86rem;
+}
+
+.home-paper-title,
+.home-paper-meta,
+.home-paper-summary {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.home-paper-title {
+  font-size: 0.98rem;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.home-paper-meta {
+  margin-top: 0.2rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.home-paper-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 0.3rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.home-library {
+  display: block;
+  margin: 1.6rem auto 0;
+  font-size: 0.86rem;
+}
+
+/* Rows of links: the facts of a paper, or found papers. */
+.fact-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid #111110;
+}
+
+.fact-rows li {
+  border-bottom: 1px solid var(--border);
+}
+
+.home-paper > .fact-rows li:last-child {
+  border-bottom: 0;
+}
+
+.fact-rows a {
+  display: block;
+  padding: 0.8rem 0.4rem;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.fact-rows a:hover {
+  background: var(--surface-tint);
+}
+
+.fact-row-headline,
+.fact-row-answer {
+  display: block;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.fact-row-headline {
+  font-size: 0.98rem;
+}
+
+.fact-row-answer {
+  margin-top: 0.25rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* The public page of one paper. */
+.paper-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+}
+
+.paper-page h1,
+.paper-page h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-weight: 500;
+  color: var(--obsidian);
+}
+
+.paper-page h1 {
+  font-size: 1.7rem;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.paper-page h2 {
+  margin-top: 0.6rem;
+  font-size: 1.35rem;
+}
+
+.paper-page .my-paper-summary {
+  margin-top: 0.35rem;
+}
+
+@media (max-width: 980px) {
+  .home-top {
+    min-height: 54vh;
+  }
+
+  .home-actions .my-paper-link,
+  .home-library {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-paper summary::after {
+    transition: none;
+  }
+}

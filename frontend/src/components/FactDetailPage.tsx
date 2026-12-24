@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { factIntro } from "../lib/factIntro";
 import { FactByline, FactCaveat, FactMore } from "./FactCardParts";
+import { externalStudyLink } from "../lib/study";
 import { FactIntroBody } from "./FactIntro";
+import { ShareLinks } from "./ShareLinks";
 import {
   ChallengeType,
   FactChallengeEntry,
   FactDetailResponse,
   FeedFactCard,
-  PublicStudySummary,
   addPaperLink,
   buildFactShareUrl,
   factShareTitle,
@@ -120,23 +121,6 @@ function studyRoleLabel(role: string): { label: string; tone: string } {
   }
 }
 
-function resolveExternalStudyUrl(study: PublicStudySummary): { label: string; href: string } | null {
-  const doi = (study.doi ?? "").trim();
-  if (doi) {
-    const href = doi.startsWith("http") ? doi : `https://doi.org/${doi.replace(/^doi:\s*/i, "")}`;
-    return { label: `DOI: ${doi.replace(/^https?:\/\/doi\.org\//i, "")}`, href };
-  }
-  const arxiv = (study.arxiv_id ?? "").trim();
-  if (arxiv) {
-    return { label: `arXiv:${arxiv}`, href: `https://arxiv.org/abs/${encodeURIComponent(arxiv)}` };
-  }
-  const src = (study.source_url ?? "").trim();
-  if (src.startsWith("https://") || src.startsWith("http://")) {
-    return { label: "Original paper", href: src };
-  }
-  return null;
-}
-
 function renderHighlightedClaim(claimText: string, highlightPhrase: string) {
   const cleanClaim = (claimText || "").trim();
   const cleanHighlight = (highlightPhrase || "").trim();
@@ -152,36 +136,11 @@ function renderHighlightedClaim(claimText: string, highlightPhrase: string) {
   );
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // fall through to textarea fallback
-  }
-  try {
-    const el = document.createElement("textarea");
-    el.value = text;
-    el.setAttribute("readonly", "");
-    el.style.position = "fixed";
-    el.style.opacity = "0";
-    document.body.appendChild(el);
-    el.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 export function FactDetailPage({
   factId,
   accessToken,
   cognitoReady,
-  backLabel = "Back to Feed",
+  backLabel = "Home",
   onBack,
   onOpenPaper,
   onAskAgentAboutFact,
@@ -193,7 +152,6 @@ export function FactDetailPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [addingUrls, setAddingUrls] = useState<Record<string, boolean>>({});
   const [addedUrls, setAddedUrls] = useState<Record<string, string>>({});
@@ -239,15 +197,6 @@ export function FactDetailPage({
   }, [data?.fact.claim_text, notFound]);
 
   const shareUrl = buildFactShareUrl(factId);
-
-  const handleCopyShareLink = async () => {
-    warmSharePreview(factId);
-    const ok = await copyTextToClipboard(shareUrl);
-    if (ok) {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2400);
-    }
-  };
 
   const handleToggleSave = async () => {
     if (!data) return;
@@ -339,12 +288,6 @@ export function FactDetailPage({
   const glossary = (fact.glossary ?? []).filter((g) => g.term?.trim() && g.plain_meaning?.trim());
   const firstPage = fact.citation_pages?.[0];
 
-  const shareText = encodeURIComponent(`${factShareTitle(fact)} ${shareUrl}`);
-  const whatsappHref = `https://wa.me/?text=${shareText}`;
-  const xHref = `https://x.com/intent/tweet?text=${encodeURIComponent(
-    factShareTitle(fact).slice(0, 200)
-  )}&url=${encodeURIComponent(shareUrl)}`;
-
   return (
     <main className="fact-detail-page" aria-label="Shared research finding">
       <div className="fact-detail-shell">
@@ -358,36 +301,11 @@ export function FactDetailPage({
             ← {backLabel}
           </button>
 
-          <div className="fact-detail-share-controls">
-            <button
-              id="btn-fact-copy-link"
-              type="button"
-              className={`simple-feed-action-btn${copied ? " active" : ""}`}
-              onClick={() => void handleCopyShareLink()}
-            >
-              {copied ? "Link copied" : "Copy share link"}
-            </button>
-            <a
-              className="simple-feed-action-btn"
-              href={whatsappHref}
-              onClick={() => warmSharePreview(factId)}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="Share on WhatsApp"
-            >
-              WhatsApp
-            </a>
-            <a
-              className="simple-feed-action-btn"
-              href={xHref}
-              onClick={() => warmSharePreview(factId)}
-              target="_blank"
-              rel="noreferrer"
-              aria-label="Share on X"
-            >
-              X
-            </a>
-          </div>
+          <ShareLinks
+            url={shareUrl}
+            title={factShareTitle(fact)}
+            onShare={() => warmSharePreview(factId)}
+          />
         </div>
 
         {error && (
@@ -519,7 +437,7 @@ export function FactDetailPage({
             <div className="fact-detail-study-list">
               {studies.map((study) => {
                 const roleMeta = studyRoleLabel(study.role);
-                const extLink = resolveExternalStudyUrl(study);
+                const extLink = externalStudyLink(study);
                 const metaParts = [
                   study.journal,
                   study.publication_year ? String(study.publication_year) : "",

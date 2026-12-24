@@ -12,6 +12,7 @@ import {
 import {
   BatchIngestionJob,
   FeedFactCard,
+  getSavedFacts,
   getWorkspace,
   PaperMetadata,
   setInMyPapers,
@@ -26,6 +27,7 @@ import {
   referenceJobFor,
   withLiveFacts,
 } from "../lib/myPapers";
+import { factIntro } from "../lib/factIntro";
 import type { Projects } from "../lib/useProjects";
 import { FactDetailPage } from "./FactDetailPage";
 import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
@@ -72,6 +74,10 @@ interface MyPapersPageProps {
   onRequireAuth: () => void;
 }
 
+export const ADD_PAPER_HINT =
+  "Upload a PDF or paste a link, and see what the paper found. Every user of this " +
+  "app can read papers you add, and anyone can see their summary and facts. Your name is not shown.";
+
 const CLOSED_TOPICS_KEY = "paper_qa_closed_topics";
 
 function readClosedTopics(): Set<string> {
@@ -91,6 +97,16 @@ interface Removal {
   undo: () => Promise<void>;
 }
 
+type ListMode = "papers" | "facts" | "saved";
+const LIST_LABELS: Record<ListMode, string> = {
+  papers: "Papers",
+  facts: "Facts",
+  saved: "Saved facts",
+};
+
+const PROJECT_LISTS: ListMode[] = ["papers", "facts"];
+const ALL_LISTS: ListMode[] = [...PROJECT_LISTS, "saved"];
+
 /** What the centre shows. Null is the starting view: the form, or on phones the list. */
 type Selection = { kind: "add" } | { kind: "project" } | { kind: "paper" | "fact"; id: string } | null;
 
@@ -100,11 +116,21 @@ export function MyPapersPage(props: MyPapersPageProps) {
   const [loaded, setLoaded] = useState<Workspace | null>(null);
   const [liveFacts, setLiveFacts] = useState<WorkspaceFact[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [mode, setMode] = useState<"papers" | "facts">("papers");
+  const [listMode, setMode] = useState<ListMode>("papers");
+  // Saved facts can come from any paper, so a project does not list them.
+  const mode = project && listMode === "saved" ? "papers" : listMode;
+  const [savedFacts, setSavedFacts] = useState<WorkspaceFact[] | null>(null);
   const [search, setSearch] = useState("");
   /** Topics the user closed, by label. Both lists share them. */
   const [closedTopics, setClosedTopics] = useState<Set<string>>(readClosedTopics);
-  const [selection, setSelection] = useState<Selection>(project ? { kind: "project" } : null);
+  const [selection, setSelection] = useState<Selection>(
+    project
+      ? { kind: "project" }
+      : // An upload that was started on the start page.
+        ingestionJob?.status === "running"
+        ? { kind: "add" }
+        : null
+  );
   const [scope, setScope] = useState<"mine" | "library">("mine");
   /** A library paper opened from the search, which may not be in the user's papers. */
   const [libraryPaper, setLibraryPaper] = useState<PaperMetadata | null>(null);
@@ -127,6 +153,31 @@ export function MyPapersPage(props: MyPapersPageProps) {
   useEffect(() => {
     void refresh();
   }, [refresh, backgroundSaved]);
+
+  // Read again each time, because facts are saved and removed on other pages.
+  useEffect(() => {
+    if (mode !== "saved" || selection?.kind === "fact") return;
+    let cancelled = false;
+    getSavedFacts(accessToken)
+      .then((facts) => {
+        if (cancelled) return;
+        setSavedFacts(
+          facts.map((fact) => ({
+            fact_id: fact.fact_id,
+            paper_id: fact.paper_id,
+            title: factIntro(fact)?.question ?? fact.claim_text,
+            topic: fact.domains?.[0] ?? "other",
+          }))
+        );
+      })
+      .catch((err) => {
+        if (!cancelled)
+          setError(err instanceof Error ? err.message : "Your saved facts could not be loaded.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, accessToken, selection?.kind]);
 
   // A paper that was just added opens in the centre, unless the user is reading something else.
   const savedIds = (ingestionJob?.savedPapers ?? []).map((p) => p.paper_id).join(" ");
@@ -175,7 +226,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
             text: p.title,
             paper: p as PaperMetadata | null,
           }))
-        : (shown?.facts ?? []).map((f) => ({
+        : ((mode === "saved" ? savedFacts : shown?.facts) ?? []).map((f) => ({
             id: f.fact_id,
             title: f.title,
             topic: f.topic as string | null,
@@ -183,7 +234,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
             paper: null,
           }));
     return groupByTopic(rows.filter((row) => matchesSearch(row.text, search)));
-  }, [shown, titles, mode, search]);
+  }, [shown, savedFacts, titles, mode, search]);
 
   const addLiveFacts = useCallback((found: WorkspaceFact[]) => {
     setLiveFacts((prev) => {
@@ -316,7 +367,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
           label={
             scope === "library"
               ? `Search ${props.libraryCount || "all"} papers`
-              : `Search ${project ? "this project's" : "my"} ${mode}`
+              : `Search ${project ? "this project's" : "my"} ${LIST_LABELS[mode].toLowerCase()}`
           }
           inputRef={searchRef}
           value={search}
@@ -360,8 +411,8 @@ export function MyPapersPage(props: MyPapersPageProps) {
           />
         )}
         {scope === "mine" && (
-          <div className="seg-group" role="group" aria-label="Show papers or facts">
-            {(["papers", "facts"] as const).map((option) => (
+          <div className="seg-group" role="group" aria-label="What to list">
+            {(project ? PROJECT_LISTS : ALL_LISTS).map((option) => (
               <button
                 key={option}
                 type="button"
@@ -369,7 +420,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
                 className={mode === option ? "seg-btn active" : "seg-btn"}
                 onClick={() => setMode(option)}
               >
-                {option === "papers" ? "Papers" : "Facts"}
+                {LIST_LABELS[option]}
               </button>
             ))}
           </div>
@@ -384,7 +435,10 @@ export function MyPapersPage(props: MyPapersPageProps) {
           </p>
         )}
         {scope === "mine" && !workspace && !error && <p className="my-papers-note">Loading your papers…</p>}
-        {scope === "mine" && workspace && groups.length === 0 && (
+        {scope === "mine" && mode === "saved" && !savedFacts && !error && (
+          <p className="my-papers-note">Loading your saved facts…</p>
+        )}
+        {scope === "mine" && workspace && groups.length === 0 && (mode !== "saved" || savedFacts) && (
           <p className="my-papers-note">
             {search.trim()
               ? `Nothing matches "${search.trim()}".`
@@ -392,7 +446,9 @@ export function MyPapersPage(props: MyPapersPageProps) {
                 ? project
                   ? "This project has no papers yet."
                   : "You have not added a paper yet."
-                : "There are no facts for these papers yet."}
+                : mode === "saved"
+                  ? "You have not saved a fact yet. Open a fact and choose Save."
+                  : "There are no facts for these papers yet."}
             {!search.trim() && mode === "papers" && (
               <>
                 {" "}
@@ -404,7 +460,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
           </p>
         )}
         {scope === "mine" && (
-          <nav className="my-topics" aria-label={mode === "papers" ? "Papers" : "Facts"}>
+          <nav className="my-topics" aria-label={LIST_LABELS[mode]}>
             {groups.map((group) => {
               // A search shows its hits in every topic.
               const open = search.trim() !== "" || !closedTopics.has(group.label);
@@ -525,10 +581,9 @@ export function MyPapersPage(props: MyPapersPageProps) {
         ) : (
           <main className="my-workspace-add" aria-label="Add a paper">
             <div className="papers-ingest-card">
-              <h3>{project ? `Add a paper to ${project.name}` : "Add a Paper"}</h3>
+              <h3>{project ? `Add a paper to ${project.name}` : "Add a paper to extract facts"}</h3>
               <p className="muted-sm">
-                Upload a PDF or paste a link. Papers you add, and their facts, are visible to
-                everyone who uses this app. Your name is not shown.
+                {ADD_PAPER_HINT}
               </p>
               <IngestionPanel
                 job={ingestionJob}

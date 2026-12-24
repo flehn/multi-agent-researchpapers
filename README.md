@@ -1,6 +1,6 @@
 # Paper Q&A System
 
-Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) with the **Strands Multi-Agent architecture** (`multi-agent-setup`) into a production system for ingesting research papers (PDFs, images/posters, or URLs), surfacing verified plain-English research facts in a curated Feed, and answering questions with extracted figures, causal & study-rigor ratings, Qdrant Cloud hybrid RAG inspection, and full end-to-end observability.
+Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) with the **Strands Multi-Agent architecture** (`multi-agent-setup`) into a production system for ingesting research papers (PDFs, images/posters, or URLs), surfacing verified plain-English research facts for each paper, and answering questions with extracted figures, causal & study-rigor ratings, Qdrant Cloud hybrid RAG inspection, and full end-to-end observability.
 
 ---
 
@@ -9,7 +9,7 @@ Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) 
 ```mermaid
 flowchart TB
     subgraph Edge["Client, Auth & Serverless Edge Layer"]
-        UI["React SPA (CloudFront + CF Function SPA Rewrite + S3 OAC)\nFeed · Chat · Papers · Stealth Admin Console (Admins Only)"]
+        UI["React SPA (CloudFront + CF Function SPA Rewrite + S3 OAC)\nHome · My papers · Chat · Stealth Admin Console (Admins Only)"]
         Cognito["Amazon Cognito\nOAuth 2.0 PKCE · Self-Signup · admin Group\nAuto-Logout on Token Expiry"]
         FnUrl["Lambda Function URL\nHTTPS · RESPONSE_STREAM · Zero Idle Cost"]
         BFF["Serverless Edge BFF (Rust/Axum · AWS Lambda ARM64, 512 MiB · LWA)\nRS256 JWKS Auth · Admin Role Guards · SSE Streaming\nPresigned S3 URLs · Ownership Guards"]
@@ -91,7 +91,7 @@ flowchart TB
    - **Direct reading, routing & verification**: `gemini-decision-2` routes each query (`metadata_only`, `single_paper_low_thinking`, `deep_multimodal_high_thinking`, or `web_research`). The agent discovers papers via `search_papers`, reads full PDFs/images via `read_paper`, keeps notes (`notebook`), and returns structured plain-English answer cards (`present_answer`) backed by post-answer **`gemini-decision-2` claim verification**.
 
 4. **Frontend Views**:
-   - **Consumer Workspace**: Curated **Feed** with All, Health, AI, Neuroscience, and Others views, newest research first, cursor pagination, and figure thumbnails; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
+   - **Consumer Workspace**: **Home** with a paper search and the five newest papers with their facts (closed until opened); a public, shareable page for each paper (`/paper/{id}`) with its AI summary and facts; **My papers** with the papers a user added, their facts, and saved facts; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
    - **Admin Console (Visible Only to Admins)**: Invisible to standard users and guests. Consolidates **Agent Loops** (interactive per-agent Strands loop visualizer with iteration stepper, context size trajectory, `ctx` & memory options, model I/O, and tool execution/storage lineage), **Observability**, **RAG Evals**, **Architecture**, **Message Queues** (live SQS + DLQ metrics, SNS/EventBridge/Streams audit, timeout invariants, and event schemas), and **Users & Access** (promote/demote admins with immediate Role Store + Cognito sync).
 
 ---
@@ -106,7 +106,19 @@ A save first claims the paper's file hash, DOI, arXiv ID and link (`paper_core/p
 
 A project groups papers of My papers on one subject, such as an agent harness or sauna, with their facts and the chats about them. A question in a project's chat searches only its papers unless the user switches to the whole library. Each project is one item in the sessions table (`PK=USER#<id>`, `SK=PROJECT#<id>`) with its paper and chat ids as string sets. The API is `/api/projects` (`backend/bff-rs/src/routes/projects.rs`). Limits: 100 projects per user, 200 papers and 500 chats per project. A paper added to a project also joins My papers, and a paper removed from My papers leaves every project.
 
+## Public papers
+
+These calls need no sign-in and return only public study details and facts, never uploader ids or the paper's text:
+
+- `GET /api/public/papers/recent?limit=5`: the papers added last that have verified facts.
+- `GET /api/public/papers/search?q=`: keyword search. Signed-in users get the hybrid search (`/api/papers/search`), which costs an embedding call per request.
+- `GET /api/public/papers/{id}`: summary and facts of one paper.
+- `/paper/{id}` and `/api/public/papers/{id}/og-image.png`: shared page with link preview, cached at the edge like `/facts/{id}`. Only the Rust BFF builds the preview.
+
 ## Feed topics and ordering
+
+The app uses `GET /api/feed` for the saved facts in My papers; the start page uses the public paper calls above.
+
 
 `GET /api/feed` returns facts by publication year, newest first, then by when they were added, with descending fact ID breaking ties. The year is the newest one in the fact's citations, capped at the current year; facts without a year come last. This applies to search, saved items, and every topic. Each paper appears once, with its best matching fact and a link that opens its other facts; the saved list shows every saved fact. Interest matches still annotate cards. Cards show both the study's year and the date the finding was added.
 
