@@ -11,6 +11,7 @@ import "./my-papers.css";
 import "./feed-topics.css";
 import "./projects.css";
 import "./extract-facts-again.css";
+import "./add-paper-references.css";
 import "./chat-plain.css";
 
 createRoot(document.getElementById("root")!).render(

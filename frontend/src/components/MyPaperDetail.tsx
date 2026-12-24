@@ -1,19 +1,13 @@
 import { ReactNode, useEffect, useState } from "react";
 import {
-  addPaperReferences,
   BatchIngestionJob,
   findRelatedPapers,
   PaperMetadata,
   WorkspaceFact,
 } from "../lib/api";
-import {
-  isActiveJob,
-  MAX_REFERENCES_PER_RUN,
-  referenceChoices,
-  referenceCostText,
-  referenceJobText,
-} from "../lib/myPapers";
+import { isActiveJob } from "../lib/myPapers";
 import type { Projects } from "../lib/useProjects";
+import { AddPaperReferences, ReferenceJobStatus } from "./AddPaperReferences";
 import { AddToMyPapers } from "./AddToMyPapers";
 import { ExtractFactsAgain } from "./ExtractFactsAgain";
 import { MyPaperFacts } from "./MyPaperFacts";
@@ -186,8 +180,9 @@ export function MyPaperDetail({
             />
           )}
           {isAdmin && openPanel === "references" && (
-            <AddReferences
-              paper={paper}
+            <AddPaperReferences
+              paperId={paper.paper_id}
+              referenceCount={paper.reference_count}
               accessToken={accessToken}
               onStarted={(job) => {
                 setPanel(null);
@@ -197,23 +192,7 @@ export function MyPaperDetail({
           )}
         </div>
       )}
-      {referenceJob && (
-        <p className="my-papers-note" aria-live="polite">
-          {referenceJobText(referenceJob)}
-          {isActiveJob(referenceJob) && (
-            <>
-              {" "}
-              <button
-                type="button"
-                className="text-toggle-btn"
-                onClick={() => onStopReferences(referenceJob.job_id)}
-              >
-                Stop
-              </button>
-            </>
-          )}
-        </p>
-      )}
+      {referenceJob && <ReferenceJobStatus job={referenceJob} onStop={onStopReferences} />}
 
       <h3>Facts</h3>
       <MyPaperFacts
@@ -226,87 +205,6 @@ export function MyPaperDetail({
       />
       {chat}
     </main>
-  );
-}
-
-function AddReferences({
-  paper,
-  accessToken,
-  onStarted,
-}: {
-  paper: PaperMetadata;
-  accessToken: string | null;
-  onStarted: (job: BatchIngestionJob) => void;
-}) {
-  const count = paper.reference_count;
-  const choices = referenceChoices(count);
-  const [amount, setAmount] = useState(choices[0] ?? 0);
-  const [starting, setStarting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  if (choices.length === 0) {
-    return (
-      <section className="my-paper-panel">
-        <p>The app found no reference list in the text of this paper.</p>
-      </section>
-    );
-  }
-
-  async function start() {
-    setStarting(true);
-    setError(null);
-    try {
-      onStarted(await addPaperReferences(paper.paper_id, amount, accessToken));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "The references could not be added.");
-      setStarting(false);
-    }
-  }
-
-  return (
-    <section className="my-paper-panel" aria-label="Add the references of this paper">
-      <p>
-        {typeof count === "number"
-          ? `The app found about ${count} ${count === 1 ? "reference" : "references"} in this paper.`
-          : "The references of this paper have not been counted yet."}{" "}
-        {typeof count === "number" && count > MAX_REFERENCES_PER_RUN
-          ? `At most ${MAX_REFERENCES_PER_RUN} can be added at once. `
-          : ""}
-        How many papers should be added?
-      </p>
-      <div className="seg-group" role="radiogroup" aria-label="Number of papers">
-        {choices.map((n) => (
-          <button
-            key={n}
-            type="button"
-            role="radio"
-            aria-checked={amount === n}
-            className={amount === n ? "seg-btn active" : "seg-btn"}
-            onClick={() => setAmount(n)}
-          >
-            {n === count ? `All ${n}` : n}
-          </button>
-        ))}
-      </div>
-      <p className="my-papers-note">
-        The app reads each paper and looks for facts in it. For {amount}{" "}
-        {amount === 1 ? "paper" : "papers"} that costs roughly {referenceCostText(amount)} or more.
-        Papers behind a paywall are skipped. It runs in the background and you can stop it.
-      </p>
-      {error && (
-        <p className="my-papers-error" role="alert">
-          {error}
-        </p>
-      )}
-      <button
-        type="button"
-        className="btn primary"
-        disabled={starting}
-        onClick={() => void start()}
-      >
-        {starting ? "Starting…" : `Add up to ${amount} ${amount === 1 ? "paper" : "papers"}`}
-      </button>
-    </section>
   );
 }
 

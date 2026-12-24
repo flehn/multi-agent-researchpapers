@@ -1,0 +1,37 @@
+.viewer-references-panel {
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.viewer-references-panel .my-paper-panel-wrap {
+  max-width: 580px;
+}
+
+.viewer-references-status {
+  padding: 0.55rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.paper-card-references {
+  margin-top: 0.55rem;
+}
+
+.paper-card-references-status {
+  margin-top: 0.45rem;
+}
+
+.my-paper-panel .seg-group {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+@media (max-width: 640px) {
+  .viewer-references-panel,
+  .viewer-references-status {
+    padding-left: 0.85rem;
+    padding-right: 0.85rem;
+  }
+}

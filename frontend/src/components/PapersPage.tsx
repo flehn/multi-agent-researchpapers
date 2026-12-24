@@ -1,5 +1,7 @@
 import { FormEvent, RefObject, useEffect, useMemo, useState } from "react";
 import { BatchIngestionJob, PaperMetadata, PaperScope, PaperSearchHit, searchPapers } from "../lib/api";
+import { isActiveJob, referenceJobFor } from "../lib/myPapers";
+import { AddPaperReferences, ReferenceJobStatus } from "./AddPaperReferences";
 import { AddToMyPapers } from "./AddToMyPapers";
 import { ExtractFactsAgain } from "./ExtractFactsAgain";
 import { IngestionJobState, IngestionPanel } from "./IngestionPanel";
@@ -14,6 +16,7 @@ interface PapersPageProps {
   batchJobs: BatchIngestionJob[];
   onDismissBatchJob: (jobId: string) => void;
   onCancelBatchJob?: (jobId: string) => void;
+  onReferencesStarted?: (job: BatchIngestionJob) => void;
   linkUrl: string;
   fileInputRef: RefObject<HTMLInputElement | null>;
   onLinkUrlChange: (url: string) => void;
@@ -63,6 +66,7 @@ export function PapersPage({
   batchJobs,
   onDismissBatchJob,
   onCancelBatchJob,
+  onReferencesStarted,
   linkUrl,
   fileInputRef,
   onLinkUrlChange,
@@ -87,6 +91,7 @@ export function PapersPage({
   const [searching, setSearching] = useState(false);
   const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
   const [reextractPaperIds, setReextractPaperIds] = useState<string[]>([]);
+  const [referencesPaperId, setReferencesPaperId] = useState<string | null>(null);
   const [confirmDeletePaperId, setConfirmDeletePaperId] = useState<string | null>(null);
   const [deletingPaperId, setDeletingPaperId] = useState<string | null>(null);
 
@@ -532,6 +537,10 @@ export function PapersPage({
                     const isConfirmingDelete = confirmDeletePaperId === paper.paper_id;
                     const isDeleting = deletingPaperId === paper.paper_id;
                     const factCount = paper.fact_count ?? paper.analysis?.key_findings?.length ?? 0;
+                    const paperRefJob = isAdmin
+                      ? referenceJobFor(batchJobs, paper.paper_id)
+                      : undefined;
+                    const refJobActive = paperRefJob !== undefined && isActiveJob(paperRefJob);
 
                     return (
                       <div
@@ -640,6 +649,24 @@ export function PapersPage({
                               <button
                                 type="button"
                                 className="paper-open-btn"
+                                aria-expanded={
+                                  referencesPaperId === paper.paper_id && !refJobActive
+                                }
+                                disabled={refJobActive}
+                                onClick={() =>
+                                  setReferencesPaperId((cur) =>
+                                    cur === paper.paper_id ? null : paper.paper_id
+                                  )
+                                }
+                                title="Admin: add cited reference papers and extract their facts"
+                              >
+                                Add its references
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className="paper-open-btn"
                                 disabled={reextractPaperIds.includes(paper.paper_id)}
                                 onClick={() =>
                                   setReextractPaperIds((ids) => [...ids, paper.paper_id])
@@ -651,6 +678,26 @@ export function PapersPage({
                             )}
                           </div>
                         </div>
+                        {isAdmin && referencesPaperId === paper.paper_id && !refJobActive && (
+                          <div className="paper-card-references">
+                            <AddPaperReferences
+                              key={paper.paper_id}
+                              paperId={paper.paper_id}
+                              referenceCount={paper.reference_count}
+                              accessToken={accessToken}
+                              onClose={() => setReferencesPaperId(null)}
+                              onStarted={(job) => {
+                                setReferencesPaperId(null);
+                                onReferencesStarted?.(job);
+                              }}
+                            />
+                          </div>
+                        )}
+                        {isAdmin && paperRefJob && (
+                          <div className="paper-card-references-status">
+                            <ReferenceJobStatus job={paperRefJob} onStop={onCancelBatchJob} />
+                          </div>
+                        )}
                         {isAdmin && reextractPaperIds.includes(paper.paper_id) && (
                           <ExtractFactsAgain
                             paperId={paper.paper_id}

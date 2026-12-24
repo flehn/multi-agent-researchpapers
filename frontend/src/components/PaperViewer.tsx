@@ -1,5 +1,6 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BatchIngestionJob,
   FeedFactCard,
   PaperDocumentPage,
   PaperDocumentView,
@@ -12,7 +13,9 @@ import {
   getPaperDocument,
   getPaperFacts,
 } from "../lib/api";
+import { isActiveJob } from "../lib/myPapers";
 import { loadRawTextFallback } from "../lib/paperRawText";
+import { AddPaperReferences, ReferenceJobStatus } from "./AddPaperReferences";
 import { ExtractFactsAgain } from "./ExtractFactsAgain";
 
 interface PaperViewerProps {
@@ -20,6 +23,7 @@ interface PaperViewerProps {
   initialPaper?: PaperMetadata | null;
   accessToken: string | null;
   isAdmin?: boolean;
+  referenceJob?: BatchIngestionJob;
   initialSearchQuery?: string;
   initialPage?: number;
   initialQuote?: string;
@@ -28,6 +32,8 @@ interface PaperViewerProps {
   onOpenFact?: (factId: string) => void;
   onAskFact?: (fact: FeedFactCard) => void;
   onChallengeFact?: (fact: FeedFactCard) => void;
+  onReferencesStarted?: (job: BatchIngestionJob) => void;
+  onStopReferences?: (jobId: string) => void;
 }
 
 function viewerEvidenceBadge(rating: number): { label: string; tone: "strong" | "moderate" | "low" } {
@@ -326,6 +332,7 @@ export function PaperViewer({
   initialPaper,
   accessToken,
   isAdmin = false,
+  referenceJob,
   initialSearchQuery = "",
   initialPage,
   initialQuote = "",
@@ -334,6 +341,8 @@ export function PaperViewer({
   onOpenFact,
   onAskFact,
   onChallengeFact,
+  onReferencesStarted,
+  onStopReferences,
 }: PaperViewerProps) {
   const [doc, setDoc] = useState<PaperDocumentView | null>(null);
   const [fileUrl, setFileUrl] = useState<string | null>(null);
@@ -348,6 +357,7 @@ export function PaperViewer({
   const [factsLoading, setFactsLoading] = useState(true);
   const [factsError, setFactsError] = useState<string | null>(null);
   const [extractingFor, setExtractingFor] = useState<string | null>(null);
+  const [addingRefsFor, setAddingRefsFor] = useState<string | null>(null);
   const [factsReplaced, setFactsReplaced] = useState(0);
   const [findQuery, setFindQuery] = useState(initialSearchQuery);
   const [activeQuote, setActiveQuote] = useState(initialQuote);
@@ -662,6 +672,18 @@ export function PaperViewer({
               <button
                 type="button"
                 className="btn secondary"
+                aria-expanded={addingRefsFor === paperId && !(referenceJob && isActiveJob(referenceJob))}
+                disabled={Boolean(referenceJob && isActiveJob(referenceJob))}
+                onClick={() => setAddingRefsFor((cur) => (cur === paperId ? null : paperId))}
+                title="Admin: add cited reference papers and extract their facts"
+              >
+                Add its references
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                className="btn secondary"
                 disabled={extractingFor === paperId}
                 onClick={() => setExtractingFor(paperId)}
                 title="Admin: replace this paper's facts with a new extraction"
@@ -693,6 +715,28 @@ export function PaperViewer({
             </button>
           </div>
         </header>
+
+        {isAdmin && addingRefsFor === paperId && !(referenceJob && isActiveJob(referenceJob)) && (
+          <div className="viewer-references-panel">
+            <AddPaperReferences
+              key={paperId}
+              paperId={paperId}
+              referenceCount={meta?.reference_count ?? initialPaper?.reference_count}
+              accessToken={accessToken}
+              onClose={() => setAddingRefsFor(null)}
+              onStarted={(job) => {
+                setAddingRefsFor(null);
+                onReferencesStarted?.(job);
+              }}
+            />
+          </div>
+        )}
+
+        {isAdmin && referenceJob && (
+          <div className="viewer-references-status">
+            <ReferenceJobStatus job={referenceJob} onStop={onStopReferences} />
+          </div>
+        )}
 
         {isAdmin && extractingFor === paperId && (
           <div className="viewer-facts-again">

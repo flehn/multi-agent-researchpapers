@@ -28,6 +28,7 @@ import {
 } from "./components/ModelContextGoals";
 import { PaperChat } from "./components/PaperChat";
 import { PaperViewer } from "./components/PaperViewer";
+import { referenceJobFor } from "./lib/myPapers";
 import { useProjects } from "./lib/useProjects";
 import { MyPapersPage } from "./components/MyPapersPage";
 import { PapersPage } from "./components/PapersPage";
@@ -2269,6 +2270,9 @@ export function App() {
               setBatchJobs((prev) => prev.filter((j) => j.job_id !== jobId))
             }
             onCancelBatchJob={handleCancelBatchJob}
+            onReferencesStarted={(job) =>
+              setBatchJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)])
+            }
             linkUrl={linkUrl}
             fileInputRef={fileInputRef}
             onLinkUrlChange={setLinkUrl}
@@ -3197,9 +3201,14 @@ export function App() {
           paperId={viewingPaperId}
           initialPaper={viewingPaper}
           accessToken={accessToken}
+          referenceJob={referenceJobFor(batchJobs, viewingPaperId)}
           initialSearchQuery=""
           initialPage={viewingPaperPage}
           initialQuote={viewingPaperQuote}
+          onReferencesStarted={(job) =>
+            setBatchJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)])
+          }
+          onStopReferences={handleCancelBatchJob}
           onClose={() => {
             setViewingPaperId(null);
             setViewingPaperPage(undefined);
