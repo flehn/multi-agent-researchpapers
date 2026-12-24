@@ -1467,6 +1467,25 @@ def test_bff_shareable_fact_detail_og_html_and_png(tmp_path: Path) -> None:
     assert "added_by_user_ids" not in detail["studies"][0]
     assert detail["studies"][0]["doi"] == "10.1000/protein.2025"
 
+    # Papers are public with their shown facts, without uploader ids; the text is not.
+    fact_row = {
+        "fact_id": "fact-share-1",
+        "headline": "Eating 35g of protein at breakfast lowers midday glucose spikes by 22%.",
+        "answer": "",
+    }
+    assert client.get("/api/public/papers/recent").status_code == 403
+    recent = client.get("/api/public/papers/recent", headers=edge_headers).json()["items"]
+    assert [item["paper"]["paper_id"] for item in recent] == ["paper-primary"]
+    assert recent[0]["facts"] == [fact_row]
+    shared = client.get("/api/public/papers/paper-support", headers=edge_headers)
+    assert shared.json()["facts"] == [fact_row]
+    found = client.get("/api/public/papers/search?q=breakfast trial", headers=edge_headers)
+    assert [paper["paper_id"] for paper in found.json()["papers"]] == ["paper-primary"]
+    assert "private-uploader-99" not in found.text + shared.text + json.dumps(recent)
+    assert client.get("/api/public/papers/none", headers=edge_headers).status_code == 404
+    assert client.get("/api/public/papers/search?q=", headers=edge_headers).status_code == 400
+    assert client.get("/api/papers/paper-primary/document", headers=edge_headers).status_code == 401
+
     # Rejected or missing facts return 404
     assert client.get("/api/feed/fact-rejected-1", headers=edge_headers).status_code == 404
     assert client.get("/api/feed/does-not-exist", headers=edge_headers).status_code == 404

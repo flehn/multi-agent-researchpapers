@@ -509,7 +509,7 @@ pub fn resolve_public_origin(headers: &HeaderMap, configured_base_url: &str) -> 
     String::new()
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.chars().count() <= max_chars {
         return cleaned;
@@ -545,7 +545,7 @@ fn challenge_label(status: &str) -> Option<&'static str> {
 }
 
 /// Headline of a shared fact: its plain question, or the finding for facts without one.
-fn share_headline(fact: &Value) -> &str {
+pub(crate) fn share_headline(fact: &Value) -> &str {
     trimmed_field(fact, "intro_question")
         .or_else(|| trimmed_field(fact, "claim_text"))
         .unwrap_or("Research finding")
@@ -561,7 +561,7 @@ fn share_summary(fact: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn trimmed_field<'a>(fact: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn trimmed_field<'a>(fact: &'a Value, key: &str) -> Option<&'a str> {
     fact.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -604,6 +604,71 @@ fn build_meta_description(fact: &Value, study_count: usize) -> String {
     truncate_chars(&format!("{} ({labels})", truncate_chars(summary, 160)), 220)
 }
 
+/// Link preview tags of a shared page.
+pub fn share_meta_block(share_url: &str, image_url: &str, title: &str, description: &str) -> String {
+    format!(
+        concat!(
+            "    <link rel=\"canonical\" href=\"{url}\" />\n",
+            "    <meta property=\"og:type\" content=\"article\" />\n",
+            "    <meta property=\"og:site_name\" content=\"Paper Q&amp;A\" />\n",
+            "    <meta property=\"og:url\" content=\"{url}\" />\n",
+            "    <meta property=\"og:title\" content=\"{og_title}\" />\n",
+            "    <meta property=\"og:description\" content=\"{desc}\" />\n",
+            "    <meta property=\"og:image\" content=\"{img}\" />\n",
+            "    <meta property=\"og:image:secure_url\" content=\"{img}\" />\n",
+            "    <meta property=\"og:image:type\" content=\"image/png\" />\n",
+            "    <meta property=\"og:image:width\" content=\"{w}\" />\n",
+            "    <meta property=\"og:image:height\" content=\"{h}\" />\n",
+            "    <meta property=\"og:image:alt\" content=\"{og_title}\" />\n",
+            "    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n",
+            "    <meta name=\"twitter:title\" content=\"{og_title}\" />\n",
+            "    <meta name=\"twitter:description\" content=\"{desc}\" />\n",
+            "    <meta name=\"twitter:image\" content=\"{img}\" />\n"
+        ),
+        url = html_escape(share_url),
+        og_title = html_escape(title),
+        desc = html_escape(description),
+        img = html_escape(image_url),
+        w = OG_WIDTH,
+        h = OG_HEIGHT,
+    )
+}
+
+/// Puts a shared page's title, description and preview tags into the app's index.html.
+pub fn inject_share_head(
+    template: &str,
+    page_title: &str,
+    description: &str,
+    meta_block: &str,
+) -> String {
+    let mut html = template.to_string();
+    if let (Some(start), Some(end)) = (html.find("<title>"), html.find("</title>"))
+        && start < end
+    {
+        html.replace_range(
+            start..end + "</title>".len(),
+            &format!("<title>{}</title>", html_escape(page_title)),
+        );
+    }
+    // Replace existing <meta name="description" ... /> if present
+    if let Some(meta_start) = html.find("<meta\n      name=\"description\"")
+        .or_else(|| html.find("<meta name=\"description\""))
+        && let Some(rel_end) = html[meta_start..].find('>')
+    {
+        html.replace_range(
+            meta_start..meta_start + rel_end + 1,
+            &format!(
+                "<meta name=\"description\" content=\"{}\" />",
+                html_escape(description)
+            ),
+        );
+    }
+    if let Some(head_close) = html.find("</head>") {
+        html.insert_str(head_close, meta_block);
+    }
+    html
+}
+
 pub fn render_fact_share_html(
     spa_template: Option<&str>,
     fact: Option<&Value>,
@@ -629,32 +694,7 @@ pub fn render_fact_share_html(
         let desc = build_meta_description(f, study_count);
         let title_full = format!("{short_claim} — Paper Q&A");
 
-        let block = format!(
-            concat!(
-                "    <link rel=\"canonical\" href=\"{url}\" />\n",
-                "    <meta property=\"og:type\" content=\"article\" />\n",
-                "    <meta property=\"og:site_name\" content=\"Paper Q&amp;A\" />\n",
-                "    <meta property=\"og:url\" content=\"{url}\" />\n",
-                "    <meta property=\"og:title\" content=\"{og_title}\" />\n",
-                "    <meta property=\"og:description\" content=\"{desc}\" />\n",
-                "    <meta property=\"og:image\" content=\"{img}\" />\n",
-                "    <meta property=\"og:image:secure_url\" content=\"{img}\" />\n",
-                "    <meta property=\"og:image:type\" content=\"image/png\" />\n",
-                "    <meta property=\"og:image:width\" content=\"{w}\" />\n",
-                "    <meta property=\"og:image:height\" content=\"{h}\" />\n",
-                "    <meta property=\"og:image:alt\" content=\"{og_title}\" />\n",
-                "    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n",
-                "    <meta name=\"twitter:title\" content=\"{og_title}\" />\n",
-                "    <meta name=\"twitter:description\" content=\"{desc}\" />\n",
-                "    <meta name=\"twitter:image\" content=\"{img}\" />\n"
-            ),
-            url = html_escape(&share_url),
-            og_title = html_escape(&short_claim),
-            desc = html_escape(&desc),
-            img = html_escape(&og_image_url),
-            w = OG_WIDTH,
-            h = OG_HEIGHT,
-        );
+        let block = share_meta_block(&share_url, &og_image_url, &short_claim, &desc);
         (title_full, short_claim, desc, block)
     } else {
         let title_full = "Finding not found — Paper Q&A".to_string();
@@ -673,32 +713,7 @@ pub fn render_fact_share_html(
     };
 
     if let Some(template) = spa_template {
-        let mut html = template.to_string();
-        if let (Some(start), Some(end)) = (html.find("<title>"), html.find("</title>"))
-            && start < end
-        {
-            html.replace_range(
-                start..end + "</title>".len(),
-                &format!("<title>{}</title>", html_escape(&page_title)),
-            );
-        }
-        // Replace existing <meta name="description" ... /> if present
-        if let Some(meta_start) = html.find("<meta\n      name=\"description\"")
-            .or_else(|| html.find("<meta name=\"description\""))
-            && let Some(rel_end) = html[meta_start..].find('>')
-        {
-            html.replace_range(
-                meta_start..meta_start + rel_end + 1,
-                &format!(
-                    "<meta name=\"description\" content=\"{}\" />",
-                    html_escape(&meta_desc)
-                ),
-            );
-        }
-        if let Some(head_close) = html.find("</head>") {
-            html.insert_str(head_close, &og_block);
-        }
-        return html;
+        return inject_share_head(template, &page_title, &meta_desc, &og_block);
     }
 
     // Fallback self-contained HTML when S3 SPA template is unavailable (e.g., local dev / unit tests)
@@ -781,6 +796,7 @@ struct Canvas {
     pixels: Vec<u8>, // RGBA
 }
 
+#[derive(Clone, Copy)]
 struct PillStyle {
     bg: [u8; 3],
     border: [u8; 3],
@@ -963,7 +979,30 @@ fn wrap_text(font: &FontArc, size: f32, text: &str, max_width: f32, max_lines: u
     lines
 }
 
-pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
+struct SharePill<'a> {
+    text: &'a str,
+    bold: bool,
+    style: PillStyle,
+}
+
+/// Texts of a preview picture. Facts and papers share its layout.
+struct ShareCard<'a> {
+    kicker: &'a str,
+    pills: Vec<SharePill<'a>>,
+    headline: &'a str,
+    summary: &'a str,
+    source: &'a str,
+    meta: String,
+    button: &'a str,
+}
+
+const NEUTRAL_PILL: PillStyle = PillStyle {
+    bg: [0xEF, 0xED, 0xE8],
+    border: [0xD4, 0xCF, 0xC6],
+    fg: [0x48, 0x46, 0x41],
+};
+
+fn render_share_card(card: &ShareCard) -> Vec<u8> {
     // Palette matches frontend/src/styles.css editorial tokens
     let bg_alabaster = [0xF3, 0xF1, 0xEC, 0xFF];
     let card_paper = [0xFB, 0xFA, 0xF8];
@@ -972,7 +1011,6 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
     let obsidian = [0x14, 0x14, 0x13];
     let text_secondary = [0x48, 0x46, 0x41];
     let muted = [0x5F, 0x5C, 0x55];
-    let neutral_bg = [0xEF, 0xED, 0xE8];
 
     let mut canvas = Canvas::new(OG_WIDTH, OG_HEIGHT, bg_alabaster);
 
@@ -1011,86 +1049,20 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
         18.0,
         pad_l as f32 + brand_w + 14.0,
         (card_y + 58) as f32,
-        "·  VERIFIED RESEARCH FINDING",
+        &format!("·  {}", card.kicker),
         muted,
     );
 
-    let rating = fact
-        .get("evidence_rating")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(3);
-    let (ev_bg, ev_border, ev_fg) = if rating >= 4 {
-        ([0xEE, 0xF4, 0xF0], [0xCA, 0xDC, 0xD0], [0x2D, 0x5A, 0x43])
-    } else if rating == 3 {
-        ([0xF8, 0xF2, 0xEB], [0xE4, 0xD2, 0xBF], [0x8C, 0x56, 0x2C])
-    } else {
-        ([0xFA, 0xF0, 0xF1], [0xE6, 0xC6, 0xC8], [0x8E, 0x2C, 0x32])
-    };
-
     let mut pill_x = pad_l;
-    let pill_y = card_y + 82;
-    let ev_w = canvas.draw_pill(
-        sans_bold,
-        17.0,
-        pill_x,
-        pill_y,
-        evidence_label(rating),
-        PillStyle {
-            bg: ev_bg,
-            border: ev_border,
-            fg: ev_fg,
-        },
-    );
-    pill_x += ev_w + 12;
-
-    let design_label = fact
-        .get("study_design_label")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if !design_label.is_empty() {
-        let d_w = canvas.draw_pill(
-            sans_reg,
-            17.0,
-            pill_x,
-            pill_y,
-            design_label,
-            PillStyle {
-                bg: neutral_bg,
-                border: border_hair,
-                fg: text_secondary,
-            },
-        );
-        pill_x += d_w + 12;
-    }
-
-    if let Some(ch_status) = fact.get("challenge_status").and_then(|v| v.as_str())
-        && let Some(ch_label) = challenge_label(ch_status)
-    {
-        let (c_bg, c_border, c_fg) = match ch_status {
-            "contested" | "weakened" => ([0xFA, 0xF0, 0xF1], [0xE6, 0xC6, 0xC8], [0x8E, 0x2C, 0x32]),
-            "nuanced" => ([0xF8, 0xF2, 0xEB], [0xE4, 0xD2, 0xBF], [0x8C, 0x56, 0x2C]),
-            _ => ([0xEF, 0xF3, 0xF6], [0xCC, 0xD7, 0xE2], [0x36, 0x49, 0x5C]),
-        };
-        let _ = canvas.draw_pill(
-            sans_bold,
-            17.0,
-            pill_x,
-            pill_y,
-            ch_label,
-            PillStyle {
-                bg: c_bg,
-                border: c_border,
-                fg: c_fg,
-            },
-        );
+    for pill in &card.pills {
+        let font = if pill.bold { sans_bold } else { sans_reg };
+        pill_x += canvas.draw_pill(font, 17.0, pill_x, card_y + 82, pill.text, pill.style) + 12;
     }
 
     // Header divider
     canvas.fill_rect(pad_l, card_y + 136, card_w - 96, 1, divider_soft);
 
-    // Main claim headline
-    let claim = share_headline(fact);
+    let claim = card.headline;
     let headline_size = if claim.chars().count() > 140 {
         38.0
     } else if claim.chars().count() > 95 {
@@ -1107,7 +1079,7 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
         cur_y += line_step;
     }
 
-    let subtitle = share_summary(fact);
+    let subtitle = card.summary;
     let footer_div_y = card_y + card_h - 102;
     if !subtitle.is_empty() && (cur_y as i32) + 28 < footer_div_y {
         cur_y += 8.0;
@@ -1123,24 +1095,7 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
     // Footer divider & study attribution
     canvas.fill_rect(pad_l, footer_div_y, card_w - 96, 1, divider_soft);
 
-    let paper_title = fact
-        .get("paper_title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Research Library")
-        .trim();
-    let study_word = if study_count == 1 { "study" } else { "studies" };
-    let sample = fact
-        .get("sample_size")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let footer_meta = if !sample.is_empty() {
-        format!("{study_count} {study_word}  ·  {sample}")
-    } else {
-        format!("{study_count} {study_word}")
-    };
-
-    let cta_label = "View finding & studies  ->";
+    let cta_label = card.button;
     let cta_text_w = Canvas::measure_text(sans_bold, 17.0, cta_label).ceil() as i32;
     let cta_w = cta_text_w + 32;
     let cta_x = card_x + card_w - 48 - cta_w;
@@ -1159,7 +1114,7 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
     );
 
     let max_source_w = ((cta_x - pad_l - 28).max(240)) as f32;
-    let source_lines = wrap_text(sans_bold, 20.0, paper_title, max_source_w, 1);
+    let source_lines = wrap_text(sans_bold, 20.0, card.source, max_source_w, 1);
     if let Some(src) = source_lines.first() {
         canvas.draw_text(
             sans_bold,
@@ -1175,11 +1130,125 @@ pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
         17.0,
         pad_l as f32,
         (footer_div_y + 72) as f32,
-        &truncate_chars(&footer_meta, 64),
+        &truncate_chars(&card.meta, 64),
         muted,
     );
 
     canvas.encode_png()
+}
+
+pub fn render_fact_og_png(fact: &Value, study_count: usize) -> Vec<u8> {
+    let red = PillStyle {
+        bg: [0xFA, 0xF0, 0xF1],
+        border: [0xE6, 0xC6, 0xC8],
+        fg: [0x8E, 0x2C, 0x32],
+    };
+    let amber = PillStyle {
+        bg: [0xF8, 0xF2, 0xEB],
+        border: [0xE4, 0xD2, 0xBF],
+        fg: [0x8C, 0x56, 0x2C],
+    };
+    let green = PillStyle {
+        bg: [0xEE, 0xF4, 0xF0],
+        border: [0xCA, 0xDC, 0xD0],
+        fg: [0x2D, 0x5A, 0x43],
+    };
+    let blue = PillStyle {
+        bg: [0xEF, 0xF3, 0xF6],
+        border: [0xCC, 0xD7, 0xE2],
+        fg: [0x36, 0x49, 0x5C],
+    };
+
+    let rating = fact
+        .get("evidence_rating")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3);
+    let mut pills = vec![SharePill {
+        text: evidence_label(rating),
+        bold: true,
+        style: match rating {
+            4.. => green,
+            3 => amber,
+            _ => red,
+        },
+    }];
+    if let Some(design) = trimmed_field(fact, "study_design_label") {
+        pills.push(SharePill { text: design, bold: false, style: NEUTRAL_PILL });
+    }
+    if let Some(status) = trimmed_field(fact, "challenge_status")
+        && let Some(text) = challenge_label(status)
+    {
+        let style = match status {
+            "contested" | "weakened" => red,
+            "nuanced" => amber,
+            _ => blue,
+        };
+        pills.push(SharePill { text, bold: true, style });
+    }
+
+    let study_word = if study_count == 1 { "study" } else { "studies" };
+    let mut meta = format!("{study_count} {study_word}");
+    if let Some(sample) = trimmed_field(fact, "sample_size") {
+        meta.push_str(&format!("  ·  {sample}"));
+    }
+    render_share_card(&ShareCard {
+        kicker: "VERIFIED RESEARCH FINDING",
+        pills,
+        headline: share_headline(fact),
+        summary: share_summary(fact),
+        source: trimmed_field(fact, "paper_title").unwrap_or("Research Library"),
+        meta,
+        button: "View finding & studies  ->",
+    })
+}
+
+/// Preview picture of a shared paper, from its public study details.
+pub fn render_paper_og_png(study: &Value, fact_count: usize) -> Vec<u8> {
+    let facts = fact_count_label(fact_count);
+    let study_type = trimmed_field(study, "study_type").map(|t| truncate_chars(t, 48));
+    let byline = study_byline(study);
+    let pills = [(fact_count > 0).then_some(facts.as_str()), study_type.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(|text| SharePill { text, bold: false, style: NEUTRAL_PILL })
+        .collect();
+    render_share_card(&ShareCard {
+        kicker: "PAPER SUMMARY & FACTS",
+        pills,
+        headline: trimmed_field(study, "title").unwrap_or("Research paper"),
+        summary: trimmed_field(study, "summary").unwrap_or(""),
+        source: if byline.is_empty() { "Research Library" } else { &byline },
+        meta: trimmed_field(study, "journal").unwrap_or("").to_string(),
+        button: "Read summary & facts  ->",
+    })
+}
+
+pub fn fact_count_label(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "fact" } else { "facts" })
+}
+
+/// "A. Smith and others, 2025"
+pub fn study_byline(study: &Value) -> String {
+    let authors: Vec<&str> = study
+        .get("authors")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let names = match authors.as_slice() {
+        [] => String::new(),
+        [first, _, _, ..] => format!("{first} and others"),
+        few => few.join(" and "),
+    };
+    let year = study
+        .get("publication_year")
+        .and_then(Value::as_i64)
+        .map(|y| y.to_string())
+        .unwrap_or_default();
+    [names, year]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // ---------------------------------------------------------------------------

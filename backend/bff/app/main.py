@@ -3516,6 +3516,7 @@ def create_app(
         from .fact_reextraction import register_fact_reextraction_route
         from .paper_merge import register_paper_merge_route
         from .project_routes import register_project_routes
+        from .public_papers import register_public_paper_routes
         from .workspace_routes import register_workspace_routes
     except ImportError:
         import sys as _sys
@@ -3530,6 +3531,7 @@ def create_app(
         )
         from paper_merge import register_paper_merge_route  # type: ignore[no-redef]
         from project_routes import register_project_routes  # type: ignore[no-redef]
+        from public_papers import register_public_paper_routes  # type: ignore[no-redef]
         from workspace_routes import register_workspace_routes  # type: ignore[no-redef]
 
     register_account_routes(
@@ -3546,6 +3548,13 @@ def create_app(
         store=store,
         workspace=workspace,
         projects=projects,
+        feed_snapshot=_aget_feed_snapshot,
+    )
+    register_public_paper_routes(
+        app,
+        verify_origin=lambda header: verify_origin_secret(header, expected_origin_secret),
+        store=store,
+        facts=facts,
         feed_snapshot=_aget_feed_snapshot,
     )
     register_project_routes(

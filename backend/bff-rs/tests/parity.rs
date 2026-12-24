@@ -1074,3 +1074,82 @@ fn paper_search_counts_papers_instead_of_passages() {
     assert_eq!(ids(2), ["a", "b"]);
     assert_eq!(ids(usize::MAX), ["a", "b", "c"]);
 }
+
+#[test]
+fn newest_papers_come_from_their_shown_facts() {
+    use paper_qa_bff::routes::public_papers::{fact_rows, newest_are_found, papers_by_newest_fact};
+
+    let facts = vec![
+        json!({"fact_id": "f1", "paper_id": "old", "verification_status": "verified", "created_at_ms": 100, "claim_text": "Exact claim."}),
+        json!({"fact_id": "f2", "paper_id": "old", "verification_status": "verified", "created_at_ms": 300, "claim_text": "Exact claim 2.",
+               "intro_question": "Does it work?", "simple_finding": "Yes."}),
+        json!({"fact_id": "f3", "paper_id": "new", "verification_status": "verified", "created_at_ms": 400, "claim_text": "New claim."}),
+        json!({"fact_id": "f4", "paper_id": "hidden", "verification_status": "rejected", "created_at_ms": 900, "claim_text": "Wrong."}),
+        json!({"fact_id": "f5", "paper_id": "gone", "verification_status": "verified", "fact_status": "superseded", "created_at_ms": 900, "claim_text": "Old."}),
+    ];
+    assert_eq!(papers_by_newest_fact(&facts), vec![("new".into(), 400), ("old".into(), 300)]);
+
+    // An old paper with new facts must not end the search before newer papers were read.
+    let found = vec![json!({"created_at_ms": 250}), json!({"created_at_ms": 50})];
+    assert!(!newest_are_found(&found, 2, 200));
+    assert!(newest_are_found(&found, 1, 200));
+    assert!(!newest_are_found(&found, 3, 0));
+
+    let rows = fact_rows("old", &facts);
+    assert_eq!(
+        rows,
+        vec![
+            json!({"fact_id": "f2", "headline": "Does it work?", "answer": "Yes."}),
+            json!({"fact_id": "f1", "headline": "Exact claim.", "answer": ""}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shared_papers_have_a_preview_and_need_no_sign_in() {
+    use paper_qa_bff::fact_share::render_paper_og_png;
+    use paper_qa_bff::routes::public_papers::render_paper_share_html;
+
+    let study = json!({
+        "paper_id": "p1",
+        "title": "Sleep & <b>memory</b>",
+        "summary": "People who slept remembered more.",
+        "authors": ["A. Smith", "B. Doe", "C. Lee"],
+        "publication_year": 2025,
+        "study_type": "Randomized trial",
+    });
+    let template = "<html><head><title>x</title><meta name=\"description\" content=\"old\" /></head><body></body></html>";
+    let html = render_paper_share_html(template, Some((&study, 1)), "p1", "https://x.test");
+    assert!(html.contains("og:url\" content=\"https://x.test/paper/p1\""));
+    assert!(html.contains("og:image\" content=\"https://x.test/api/public/papers/p1/og-image.png\""));
+    assert!(html.contains("People who slept remembered more. (A. Smith and others, 2025 · 1 fact)"));
+    assert!(html.contains("Sleep &amp; &lt;b&gt;memory&lt;/b&gt;"));
+    assert!(!html.contains("<b>memory"));
+
+    let png = render_paper_og_png(&study, 1);
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() < 150_000);
+
+    let missing = render_paper_share_html(template, None, "\"><script>", "https://x.test");
+    assert!(missing.contains("Paper not found") && !missing.contains("<script>"));
+
+    let app = build_router(make_test_state(true, "edge-secret", vec![], 100).await);
+    for (uri, secret, expected) in [
+        ("/paper/none", "", StatusCode::FORBIDDEN),
+        ("/paper/none", "edge-secret", StatusCode::NOT_FOUND),
+        ("/api/public/papers/none", "", StatusCode::FORBIDDEN),
+        ("/api/public/papers/none", "edge-secret", StatusCode::NOT_FOUND),
+        ("/api/public/papers/recent", "edge-secret", StatusCode::OK),
+        ("/api/public/papers/search?q=%20", "edge-secret", StatusCode::BAD_REQUEST),
+        // The full search and the paper's text still need an account.
+        ("/api/papers/search?q=x", "edge-secret", StatusCode::UNAUTHORIZED),
+        ("/api/papers/none/document", "edge-secret", StatusCode::UNAUTHORIZED),
+    ] {
+        let request = Request::builder()
+            .uri(uri)
+            .header("x-origin-verify", secret)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "{uri}");
+    }
+}

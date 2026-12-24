@@ -8,6 +8,7 @@ pub mod jobs;
 pub mod paper_merge;
 pub mod papers;
 pub mod projects;
+pub mod public_papers;
 pub mod workspace;
 
 use std::sync::Arc;
@@ -183,6 +184,14 @@ fn api_routes() -> Router<AppState> {
             "/papers/{paper_id}/crawl-references",
             post(jobs::trigger_paper_reference_crawl),
         )
+        // Papers without sign-in: start page and shared papers
+        .route("/public/papers/recent", get(public_papers::list_recent_papers))
+        .route("/public/papers/search", get(public_papers::search_public_papers))
+        .route("/public/papers/{paper_id}", get(public_papers::get_public_paper))
+        .route(
+            "/public/papers/{paper_id}/og-image.png",
+            get(public_papers::get_paper_og_image),
+        )
         // Ingestion jobs
         .route("/ingestion-jobs", get(jobs::list_ingestion_jobs))
         .route("/ingestion-jobs/{job_id}", get(jobs::get_ingestion_job))
@@ -259,6 +268,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/ping", get(invocations::ping))
         .route("/facts/{fact_id}", get(fact_share::get_fact_share_page))
+        .route("/paper/{paper_id}", get(public_papers::get_paper_share_page))
         .nest("/api", api_routes())
         .merge(api_routes())
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
