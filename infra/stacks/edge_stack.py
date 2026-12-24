@@ -946,6 +946,13 @@ class EdgeStack(Stack):
                 cache_policy=share_cache_policy,
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
             )
+            additional_behaviors["/api/public/papers/*/og-image.png"] = cloudfront.BehaviorOptions(
+                origin=bff_origin,
+                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+                cache_policy=share_cache_policy,
+                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+            )
             additional_behaviors["/api/*"] = cloudfront.BehaviorOptions(
                 origin=bff_origin,
                 viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
@@ -953,20 +960,22 @@ class EdgeStack(Stack):
                 cache_policy=cloudfront.CachePolicy.CACHING_DISABLED,
                 origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
             )
-            additional_behaviors["/facts/*"] = cloudfront.BehaviorOptions(
-                response_headers_policy=spa_headers_policy,
-                origin=bff_origin,
-                viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-                allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
-                cache_policy=share_cache_policy,
-                origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-                function_associations=[
-                    cloudfront.FunctionAssociation(
-                        function=self.preserve_host_function,
-                        event_type=cloudfront.FunctionEventType.VIEWER_REQUEST,
-                    )
-                ],
-            )
+            # Shared facts and shared papers: the BFF adds the link preview to the app's page.
+            for share_path in ("/facts/*", "/paper/*"):
+                additional_behaviors[share_path] = cloudfront.BehaviorOptions(
+                    response_headers_policy=spa_headers_policy,
+                    origin=bff_origin,
+                    viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+                    allowed_methods=cloudfront.AllowedMethods.ALLOW_GET_HEAD_OPTIONS,
+                    cache_policy=share_cache_policy,
+                    origin_request_policy=cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+                    function_associations=[
+                        cloudfront.FunctionAssociation(
+                            function=self.preserve_host_function,
+                            event_type=cloudfront.FunctionEventType.VIEWER_REQUEST,
+                        )
+                    ],
+                )
         elif self.alb is not None:
             origin_kwargs: dict = {
                 "protocol_policy": cloudfront.OriginProtocolPolicy.HTTP_ONLY,

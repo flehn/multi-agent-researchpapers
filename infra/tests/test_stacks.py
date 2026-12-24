@@ -941,6 +941,12 @@ def test_cloudfront_facts_share_behavior_and_frontend_bucket_wiring(
     image_behavior = dist_cfg["CacheBehaviors"][paths.index("/api/feed/*/og-image.png")]
     assert image_behavior["CachePolicyId"] == facts_behavior["CachePolicyId"]
     edge_tpl.resource_count_is("AWS::CloudFront::CachePolicy", 1)
+    # Shared papers work like shared facts.
+    paper_behavior = dist_cfg["CacheBehaviors"][paths.index("/paper/*")]
+    assert {**paper_behavior, "PathPattern": ""} == {**facts_behavior, "PathPattern": ""}
+    paper_image = paths.index("/api/public/papers/*/og-image.png")
+    assert paper_image < paths.index("/api/*")
+    assert dist_cfg["CacheBehaviors"][paper_image]["CachePolicyId"] == facts_behavior["CachePolicyId"]
 
     table = next(
         t["Properties"]
