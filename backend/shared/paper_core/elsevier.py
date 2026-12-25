@@ -297,7 +297,7 @@ def resolve_elsevier_credentials(
             )
 
     creds = ElsevierCredentials(api_key=final_key, insttoken=final_inst)
-    if secrets_client is None:
+    if secrets_client is None and creds.configured:
         _cached_credentials_key = cache_key
         _cached_credentials = creds
     return creds
@@ -343,13 +343,18 @@ def extract_sciencedirect_pii(url_or_text: str | None) -> str | None:
 
 
 def build_elsevier_article_url(*, pii: str | None = None, doi: str | None = None) -> str | None:
-    """Build a canonical Elsevier Article Retrieval URL (credentials sent only via headers)."""
+    """Build a canonical Elsevier Article Retrieval URL (credentials sent only via headers).
+
+    Omits explicit ``?view=FULL`` so Elsevier returns full-text XML for entitled and
+    Open Access articles by default (per dev.elsevier.com/tecdoc_text_mining.html)
+    without forcing a 403 when non-subscriber keys access OA content.
+    """
     cleaned_pii = (pii or "").strip()
     if cleaned_pii:
-        return f"{ELSEVIER_ARTICLE_BASE}/pii/{quote(cleaned_pii, safe='')}?view=FULL"
+        return f"{ELSEVIER_ARTICLE_BASE}/pii/{quote(cleaned_pii, safe='')}"
     cleaned_doi = (doi or "").strip()
     if cleaned_doi:
-        return f"{ELSEVIER_ARTICLE_BASE}/doi/{quote(cleaned_doi, safe='/')}?view=FULL"
+        return f"{ELSEVIER_ARTICLE_BASE}/doi/{quote(cleaned_doi, safe='/')}"
     return None
 
 

@@ -104,7 +104,7 @@ def test_extract_pii_and_url_helpers() -> None:
     assert is_elsevier_doi("10.1016/j.apenergy.2026.123456")
     assert not is_elsevier_doi("10.1038/s41586-026-00001-0")
     url = build_elsevier_article_url(pii="S0306261926001234")
-    assert url == "https://api.elsevier.com/content/article/pii/S0306261926001234?view=FULL"
+    assert url == "https://api.elsevier.com/content/article/pii/S0306261926001234"
     assert "apiKey" not in url
 
 
@@ -226,7 +226,7 @@ async def test_search_and_fetch_sciencedirect_with_headers_and_throttle_retry(
         assert hits
         assert hits[0]["source"] == "sciencedirect_api"
         assert hits[0]["format"] == "elsevier_xml"
-        assert hits[0]["pdf_url"] == "https://api.elsevier.com/content/article/pii/S0306261926001234?view=FULL"
+        assert hits[0]["pdf_url"] == "https://api.elsevier.com/content/article/pii/S0306261926001234"
 
         # 3. Direct ScienceDirect web URL automatically routes through api.elsevier.com with headers
         doc, _raw, fname = await fetch_and_parse_url(
@@ -264,7 +264,7 @@ async def test_elsevier_quota_exceeded_trips_circuit_breaker_without_retry(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(ValueError, match="weekly quota exceeded"):
             await fetch_and_parse_url(
-                "https://api.elsevier.com/content/article/pii/S0306261926001234?view=FULL",
+                "https://api.elsevier.com/content/article/pii/S0306261926001234",
                 http_client=client,
             )
         assert calls["count"] == 1  # never retried on weekly quota exhaustion
@@ -272,7 +272,7 @@ async def test_elsevier_quota_exceeded_trips_circuit_breaker_without_retry(
         # Subsequent call fails fast locally without touching network
         with pytest.raises(ValueError, match="weekly quota is exhausted"):
             await fetch_and_parse_url(
-                "https://api.elsevier.com/content/article/pii/S0306261926001234?view=FULL",
+                "https://api.elsevier.com/content/article/pii/S0306261926001234",
                 http_client=client,
             )
         assert calls["count"] == 1
