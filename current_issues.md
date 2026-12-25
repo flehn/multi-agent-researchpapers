@@ -261,3 +261,11 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-25 (chat traces from 2026-12-21 to 12-25)
 - **Symptoms & evidence:** 5 of 18 `paper_search_search_pubmed` calls failed with "not well-formed (invalid token)", at line 1 column 0 or line 34 column 194. Five parallel searches from a development machine all worked.
 - **Next steps / hypotheses:** Line 1 column 0 fits a rate-limit reply that is not XML (NCBI allows 3 requests per second without a key); not confirmed. A free NCBI API key would raise the limit, if the server supports one.
+
+### ISS-20261225-security-model-rate-limit — Safety checks hit the provider's rate limit
+- **Severity:** P3
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-25 (AgentCore log, commit `d4944b5`)
+- **Symptoms & evidence:** `perplexity/guardian-1-decider` answered HTTP 429 in 26 checks between 11:00 and 13:00 UTC, mostly during live tests with many parallel tool calls, and 4 times on 2026-12-21 and 12-22. Each check then ran on the fallback `typesafe/jev-1.16`, so nothing went unchecked. If the fallback fails as well, the gate blocks the question.
+- **Next steps / hypotheses:** Every tool result is screened with its own call. Screen the results of one step in a single call, or limit parallel checks.
