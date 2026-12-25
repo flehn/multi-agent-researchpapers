@@ -551,10 +551,12 @@ export function MyPapersPage(props: MyPapersPageProps) {
             project={project}
             projects={projects}
             accessToken={accessToken}
+            papers={shown?.papers ?? null}
             facts={shown?.facts ?? null}
             onAsk={() => props.onAskProject(project.project_id)}
             onFindPapers={findInLibrary}
             onOpenChat={props.onOpenChat}
+            onOpenPaper={(id) => setSelection({ kind: "paper", id })}
             onOpenFact={(id) => setSelection({ kind: "fact", id })}
             onDeleted={() => openProject(null)}
           />

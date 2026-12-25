@@ -6,6 +6,7 @@ import {
   groupByTopic,
   inProject,
   matchesSearch,
+  projectPaperRows,
   referenceChoices,
   referenceJobFor,
   referenceJobText,
@@ -42,6 +43,26 @@ describe("my papers", () => {
     expect(part.facts.map((f) => f.fact_id)).toEqual(["2"]);
     expect(inProject(workspace, []).papers).toEqual([]);
     expect(inProject(workspace, null)).toBe(workspace);
+  });
+
+  it("lists a project's papers newest first with their number of facts", () => {
+    const papers = [
+      { paper_id: "old", title: "B", created_at_ms: 1 },
+      { paper_id: "new", title: "C", created_at_ms: 9 },
+      { paper_id: "tie", title: "A", created_at_ms: 1 },
+    ] as WorkspacePaper[];
+    const facts = ["new", "new", "tie", "elsewhere"].map((paper_id, i) => ({
+      fact_id: String(i),
+      paper_id,
+      title: "",
+      topic: "ai",
+    }));
+    expect(projectPaperRows(papers, facts).map((r) => [r.paper.paper_id, r.factCount])).toEqual([
+      ["new", 2],
+      ["tie", 1],
+      ["old", 0],
+    ]);
+    expect(papers.map((p) => p.paper_id)).toEqual(["old", "new", "tie"]);
   });
 
   it("offers amounts up to what the paper lists and the server allows", () => {

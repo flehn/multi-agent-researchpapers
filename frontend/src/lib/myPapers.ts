@@ -4,6 +4,7 @@ import {
   FeedDomain,
   Workspace,
   WorkspaceFact,
+  WorkspacePaper,
 } from "./api";
 
 /** Server limit for one reference crawl (CRAWL_MAX_PAPERS). */
@@ -72,6 +73,24 @@ export function inProject(workspace: Workspace, paperIds: string[] | null): Work
     papers: workspace.papers.filter((p) => ids.has(p.paper_id)),
     facts: workspace.facts.filter((f) => ids.has(f.paper_id)),
   };
+}
+
+export interface ProjectPaperRow {
+  paper: WorkspacePaper;
+  /** How many of the given facts come from this paper. */
+  factCount: number;
+}
+
+/** A project's papers for its start page: newest first, each with its number of facts. */
+export function projectPaperRows(
+  papers: WorkspacePaper[],
+  facts: WorkspaceFact[]
+): ProjectPaperRow[] {
+  const counts = new Map<string, number>();
+  for (const fact of facts) counts.set(fact.paper_id, (counts.get(fact.paper_id) ?? 0) + 1);
+  return [...papers]
+    .sort((a, b) => b.created_at_ms - a.created_at_ms || a.title.localeCompare(b.title))
+    .map((paper) => ({ paper, factCount: counts.get(paper.paper_id) ?? 0 }));
 }
 
 /** Adds facts read directly from a paper, which the cached workspace may not contain yet. */

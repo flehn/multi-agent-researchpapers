@@ -67,6 +67,28 @@
   align-self: flex-start;
 }
 
+/* The heading of the project page's list, with the switch between its papers and its facts. */
+.project-view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin-top: 0.6rem;
+}
+
+.my-paper .project-view-head h3 {
+  margin-top: 0;
+}
+
+/* Authors, year and number of facts under a paper title. */
+.project-paper-meta {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
 /* A row of the paper list: the title, then a small button to take it out. */
 .my-topics li.my-paper-row {
   display: flex;
@@ -156,6 +178,10 @@
   .my-topics li button.library-result-action {
     min-height: 44px;
     font-size: 0.86rem;
+  }
+
+  .project-view-head .seg-btn {
+    min-height: 44px;
   }
 }
 
