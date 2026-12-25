@@ -148,6 +148,7 @@ def build_enqueue_paper_downloads_tool(
         queued_items: list[BatchPaperItem] = []
         already_in_library: list[dict[str, str]] = []
         truncated_count = max(0, len(raw_entries) - MAX_BATCH_ENQUEUE_PAPERS)
+        catalog = await paper_store.alist_papers()
 
         for entry in raw_entries[:MAX_BATCH_ENQUEUE_PAPERS]:
             title = str(entry.get("title") or "").strip()
@@ -179,6 +180,7 @@ def build_enqueue_paper_downloads_tool(
                 doi=doi,
                 url=url,
                 title=title,
+                catalog=catalog,
             )
             idx = len(items)
             if existing is not None:
@@ -377,7 +379,8 @@ def build_enqueue_paper_downloads_tool(
                 "message": (
                     f"Queued {len(queued_items)} paper(s) for isolated background download via "
                     f"paper_download_agent (job {job.job_id}; {len(already_in_library)} already in library). "
-                    "Track live progress in Papers -> Ingestion Jobs."
+                    "Track live progress in Papers -> Ingestion Jobs. The downloads take minutes: do not "
+                    "wait for them, search for the papers, or keep a to-do open for them."
                     if queued_items
                     else f"All {len(already_in_library)} paper(s) are already in your Knowledge Base."
                 ),

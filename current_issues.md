@@ -152,7 +152,7 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Status:** open
 - **Area:** agent
 - **Found:** 2026-12-22 (commit `2f09fe9`)
-- **Symptoms & evidence:** Bytecode and a deferred `pypdf` are deployed, but in six new sessions the `paper_search_server_ready` log line showed `import_ms` of 3560-13107 with only 685-936 ms of CPU and about 25 MB read. Within a minute of a deploy, answers waited about 10 s for the server; later new sessions waited 0.6-3.5 s.
+- **Symptoms & evidence:** Bytecode and a deferred `pypdf` are deployed, but in six new sessions the `paper_search_server_ready` log line showed `import_ms` of 3560-13107 with only 685-936 ms of CPU and about 25 MB read. Within a minute of a deploy, answers waited about 10 s for the server; later new sessions waited 0.6-3.5 s. In 37 chat runs from 2026-12-21 to 12-25 the wait was 0-21 s; over half waited more than 5 s. It is the largest avoidable delay in answers that need online search.
 - **Next steps / hypotheses:** The server's files are almost all files the agent also loads (about 0.9 MB is unique, measured locally), so running it inside the agent process should avoid most of this (unverified). That gives third-party code access to the agent's credentials, so ask the owner first. A slimmer entrypoint that keeps the separate process is the alternative.
 
 ### ISS-20261222-flaky-image-deadline-test — Image deadline test fails on a busy machine
@@ -253,3 +253,11 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Found:** 2026-12-23 (commit `39f70a8`, from code and AWS documentation)
 - **Symptoms & evidence:** `infra/stacks/auth_stack.py` sets no email sender, so Cognito uses its built-in one, limited to 50 emails per day per account (not adjustable). Verification and password reset emails share it. The live pool setting was not checked.
 - **Next steps / hypotheses:** Verify a domain in SES, leave the SES sandbox, and set `email=UserPoolEmail.with_ses(...)`. Check with `cdk diff` that the user pool is updated and not replaced.
+
+### ISS-20261225-pubmed-parse-errors — PubMed searches sometimes fail with an XML error
+- **Severity:** P3
+- **Status:** open
+- **Area:** agent
+- **Found:** 2026-12-25 (chat traces from 2026-12-21 to 12-25)
+- **Symptoms & evidence:** 5 of 18 `paper_search_search_pubmed` calls failed with "not well-formed (invalid token)", at line 1 column 0 or line 34 column 194. Five parallel searches from a development machine all worked.
+- **Next steps / hypotheses:** Line 1 column 0 fits a rate-limit reply that is not XML (NCBI allows 3 requests per second without a key); not confirmed. A free NCBI API key would raise the limit, if the server supports one.

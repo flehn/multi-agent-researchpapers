@@ -2295,8 +2295,13 @@ class DynamoDBPaperStore(PaperStore):
         url: str = "",
         title: str = "",
         content_sha256: str = "",
+        catalog: list[PaperMetadata] | None = None,
     ) -> PaperMetadata | None:
-        """Check whether a paper already exists by SHA-256, DOI, arXiv ID, URL, or exact title."""
+        """Check whether a paper already exists by SHA-256, DOI, arXiv ID, URL, or exact title.
+
+        Pass ``catalog`` (from ``alist_papers``) when checking several papers, so that the whole
+        catalog is not read again for each one.
+        """
         if content_sha256:
             hit = await self.afind_by_content_hash(content_sha256)
             if hit is not None:
@@ -2320,7 +2325,7 @@ class DynamoDBPaperStore(PaperStore):
         if not (norm_doi or norm_arxiv or norm_url or len(norm_title) >= 12):
             return None
 
-        existing_list = await self.alist_papers()
+        existing_list = catalog if catalog is not None else await self.alist_papers()
         for meta in existing_list:
             if norm_doi:
                 meta_doi = normalize_doi(meta.doi) or normalize_doi(meta.source_ref)

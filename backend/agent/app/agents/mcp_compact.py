@@ -40,6 +40,19 @@ MCP_RESULT_MAX_COMPACT_CHARS = 85_000
 MCP_MAX_COMPACT_PAPERS = 50
 MCP_ABSTRACT_SNIPPET_CHARS = 1_500
 
+# The server returns `{}` both for an unknown DOI and when Crossref refuses the call (HTTP 429,
+# which happens after about two lookups at once).
+_DOI_LOOKUP_SUFFIX = "_get_crossref_paper_by_doi"
+_EMPTY_DOI_LOOKUP_NOTE = json.dumps(
+    {
+        "found": False,
+        "note": (
+            "Crossref returned nothing. It often refuses several lookups at once, so this does "
+            "not show that the DOI is wrong. Repeat a single lookup later, or search for the title."
+        ),
+    }
+)
+
 _KEEP_PAPER_FIELDS: tuple[str, ...] = (
     "title",
     "authors",
@@ -293,6 +306,8 @@ class McpToolResultCompactorHook(HookProvider):
                 text = block["text"]
                 original_chars += len(text)
                 compacted = compact_mcp_search_text(text)
+                if tool_name.endswith(_DOI_LOOKUP_SUFFIX) and text.strip() == "{}":
+                    compacted = _EMPTY_DOI_LOOKUP_NOTE
                 if was_sanitized and not annotated_once:
                     compacted = self._attach_semantic_skipped_note(compacted)
                     annotated_once = True
