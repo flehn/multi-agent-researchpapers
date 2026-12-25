@@ -259,6 +259,10 @@ def format_context_budget_block(budget: dict[str, Any]) -> str:
             f"tokens_used: {used:,} / {limit:,} ({pct:.1f}% used, {remaining:,} remaining)"
         ),
         f"turn: {turn} / {max_turns} (deep_mode={'true' if deep_mode else 'false'})",
+        (
+            "turn_use: tool calls made together cost one turn. Call `todo_write` in the same turn "
+            "as your next searches or reads, not on its own."
+        ),
         f"auto_compaction_safety_net: {auto_pct:.0f}%",
     ]
 

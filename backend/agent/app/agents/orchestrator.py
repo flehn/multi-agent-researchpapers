@@ -150,6 +150,7 @@ from app.agents.tools import (
 )
 from app.agents.web_search_tool import build_web_search_tool
 from app.config import Settings
+from app.loop.final_answer import register_final_answer_step
 from app.loop.follow_ups import (
     FollowUpHook,
     FollowUpInbox,
@@ -2438,6 +2439,10 @@ class AgentSystemFactory:
         initial_skills = extract_loaded_skills(agent)
         if initial_skills:
             working_memory.set_loaded_skills(initial_skills)
+        if goal_user_prompt:
+            register_final_answer_step(
+                agent, working_memory=working_memory, max_turns=effective_max_turns
+            )
         register_loop_middlewares(
             agent,
             agent_name="paper_agent",

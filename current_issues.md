@@ -155,14 +155,6 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** Bytecode and a deferred `pypdf` are deployed, but in six new sessions the `paper_search_server_ready` log line showed `import_ms` of 3560-13107 with only 685-936 ms of CPU and about 25 MB read. Within a minute of a deploy, answers waited about 10 s for the server; later new sessions waited 0.6-3.5 s.
 - **Next steps / hypotheses:** The server's files are almost all files the agent also loads (about 0.9 MB is unique, measured locally), so running it inside the agent process should avoid most of this (unverified). That gives third-party code access to the agent's credentials, so ask the owner first. A slimmer entrypoint that keeps the separate process is the alternative.
 
-### ISS-20261222-external-step-limit — External questions can hit the per-turn step limit
-- **Severity:** P3
-- **Status:** open
-- **Area:** agent
-- **Found:** 2026-12-22 (trace `2b720724-e006-4200-9e6b-6dcfd86d1f70`)
-- **Symptoms & evidence:** Two test questions that needed external search ended with "I reached the per-turn step limit before finishing my final summary" instead of an answer.
-- **Next steps / hypotheses:** Not investigated. Check how many steps go to `todo_write` and repeated searches, and whether a final answer can be forced on the last step.
-
 ### ISS-20261222-flaky-image-deadline-test — Image deadline test fails on a busy machine
 - **Severity:** P3
 - **Status:** open
