@@ -27,9 +27,10 @@ import {
   ModelContextGoalsStrip,
   extractModelContextAndGoals,
 } from "./components/ModelContextGoals";
-import { PaperChat } from "./components/PaperChat";
+import { LibraryChat } from "./components/LibraryChat";
 import { PaperPage } from "./components/PaperPage";
 import { PaperViewer } from "./components/PaperViewer";
+import { libraryChatScope } from "./lib/libraryChat";
 import { referenceJobFor } from "./lib/myPapers";
 import { useProjects } from "./lib/useProjects";
 import { paperIdFromPath } from "./lib/study";
@@ -908,7 +909,8 @@ export function App() {
   };
 
   const handleSelectChat = useCallback(
-    async (targetSessionId: string) => {
+    /** `stay` keeps the current page, for the chat beside My library. */
+    async (targetSessionId: string, stay = false) => {
       if (loadingChatId === targetSessionId) return;
       abandonAnswer();
       setLoading(false);
@@ -943,7 +945,7 @@ export function App() {
           .find((m) => Boolean(m.decisions?.goal_completion));
         setLiveGoalCompletion(lastWithGoal?.decisions?.goal_completion ?? null);
         setPendingImages([]);
-        setView("workspace");
+        if (!stay) setView("workspace");
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load chat");
       } finally {
@@ -1423,33 +1425,52 @@ export function App() {
     }
   }
 
-  /** True when the open chat was started on this paper's page. */
-  const isPaperChat = (paperId: string) => messages[0]?.startedOnPaperId === paperId;
+  /** The project open in My library; the chat beside it is about this project. */
+  const libraryProject = projects.list?.find((p) => p.project_id === openProjectId) ?? null;
+  /** True when the open chat belongs to what My library shows: the open project, or none. */
+  const chatInLibrary = (chatProject?.project_id ?? null) === openProjectId;
 
-  /** Asks from a paper's page. The answer appears on that page, in a chat about this paper. */
-  function askOnPaperPage(paperId: string) {
-    if (!prompt.trim() && pendingImages.length === 0) return;
-    const continues = isPaperChat(paperId);
-    if (continues && loading) {
+  /** Makes the open chat the one of My library's project, starting a new chat if needed. */
+  function enterLibraryChat() {
+    if (chatInLibrary) return;
+    resetChat();
+    setChatProjectId(openProjectId);
+  }
+
+  /** Points the chat beside My library at some papers, or at all of the project, and focuses it. */
+  function focusLibraryChat(paperIds: string[] = []) {
+    enterLibraryChat();
+    setChallengedFact(null);
+    setLoadedFact(null);
+    setSelectedPaperIds(paperIds);
+    setTimeout(() => questionInputRef.current?.focus(), 60);
+  }
+
+  function loadFactIntoLibraryChat(fact: FeedFactCard) {
+    enterLibraryChat();
+    setChallengedFact(null);
+    setLoadedFact(fact);
+    setSelectedPaperIds(
+      Array.from(new Set([fact.paper_id, ...(fact.supporting_paper_ids ?? [])].filter(Boolean)))
+    );
+    setTimeout(() => questionInputRef.current?.focus(), 60);
+  }
+
+  /** Asks beside My library. A chat of another project stays as it is; a new one starts. */
+  function askInLibrary() {
+    if (chatInLibrary) {
       sendComposerMessage();
       return;
     }
-    if (!continues) {
-      resetChat();
-      setChatProjectId(openProjectId);
-    }
-    setChallengedFact(null);
-    setLoadedFact(null);
-    setSelectedPaperIds([paperId]);
-    void submitQuestion(prompt, pendingImages, [paperId], undefined, {
-      startedOnPaperId: paperId,
-      ...(continues
-        ? {}
-        : {
-            sessionIdOverride: crypto.randomUUID(),
-            resetMessages: true,
-            projectIdOverride: openProjectId,
-          }),
+    if (!prompt.trim() && pendingImages.length === 0) return;
+    resetChat();
+    setChatProjectId(openProjectId);
+    setSelectedPaperIds([]);
+    void submitQuestion(prompt, pendingImages, libraryProject?.paper_ids ?? [], undefined, {
+      sessionIdOverride: crypto.randomUUID(),
+      resetMessages: true,
+      projectIdOverride: openProjectId,
+      withoutLoadedFact: true,
     });
   }
 
@@ -1465,7 +1486,8 @@ export function App() {
     options?: {
       sessionIdOverride?: string;
       resetMessages?: boolean;
-      startedOnPaperId?: string;
+      /** For a new chat whose loaded fact belonged to the chat before it. */
+      withoutLoadedFact?: boolean;
       /** The project of a new chat; without it the open chat's project is used. */
       projectIdOverride?: string | null;
     }
@@ -1483,7 +1505,7 @@ export function App() {
     const linkedSessions = [...(linkedProject?.session_ids ?? [])];
     const effectiveSessionId = options?.sessionIdOverride ?? sessionId;
     const effectiveMetadata: Record<string, unknown> | undefined =
-      loadedFact && !metadata?.challenge_mode && !options?.startedOnPaperId
+      loadedFact && !metadata?.challenge_mode && !options?.withoutLoadedFact
         ? {
             ...(metadata ?? {}),
             loaded_fact: {
@@ -1517,7 +1539,6 @@ export function App() {
         id: userMsgId,
         role: "user",
         content: displayText,
-        startedOnPaperId: options?.startedOnPaperId,
         images: attachedImages.map((img) => ({
           filename: img.filename,
           previewUrl: img.previewUrl,
@@ -1984,17 +2005,45 @@ export function App() {
     />
   );
 
-  const renderPaperChat = (paper: PaperMetadata) => {
-    const open = isPaperChat(paper.paper_id);
+  const renderLibraryChat = (titleOf: (paperId: string) => string | undefined) => {
+    const own = chatInLibrary;
+    const wording = libraryChatScope({
+      picked: own ? selectedPaperIds : [],
+      titleOf,
+      project: libraryProject,
+      wholeLibrary: own && searchWholeLibrary,
+      factClaim: own ? (loadedFact?.claim_text ?? null) : null,
+    });
     return (
-      <PaperChat
-        thread={open ? chatThread : null}
-        composer={renderComposer(open && loading, "Ask about this paper...", () =>
-          askOnPaperPage(paper.paper_id)
-        )}
+      <LibraryChat
+        scope={wording.scope}
+        onChangeScope={
+          wording.change === "widen"
+            ? () => {
+                setSelectedPaperIds([]);
+                setLoadedFact(null);
+              }
+            : wording.change === "project"
+              ? () => setSearchWholeLibrary(false)
+              : null
+        }
+        changeScopeLabel={wording.changeLabel}
+        thread={own && messages.length > 0 ? chatThread : null}
+        emptyHint={wording.emptyHint}
+        composer={renderComposer(own && loading, wording.placeholder, askInLibrary)}
         error={error}
         onDismissError={() => setError(null)}
-        onOpenInChat={() => setView("workspace")}
+        onNewChat={
+          own && messages.length > 0
+            ? () => {
+                resetChat();
+                setChatProjectId(openProjectId);
+                setSelectedPaperIds([]);
+              }
+            : null
+        }
+        onOpenInChat={own && messages.length > 0 ? () => setView("workspace") : null}
+        onScroll={handleMessagesScroll}
         endRef={messagesEndRef}
       />
     );
@@ -2301,8 +2350,8 @@ export function App() {
             onProjectChange={setOpenProjectId}
             uploadProjectRef={uploadProjectRef}
             libraryCount={papers.length}
-            onAskProject={startProjectChat}
-            onOpenChat={(id) => void handleSelectChat(id)}
+            onAskProject={() => focusLibraryChat()}
+            onOpenChat={(id) => void handleSelectChat(id, true)}
             ingestionJob={ingestionJob}
             batchJobs={batchJobs}
             onDismissBatchJob={(jobId) =>
@@ -2326,13 +2375,11 @@ export function App() {
             onReferencesStarted={(job) =>
               setBatchJobs((prev) => [job, ...prev.filter((j) => j.job_id !== job.job_id)])
             }
-            onAskPaper={(pid) => handleLoadPapersIntoChat([pid], openProjectId)}
-            renderPaperChat={renderPaperChat}
-            onFocusPaperChat={() => questionInputRef.current?.focus()}
-            onCenterScroll={handleMessagesScroll}
+            onAskPaper={(pid) => focusLibraryChat([pid])}
+            renderChat={renderLibraryChat}
             onBackToMain={() => setView("feed")}
             onOpenPaper={openPaperAtPage}
-            onAskAgentAboutFact={(fact) => handleLoadFactIntoChat(fact, openProjectId)}
+            onAskAgentAboutFact={loadFactIntoLibraryChat}
             onChallengeFactInChat={handleChallengeFactInChat}
             onRequireAuth={() => setView("login")}
           />

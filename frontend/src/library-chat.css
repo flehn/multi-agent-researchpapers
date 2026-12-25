@@ -1,0 +1,166 @@
+/* The chat beside My library (LibraryChat.tsx): a third column on wide screens, and a page of
+   its own on phones, opened with the "Chat" button. Written straight on the page, like all chats. */
+.workspace.my-workspace.with-library-chat {
+  position: relative;
+  grid-template-columns: 300px minmax(0, 1fr) clamp(320px, 28vw, 420px);
+}
+
+.library-chat-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.library-chat-close,
+.library-chat-open {
+  display: none;
+}
+
+.library-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.library-chat-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin: 0 1.25rem;
+  padding: 1.1rem 0 0.4rem;
+  border-bottom: 1px solid #111110;
+}
+
+.library-chat-head h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 1.35rem;
+  font-weight: 500;
+  color: var(--obsidian);
+}
+
+.library-chat-links {
+  display: flex;
+  gap: 0.4rem 1rem;
+  margin: 0;
+  font-size: 0.82rem;
+}
+
+/* A thin line below, so that answers scroll away under it instead of touching it. */
+.library-chat-scope {
+  margin: 0 1.25rem;
+  padding: 0.6rem 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.library-chat-scope .my-paper-link {
+  color: var(--text);
+}
+
+.library-chat-messages {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 1.25rem;
+  padding: 1rem 1.25rem;
+  overflow-y: auto;
+}
+
+/* The question field and model choice, fitted to the narrow column. */
+.library-chat-composer > .my-papers-error {
+  padding: 0.6rem 1.25rem 0;
+}
+
+.library-chat-composer .composer-model-bar {
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.5rem 1.25rem 0.4rem;
+}
+
+.library-chat-composer .composer-model-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.library-chat-composer .composer {
+  gap: 0.55rem;
+  padding: 0.6rem 1.25rem max(0.8rem, env(safe-area-inset-bottom));
+}
+
+.library-chat-composer .composer-attachments,
+.library-chat-composer .queued-follow-ups {
+  padding-inline: 1.25rem;
+}
+
+.library-chat-composer .attach-btn {
+  padding-inline: 0.62rem;
+}
+
+.library-chat-composer .ask-btn {
+  padding-inline: 1rem;
+}
+
+@media (max-width: 980px) {
+  .workspace.my-workspace.with-library-chat {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .library-chat-column {
+    display: none;
+    border-left: 0;
+  }
+
+  .my-workspace.show-chat {
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .my-workspace.show-chat .library-chat-column {
+    display: flex;
+  }
+
+  .my-workspace.show-chat .sidebar,
+  .my-workspace.show-chat .my-workspace-center {
+    display: none;
+  }
+
+  .library-chat-close {
+    display: block;
+    align-self: flex-start;
+    min-height: 44px;
+    padding: 0.9rem 1.25rem 0;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.84rem;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .library-chat-open {
+    display: inline-flex;
+    position: absolute;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 5;
+    min-height: 44px;
+    box-shadow: var(--shadow-card);
+  }
+
+  /* Room below the last row, so that the Chat button does not cover it. */
+  .my-workspace .sidebar > .my-topics,
+  .my-workspace .my-paper {
+    padding-bottom: 4.5rem;
+  }
+}

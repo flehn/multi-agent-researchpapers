@@ -2,7 +2,6 @@ import {
   FormEvent,
   ReactNode,
   RefObject,
-  UIEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -63,10 +62,8 @@ interface MyPapersPageProps {
   onDismissIngestion: () => void;
   onReferencesStarted: (job: BatchIngestionJob) => void;
   onAskPaper: (paperId: string) => void;
-  /** The chat at the end of an opened paper. */
-  renderPaperChat: (paper: PaperMetadata) => ReactNode;
-  onFocusPaperChat: () => void;
-  onCenterScroll: (event: UIEvent<HTMLElement>) => void;
+  /** The chat beside the list and the opened item; it names chosen papers by their title. */
+  renderChat: (titleOf: (paperId: string) => string | undefined) => ReactNode;
   onBackToMain: () => void;
   onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
   onAskAgentAboutFact: (fact: FeedFactCard) => void;
@@ -141,6 +138,13 @@ export function MyPapersPage(props: MyPapersPageProps) {
   const searchRef = useRef<HTMLInputElement | null>(null);
   /** When papers were added during this visit, by paper id. */
   const [addedAt, setAddedAt] = useState<Record<string, number>>({});
+  /** Phones only: the chat covers the page. Wide screens always show it beside the page. */
+  const [chatOpen, setChatOpen] = useState(false);
+  /** Runs an action that points the chat at something, and shows the chat on phones. */
+  const toChat = (action: () => void) => {
+    action();
+    setChatOpen(true);
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -332,7 +336,11 @@ export function MyPapersPage(props: MyPapersPageProps) {
       : undefined;
 
   return (
-    <div className={`workspace my-workspace${selection ? " show-detail" : ""}`}>
+    <div
+      className={`workspace my-workspace with-library-chat${selection ? " show-detail" : ""}${
+        chatOpen ? " show-chat" : ""
+      }`}
+    >
       <aside className="sidebar" aria-label="My library">
         <button type="button" className="my-papers-back-to-main" onClick={props.onBackToMain}>
           ← Back to main
@@ -525,7 +533,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
         )}
       </aside>
 
-      <div className="my-workspace-center" onScroll={props.onCenterScroll}>
+      <div className="my-workspace-center">
         {/* Back to the start page; on phones the start page leads back to the list. */}
         {selection && selection.kind !== "fact" && (
           <button
@@ -555,7 +563,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
             }
             onRequireAuth={props.onRequireAuth}
             onOpenPaper={props.onOpenPaper}
-            onAskAgentAboutFact={props.onAskAgentAboutFact}
+            onAskAgentAboutFact={(fact) => toChat(() => props.onAskAgentAboutFact(fact))}
             onChallengeFactInChat={props.onChallengeFactInChat}
           />
         ) : selection === null || selection.kind === "start" ? (
@@ -566,10 +574,10 @@ export function MyPapersPage(props: MyPapersPageProps) {
             accessToken={accessToken}
             papers={shown?.papers ?? null}
             facts={shown?.facts ?? null}
-            onAsk={() => project && props.onAskProject(project.project_id)}
+            onAsk={() => project && toChat(() => props.onAskProject(project.project_id))}
             onAdd={() => setSelection({ kind: "add" })}
             onFindPapers={findInLibrary}
-            onOpenChat={props.onOpenChat}
+            onOpenChat={(id) => toChat(() => props.onOpenChat(id))}
             onOpenPaper={(id) => setSelection({ kind: "paper", id })}
             onOpenFact={(id) => setSelection({ kind: "fact", id })}
             onDeleted={() => openProject(null)}
@@ -584,8 +592,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
             factsExpectedSinceMs={expectedSince(addedAt[paper.paper_id] ?? paper.created_at_ms)}
             isAdmin={props.isAdmin}
             referenceJob={referenceJobFor(batchJobs, paper.paper_id)}
-            onAsk={props.onFocusPaperChat}
-            chat={props.renderPaperChat(paper)}
+            onAsk={() => toChat(() => props.onAskPaper(paper.paper_id))}
             onOpenPaper={props.onOpenPaper}
             onOpenFact={(id) => setSelection({ kind: "fact", id })}
             onFactsLoaded={addLiveFacts}
@@ -617,12 +624,26 @@ export function MyPapersPage(props: MyPapersPageProps) {
                 onOpenPaper={(id) =>
                   titles.has(id) ? setSelection({ kind: "paper", id }) : props.onOpenPaper(id)
                 }
-                onAskPaper={props.onAskPaper}
+                onAskPaper={(id) => toChat(() => props.onAskPaper(id))}
               />
             </div>
           </main>
         )}
       </div>
+
+      <section className="library-chat-column" aria-label="Chat">
+        <button type="button" className="library-chat-close" onClick={() => setChatOpen(false)}>
+          ← {project ? project.name : "My library"}
+        </button>
+        {props.renderChat(
+          (id) => titles.get(id) ?? (libraryPaper?.paper_id === id ? libraryPaper.title : undefined)
+        )}
+      </section>
+      {!chatOpen && (
+        <button type="button" className="btn primary library-chat-open" onClick={() => setChatOpen(true)}>
+          Chat
+        </button>
+      )}
     </div>
   );
 }

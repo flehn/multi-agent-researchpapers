@@ -53,52 +53,6 @@
   border-bottom: 0;
 }
 
-/* The chat on a paper's page (My papers). */
-.my-paper:has(.paper-chat-composer) {
-  flex: 1 0 auto;
-  padding-bottom: 0;
-}
-
-.paper-chat {
-  display: flex;
-  flex-direction: column;
-  gap: 1.25rem;
-}
-
-.paper-chat-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 1rem;
-  padding-bottom: 0.4rem;
-  border-bottom: 1px solid #111110;
-  font-size: 0.84rem;
-}
-
-.paper-chat-composer {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  margin-top: auto;
-  background: var(--bg);
-}
-
-.paper-chat-composer > .my-papers-error {
-  padding: 0.6rem 0;
-}
-
-.paper-chat-composer .composer-model-bar,
-.paper-chat-composer .composer,
-.paper-chat-composer .composer-attachments,
-.paper-chat-composer .queued-follow-ups {
-  padding-inline: 0;
-}
-
-/* Takes back the gap of the column, so that nothing shows below the question field. */
-.paper-chat-end {
-  margin-top: -1rem;
-}
-
 .my-papers-back-to-main {
   align-self: flex-start;
   padding: 0;

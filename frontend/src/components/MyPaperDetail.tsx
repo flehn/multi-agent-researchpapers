@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BatchIngestionJob,
   buildPaperShareUrl,
@@ -37,7 +37,6 @@ interface MyPaperDetailProps {
   factsExpectedSinceMs: number | null;
   referenceJob?: BatchIngestionJob;
   onAsk: () => void;
-  chat: ReactNode;
   onOpenPaper: (paperId: string, page?: number, quote?: string) => void;
   onOpenFact: (factId: string) => void;
   onFactsLoaded: (facts: WorkspaceFact[]) => void;
@@ -56,7 +55,6 @@ export function MyPaperDetail({
   factsExpectedSinceMs,
   referenceJob,
   onAsk,
-  chat,
   onOpenPaper,
   onOpenFact,
   onFactsLoaded,
@@ -205,7 +203,6 @@ export function MyPaperDetail({
         onOpenFact={onOpenFact}
         onLoaded={onFactsLoaded}
       />
-      {chat}
     </main>
   );
 }

@@ -106,6 +106,8 @@ A save first claims the paper's file hash, DOI, arXiv ID and link (`paper_core/p
 
 A project groups papers of My library on one subject, such as an agent harness or sauna, with their facts and the chats about them. A question in a project's chat searches only its papers unless the user switches to the whole library. Each project is one item in the sessions table (`PK=USER#<id>`, `SK=PROJECT#<id>`) with its paper and chat ids as string sets. The API is `/api/projects` (`backend/bff-rs/src/routes/projects.rs`). Limits: 100 projects per user, 200 papers and 500 chats per project. A paper added to a project also joins My library, and a paper removed from My library leaves every project.
 
+My library always shows a chat beside the list and the opened paper (`frontend/src/components/LibraryChat.tsx`). It asks about the open project, or about the whole library when no project is open, and "Ask about this paper" narrows it to that paper. A project's chat stays with that project: opening another project shows an empty chat, and the earlier one is listed on the project page and on the Chat page.
+
 ## Public papers
 
 These calls need no sign-in and return only public study details and facts, never uploader ids or the paper's text:

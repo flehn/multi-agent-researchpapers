@@ -66,7 +66,7 @@ All tokens are in `:root` at the top of `src/styles.css`. Use the variable, not 
 | Share a public page | `ShareLinks.tsx` |
 | Error message | `.banner-error` with `role="alert"` |
 | Section opened by a button | `.my-paper-panel` with a "Hide" link in its top right corner |
-| Chat messages and question field | `ChatThread.tsx`, `PaperChat.tsx`, `chat-plain.css`: written straight on `--bg`, never on a white card |
+| Chat messages and question field | `ChatThread.tsx`, `LibraryChat.tsx` (the column beside My library), `chat-plain.css`: written straight on `--bg`, never on a white card |
 | Loading | skeleton cards (`.simple-feed-card.skeleton`), not a spinner over the page |
 
 - **Lists and filters** are plain rows: label left, count right in `--muted`, `--surface-tint` on

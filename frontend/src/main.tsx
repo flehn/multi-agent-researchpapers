@@ -13,6 +13,7 @@ import "./extract-facts-again.css";
 import "./add-paper-references.css";
 import "./chat-plain.css";
 import "./home-page.css";
+import "./library-chat.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
