@@ -139,6 +139,7 @@ from app.agents.reference_crawler_agent import (
 )
 from app.agents.registry import build_agents_overview
 from app.agents.tool_names import (
+    SUBMIT_FACT_CHALLENGE_TOOL,
     assert_unique_tool_names,
     tool_name_of,
 )
@@ -164,6 +165,7 @@ from app.loop.hooks import (
     extract_loaded_skills,
 )
 from app.loop.middleware import register_loop_middlewares
+from app.loop.paper_notes import PaperNotesHook, note_paper
 from app.loop.python_repl_guard import PythonReplGuardHook
 from app.loop.safety_guard import (
     ModelInputSafetyGuardHook,
@@ -312,6 +314,8 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "evidence, `paper_search_*` MCP for online discovery (if absent, `connect_paper_search` "
     "adds them), `acquire_paper`/"
     "`enqueue_paper_downloads` for downloads, and `present_answer` for UI cards.\n"
+    "- An opened paper stays in your context only until you record what it showed with "
+    "`note_paper`. Do that in the step after reading, unless you answer right away.\n"
     "- Use `generate_image` for artwork; restrict `python_repl` to research math/plots (<= 50 MB) "
     "and refuse shell (`!`), OS/env probing, or dummy files."
 )
@@ -1888,6 +1892,7 @@ class AgentSystemFactory:
                 agent_name="paper_agent",
                 allowed_paper_ids=paper_ids,
             ),
+            note_paper,
             *build_answer_tools(),
         ]
         if challenge_fact_id and self.fact_store is not None:
@@ -2391,6 +2396,15 @@ class AgentSystemFactory:
                     max_tool_calls=effective_tool_quota,
                 ),
                 McpToolResultCompactorHook(),
+                # A fact challenge checks its quotes against the paper text in the conversation.
+                *(
+                    [PaperNotesHook(working_memory=working_memory)]
+                    if goal_user_prompt
+                    and all(
+                        tool_name_of(t) != SUBMIT_FACT_CHALLENGE_TOOL for t in effective_tools
+                    )
+                    else []
+                ),
                 *(
                     [
                         PythonReplGuardHook(
@@ -6133,6 +6147,7 @@ class AgentSystemFactory:
         labels = {
             "search_papers": "Searching the paper library",
             "read_paper": "Reading research paper / figure from DynamoDBStorage",
+            "note_paper": "Noting what the paper showed",
             "get_library_overview": "Checking paper library overview",
             "submit_fact_challenge": "Saving the challenge for review",
             "present_answer": "Building plain-English summary, caveats & sources",
@@ -6202,6 +6217,8 @@ class AgentSystemFactory:
             if pid and pages:
                 return f"Paper {pid} (pages {pages})"
             return f"Paper ID: {pid}" if pid else ""
+        if tool_name == "note_paper":
+            return str(tool_input.get("note") or "").strip()[:160]
         if tool_name == "present_answer":
             evals = tool_input.get("paper_evaluations")
             count = len(evals) if isinstance(evals, list) else 0
