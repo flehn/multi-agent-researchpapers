@@ -19,17 +19,22 @@ import importlib
 import json
 import os
 import resource
-import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 # Keep these imports small: every file read here delays the first answer.
 
-SAVED_ANSWERS = Path(__file__).with_suffix(".json")
+SAVED_ANSWERS = os.path.splitext(os.path.abspath(__file__))[0] + ".json"
+
+
+def process_age_ms() -> int:
+    """Time since the agent started this process, including Python's own start (Linux only)."""
+    with open("/proc/self/stat") as stat:
+        started = int(stat.read().rpartition(")")[2].split()[19]) / os.sysconf("SC_CLK_TCK")
+    return round((time.clock_gettime(time.CLOCK_BOOTTIME) - started) * 1000)
 
 
 def defer_pypdf() -> None:
@@ -54,6 +59,11 @@ def defer_pypdf() -> None:
     # Any other name (none today) loads the real package right away instead of failing.
     stand_in.__getattr__ = load_attribute  # type: ignore[method-assign]
     sys.modules["pypdf"] = stand_in
+
+
+def log(line: str) -> None:
+    """Log to stderr, because stdout carries the MCP protocol."""
+    print(line, file=sys.stderr, flush=True)
 
 
 class ClientOutput:
@@ -84,8 +94,11 @@ class ClientOutput:
             sys.stdout.buffer.flush()
 
 
-def relay_requests(saved: dict[str, Any], server_input: Any, output: ClientOutput) -> None:
+def relay_requests(
+    saved: dict[str, Any], server_input: Any, output: ClientOutput, load_server: threading.Event
+) -> None:
     """Answer what we can from ``saved`` and pass every message on to the server."""
+    script_ms = process_age_ms()
     for line in sys.stdin.buffer:
         try:
             message = json.loads(line)
@@ -100,6 +113,12 @@ def relay_requests(saved: dict[str, Any], server_input: Any, output: ClientOutpu
             )
             if known and method in saved:
                 output.answer(message["id"], saved[method])
+            if method != "initialize" or not known:
+                # Loading can block this thread (native libraries are loaded
+                # with the interpreter locked), so it starts only once the tools are listed.
+                if not load_server.is_set():
+                    log(f"paper_search_tools_listed age_ms={process_age_ms()} script_ms={script_ms}")
+                load_server.set()
         server_input.write(line)
         server_input.flush()
     # The agent has closed the connection, so a server that is still loading isn't needed.
@@ -108,16 +127,20 @@ def relay_requests(saved: dict[str, Any], server_input: Any, output: ClientOutpu
 
 def load_saved_answers() -> dict[str, Any]:
     try:
-        return json.loads(SAVED_ANSWERS.read_text())
+        with open(SAVED_ANSWERS, encoding="utf-8") as file:
+            return json.load(file)
     except FileNotFoundError:
         return {}
 
 
 def save_answers() -> None:
     """Ask the real server for its answers and save them (runs during the image build)."""
+    import subprocess
+
     from mcp.types import LATEST_PROTOCOL_VERSION
 
-    SAVED_ANSWERS.unlink(missing_ok=True)
+    if os.path.exists(SAVED_ANSWERS):
+        os.remove(SAVED_ANSWERS)
     client = {"name": "image-build", "version": "1"}
     params = {"protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": client}
     answers: dict[str, Any] = {}
@@ -137,17 +160,23 @@ def save_answers() -> None:
         answers["tools/list"] = json.loads(server.stdout.readline())["result"]
     if not answers["tools/list"]["tools"]:
         raise RuntimeError("paper_search_mcp lists no tools")
-    SAVED_ANSWERS.write_text(json.dumps(answers))
+    with open(SAVED_ANSWERS, "w", encoding="utf-8") as file:
+        json.dump(answers, file)
 
 
 def main() -> None:
     read_end, write_end = os.pipe()
     output = ClientOutput()
+    saved = load_saved_answers()
+    load_server = threading.Event()
+    if not saved:
+        load_server.set()
     threading.Thread(
         target=relay_requests,
-        args=(load_saved_answers(), os.fdopen(write_end, "wb"), output),
+        args=(saved, os.fdopen(write_end, "wb"), output, load_server),
         daemon=True,
     ).start()
+    load_server.wait()
 
     started_at = time.perf_counter()
     defer_pypdf()
@@ -155,16 +184,13 @@ def main() -> None:
     from mcp.server.stdio import stdio_server
     from paper_search_mcp.server import mcp
 
-    # stdout carries the MCP protocol, so log to stderr.
     import_ms = round((time.perf_counter() - started_at) * 1000)
     usage = resource.getrusage(resource.RUSAGE_SELF)
     # Little CPU time but a long import means the host was waiting for image files.
-    print(
+    log(
         f"paper_search_server_ready import_ms={import_ms} "
         f"cpu_ms={round(time.process_time() * 1000)} "
-        f"read_mb={usage.ru_inblock * 512 / 1e6:.1f} major_faults={usage.ru_majflt}",
-        file=sys.stderr,
-        flush=True,
+        f"read_mb={usage.ru_inblock * 512 / 1e6:.1f} major_faults={usage.ru_majflt}"
     )
 
     async def serve() -> None:
