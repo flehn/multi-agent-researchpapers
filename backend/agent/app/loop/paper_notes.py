@@ -6,6 +6,9 @@ in the ``read_paper`` call and the outcome in the ``note_paper`` call, so nothin
 
 The marker holds only stored paper facts, never the model's words: fact challenges treat tool
 results as evidence, and a note must not become its own proof.
+
+When the user asks the next question, abstracts and passages of earlier searches leave as well.
+Titles, ids and links stay, so the model can still refer to a paper or open it.
 """
 
 from __future__ import annotations
@@ -17,13 +20,16 @@ from typing import Any
 from strands import ToolContext, tool
 from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
 
-from app.agents.tool_names import NOTE_PAPER_TOOL, READ_PAPER_TOOL
+from app.agents.tool_names import NOTE_PAPER_TOOL, READ_PAPER_TOOL, SEARCH_PAPERS_TOOL
 from app.loop.working_memory import SharedWorkingMemory
 
 logger = logging.getLogger(__name__)
 
 # Shorter results cost about as much as the marker, so they stay.
 _MIN_CHARS_TO_REMOVE = 1_000
+_SEARCH_TEXT_KEYS = frozenset({"abstract", "content", "summary", "tldr"})
+_MIN_SEARCH_TEXT_CHARS = 200
+_EXTERNAL_SEARCH_PREFIX = "paper_search_"
 
 
 @tool(name=NOTE_PAPER_TOOL, context=True)
@@ -69,6 +75,11 @@ class PaperNotesHook(HookProvider):
                 paper_ids=[pid for pid, _ in removed],
                 chars_removed=sum(chars for _, chars in removed),
             )
+        search_chars = remove_search_text(messages[:earlier_end], messages)
+        if search_chars:
+            self._wm.record_trace(
+                "paper_agent", "middleware", "SearchTextRemoved", chars_removed=search_chars
+            )
 
 
 def remove_noted_papers(messages: list[Any], *, earlier_end: int = 0) -> list[tuple[str, int]]:
@@ -113,6 +124,57 @@ def remove_noted_papers(messages: list[Any], *, earlier_end: int = 0) -> list[tu
         if changed:
             messages[index] = {**message, "content": content}
     return removed
+
+
+def remove_search_text(earlier: list[Any], messages: list[Any]) -> int:
+    """Drop abstracts and passages from the searches in ``earlier``, a prefix of ``messages``."""
+    searches = {
+        str(call.get("toolUseId"))
+        for message in earlier
+        for call in _blocks(message, "toolUse")
+        if call.get("name") == SEARCH_PAPERS_TOOL
+        or str(call.get("name")).startswith(_EXTERNAL_SEARCH_PREFIX)
+    }
+    removed = 0
+    for index, message in enumerate(earlier):
+        content: list[Any] = []
+        saved = 0
+        for block in message.get("content") or []:
+            result = block.get("toolResult") if isinstance(block, dict) else None
+            if isinstance(result, dict) and str(result.get("toolUseId")) in searches:
+                items = [_without_search_text(item) for item in result.get("content") or []]
+                shorter = {**result, "content": items}
+                saved += _size(result) - _size(shorter)
+                block = {"toolResult": shorter}
+            content.append(block)
+        if saved > 0:
+            messages[index] = {**message, "content": content}
+            removed += saved
+    return removed
+
+
+def _without_search_text(item: Any) -> Any:
+    try:
+        payload = json.loads(item["text"])
+    except (KeyError, TypeError, ValueError):
+        return item
+    return {**item, "text": json.dumps(_drop_long_text(payload), ensure_ascii=False)}
+
+
+def _drop_long_text(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_drop_long_text(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: _drop_long_text(item)
+        for key, item in value.items()
+        if not (
+            key in _SEARCH_TEXT_KEYS
+            and isinstance(item, str)
+            and len(item) >= _MIN_SEARCH_TEXT_CHARS
+        )
+    }
 
 
 def _blocks(message: Any, kind: str) -> list[dict[str, Any]]:
