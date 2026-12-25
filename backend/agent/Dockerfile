@@ -26,6 +26,9 @@ COPY agent/skills ./skills
 
 RUN python -m compileall -q --invalidation-mode unchecked-hash /app/paper_core /app/app
 
+# Lets the paper-search server list its tools before it has loaded.
+RUN python -P app/paper_search_server.py --save-answers
+
 RUN useradd --create-home --uid 10001 agentuser \
     && mkdir -p /app/data /tmp/paper-stash \
     && chown -R agentuser:agentuser /app /tmp/paper-stash

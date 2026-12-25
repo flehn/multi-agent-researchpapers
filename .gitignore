@@ -15,3 +15,6 @@ data/
 dist/
 build/
 backend/bff-rs/target/
+
+# Saved by the agent image build
+backend/agent/app/paper_search_server.json

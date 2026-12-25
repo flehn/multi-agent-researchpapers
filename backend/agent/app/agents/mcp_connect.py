@@ -1,6 +1,7 @@
 """When and how the Main Agent connects the external paper-search MCP server.
 
-Starting the stdio server takes 5-21 s in a new AgentCore session, so:
+The stdio server lists its tools at once, but needs up to 14 s to load in a new AgentCore session.
+The first search waits for whatever is left of that, so:
 
 - a "library only" routing decision never waits for it;
 - fact challenges and academic searches start it in the background while the router runs;
@@ -67,8 +68,8 @@ def build_connect_paper_search_tool(client: MCPClient, *, prefix: str) -> Any:
 
         They are not connected yet because this question looked answerable from the paper
         library. Call this only if the library does not contain the answer or the user wants
-        papers from outside it; connecting can take up to 20 seconds. Afterwards the
-        `paper_search_*` tools are available from your next step on.
+        papers from outside it. Afterwards the `paper_search_*` tools are available from your
+        next step on.
         """
         agent = tool_context.agent
         async with lock:

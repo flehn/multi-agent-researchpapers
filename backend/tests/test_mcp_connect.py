@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ from app.agents.orchestrator import AgentSystemFactory, _should_attach_paper_sea
 from app.agents.tool_names import CONNECT_PAPER_SEARCH_TOOL, assert_unique_tool_names
 from app.config import Settings
 from conftest import StubModelFactory
+from mcp import StdioServerParameters, stdio_client
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from strands import tool
 from strands.tools.mcp import MCPClient
@@ -379,3 +381,29 @@ def test_default_client_runs_the_launcher(monkeypatch: pytest.MonkeyPatch) -> No
     client._transport_callable()
     assert seen[0].args == ["-P", str(mcp_module._PAPER_SEARCH_LAUNCHER)]
     assert Path(seen[0].args[1]).is_file()
+
+
+def test_tools_are_listed_before_the_server_has_loaded(tmp_path: Path) -> None:
+    """The saved answers must match the real server, and calls must still reach it."""
+    launcher = tmp_path / "paper_search_server.py"
+    launcher.write_text(mcp_module._PAPER_SEARCH_LAUNCHER.read_text())
+    slow_server = tmp_path / "slow"
+    subprocess.run([sys.executable, "-P", str(launcher), "--save-answers"], check=True, timeout=60)
+    saved = json.loads(launcher.with_suffix(".json").read_text())
+
+    # A file the test controls: loading the server blocks until it exists.
+    wait = f"import os, time\nwhile not os.path.exists({str(slow_server)!r}): time.sleep(0.01)\n"
+    source = launcher.read_text()
+    launcher.write_text(source.replace("    defer_pypdf()\n", f"    exec({wait!r})\n    defer_pypdf()\n"))
+    client = SingleStartMCPClient(
+        lambda: stdio_client(StdioServerParameters(command=sys.executable, args=["-P", str(launcher)]))
+    )
+    try:
+        tools = asyncio.run(client.load_tools())
+        assert [t.tool_name for t in tools] == [t["name"] for t in saved["tools/list"]["tools"]]
+        slow_server.touch()
+        # An unknown tool is answered by the real server without any network access.
+        result = client.call_tool_sync("t1", "no_such_tool", {})
+        assert "Unknown tool" in result["content"][0]["text"]
+    finally:
+        client.stop(None, None, None)
