@@ -176,6 +176,15 @@ def build_agents_overview(
             source="app.agents.tools.build_paper_reader_tools",
         ),
         AgentToolSpec(
+            name="note_paper",
+            category="library",
+            description=(
+                "Record in two sentences what an opened paper showed. The paper's full text is "
+                "then removed from the conversation."
+            ),
+            source="app.loop.paper_notes.note_paper",
+        ),
+        AgentToolSpec(
             name="get_library_overview",
             category="library",
             description=(

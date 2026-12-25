@@ -20,6 +20,7 @@ from typing import Any
 
 SEARCH_PAPERS_TOOL = "search_papers"
 READ_PAPER_TOOL = "read_paper"
+NOTE_PAPER_TOOL = "note_paper"
 GET_LIBRARY_OVERVIEW_TOOL = "get_library_overview"
 SEARCH_WEB_TOOL = "search_web"
 SUBMIT_FACT_CHALLENGE_TOOL = "submit_fact_challenge"

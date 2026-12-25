@@ -115,13 +115,20 @@ def build_paper_reader_tools(
     async def read_paper(
         tool_context: ToolContext,
         paper_id: str,
+        reason: str = "",
         pages: str = "",
         asset_id: str = "",
     ) -> dict[str, Any]:
         """Load a stored paper, specific page range, or extracted figure/graph from DynamoDBStorage.
 
+        You see the content once. Record what it showed with `note_paper` in your next step,
+        together with your next tool calls; the content then leaves your context. You can open
+        the paper again.
+
         Args:
             paper_id: Identifier of a paper discovered via `search_papers`.
+            reason: One sentence on what you want to find out, e.g. "Check whether it tested fear
+                and curiosity in the same people".
             pages: Optional page range (e.g. "2-4" or "1,5") to read extracted text without loading the whole PDF.
             asset_id: Optional visual asset_id (from search_papers or read_paper metadata) to inspect a specific figure/graph image directly.
         """
