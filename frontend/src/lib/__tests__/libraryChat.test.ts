@@ -14,7 +14,7 @@ describe("library chat scope", () => {
     const own = libraryChatScope(base);
     expect(own.scope).toBe("the 2 papers in Neural Dimensions");
     expect(own.change).toBeNull();
-    expect(own.placeholder).toBe("Ask about Neural Dimensions...");
+    expect(own.placeholder).toBe("Ask about this project...");
     expect(libraryChatScope({ ...base, project: null }).scope).toBe("the whole library");
     // A project without papers has nothing to narrow the search to.
     expect(libraryChatScope({ ...base, project: { name: "Empty", paper_ids: [] } }).scope).toBe(

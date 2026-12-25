@@ -60,7 +60,8 @@ export function libraryChatScope(input: LibraryChatScopeInput): LibraryChatScope
       picked.length === 1
         ? "Ask about this paper..."
         : project
-          ? `Ask about ${project.name}...`
+          ? // Short: the line above names the project, and long names wrap in the field.
+            "Ask about this project..."
           : "Ask about the papers...",
   };
 }
