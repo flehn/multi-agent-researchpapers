@@ -147,7 +147,28 @@
   overflow: visible;
 }
 
-.my-workspace-back {
+/* Back to the start page, above an opened paper; lined up with the reading column. */
+.my-workspace-center > .my-workspace-back {
+  align-self: center;
+  width: 100%;
+  max-width: calc(580px + 2.5rem);
+  padding: 1.25rem 1.25rem 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.84rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.my-workspace-center > .my-workspace-back:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* On wide screens the list is always beside the start page. */
+.my-workspace-center > .my-workspace-back-list {
   display: none;
 }
 
@@ -350,9 +371,11 @@
     display: none;
   }
 
-  .my-workspace-back {
+  .my-workspace-center > .my-workspace-back,
+  .my-workspace-center > .my-workspace-back-list {
     display: block;
     align-self: flex-start;
+    min-height: 44px;
     padding: 0.9rem 1.25rem 0;
   }
 

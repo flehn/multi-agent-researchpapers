@@ -15,7 +15,7 @@ serif titles, plenty of space. Colour carries meaning; it is not decoration.
    | Search page, or rows that open | `components/HomePage.tsx`, `home-page.css` |
 | Reading column for one item | `components/PaperPage.tsx`, `components/FactDetailPage.tsx` |
    | List on the side, item in the centre | `components/MyPapersPage.tsx`, `my-papers.css` |
-   | Overview page of a group (project) | `components/ProjectOverview.tsx`, `projects.css` |
+   | Overview page of a group (a project, or all of My library) | `components/ProjectOverview.tsx`, `projects.css` |
       | Account or settings form | `components/ProfilePage.tsx`, `profile-page.css` |
    | Admin page | `components/AdminPanel.tsx`, `admin-panel.css` |
 

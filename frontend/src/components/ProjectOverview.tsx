@@ -28,7 +28,8 @@ function readView(): ProjectView {
 }
 
 interface ProjectOverviewProps {
-  project: Project;
+  /** Null for the start page of the whole of My library. */
+  project: Project | null;
   projects: Projects;
   accessToken: string | null;
   /** Null while they load. */
@@ -36,6 +37,8 @@ interface ProjectOverviewProps {
   /** Null while they load. */
   facts: WorkspaceFact[] | null;
   onAsk: () => void;
+  /** Opens the form to add a paper; offered on the start page of My library. */
+  onAdd: () => void;
   onFindPapers: () => void;
   onOpenChat: (sessionId: string) => void;
   onOpenPaper: (paperId: string) => void;
@@ -43,7 +46,10 @@ interface ProjectOverviewProps {
   onDeleted: () => void;
 }
 
-/** The start page of a project: ask about it, its chats, and its facts or papers. */
+/**
+ * The start page of a project, or of all of My library: what to do there, a project's chats,
+ * and its facts or papers.
+ */
 export function ProjectOverview({
   project,
   projects,
@@ -51,6 +57,7 @@ export function ProjectOverview({
   papers,
   facts,
   onAsk,
+  onAdd,
   onFindPapers,
   onOpenChat,
   onOpenPaper,
@@ -63,11 +70,16 @@ export function ProjectOverview({
   /** Facts or papers: the choice is kept for every project. */
   const [view, setView] = useState<ProjectView>(readView);
   const [showAll, setShowAll] = useState(false);
-  const paperCount = project.paper_ids.length;
+  /** Null while My library loads. */
+  const paperCount = project ? project.paper_ids.length : (papers?.length ?? null);
+  const projectId = project?.project_id ?? null;
+  const projectChats = project?.session_ids.length ?? 0;
 
   useEffect(() => {
+    // Chats outside a project are listed on the Chat page.
+    if (!projectId) return;
     let cancelled = false;
-    listProjectChats(project.project_id, accessToken)
+    listProjectChats(projectId, accessToken)
       .then((found) => {
         if (!cancelled) setChats(found);
       })
@@ -77,7 +89,7 @@ export function ProjectOverview({
     return () => {
       cancelled = true;
     };
-  }, [project.project_id, project.session_ids.length, accessToken]);
+  }, [projectId, projectChats, accessToken]);
 
   function chooseView(next: ProjectView) {
     setView(next);
@@ -90,8 +102,9 @@ export function ProjectOverview({
   }
 
   async function remove() {
+    if (!projectId) return;
     try {
-      await projects.remove(project.project_id);
+      await projects.remove(projectId);
       onDeleted();
     } catch (err) {
       setError(err instanceof Error ? err.message : "The project could not be deleted.");
@@ -99,16 +112,18 @@ export function ProjectOverview({
   }
 
   return (
-    <main className="my-paper" aria-label={project.name}>
+    <main className="my-paper" aria-label={project?.name ?? "My library"}>
       <header>
-        <h2>{project.name}</h2>
-        <p className="my-paper-byline">
-          {paperCount} {paperCount === 1 ? "paper" : "papers"}
-          {facts && `, ${facts.length} ${facts.length === 1 ? "fact" : "facts"}`}
-        </p>
+        <h2>{project?.name ?? "My library"}</h2>
+        {paperCount !== null && (
+          <p className="my-paper-byline">
+            {paperCount} {paperCount === 1 ? "paper" : "papers"}
+            {facts && `, ${facts.length} ${facts.length === 1 ? "fact" : "facts"}`}
+          </p>
+        )}
       </header>
 
-      {editing === null && (
+      {project && editing === null && (
         <p className="my-paper-links">
           <button type="button" className="my-paper-link" onClick={() => setEditing("name")}>
             Rename
@@ -118,7 +133,7 @@ export function ProjectOverview({
           </button>
         </p>
       )}
-      {editing === "name" && (
+      {project && editing === "name" && (
         <ProjectNameForm
           initial={project.name}
           submitLabel="Save"
@@ -129,7 +144,7 @@ export function ProjectOverview({
           }}
         />
       )}
-      {editing === "delete" && (
+      {project && editing === "delete" && (
         <section className="my-paper-panel" role="alert">
           <p>
             Delete this project? Its papers stay in My library, and its chats stay in your chat list.
@@ -155,17 +170,24 @@ export function ProjectOverview({
       )}
 
       <div className="my-paper-actions">
-        <button type="button" className="btn primary" onClick={onAsk} disabled={paperCount === 0}>
-          Ask about this project
-        </button>
+        {project ? (
+          <button type="button" className="btn primary" onClick={onAsk} disabled={paperCount === 0}>
+            Ask about this project
+          </button>
+        ) : (
+          <button type="button" className="btn primary" onClick={onAdd}>
+            Add a paper
+          </button>
+        )}
         <button type="button" className="btn secondary" onClick={onFindPapers}>
           Find papers
         </button>
       </div>
       {paperCount === 0 && (
         <p className="my-papers-note">
-          This project has no papers yet. Find some in the library, then ask questions about them
-          here.
+          {project
+            ? "This project has no papers yet. Find some in the library, then ask questions about them here."
+            : "You have not added a paper yet. Add one, or find papers in the library."}
         </p>
       )}
 
@@ -184,7 +206,7 @@ export function ProjectOverview({
         </>
       )}
 
-      {paperCount > 0 && (
+      {paperCount !== null && paperCount > 0 && (
         <>
           <div className="project-view-head">
             <h3>{VIEW_LABELS[view]}</h3>

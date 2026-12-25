@@ -107,8 +107,11 @@ const LIST_LABELS: Record<ListMode, string> = {
 const PROJECT_LISTS: ListMode[] = ["papers", "facts"];
 const ALL_LISTS: ListMode[] = [...PROJECT_LISTS, "saved"];
 
-/** What the centre shows. Null is the starting view: the form, or on phones the list. */
-type Selection = { kind: "add" } | { kind: "project" } | { kind: "paper" | "fact"; id: string } | null;
+/**
+ * What the centre shows. "start" is the start page of the open project or of all of My library.
+ * Null is the same start page, but on phones it shows the list instead.
+ */
+type Selection = { kind: "add" } | { kind: "start" } | { kind: "paper" | "fact"; id: string } | null;
 
 export function MyPapersPage(props: MyPapersPageProps) {
   const { accessToken, ingestionJob, batchJobs, projects, uploadProjectRef } = props;
@@ -125,7 +128,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
   const [closedTopics, setClosedTopics] = useState<Set<string>>(readClosedTopics);
   const [selection, setSelection] = useState<Selection>(
     project
-      ? { kind: "project" }
+      ? { kind: "start" }
       : // An upload that was started on the start page.
         ingestionJob?.status === "running"
         ? { kind: "add" }
@@ -270,14 +273,14 @@ export function MyPapersPage(props: MyPapersPageProps) {
     setScope("mine");
     setSearch("");
     setRemoval(null);
-    setSelection(id ? { kind: "project" } : null);
+    setSelection({ kind: "start" });
   };
 
   const findInLibrary = () => {
     setScope("library");
     setSearch("");
     // On phones this shows the list with the search field.
-    setSelection((now) => (now?.kind === "project" ? null : now));
+    setSelection((now) => (now?.kind === "start" ? null : now));
     window.setTimeout(() => searchRef.current?.focus(), 40);
   };
 
@@ -523,13 +526,23 @@ export function MyPapersPage(props: MyPapersPageProps) {
       </aside>
 
       <div className="my-workspace-center" onScroll={props.onCenterScroll}>
-        <button
-          type="button"
-          className="text-toggle-btn my-workspace-back"
-          onClick={() => setSelection(null)}
-        >
-          ← {project ? `Papers in ${project.name}` : "My library"}
-        </button>
+        {/* Back to the start page; on phones the start page leads back to the list. */}
+        {selection && selection.kind !== "fact" && (
+          <button
+            type="button"
+            className={
+              selection.kind === "start"
+                ? "my-workspace-back my-workspace-back-list"
+                : "my-workspace-back"
+            }
+            onClick={() => setSelection(selection.kind === "start" ? null : { kind: "start" })}
+          >
+            ←{" "}
+            {selection.kind === "start" && project
+              ? `Papers in ${project.name}`
+              : (project?.name ?? "My library")}
+          </button>
+        )}
         {selection?.kind === "fact" ? (
           <FactDetailPage
             key={selection.id}
@@ -538,22 +551,23 @@ export function MyPapersPage(props: MyPapersPageProps) {
             cognitoReady
             backLabel={factPaperId ? "To the paper" : "My library"}
             onBack={() =>
-              setSelection(factPaperId ? { kind: "paper", id: factPaperId } : null)
+              setSelection(factPaperId ? { kind: "paper", id: factPaperId } : { kind: "start" })
             }
             onRequireAuth={props.onRequireAuth}
             onOpenPaper={props.onOpenPaper}
             onAskAgentAboutFact={props.onAskAgentAboutFact}
             onChallengeFactInChat={props.onChallengeFactInChat}
           />
-        ) : project && (selection === null || selection.kind === "project") ? (
+        ) : selection === null || selection.kind === "start" ? (
           <ProjectOverview
-            key={project.project_id}
+            key={project?.project_id ?? "library"}
             project={project}
             projects={projects}
             accessToken={accessToken}
             papers={shown?.papers ?? null}
             facts={shown?.facts ?? null}
-            onAsk={() => props.onAskProject(project.project_id)}
+            onAsk={() => project && props.onAskProject(project.project_id)}
+            onAdd={() => setSelection({ kind: "add" })}
             onFindPapers={findInLibrary}
             onOpenChat={props.onOpenChat}
             onOpenPaper={(id) => setSelection({ kind: "paper", id })}
