@@ -147,13 +147,13 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** The text cites 3 external papers with DOIs. The model passed 3 `paper_evaluations`, and `_ground_structured_answer` kept 1 and dropped 2, because it only accepts papers stored in the library. The body says no opposite-effect study was found, while `confidence_summary` says external models show the effect "reverses or vanishes"; the OpenAlex abstracts of the 3 papers do not report a reversal. `extract_verifiable_claims_from_structured_answer` never checks `confidence_summary` or `caveats`, and evidence is limited to library papers.
 - **Next steps / hypotheses:** Track the title, DOI and URL of external search results per turn, and show matching ones in a separate "External sources (not in library)" list. Include `confidence_summary` in claim verification. Keep dropping citations that no tool returned.
 
-### ISS-20261222-paper-search-cold-import — Paper-search server still waits on disk reads in new sessions
+### ISS-20261225-agent-build-cold — Building the agent takes 2-2.5 s in new sessions
 - **Severity:** P3
 - **Status:** open
 - **Area:** agent
-- **Found:** 2026-12-22 (commit `2f09fe9`)
-- **Symptoms & evidence:** Bytecode and a deferred `pypdf` are deployed, but in six new sessions the `paper_search_server_ready` log line showed `import_ms` of 3560-13107 with only 685-936 ms of CPU and about 25 MB read. Within a minute of a deploy, answers waited about 10 s for the server; later new sessions waited 0.6-3.5 s. In 37 chat runs from 2026-12-21 to 12-25 the wait was 0-21 s; over half waited more than 5 s. It is the largest avoidable delay in answers that need online search.
-- **Next steps / hypotheses:** The server's files are almost all files the agent also loads (about 0.9 MB is unique, measured locally), so running it inside the agent process should avoid most of this (unverified). That gives third-party code access to the agent's credentials, so ask the owner first. A slimmer entrypoint that keeps the separate process is the alternative.
+- **Found:** 2026-12-25 (commit `df00036`)
+- **Symptoms & evidence:** In two new sessions 1.9 s and 2.5 s passed between routing and the start of the paper-search process, inside `_build_agent_with_mcp`; with warm files 0.5 s. Python then needed 1.0-1.2 s to start that process (0.05 s warm). The process itself lists its tools within 3 ms.
+- **Next steps / hypotheses:** Building the agent takes 0.02 s locally with local storage, but it loads at least 24 modules on first use, and in production it also restores the chat from DynamoDB. Log the time of each part first. Then prepare the slow part while the router runs. Not measured: whether questions answered from the library wait just as long.
 
 ### ISS-20261222-flaky-image-deadline-test — Image deadline test fails on a busy machine
 - **Severity:** P3
