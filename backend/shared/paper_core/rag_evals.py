@@ -76,6 +76,7 @@ class RagSearchTrace(BaseModel):
     source: Literal[
         "memory_injection",
         "search_papers_tool",
+        "search_facts_tool",
         "ui_search",
         "rag_eval_playground",
         "fact_synthesis",

@@ -176,6 +176,15 @@ def build_agents_overview(
             source="app.agents.tools.build_paper_reader_tools",
         ),
         AgentToolSpec(
+            name="search_facts",
+            category="library",
+            description=(
+                "Search the short findings already extracted from the library's papers, each with "
+                "its paper, page, caveat and evidence rating."
+            ),
+            source="app.agents.fact_search_tool.build_fact_search_tool",
+        ),
+        AgentToolSpec(
             name="note_paper",
             category="library",
             description=(

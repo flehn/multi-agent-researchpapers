@@ -113,6 +113,7 @@ from app.agents.fact_extractor import (
     synthesize_cross_paper_facts,
 )
 from app.agents.fact_reextraction import already_replaced, restore_replaced_facts
+from app.agents.fact_search_tool import build_fact_search_tool
 from app.agents.goal_loop import build_decision_goal_loop, build_goal_completion_summary
 from app.agents.image_agent import (
     IMAGE_AGENT_MAX_TOTAL_TIMEOUT_SECONDS,
@@ -310,7 +311,8 @@ PAPER_AGENT_SYSTEM_PROMPT = (
     "strictly for study notes, tables, or derivations). Use `skills` to activate workflows, and "
     "`compact_context`/`read_context_state` when `<context_budget>` is high.\n"
     "- Library RAG is tool-driven: call `get_library_overview` for library totals, recent "
-    "additions, fact counts, or themes; call `search_papers` then `read_paper` for paper "
+    "additions, fact counts, or themes; call `search_facts` for short findings already "
+    "extracted from the papers; call `search_papers` then `read_paper` for paper "
     "evidence, `paper_search_*` MCP for online discovery (if absent, `connect_paper_search` "
     "adds them), `acquire_paper`/"
     "`enqueue_paper_downloads` for downloads, and `present_answer` for UI cards.\n"
@@ -1892,6 +1894,7 @@ class AgentSystemFactory:
                 agent_name="paper_agent",
                 allowed_paper_ids=paper_ids,
             ),
+            build_fact_search_tool(store=self.paper_store, allowed_paper_ids=paper_ids),
             note_paper,
             *build_answer_tools(),
         ]
@@ -6147,6 +6150,7 @@ class AgentSystemFactory:
         labels = {
             "search_papers": "Searching the paper library",
             "read_paper": "Reading research paper / figure from DynamoDBStorage",
+            "search_facts": "Searching extracted facts",
             "note_paper": "Noting what the paper showed",
             "get_library_overview": "Checking paper library overview",
             "submit_fact_challenge": "Saving the challenge for review",
@@ -6217,6 +6221,8 @@ class AgentSystemFactory:
             if pid and pages:
                 return f"Paper {pid} (pages {pages})"
             return f"Paper ID: {pid}" if pid else ""
+        if tool_name == "search_facts":
+            return f"Query: '{str(tool_input.get('query') or '').strip()[:100]}'"
         if tool_name == "note_paper":
             return str(tool_input.get("note") or "").strip()[:160]
         if tool_name == "present_answer":
