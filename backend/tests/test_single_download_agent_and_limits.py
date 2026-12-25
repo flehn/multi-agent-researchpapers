@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from app.agents.batch_download_tool import build_enqueue_paper_downloads_tool
 from app.agents.mcp_compact import (
     MCP_RESULT_MAX_COMPACT_CHARS,
     McpToolResultCompactorHook,
@@ -21,6 +22,7 @@ from paper_core.batch_jobs import LocalBatchJobStore
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.parser import parse_paper_bytes
 from paper_core.traces import LocalTraceStore
+from strands import ToolContext
 from strands.hooks import AfterToolCallEvent
 
 
@@ -603,3 +605,55 @@ async def test_limit_total_tokens_emits_clear_fallback_in_invoke_and_stream(tmp_
     assert done_ev["response"].strip() != ""
     assert "".join(text_deltas).strip() != ""
     assert "Ingestion Jobs" in done_ev["response"]
+
+
+def test_empty_doi_lookup_is_not_reported_as_unknown_doi() -> None:
+    """The paper-search server returns {} when Crossref answers 429."""
+    event = AfterToolCallEvent(
+        agent=None,  # type: ignore[arg-type]
+        selected_tool=None,
+        tool_use={"name": "paper_search_get_crossref_paper_by_doi", "toolUseId": "t", "input": {}},
+        invocation_state={},
+        result={"toolUseId": "t", "status": "success", "content": [{"text": "{}"}]},
+    )
+    McpToolResultCompactorHook()._on_after_tool_call(event)
+
+    assert "does not show that the DOI is wrong" in event.result["content"][0]["text"]
+
+
+async def test_enqueue_reads_the_catalog_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = create_local_dynamodb_paper_store(tmp_path / "store", dimensions=64)
+    reads = 0
+    original = store.alist_papers
+
+    async def counted(**kwargs: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        return await original(**kwargs)
+
+    monkeypatch.setattr(store, "alist_papers", counted)
+    cfg = Settings(
+        paper_store_backend="local",
+        data_dir=str(tmp_path),
+        ingestion_queue_url="https://sqs.eu-north-1.amazonaws.com/123456789012/test-q",
+    )
+    sqs = _FakeSqsClient()
+    enqueue = build_enqueue_paper_downloads_tool(
+        settings=cfg,
+        paper_store=store,
+        batch_job_store=LocalBatchJobStore(tmp_path / "jobs"),
+        model_factory=StubModelFactory(cfg),
+        get_sqs_client=lambda: sqs,
+    )
+    papers = [{"title": f"A new study on curiosity {i}", "doi": f"10.1/{i}"} for i in range(5)]
+    context = ToolContext(
+        tool_use={"name": "enqueue_paper_downloads", "toolUseId": "t", "input": {}},
+        agent=None,
+        invocation_state={},
+    )
+    result = json.loads(await enqueue(tool_context=context, papers=papers))
+
+    assert result["queued_count"] == 5
+    assert reads == 1
