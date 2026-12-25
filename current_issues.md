@@ -147,6 +147,14 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** The text cites 3 external papers with DOIs. The model passed 3 `paper_evaluations`, and `_ground_structured_answer` kept 1 and dropped 2, because it only accepts papers stored in the library. The body says no opposite-effect study was found, while `confidence_summary` says external models show the effect "reverses or vanishes"; the OpenAlex abstracts of the 3 papers do not report a reversal. `extract_verifiable_claims_from_structured_answer` never checks `confidence_summary` or `caveats`, and evidence is limited to library papers.
 - **Next steps / hypotheses:** Track the title, DOI and URL of external search results per turn, and show matching ones in a separate "External sources (not in library)" list. Include `confidence_summary` in claim verification. Keep dropping citations that no tool returned.
 
+### ISS-20261225-stored-similar-facts — Stored papers still show near-identical fact cards
+- **Severity:** P2
+- **Status:** open (new extractions are fixed by `fact_merge.py`; stored cards are unchanged)
+- **Area:** facts
+- **Found:** 2026-12-25 (owner feedback on paper `7e0621905113`)
+- **Symptoms & evidence:** Among the 160 papers with the newest facts, 14 have cards that split one comparison by outcome. Among the newest 70, 28 show a card of their own next to a combined card that repeats it. Scored by the decision model; the pairs near the cutoffs were read by hand.
+- **Next steps:** After the deploy, use "Extract facts again" on affected papers. For the whole library, pick papers with the checks in `fact_merge.py` and `fact_matching._repeats_card` first; re-extracting everything costs about 0.03 USD per paper.
+
 ### ISS-20261225-agent-build-cold — Building the agent takes 2-2.5 s in new sessions
 - **Severity:** P3
 - **Status:** open

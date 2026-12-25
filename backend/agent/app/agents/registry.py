@@ -787,7 +787,7 @@ def build_agents_overview(
         display_name="Paper Fact Extractor",
         role="pipeline",
         summary=(
-            "Extracts 2-5 plain-English knowledge feed facts with 4 structured subsections "
+            "Extracts 1-5 plain-English knowledge feed facts with 4 structured subsections "
             "(caveats, implications, methodology, glossary) from each paper and verifies them against the PDF."
         ),
         enabled=True,
@@ -805,6 +805,14 @@ def build_agents_overview(
             "Each card can open with a question, background and plain answer, written from the paper text and saved only if the decision model, asked many narrow questions, finds it accurate; failed answers become feedback for a rewrite.",
         ],
         tools=[
+            AgentToolSpec(
+                name="merge_similar_facts",
+                category="pipeline",
+                enabled=settings.enable_decision_model,
+                disabled_reason="" if settings.enable_decision_model else "ENABLE_DECISION_MODEL=false",
+                description="Compares the new facts of a paper with each other and merges those that report the same comparison into one card.",
+                source="app.agents.fact_merge.merge_similar_facts",
+            ),
             AgentToolSpec(
                 name="repair_doubtful_facts",
                 category="pipeline",
@@ -832,7 +840,7 @@ def build_agents_overview(
             AgentToolSpec(
                 name="structured_json_extraction",
                 category="pipeline",
-                description="Single-shot structured JSON extraction of 2-5 main findings with verbatim evidence quotes.",
+                description="Single-shot structured JSON extraction of 1-5 main findings, each about a different question, with verbatim evidence quotes.",
                 source="app.agents.fact_extractor.extract_and_verify_paper_facts",
             ),
             AgentToolSpec(

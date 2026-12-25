@@ -1314,7 +1314,7 @@ class AgentSystemFactory:
         requested_at_ms: int = 0,
         wm: SharedWorkingMemory | None = None,
     ) -> list[PaperFact]:
-        """Extract 2-5 verified PaperFact cards for a stored paper and dispatch cross-paper synthesis."""
+        """Extract 1-5 verified PaperFact cards for a stored paper and dispatch cross-paper synthesis."""
         if self.fact_store is None:
             return []
         existing: list[PaperFact] = []

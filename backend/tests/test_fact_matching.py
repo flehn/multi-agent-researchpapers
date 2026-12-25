@@ -150,6 +150,15 @@ async def test_repeats_are_dropped_and_older_versions_replaced() -> None:
     # Fewer papers than the old one: replacing it would lose a paper.
     assert await find_replaced([same], [], [more], decisions) == {"same": []}
 
+    # The added paper's own fact is hidden once a combined one repeats it, although a detail is
+    # missing there. The same fact of another paper stays: that paper has no other card for it.
+    def _repeats(_state: str, question: str) -> float:
+        return 0.9 if "CARD A" in question else 0.1
+
+    elsewhere = _fact("other_paper", "a", "Naps do not improve mood.")
+    replaced = await find_replaced([other], [single, elsewhere], [], _decisions(_repeats))
+    assert replaced == {"other": ["single"]}
+
     # A failing model never drops or hides a fact.
     async def _fail(**_kwargs: Any) -> dict[str, Any]:
         raise TimeoutError

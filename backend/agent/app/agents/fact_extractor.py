@@ -4,11 +4,12 @@ Pipeline:
 1. Read the full main body of a parsed ``PaperDocument`` (up to 80,000 chars before References/Appendix,
    with section-aware budgeting across Abstract/Intro, Methods, Results/Tables, Discussion, and Limitations
    if a paper exceeds the budget).
-2. Extract 2-5 clear, intuitive, plain-English facts with 4 explicit subsections:
+2. Extract 1-5 clear, intuitive, plain-English facts with 4 explicit subsections:
    (1) Caveats & limitations (``key_caveat``),
    (2) What this means in general / implications (``plain_description``),
    (3) How the research was done (``methodology_summary``),
    (4) Specific terms explained (``glossary``).
+   Facts about the same comparison are merged into one (``fact_merge.py``).
 3. Verify every candidate fact directly against the source PDF/text via ``gemini-decision-1``.
 4. After single-paper facts are generated, run hybrid retrieval across *other* papers in the library
    to find similar facts and passages, evaluate whether a combined multi-paper fact adds real value
@@ -60,6 +61,7 @@ from app.agents.fact_matching import (
     find_replaced,
     is_current,
 )
+from app.agents.fact_merge import merge_similar_facts
 from app.agents.fact_repair import EVIDENCE_RATING_SCALE, repair_doubtful_facts
 from app.agents.models import ModelProviderFactory
 from app.config import Settings
@@ -67,7 +69,7 @@ from app.loop.working_memory import SharedWorkingMemory
 
 logger = logging.getLogger("app.fact_extractor")
 
-MIN_FACTS_PER_PAPER = 2
+MIN_FACTS_PER_PAPER = 1
 MAX_FACTS_PER_PAPER = 5
 MAX_COMBINED_FACTS_PER_PAPER = 3
 DEFAULT_PAPER_EXCERPT_MAX_CHARS = 80_000
@@ -547,9 +549,18 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "engaging, standalone knowledge cards for readers with a bachelor's degree in another subject. People who work in the field read "
     "the same cards and must recognise what was studied.\n\n"
     "Writing Style Rules:\n"
-    "- Extract 2 to 5 distinct, high-value MAIN empirical findings from across the entire paper "
-    "(Results, Tables, Discussion, and Limitations)—do NOT repeat the same abstract sentence "
+    "- Extract 1 to 5 distinct, high-value MAIN empirical findings from across the entire paper "
+    "(Results, Tables, Discussion, and Limitations). Do NOT repeat the same abstract sentence "
     "or focus on trivial side details.\n"
+    "- **One card per question**: Each card must answer a clearly different question. Results of the same "
+    "comparison in the same group belong on ONE card, even if several outcomes were measured: write "
+    "'Eating more protein for 4 weeks raised lean mass and body water but did not change fat mass', never one "
+    "card per outcome. A second card needs another comparison, factor, group or kind of outcome, such as "
+    "whether a gene changes the response, or side effects instead of benefits. Before you answer, compare "
+    "your cards: if two would open with the same words or the same question, merge them. A paper with one "
+    "main result gets one card. Never add a similar card to reach a number. How the study was carried out, "
+    "such as how much participants ate or whether the groups were alike at the start, is not a finding: put it "
+    "in `methodology_summary`.\n"
     "- **Insight-first, standalone plain-English headlines (`claim_text`)**: Lead with *what actually "
     "happened or was discovered* in crisp, plain English (1–2 sentences, ~18–45 words) so a reader "
     "learns something concrete immediately without seeing the paper title or any other card.\n"
@@ -646,7 +657,7 @@ FACT_EXTRACTION_SYSTEM_PROMPT = (
     "for economics, policy, and social sciences; `\"other\"` only if none fit. Include 2 domains only when the "
     "finding genuinely spans two fields (e.g., `[\"ai\", \"neuroscience\"]` for LLMs decoding fMRI).\n"
     f"- {NO_DASHES_RULE} Copy `evidence_quote` exactly as printed.\n"
-    "- Return STRICT JSON ONLY (an object with keys `paper_analysis` and `facts` containing a list of 2–5 objects), "
+    "- Return STRICT JSON ONLY (an object with keys `paper_analysis` and `facts` containing a list of 1–5 objects), "
     "with no markdown or prose outside JSON."
 )
 
@@ -1304,8 +1315,8 @@ async def _call_llm_for_analysis_and_facts(
     }
     user_prompt = (
         "Analyze the ENTIRE research paper below and output BOTH (1) a complete full-paper "
-        "`paper_analysis` profile AND (2) 2 to 5 clear, standalone, plain-English MAIN empirical "
-        "findings (`facts`) with all 4 required subsections. Output strict JSON with shape:\n"
+        "`paper_analysis` profile AND (2) 1 to 5 clear, standalone, plain-English MAIN empirical "
+        "findings (`facts`), each about a different question, with all 4 required subsections. Output strict JSON with shape:\n"
         '{"paper_analysis": {"title": "canonical paper title", "authors": ["Author A", "Author B"], '
         '"journal": "venue or empty string", "publication_year": 2024, '
         '"summary": "2-4 plain-English sentences covering objective, method, main results, and significance", '
@@ -1861,7 +1872,7 @@ async def extract_and_verify_paper_facts(
     wm: SharedWorkingMemory | None = None,
     enriched_analysis_out: list[PaperAnalysis] | None = None,
 ) -> list[PaperFact]:
-    """Extract 2-5 plain-English PaperFacts (plus full-paper PaperAnalysis) and verify via Decision model."""
+    """Extract 1-5 plain-English PaperFacts (plus full-paper PaperAnalysis) and verify via Decision model."""
     candidates: list[PaperFact] = []
     raw_analysis: dict[str, Any] | None = None
     working_doc = doc
@@ -1923,19 +1934,32 @@ async def extract_and_verify_paper_facts(
 
     candidates = candidates[:MAX_FACTS_PER_PAPER]
     if use_llm:
+        rewrite = functools.partial(
+            _call_fact_repair_llm,
+            context_id=working_doc.metadata.paper_id,
+            settings=settings,
+            model_factory=model_factory,
+            http_client=http_client,
+        )
+
+        def rebuild(fact: PaperFact, changes: dict[str, Any]) -> PaperFact | None:
+            return _rebuild_fact(working_doc, fact, changes)
+
+        if settings.enable_decision_model:
+            candidates = await merge_similar_facts(
+                candidates,
+                decision_service=decision_service,
+                rewrite=rewrite,
+                rebuild=rebuild,
+                wm=wm,
+            )
         candidates = await repair_doubtful_facts(
             candidates,
             paper_text=_build_paper_excerpt(working_doc),
             settings=settings,
             decision_service=decision_service,
-            rewrite=functools.partial(
-                _call_fact_repair_llm,
-                context_id=working_doc.metadata.paper_id,
-                settings=settings,
-                model_factory=model_factory,
-                http_client=http_client,
-            ),
-            rebuild=lambda fact, changes: _rebuild_fact(working_doc, fact, changes),
+            rewrite=rewrite,
+            rebuild=rebuild,
             wm=wm,
         )
     verified = await _verify_facts_with_decision_model(

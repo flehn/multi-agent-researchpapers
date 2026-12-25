@@ -1484,7 +1484,7 @@ def create_app(
 
     @app.post("/feed/backfill", response_model=BackfillFactsResult)
     async def backfill_feed_facts(payload: BackfillFactsRequest | None = None) -> BackfillFactsResult:
-        """Extract & verify 2-5 PaperFacts for existing library papers missing facts."""
+        """Extract & verify 1-5 PaperFacts for existing library papers missing facts."""
         req = payload or BackfillFactsRequest()
         return await system.backfill_facts(
             paper_ids=req.paper_ids,

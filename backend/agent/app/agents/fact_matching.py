@@ -41,6 +41,9 @@ SAME_QUESTION_ABOVE = 0.5
 REPEATS_ABOVE = 0.14
 # A fact from one paper is hidden behind a combined one only if that clearly includes it.
 INCLUDED_ABOVE = 0.6
+# The paper that was just added must not show its own fact next to a combined one that repeats it, even
+# if a detail is missing there. Set on the 70 newest papers: the pairs above it state the same result.
+REPEATS_OWN_ABOVE = 0.75
 # Below this, a combined fact is a list of loosely related results. Set on 37 combined facts.
 ONE_QUESTION_ABOVE = 0.22
 # Asked per paper, set on 35 judged facts. Below the first, a paper only cites the result of others.
@@ -465,6 +468,41 @@ async def _told_by(
         return [0.0] * len(pairs)
 
 
+async def _repeats_card(
+    pairs: Sequence[tuple[str, str]], decision_service: DecisionService | None
+) -> list[float]:
+    """For each pair of statements: how likely a reader feels that one card repeats the other."""
+    if decision_service is None or not pairs:
+        return [0.0] * len(pairs)
+    questions = {
+        f"q{i}": {
+            "type": "noul",
+            "instructions": f'CARD A: "{first}"\nCARD B: "{second}"\n'
+            "Both cards come from the same paper. Would a reader feel that the second card repeats "
+            "the first, because both report the same test in the same group?",
+            "criteria": {
+                "true_description": "Both compare the same things in the same group. They restate "
+                "one result, or give closely related outcomes of that one comparison, so one "
+                "sentence could report both.",
+                "false_description": "They answer different questions: another comparison, group, "
+                "condition or cause, or an outcome of a clearly different kind, such as safety "
+                "instead of benefit or cost instead of accuracy.",
+            },
+        }
+        for i, (first, second) in enumerate(pairs)
+    }
+    try:
+        answers = await decision_service.answer_questions(
+            state=["Compare fact cards made from one research paper."],
+            questions=questions,
+            timeout_s=DECISION_TIMEOUT_SECONDS,
+        )
+        return [noul(answers[f"q{i}"]) for i in range(len(pairs))]
+    except Exception as exc:  # a possible repeat is better than losing a fact
+        logger.warning("Comparing cards failed: %s: %s", type(exc).__name__, exc)
+        return [0.0] * len(pairs)
+
+
 async def _says_the_same(
     pairs: Sequence[tuple[PaperFact, PaperFact]], decision_service: DecisionService | None
 ) -> list[bool]:
@@ -500,7 +538,8 @@ async def find_replaced(
 ) -> dict[str, list[str]]:
     """For each new combined fact, the ids of current facts a reader no longer needs.
 
-    An older combined fact is replaced only if the new one covers all of its papers.
+    An older combined fact is replaced only if the new one covers all of its papers. A single fact of
+    the paper that was just added is also replaced if the combined one repeats it.
     """
     singles = [
         (old, new) for new in combined for old in single_facts if old.paper_id in all_papers(new)
@@ -508,8 +547,10 @@ async def find_replaced(
     older = [
         (old, new) for new in combined for old in older_combined if all_papers(old) <= all_papers(new)
     ]
-    single_scores, older_same = await asyncio.gather(
+    own = [(old, new) for old, new in singles if old.paper_id == new.paper_id]
+    single_scores, own_scores, older_same = await asyncio.gather(
         _told_by([(old.claim_text, new.claim_text) for old, new in singles], decision_service),
+        _repeats_card([(new.claim_text, old.claim_text) for old, new in own], decision_service),
         _says_the_same(older, decision_service),
     )
     replaced: dict[str, list[str]] = {fact.fact_id: [] for fact in combined}
@@ -517,6 +558,7 @@ async def find_replaced(
     hits = [
         *(pair for pair, same in zip(older, older_same, strict=True) if same),
         *(p for p, score in zip(singles, single_scores, strict=True) if score >= INCLUDED_ABOVE),
+        *(p for p, score in zip(own, own_scores, strict=True) if score >= REPEATS_OWN_ABOVE),
     ]
     for old, new in hits:
         if old.fact_id not in taken:
