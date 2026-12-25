@@ -8,7 +8,7 @@ from typing import Any
 
 from app.agents.orchestrator import AgentSystemFactory
 from app.config import Settings
-from app.loop.paper_notes import remove_noted_papers
+from app.loop.paper_notes import remove_noted_papers, remove_search_text
 from conftest import StubModelFactory, build_minimal_pdf
 from paper_core.dynamodb_store import create_local_dynamodb_paper_store
 from paper_core.parser import parse_paper_bytes
@@ -95,6 +95,20 @@ def test_marker_never_repeats_the_models_words() -> None:
 
     assert "10.1/x" not in _text(messages, 1)
     assert "Made up" not in _text(messages, 1)
+
+
+def test_earlier_searches_keep_titles_and_lose_abstracts() -> None:
+    found = {"papers": [{"title": "Fear study", "doi": "10.1/a", "abstract": LONG_TEXT}]}
+    messages = [
+        _msg("assistant", _call("s", "paper_search_search_papers", query="fear")),
+        _msg("user", _result("s", json.dumps(found))),
+        _msg("assistant", {"text": "One study."}),
+        _msg("user", {"text": "next question"}),
+    ]
+
+    assert remove_search_text(messages[:1], messages) == 0
+    assert remove_search_text(messages[:3], messages) > 1_000
+    assert json.loads(_text(messages, 1)) == {"papers": [{"title": "Fear study", "doi": "10.1/a"}]}
 
 
 async def test_model_sees_the_paper_once_and_not_in_the_next_question(tmp_path: Path) -> None:
