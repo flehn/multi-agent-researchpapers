@@ -132,7 +132,7 @@ export function ProjectOverview({
       {editing === "delete" && (
         <section className="my-paper-panel" role="alert">
           <p>
-            Delete this project? Its papers stay in My papers, and its chats stay in your chat list.
+            Delete this project? Its papers stay in My library, and its chats stay in your chat list.
           </p>
           <div className="project-name-actions">
             <button type="button" className="btn primary btn-sm" onClick={() => void remove()}>
@@ -262,8 +262,8 @@ function PaperList({
 }) {
   if (papers === null) return <p className="my-papers-note">Loading the papers…</p>;
   if (papers.length === 0) {
-    // The project names papers that are no longer in My papers.
-    return <p className="my-papers-note">None of this project&apos;s papers are in My papers.</p>;
+    // The project names papers that are no longer in My library.
+    return <p className="my-papers-note">None of this project&apos;s papers are in My library.</p>;
   }
   return (
     <ul className="my-paper-facts">

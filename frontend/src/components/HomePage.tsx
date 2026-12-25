@@ -88,7 +88,7 @@ export function HomePage(props: HomePageProps) {
           </button>
           {!isGuest && (
             <button type="button" className="my-paper-link" onClick={props.onOpenMyPapers}>
-              My papers and their facts
+              My library and its facts
             </button>
           )}
         </p>

@@ -397,7 +397,11 @@ function resolveViewFromLocation(): AppView {
   if (path === "/feed" || path === "/timeline" || hash === "feed" || hash === "timeline" || queryPage === "feed") {
     return "feed";
   }
-  if (path === "/my-papers" || hash === "my-papers" || queryPage === "my-papers") {
+  if (
+    ["/my-library", "/my-papers"].includes(path) ||
+    ["my-library", "my-papers"].includes(hash) ||
+    ["my-library", "my-papers"].includes(queryPage)
+  ) {
     return "my_papers";
   }
   if (path === "/papers" || hash === "papers" || queryPage === "papers") {
@@ -464,7 +468,7 @@ const AUTH_GATE_COPY: Record<
     ],
   },
   my_papers: {
-    kicker: "My Papers",
+    kicker: "My library",
     title: "Sign in to add your own papers",
     description:
       "Paste a link or upload a PDF, and the app shows you what the paper found in plain words.",
@@ -607,7 +611,7 @@ export function App() {
       setActiveFactId(null);
       setActivePaperId(null);
       const hashSegment =
-        next === "workspace" ? "chat" : next.replaceAll("_", "-");
+        next === "workspace" ? "chat" : next === "my_papers" ? "my-library" : next.replaceAll("_", "-");
       const targetHash = next === "feed" ? "" : `#/${hashSegment}`;
       const basePath = /^\/(facts|paper)\//.test(window.location.pathname)
         ? "/"
@@ -2068,7 +2072,7 @@ export function App() {
               className={view === "my_papers" ? "seg-btn active" : "seg-btn"}
               onClick={() => setView("my_papers")}
             >
-              My papers
+              My library
             </button>
             <button
               id="tab-workspace"
@@ -2954,7 +2958,7 @@ export function App() {
           {(
             [
               { id: "feed", label: "Home" },
-              { id: "my_papers", label: "My papers" },
+              { id: "my_papers", label: "My library" },
               { id: "workspace", label: "Chat" },
             ] as const
           ).map((item) => (
@@ -3220,7 +3224,7 @@ export function App() {
               strokeLinejoin="round"
             />
           </svg>
-          <span>My papers</span>
+          <span>My library</span>
         </button>
         <button
           type="button"

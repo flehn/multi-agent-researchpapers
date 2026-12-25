@@ -15,7 +15,7 @@ export function AddToMyPapers({
 }) {
   const [state, setState] = useState<"idle" | "saving" | "added" | "failed">("idle");
   if (paper.in_my_papers || state === "added") {
-    return <span className="my-papers-note">In my papers</span>;
+    return <span className="my-papers-note">In my library</span>;
   }
   async function add() {
     setState("saving");
@@ -34,7 +34,7 @@ export function AddToMyPapers({
       disabled={state === "saving"}
       onClick={() => void add()}
     >
-      {state === "failed" ? "Not added, try again" : "Add to my papers"}
+      {state === "failed" ? "Not added, try again" : "Add to my library"}
     </button>
   );
 }

@@ -9,7 +9,7 @@ Combines **AWS Bedrock AgentCore Infrastructure** (`aws-agent-infrastructure-`) 
 ```mermaid
 flowchart TB
     subgraph Edge["Client, Auth & Serverless Edge Layer"]
-        UI["React SPA (CloudFront + CF Function SPA Rewrite + S3 OAC)\nHome · My papers · Chat · Stealth Admin Console (Admins Only)"]
+        UI["React SPA (CloudFront + CF Function SPA Rewrite + S3 OAC)\nHome · My library · Chat · Stealth Admin Console (Admins Only)"]
         Cognito["Amazon Cognito\nOAuth 2.0 PKCE · Self-Signup · admin Group\nAuto-Logout on Token Expiry"]
         FnUrl["Lambda Function URL\nHTTPS · RESPONSE_STREAM · Zero Idle Cost"]
         BFF["Serverless Edge BFF (Rust/Axum · AWS Lambda ARM64, 512 MiB · LWA)\nRS256 JWKS Auth · Admin Role Guards · SSE Streaming\nPresigned S3 URLs · Ownership Guards"]
@@ -91,20 +91,20 @@ flowchart TB
    - **Direct reading, routing & verification**: `gemini-decision-2` routes each query (`metadata_only`, `single_paper_low_thinking`, `deep_multimodal_high_thinking`, or `web_research`). The agent discovers papers via `search_papers`, reads full PDFs/images via `read_paper`, keeps notes (`notebook`), and returns structured plain-English answer cards (`present_answer`) backed by post-answer **`gemini-decision-2` claim verification**.
 
 4. **Frontend Views**:
-   - **Consumer Workspace**: **Home** with a paper search and the five newest papers with their facts (closed until opened); a public, shareable page for each paper (`/paper/{id}`) with its AI summary and facts; **My papers** with the papers a user added, their facts, and saved facts; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
+   - **Consumer Workspace**: **Home** with a paper search and the five newest papers with their facts (closed until opened); a public, shareable page for each paper (`/paper/{id}`) with its AI summary and facts; **My library** with the papers a user added, their facts, and saved facts; **Chat** with streaming answers, page-accurate citation links, and figure gallery; **Papers** library with sorting, filtering, and direct PDF/parsed-text page navigation.
    - **Admin Console (Visible Only to Admins)**: Invisible to standard users and guests. Consolidates **Agent Loops** (interactive per-agent Strands loop visualizer with iteration stepper, context size trajectory, `ctx` & memory options, model I/O, and tool execution/storage lineage), **Observability**, **RAG Evals**, **Architecture**, **Message Queues** (live SQS + DLQ metrics, SNS/EventBridge/Streams audit, timeout invariants, and event schemas), and **Users & Access** (promote/demote admins with immediate Role Store + Cognito sync).
 
 ---
 
 ## One copy of each paper
 
-A save first claims the paper's file hash, DOI, arXiv ID and link (`paper_core/paper_claims.py`, `pk=papers/claims` in the storage table), so that two downloads at once store it once. Two copies that exist anyway can be merged by an admin with `POST /api/admin/papers/{id}/merge/{extra_id}`. The worker hands it to the agent (`app/agents/paper_merge.py`), which moves owners, projects, My papers entries and combined facts to the first paper and deletes the extra copy with its own facts. The old id then leads to the kept paper (`alias/<id>` in the catalog).
+A save first claims the paper's file hash, DOI, arXiv ID and link (`paper_core/paper_claims.py`, `pk=papers/claims` in the storage table), so that two downloads at once store it once. Two copies that exist anyway can be merged by an admin with `POST /api/admin/papers/{id}/merge/{extra_id}`. The worker hands it to the agent (`app/agents/paper_merge.py`), which moves owners, projects, My library entries and combined facts to the first paper and deletes the extra copy with its own facts. The old id then leads to the kept paper (`alias/<id>` in the catalog).
 
-## My papers and projects
+## My library and projects
 
-"My papers" is each user's private selection from the shared library. Its search covers the user's own papers or the whole library, and adding or removing a paper there never changes the library itself.
+"My library" (formerly "My papers", still at `/my-papers` too) is each user's private selection from the shared library. Its search covers the user's own papers or the whole library, and adding or removing a paper there never changes the library itself.
 
-A project groups papers of My papers on one subject, such as an agent harness or sauna, with their facts and the chats about them. A question in a project's chat searches only its papers unless the user switches to the whole library. Each project is one item in the sessions table (`PK=USER#<id>`, `SK=PROJECT#<id>`) with its paper and chat ids as string sets. The API is `/api/projects` (`backend/bff-rs/src/routes/projects.rs`). Limits: 100 projects per user, 200 papers and 500 chats per project. A paper added to a project also joins My papers, and a paper removed from My papers leaves every project.
+A project groups papers of My library on one subject, such as an agent harness or sauna, with their facts and the chats about them. A question in a project's chat searches only its papers unless the user switches to the whole library. Each project is one item in the sessions table (`PK=USER#<id>`, `SK=PROJECT#<id>`) with its paper and chat ids as string sets. The API is `/api/projects` (`backend/bff-rs/src/routes/projects.rs`). Limits: 100 projects per user, 200 papers and 500 chats per project. A paper added to a project also joins My library, and a paper removed from My library leaves every project.
 
 ## Public papers
 
@@ -117,7 +117,7 @@ These calls need no sign-in and return only public study details and facts, neve
 
 ## Feed topics and ordering
 
-The app uses `GET /api/feed` for the saved facts in My papers; the start page uses the public paper calls above.
+The app uses `GET /api/feed` for the saved facts in My library; the start page uses the public paper calls above.
 
 
 `GET /api/feed` returns facts by publication year, newest first, then by when they were added, with descending fact ID breaking ties. The year is the newest one in the fact's citations, capped at the current year; facts without a year come last. This applies to search, saved items, and every topic. Each paper appears once, with its best matching fact and a link that opens its other facts; the saved list shows every saved fact. Interest matches still annotate cards. Cards show both the study's year and the date the finding was added.

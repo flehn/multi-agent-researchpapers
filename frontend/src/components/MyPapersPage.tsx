@@ -330,12 +330,12 @@ export function MyPapersPage(props: MyPapersPageProps) {
 
   return (
     <div className={`workspace my-workspace${selection ? " show-detail" : ""}`}>
-      <aside className="sidebar" aria-label="My papers">
+      <aside className="sidebar" aria-label="My library">
         <button type="button" className="my-papers-back-to-main" onClick={props.onBackToMain}>
           ← Back to main
         </button>
         <div className="sidebar-head">
-          <h2>My papers</h2>
+          <h2>My library</h2>
           <button
             type="button"
             className="btn secondary btn-sm"
@@ -359,7 +359,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
               className={scope === option ? "seg-btn active" : "seg-btn"}
               onClick={() => setScope(option)}
             >
-              {option === "library" ? "Whole library" : project ? "This project" : "My papers"}
+              {option === "library" ? "Whole library" : project ? "This project" : "My library"}
             </button>
           ))}
         </div>
@@ -393,7 +393,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
             query={search}
             accessToken={accessToken}
             activeId={selection?.kind === "paper" ? selection.id : null}
-            targetName={project ? project.name : "my papers"}
+            targetName={project ? project.name : "my library"}
             isIncluded={(p) =>
               project
                 ? project.paper_ids.includes(p.paper_id)
@@ -496,9 +496,9 @@ export function MyPapersPage(props: MyPapersPageProps) {
                               <button
                                 type="button"
                                 className="my-paper-remove"
-                                title={`Remove from ${project ? project.name : "my papers"}`}
+                                title={`Remove from ${project ? project.name : "my library"}`}
                                 aria-label={`Remove ${item.title} from ${
-                                  project ? project.name : "my papers"
+                                  project ? project.name : "my library"
                                 }`}
                                 onClick={() =>
                                   void attempt(async () => {
@@ -528,7 +528,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
           className="text-toggle-btn my-workspace-back"
           onClick={() => setSelection(null)}
         >
-          ← {project ? `Papers in ${project.name}` : "My papers"}
+          ← {project ? `Papers in ${project.name}` : "My library"}
         </button>
         {selection?.kind === "fact" ? (
           <FactDetailPage
@@ -536,7 +536,7 @@ export function MyPapersPage(props: MyPapersPageProps) {
             factId={selection.id}
             accessToken={accessToken}
             cognitoReady
-            backLabel={factPaperId ? "To the paper" : "My papers"}
+            backLabel={factPaperId ? "To the paper" : "My library"}
             onBack={() =>
               setSelection(factPaperId ? { kind: "paper", id: factPaperId } : null)
             }

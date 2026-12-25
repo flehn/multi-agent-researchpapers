@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Projects } from "../lib/useProjects";
 import { ProjectNameForm } from "./ProjectNameForm";
 
-/** Switches "My papers" between all of the user's papers and one project. */
+/** Switches "My library" between all of the user's papers and one project. */
 export function ProjectList({
   projects,
   activeId,

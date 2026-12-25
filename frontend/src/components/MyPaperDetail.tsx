@@ -102,7 +102,7 @@ export function MyPaperDetail({
         </button>
         {inMyPapers ? (
           <button type="button" className="my-paper-link" onClick={() => void remove()}>
-            Remove from my papers
+            Remove from my library
           </button>
         ) : (
           <AddToMyPapers
