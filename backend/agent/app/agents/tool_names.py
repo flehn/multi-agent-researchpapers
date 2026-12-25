@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from typing import Any
 
 SEARCH_PAPERS_TOOL = "search_papers"
+SEARCH_FACTS_TOOL = "search_facts"
 READ_PAPER_TOOL = "read_paper"
 NOTE_PAPER_TOOL = "note_paper"
 GET_LIBRARY_OVERVIEW_TOOL = "get_library_overview"
