@@ -1117,6 +1117,7 @@ export type IngestionStreamEvent =
   | {
       type: "done";
       status: "ingested" | "queued" | "rejected" | "paywalled" | "failed";
+      reason?: string;
       paper?: PaperMetadata | null;
       papers?: PaperMetadata[];
       batch_job?: BatchIngestionJob | null;

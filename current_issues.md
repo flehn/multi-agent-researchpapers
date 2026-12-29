@@ -278,11 +278,10 @@ See [AGENTS.md](AGENTS.md) (§5.1) for the full workflow.
 - **Symptoms & evidence:** `perplexity/guardian-1-decider` answered HTTP 429 in 26 checks between 11:00 and 13:00 UTC, mostly during live tests with many parallel tool calls, and 4 times on 2026-12-21 and 12-22. Each check then ran on the fallback `typesafe/jev-1.16`, so nothing went unchecked. If the fallback fails as well, the gate blocks the question.
 - **Next steps / hypotheses:** Every tool result is screened with its own call. Screen the results of one step in a single call, or limit parallel checks.
 
-### ISS-20261229-open-access-reported-paywalled — Open-access Elsevier papers are not downloaded and are called paywalled
+### ISS-20261229-elsevier-key-not-entitled — Elsevier papers cannot be downloaded, not even open-access ones
 - **Severity:** P2
-- **Status:** open (part needs the owner: Elsevier API key entitlement)
+- **Status:** open (needs the owner: Elsevier API key entitlement)
 - **Area:** agent, rag
-- **Found:** 2026-12-29 (commit `f16615e`, prod traces `91361c236ed3`, `1b839a1ff011`, `09d39ee085be`, `f7aa3616573a`, `dd4cd17a9725`)
-- **Symptoms & evidence:** Screenshots of 2026-12-29 were identified correctly, but 4 papers were not saved. Two are open access per OpenAlex and Crossref: `10.1016/j.jht.2025.12.015` (CC BY-NC-ND) and `10.1016/j.msksp.2026.103659` (CC BY). The Elsevier API returns 403 `AUTHENTICATION_ERROR` for every article tried since the key was added, and the journal PDF links return 403 with `cf-mitigated: challenge` (Cloudflare bot check). `search_open_access_pdf` (`paper_core/parser.py`) drops OpenAlex locations without `pdf_url`, so the open repository copy of the second paper (hdl.handle.net/11250/5567061, published PDF listed as an open file) was never offered. `_classify_uncommitted_outcome` (`orchestrator.py`) returns `paywalled` whenever the agent's text contains "paywall", "subscribe" or "access".
-- **Related:** Without a DOI, `lookup_open_access_pdf` returned only unrelated arXiv papers for `10.1027/1614-0001.29.1.35`, and the download agent then guessed DOIs; one guess (`10.1016/j.paid.2005.07.012`) belongs to another paper. This did not change the outcome, because that paper is closed access.
-- **Next steps / hypotheses:** Owner asks Elsevier API Support to enable Article Retrieval for the key. Return open landing pages as candidates and resolve their PDF; pass OpenAlex `is_oa` and license through and report "open access, but the publisher blocked the download" with the link; look up the DOI by title (Crossref) before downloading and drop arXiv hits whose title does not match.
+- **Found:** 2026-12-29 (prod traces `91361c236ed3`, `1b839a1ff011`, `09d39ee085be`)
+- **Symptoms & evidence:** The Elsevier API returns 403 `AUTHENTICATION_ERROR` for every article tried since the key was added on 2026-12-24, and the journals' own PDF links return 403 with `cf-mitigated: challenge` (Cloudflare bot check). Example: `10.1016/j.jht.2025.12.015` is CC BY-NC-ND, and OpenAlex lists no repository copy of it. The app now says that such a paper is open access but blocked, and links to it.
+- **Next steps:** Owner asks Elsevier API Support to enable Article Retrieval for the key, then retry the example.

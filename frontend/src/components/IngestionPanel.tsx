@@ -434,7 +434,9 @@ export function applyIngestionStreamEvent(
           ? "Upload was not added"
           : ev.status === "paywalled"
             ? "Paper appears to be paywalled"
-            : "Processing failed",
+            : ev.reason === "open_access_blocked"
+              ? "Open access, but the publisher blocked the download"
+              : "Processing failed",
       message: ev.message,
       savedPapers: mergedPapers,
       warnings: mergedWarnings,
@@ -1118,7 +1120,7 @@ function BatchJobQueueCard({
                       <span title={item.url || displayTitle}>{displayTitle}</span>
                       {item.message && item.status !== "queued" && (
                         <div style={{ fontSize: "11px", opacity: 0.72, marginTop: "2px" }}>
-                          {item.message}
+                          <InlineMarkdown text={item.message} />
                         </div>
                       )}
                     </div>

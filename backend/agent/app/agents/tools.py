@@ -29,6 +29,7 @@ from paper_core.parser import (
 from paper_core.references import extract_reference_candidates
 from strands import ToolContext, tool
 
+from app.agents.open_access_status import note_download_error, note_open_access
 from app.agents.tool_names import SEARCH_PAPERS_TOOL
 from app.loop.working_memory import get_or_create_working_memory
 from app.stash import StashWorkspace, write_paper_to_stash
@@ -740,6 +741,7 @@ def build_ingestion_tools(
             # Backward compatibility for test monkeypatches that omit the `url` kwarg.
             search_kwargs.pop("url", None)
             results = await search_open_access_pdf(**search_kwargs)
+        note_open_access(wm, results, query=query)
         wm.record_trace(
             "paper_agent",
             "tool",
@@ -997,6 +999,7 @@ def build_ingestion_tools(
 
             return {"status": "success", "content": [{"text": json.dumps(meta_info)}]}
         except Exception as exc:
+            note_download_error(wm, str(exc))
             return {
                 "status": "error",
                 "content": [

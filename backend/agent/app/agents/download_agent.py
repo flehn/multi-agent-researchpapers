@@ -27,6 +27,7 @@ import httpx
 from paper_core.dynamodb_store import DynamoDBPaperStore
 from paper_core.feed import FactStore
 from paper_core.library_overview import LibraryOverviewCache
+from paper_core.open_access import resolve_doi_by_title
 from strands import Agent, ToolContext, tool
 from strands.types.agent import Limits
 from strands.vended_tools import read as stash_read_tool
@@ -36,6 +37,11 @@ from app.agents.context_management import build_current_time_injector
 from app.agents.decisions import DecisionService
 from app.agents.library_overview_tool import build_library_overview_tool
 from app.agents.models import ModelProviderFactory
+from app.agents.open_access_status import (
+    OPEN_ACCESS_BLOCKED,
+    open_access_blocked_message,
+    pass_message_to_parent,
+)
 from app.agents.tool_names import assert_unique_tool_names, tool_name_of
 from app.agents.tools import build_ingestion_tools
 from app.config import Settings
@@ -69,11 +75,14 @@ PAPER_DOWNLOAD_SYSTEM_PROMPT = (
     "repository/preprint PDFs first, official full-text XML API URLs (`eutils.ncbi.nlm.nih.gov/...&retmode=xml` "
     "and `api.elsevier.com/content/article/...`) second, and publisher PDFs last. Try candidates "
     "in order with `download_and_preview_paper(url=..., title=..., doi=...)`.\n"
+    "   - Only use a DOI that the prompt or a tool result gave you. **NEVER** write a DOI from memory. "
+    "Skip a candidate whose `title` names a different paper.\n"
     "   - Only call `inspect_webpage(url)` when given a non-DOI, non-PubMed, non-ScienceDirect webpage URL without a "
     "direct PDF candidate.\n"
     "   - If all ranked candidates from `lookup_open_access_pdf` fail (403, challenge page, or "
     "abstract-only) and no other open-access full text is listed, STOP immediately and report "
-    "clearly that the paper is paywalled/inaccessible — never loop guessing URLs until turn limits.\n"
+    "clearly that the paper is paywalled/inaccessible (or, when a candidate has `open_access: yes`, that it is "
+    "open access but the download was blocked) — never loop guessing URLs until turn limits.\n"
     "2. **Download to Stash and verify Page 1**:\n"
     "   - Call `download_and_preview_paper(url=..., title=...)` (or `download_and_preview_paper(local_pdf_path=..., title=...)`). "
     "Both full-text PDFs (`method: 'pdf'`) and official PMC/JATS/ScienceDirect full-text XML articles "
@@ -112,6 +121,7 @@ class DownloadAgentResult:
     warnings: list[str] = field(default_factory=list)
     stop_reason: str | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
+    reason: str = ""  # OPEN_ACCESS_BLOCKED when a free paper could not be downloaded
 
 
 _DOWNLOAD_INFRA_ERROR_MARKERS: tuple[str, ...] = (
@@ -406,6 +416,14 @@ async def run_paper_download_agent(
             model_used="dedup-skip",
         )
 
+    if title.strip() and not doi.strip() and not url.strip() and not oa_hint_url:
+        # Without a DOI the agent only had a title search and guessed DOIs of other papers.
+        doi = await resolve_doi_by_title(title, authors=authors, http_client=http_client)
+        if parent_wm is not None:
+            parent_wm.record_trace(
+                PAPER_DOWNLOAD_AGENT_NAME, "tool", "DoiLookupByTitle", title=title[:120], doi=doi
+            )
+
     owns_workspace = stash_workspace is None
     workspace = stash_workspace or await asyncio.to_thread(
         prepare_stash_workspace,
@@ -529,7 +547,13 @@ async def run_paper_download_agent(
                 if is_limit_stop and classified_status != "saved":
                     classified_status = "failed"
 
+            blocked_message = "" if saved_ids else open_access_blocked_message(local_wm, title=title)
+            if blocked_message:
+                classified_status, message = "failed", blocked_message
+
             if parent_wm is not None:
+                if blocked_message:
+                    pass_message_to_parent(parent_wm, blocked_message)
                 parent_saved = list(parent_wm.get("saved_paper_ids") or [])
                 for sid in saved_ids:
                     if sid not in parent_saved:
@@ -568,6 +592,7 @@ async def run_paper_download_agent(
                 warnings=warnings,
                 stop_reason=stop_reason,
                 metrics=run_metrics,
+                reason=OPEN_ACCESS_BLOCKED if blocked_message else "",
             )
         except Exception as exc:
             last_error = exc
@@ -671,6 +696,7 @@ def build_acquire_paper_tool(
         return json.dumps(
             {
                 "status": outcome.status,
+                **({"reason": outcome.reason} if outcome.reason else {}),
                 "saved_paper_ids": outcome.saved_paper_ids,
                 "resolved_url": outcome.resolved_url,
                 "method": outcome.method,

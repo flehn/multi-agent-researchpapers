@@ -133,6 +133,7 @@ from app.agents.mcp_connect import (
     warm_up_paper_search,
 )
 from app.agents.models import ModelProviderFactory
+from app.agents.open_access_status import OPEN_ACCESS_BLOCKED, open_access_blocked_message
 from app.agents.reference_crawler_agent import (
     REFERENCE_CRAWLER_AGENT_NAME,
     ReferenceCrawlerResult,
@@ -446,6 +447,19 @@ def _classify_uncommitted_outcome(
     if "not a research paper" in lower or "not a paper" in lower or "reject" in lower:
         return "rejected"
     return "failed"
+
+
+def _explain_uncommitted(
+    wm: SharedWorkingMemory, message: str, metrics: dict[str, Any] | None
+) -> tuple[Literal["rejected", "paywalled", "failed"], str, str]:
+    """Return (status, reason, message) for an ingestion that saved nothing."""
+    blocked = open_access_blocked_message(wm)
+    if blocked:
+        return "failed", OPEN_ACCESS_BLOCKED, blocked
+    status = _classify_uncommitted_outcome(
+        message, save_tool_failed=_had_save_paper_error(wm, metrics)
+    )
+    return status, "", message
 
 
 _LIMIT_STOP_REASONS = frozenset(
@@ -2618,6 +2632,7 @@ class AgentSystemFactory:
         )
         return IngestionResult(
             status=outcome_status,
+            reason=dl_result.reason,
             paper=None,
             papers=[],
             resolved_url=dl_result.resolved_url,
@@ -2993,10 +3008,7 @@ class AgentSystemFactory:
                         warnings=list(wm.get("indexing_warnings") or []),
                     )
 
-            outcome_status = _classify_uncommitted_outcome(
-                message,
-                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
-            )
+            outcome_status, outcome_reason, message = _explain_uncommitted(wm, message, metrics_summary)
             trace_status: Literal["rejected", "paywalled", "error"] = (
                 "paywalled"
                 if outcome_status == "paywalled"
@@ -3024,6 +3036,7 @@ class AgentSystemFactory:
             )
             return IngestionResult(
                 status=outcome_status,
+                reason=outcome_reason,
                 paper=None,
                 resolved_url=cleaned_url,
                 method="none",
@@ -3381,10 +3394,7 @@ class AgentSystemFactory:
                     warnings=list(wm.get("indexing_warnings") or []),
                 )
 
-            outcome_status = _classify_uncommitted_outcome(
-                message,
-                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
-            )
+            outcome_status, outcome_reason, message = _explain_uncommitted(wm, message, metrics_summary)
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -3400,6 +3410,7 @@ class AgentSystemFactory:
             )
             return IngestionResult(
                 status=outcome_status,
+                reason=outcome_reason,
                 paper=None,
                 resolved_url=None,
                 method="none",
@@ -4182,10 +4193,7 @@ class AgentSystemFactory:
                 }
                 return
 
-            outcome_status = _classify_uncommitted_outcome(
-                message,
-                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
-            )
+            outcome_status, outcome_reason, message = _explain_uncommitted(wm, message, metrics_summary)
             self._save_trace(
                 self._build_trace_record(
                     wm,
@@ -4203,6 +4211,7 @@ class AgentSystemFactory:
             yield {
                 "type": "done",
                 "status": outcome_status,
+                "reason": outcome_reason,
                 "paper": None,
                 "papers": [],
                 "resolved_url": None,
@@ -4725,10 +4734,7 @@ class AgentSystemFactory:
                 }
                 return
 
-            outcome_status = _classify_uncommitted_outcome(
-                message,
-                save_tool_failed=_had_save_paper_error(wm, metrics_summary),
-            )
+            outcome_status, outcome_reason, message = _explain_uncommitted(wm, message, metrics_summary)
             trace_status: Literal["rejected", "paywalled", "error"] = (
                 "paywalled"
                 if outcome_status == "paywalled"
@@ -4758,6 +4764,7 @@ class AgentSystemFactory:
             yield {
                 "type": "done",
                 "status": outcome_status,
+                "reason": outcome_reason,
                 "paper": None,
                 "papers": [],
                 "resolved_url": cleaned_url,

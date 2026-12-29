@@ -484,6 +484,7 @@ class IngestionResult(BaseModel):
     """Structured outcome returned by the unified Paper Ingestion Agent."""
 
     status: Literal["ingested", "queued", "rejected", "paywalled", "failed"]
+    reason: str = ""
     paper: PaperMetadata | None = None
     papers: list[PaperMetadata] = Field(default_factory=list)
     batch_job: dict[str, Any] | None = None
