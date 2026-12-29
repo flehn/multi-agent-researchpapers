@@ -32,6 +32,14 @@ from paper_core.models import (
     PaperPageBlock,
     PaperVisualAsset,
 )
+from paper_core.open_access import (
+    MAX_LANDING_PAGES,
+    fetch_file_link,
+    is_file_link_api,
+    query_matches_title,
+    resolve_repository_pdf,
+    titles_match,
+)
 from paper_core.pdf_visuals import find_caption_anchored_regions, find_vector_figure_regions
 
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB (Gemini API PDF limit)
@@ -899,6 +907,12 @@ def _is_waf_web_host(url: str) -> bool:
     return any(host == blocked or host.endswith(f".{blocked}") for blocked in _WAF_BLOCKED_WEB_HOSTS)
 
 
+def _may_offer_repository_pdf(landing_url: str) -> bool:
+    """Skip DOI links and publisher or index pages, which are handled elsewhere or block robots."""
+    host = (urlparse(landing_url).hostname or "").lower()
+    return bool(host) and host not in {"doi.org", "dx.doi.org"} and not _is_waf_web_host(landing_url)
+
+
 def _normalize_pmcid(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -1254,6 +1268,8 @@ async def search_open_access_pdf(
     discovered_pii: str | None = extract_sciencedirect_pii(url)
     elsevier_seen: bool = bool(discovered_pii) or is_elsevier_host(url) or is_elsevier_doi(cleaned_doi)
     discovered_title: str = (query or "").strip()
+    openalex_title = ""
+    landing_pages: list[tuple[str, dict[str, str]]] = []
 
     try:
         # 1. OpenAlex lookup by DOI, PMID, or title (collect ALL OA locations + PMCID, not just best_oa_location)
@@ -1266,7 +1282,7 @@ async def search_open_access_pdf(
                 params = None
             else:
                 oa_url = "https://api.openalex.org/works"
-                params = {"search": query, "per-page": 3}
+                params = {"search": query, "per-page": 5}
             try:
                 resp = await client.get(oa_url, params=params)
                 if resp.status_code == 200:
@@ -1276,6 +1292,10 @@ async def search_open_access_pdf(
                         if not isinstance(work, dict):
                             continue
                         work_title = str(work.get("title") or "").strip()
+                        # A text search also returns unrelated papers; their DOI and files are not ours.
+                        if params is not None and not query_matches_title(query, work_title):
+                            continue
+                        openalex_title = openalex_title or work_title
                         if work_title and not discovered_title:
                             discovered_title = work_title
                         ids = work.get("ids") or {}
@@ -1290,6 +1310,18 @@ async def search_open_access_pdf(
                         oa = work.get("open_access") or {}
                         best = work.get("best_oa_location") or {}
                         raw_urls: list[tuple[str, str]] = []
+                        oa_fields: dict[str, str] = {}
+                        if oa.get("is_oa"):
+                            oa_fields["open_access"] = "yes"
+                            if best.get("license"):
+                                oa_fields["license"] = str(best["license"])
+                            work_doi = _normalize_doi(str(ids.get("doi") or work.get("doi") or ""))
+                            if work_doi or best.get("landing_page_url"):
+                                oa_fields["article_page"] = (
+                                    f"https://doi.org/{work_doi}"
+                                    if work_doi
+                                    else str(best["landing_page_url"])
+                                )
                         if best.get("pdf_url"):
                             raw_urls.append(("openalex", str(best["pdf_url"])))
                         if oa.get("oa_url"):
@@ -1322,6 +1354,8 @@ async def search_open_access_pdf(
                                     else "openalex"
                                 )
                                 raw_urls.append((f"openalex:{src_name}", str(loc_pdf)))
+                            elif loc.get("is_oa") and _may_offer_repository_pdf(loc_land):
+                                landing_pages.append((loc_land, {"title": work_title, **oa_fields}))
 
                         for src_label, cand_url in raw_urls:
                             candidates.append(
@@ -1330,6 +1364,7 @@ async def search_open_access_pdf(
                                     "title": work_title,
                                     "pdf_url": cand_url,
                                     "format": "pdf",
+                                    **oa_fields,
                                 }
                             )
                         if work_pmcid:
@@ -1347,6 +1382,17 @@ async def search_open_access_pdf(
                             )
             except Exception:
                 pass
+
+        # 1b. Open repository copies that OpenAlex lists without a direct PDF address
+        pages = list(dict(landing_pages).items())[:MAX_LANDING_PAGES]
+        resolved = await asyncio.gather(
+            *(resolve_repository_pdf(page_url, client=client) for page_url, _ in pages)
+        )
+        for pdf_url, (_, page_fields) in zip(resolved, pages, strict=True):
+            if pdf_url:
+                candidates.append(
+                    {"source": "open_repository", "pdf_url": pdf_url, "format": "pdf", **page_fields}
+                )
 
         # 2. EuropePMC REST search fallback when PMCID was not found via OpenAlex (DOI or PMID)
         if not discovered_pmcid and (cleaned_doi or discovered_pmid):
@@ -1450,7 +1496,11 @@ async def search_open_access_pdf(
                                 break
                         if not pdf_link and "/abs/" in entry_id:
                             pdf_link = entry_id.replace("/abs/", "/pdf/") + ".pdf"
-                        if pdf_link:
+                        # arXiv answers with its nearest papers even when it does not have this one.
+                        if pdf_link and (
+                            query_matches_title(query, entry_title)
+                            or titles_match(openalex_title, entry_title)
+                        ):
                             candidates.append(
                                 {
                                     "source": "arxiv",
@@ -1474,7 +1524,8 @@ async def search_open_access_pdf(
             if sd_api_url:
                 sd_cand: dict[str, str] = {
                     "source": "sciencedirect_api",
-                    "title": discovered_title,
+                    # The title registered for this DOI, so that a wrong DOI is noticed.
+                    "title": openalex_title or discovered_title,
                     "pdf_url": sd_api_url,
                     "format": "elsevier_xml",
                 }
@@ -1521,6 +1572,8 @@ async def fetch_and_parse_url(
     try:
         if is_elsevier_api_url(target_url):
             response = await fetch_elsevier_article(target_url, http_client=client)
+        elif is_file_link_api(target_url):
+            response = await fetch_file_link(target_url, client=client)
         else:
             response = await client.get(target_url)
             # Respect NCBI E-utilities 3 req/s rate limit cleanly under concurrent batch workers.
